@@ -1,0 +1,27 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:vibe_hub/models/chat_timeline.dart';
+import 'package:vibe_hub/models/codex_models.dart';
+
+ChatItem msg(String id, String text, [String? image]) => ChatItem(
+    id: id, kind: 'user', text: text, status: 'completed',
+    attachments: [if (image != null) ChatAttachment(kind: 'image', name: image)]);
+
+void main() {
+  for (final (name, prior, incoming, expected) in [
+    ('other user does not erase local', [msg('local-a','a')], [msg('b','b')], 'local-a,b'),
+    ('echo stays in place', [msg('local-a','a'), msg('b','b')], [msg('a','a')], 'a,b'),
+    ('old identical replay', [msg('a','a'), msg('local-a','a')], [msg('a','a')], 'a,local-a'),
+    ('different images', [msg('local-a','','a')], [msg('b','','b')], 'local-a,b'),
+    ('image echo', [msg('local-a','','a')], [msg('a','[a]','a')], 'a'),
+    ('paged history retained', [msg('a','a'),msg('b','b')], [msg('b','b')], 'a,b'),
+    ('missed events in order', [msg('a','a'),msg('c','c')], [msg('a','a'),msg('b','b'),msg('c','c')], 'a,b,c'),
+    ('duplicate event', <ChatItem>[], [msg('a','a'),msg('a','a')], 'a'),
+  ]) {
+    test(name, () {
+      mergeItems(prior, incoming);
+      expect(prior.map((m) => m.id).join(','), expected);
+    });
+  }
+  test('keep real caption', () => expect(bubbleText(msg('a','hello','b')), 'hello'));
+  test('hide old attachment placeholder', () => expect(bubbleText(msg('a','[b]','b')), ''));
+}

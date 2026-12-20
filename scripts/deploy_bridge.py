@@ -40,6 +40,7 @@ def build_zip() -> bytes:
         for fname in [
             "index.mjs",
             "rpc.mjs",
+            "delivery.mjs",
             "presentation.mjs",
             "chatgpt.mjs",
             "t3_store.mjs",

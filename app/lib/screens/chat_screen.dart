@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
+import '../models/chat_timeline.dart';
 import '../services/codex_client.dart';
 import '../widgets/attachment_widgets.dart';
 import '../widgets/codex_spinner.dart';
@@ -87,6 +88,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _resyncing = false;
 
   final List<ChatItem> _items = [];
+  List<ChatItem>? _reading;
+  final _answers = <String, Map<String, String>>{};
+  bool _paged = false;
   final List<PromptRequest> _prompts = [];
   final List<PendingAttachment> _pendingAttachments = [];
   final List<MentionItem> _pendingMentions = [];
@@ -115,25 +119,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String? _quotedReplyAuthor;
   int? _editingMessageIndex;
 
-  void _insertInlineToken(String token) {
-    final text = _inputCtrl.text;
-    final sel = _inputCtrl.selection;
-    final start =
-        (sel.isValid && sel.start >= 0 && sel.start <= text.length)
-            ? sel.start
-            : text.length;
-    final end = (sel.isValid && sel.end >= start && sel.end <= text.length)
-        ? sel.end
-        : start;
-    final prefix =
-        (start > 0 && !text.substring(0, start).endsWith(' ')) ? ' ' : '';
-    final insert = '$prefix$token ';
-    final next = text.replaceRange(start, end, insert);
-    _inputCtrl.value = TextEditingValue(
-      text: next,
-      selection: TextSelection.collapsed(offset: start + insert.length),
-    );
-  }
 
   late String _threadId;
   late String _activeHostId;
@@ -214,9 +199,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (_resyncing || _threadId.isEmpty || !mounted) return;
     _resyncing = true;
     try {
-      final snap = await widget.client
-          .subscribeThread(widget.thread.hostId, _threadId);
-      if (!mounted) return;
+      final before = _lastEventAt;
+      final snap = await widget.client.subscribeThread(_activeHostId, _threadId);
+      if (!mounted || _lastEventAt != before || snap.threadId != _threadId) return;
       _applyResyncSnapshot(snap);
     } catch (_) {
     } finally {
@@ -235,22 +220,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       } else {
         _activeSince = null;
       }
-      // Preserve any local optimistic user bubble if server hasn't echoed it yet
-      final pendingLocal =
-          _items.where((e) => e.id.startsWith('local-')).toList();
-      _items
-        ..clear()
-        ..addAll(snap.items);
-      for (final loc in pendingLocal) {
-        if (!_items.any((e) => e.kind == 'user' && e.text == loc.text)) {
-          _items.add(loc);
-        }
-      }
+      mergeItems(_items, snap.items);
       _prompts
         ..clear()
         ..addAll(snap.prompts);
-      _hasMore = snap.more;
-      _beforeOrdinal = snap.before;
+      if (!_paged) {
+        _hasMore = snap.more;
+        _beforeOrdinal = snap.before;
+      }
     });
   }
 
@@ -273,7 +250,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // With reverse: true, offset 0.0 IS the very bottom (newest message)!
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
-    final shouldShow = _scrollCtrl.offset > 180;
+    final shouldShow = _scrollCtrl.offset > 24;
+    if (shouldShow) {
+      _reading ??= List.of(_items);
+    } else {
+      _reading = null;
+    }
     if (shouldShow != _showScrollDown) {
       setState(() => _showScrollDown = shouldShow);
     }
@@ -356,6 +338,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final uniqueOlder = older.where((e) => !existingIds.contains(e.id));
       setState(() {
         _items.insertAll(0, uniqueOlder);
+        _reading?.insertAll(0, uniqueOlder);
+        _paged = true;
         _hasMore = res['more'] == true;
         _beforeOrdinal =
             (res['before'] is num) ? (res['before'] as num).toInt() : null;
@@ -368,7 +352,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   void _onThreadEvent(
       String hostId, String threadId, Map<String, dynamic> event) {
-    if (_threadId.isEmpty || threadId != _threadId) return;
+    if (!mounted || hostId != _activeHostId || _threadId.isEmpty || threadId != _threadId) return;
     _lastEventAt = DateTime.now();
     final kind = event['kind'];
 
@@ -447,19 +431,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           ChatItem.fromJson(Map<String, dynamic>.from(event['item'] as Map));
       if (!mounted) return;
       setState(() {
-        if (incoming.kind == 'user') {
-          final localIdx = _items.indexWhere(
-              (e) => e.id.startsWith('local-') && e.kind == 'user');
-          if (localIdx >= 0) {
-            _items.removeAt(localIdx);
-          }
-        }
-        final idx = _items.indexWhere((e) => e.id == incoming.id);
-        if (idx >= 0) {
-          _items[idx] = incoming;
-        } else {
-          _items.add(incoming);
-        }
+        mergeItems(_items, [incoming]);
       });
       return;
     }
@@ -516,9 +488,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           _pendingAttachments.addAll(added);
-          for (final a in added) {
-            _insertInlineToken('[${a.name}]');
-          }
+
         });
       }
     } catch (e) {
@@ -541,7 +511,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             mime: _guessMime(f.name),
             bytes: bytes,
           ));
-          _insertInlineToken('[${f.name}]');
+
         });
       }
     } catch (e) {
@@ -564,8 +534,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           bytes = await File(f.path!).readAsBytes();
         }
         if (bytes == null) continue;
-        if (bytes.length > 18 * 1024 * 1024) {
-          setState(() => _error = '文件 ${f.name} 超过 18MB 限制');
+        if (bytes.length > 15 * 1024 * 1024) {
+          if (mounted) setState(() => _error = '文件 ${f.name} 超过 15MB 限制');
           continue;
         }
         final mime = _guessMime(f.name);
@@ -580,9 +550,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           _pendingAttachments.addAll(added);
-          for (final a in added) {
-            _insertInlineToken('[${a.name}]');
-          }
+
         });
       }
     } catch (e) {
@@ -714,8 +682,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Future<void> _send([String? overrideText]) async {
     final rawText = (overrideText ?? _inputCtrl.text).trim();
-    final atts = List<PendingAttachment>.from(_pendingAttachments);
-    final mentions = List<MentionItem>.from(_pendingMentions);
+    final atts = overrideText == null ? List.of(_pendingAttachments) : <PendingAttachment>[];
+    final mentions = overrideText == null ? List.of(_pendingMentions) : <MentionItem>[];
+    if (atts.length > 10 || atts.any((a) => a.bytes.isEmpty || a.bytes.length > 15 * 1024 * 1024)) {
+      setState(() => _error = '最多 10 个附件，每个需非空且不超过 15MB');
+      return;
+    }
     if ((rawText.isEmpty && atts.isEmpty && mentions.isEmpty) || _sending) return;
     HapticFeedback.lightImpact();
     if (overrideText == null) {
@@ -733,7 +705,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     ].where((s) => s.isNotEmpty).join('\n');
 
     final localId = 'local-${DateTime.now().microsecondsSinceEpoch}';
-    final quoteText = _quotedReplyText;
+    final quoteText = overrideText == null ? _quotedReplyText : null;
+    final quoteAuthor = _quotedReplyAuthor;
     final effectivePrompt = [
       if (quoteText != null && quoteText.isNotEmpty)
         '<quoted_message>\n$quoteText\n</quoted_message>',
@@ -743,11 +716,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     setState(() {
       _sending = true;
       _error = null;
-      _pendingAttachments.clear();
-      _pendingMentions.clear();
-      _quotedReplyText = null;
-      _quotedReplyAuthor = null;
-      _editingMessageIndex = null;
+      if (overrideText == null) {
+        _pendingAttachments.clear();
+        _pendingMentions.clear();
+        _quotedReplyText = null;
+        _quotedReplyAuthor = null;
+        _editingMessageIndex = null;
+      }
       _items.add(ChatItem(
         id: localId,
         kind: 'user',
@@ -829,8 +804,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           });
         }
       } else {
-        await widget.client.sendMessage(
-          widget.thread.hostId,
+        final receipt = await widget.client.sendMessage(
+          _activeHostId,
           _threadId,
           finalText,
           attachments: atts,
@@ -841,7 +816,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         if (mounted) {
           setState(() {
             _sending = false;
-            _status = 'active';
+            if (receipt['delivery'] == 'answered') {
+              _items.removeWhere((e) => e.id == localId);
+            }
+            if (receipt['delivery'] == 'queued') {
+              _error = '旧版 Bridge 已排队，请在桌面检查引导';
+            } else {
+              _status = 'active';
+              _activeSince ??= DateTime.now();
+            }
           });
         }
       }
@@ -850,7 +833,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       setState(() {
         _sending = false;
         _items.removeWhere((item) => item.id == localId);
-        if (overrideText == null) _inputCtrl.text = rawText;
+        if (overrideText == null) {
+          final next = _inputCtrl.text;
+          _inputCtrl.text = next.isEmpty ? rawText : '$rawText\n$next';
+          _quotedReplyText ??= quoteText;
+          _quotedReplyAuthor ??= quoteAuthor;
+        }
         _pendingAttachments.addAll(atts);
         _pendingMentions.addAll(mentions);
         _error = e.toString().replaceFirst('Exception: ', '');
@@ -862,17 +850,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     HapticFeedback.mediumImpact();
     if (_threadId.isNotEmpty) {
       try {
-        await widget.client.interruptThread(widget.thread.hostId, _threadId);
+        await widget.client.interruptThread(_activeHostId, _threadId);
       } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                  '已强制恢复输入状态 (${e.toString().replaceFirst("Exception: ", "")})'),
+                  '停止失败 (${e.toString().replaceFirst("Exception: ", "")})'),
               backgroundColor: const Color(0xFF262628),
             ),
           );
         }
+        return;
       }
     }
     if (mounted) {
@@ -896,7 +885,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (p.method == 'item/tool/requestUserInput') {
         final qs = (p.params['questions'] as List?) ?? const [];
         if (qs.isNotEmpty && qs.first is Map) {
-          final q0 = Map<String, dynamic>.from(qs.first as Map);
+          final index = _answers[p.id]?.length ?? 0;
+          final q0 = Map<String, dynamic>.from(qs[index] as Map);
           final qText = (q0['question'] ?? q0['prompt'] ?? '请选择或回复').toString();
           final opts = ((q0['options'] as List?) ?? const [])
               .map((o) => o is Map ? (o['label'] ?? o['text'] ?? '').toString() : o.toString())
@@ -974,6 +964,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _skipPrompt(PromptRequest prompt) async {
+    try {
+      await widget.client.respondPrompt(_activeHostId, prompt.id,
+          prompt.method == 'item/tool/requestUserInput'
+              ? {'answers': <String, dynamic>{}}
+              : {'decision': 'decline'});
+      _answers.remove(prompt.id);
+      if (mounted) setState(() => _prompts.removeWhere((e) => e.id == prompt.id));
+    } catch (e) {
+      if (mounted) setState(() => _error = '跳过失败: $e');
+    }
+  }
+
   Future<void> _handleQuestionSubmit(QuickQuestionData q, String answer) async {
     setState(() => _dismissedQuestionIds.add(q.id));
     if (q.rpcPrompt != null) {
@@ -981,11 +984,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       Map<String, dynamic> result;
       if (p.method == 'item/tool/requestUserInput') {
         final qs = (p.params['questions'] as List?) ?? const [];
-        final qid = qs.isNotEmpty && qs.first is Map
-            ? ((qs.first as Map)['id'] ?? '0').toString()
-            : '0';
+        final responses = _answers.putIfAbsent(p.id, () => {});
+        final qid = (qs[responses.length] as Map)['id'].toString();
+        if (responses.length + 1 < qs.length) {
+          setState(() {
+            responses[qid] = answer;
+            _dismissedQuestionIds.remove(q.id);
+          });
+          return;
+        }
         result = {
-          'answers': {qid: answer}
+          'answers': {
+            for (final e in {...responses, qid: answer}.entries)
+              e.key: {'answers': [e.value]}
+          }
         };
       } else {
         final autoApprove = answer == '此对话自动批准命令';
@@ -995,8 +1007,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         };
       }
       try {
-        await widget.client.respondPrompt(widget.thread.hostId, p.id, result);
+        await widget.client.respondPrompt(_activeHostId, p.id, result);
         if (mounted) {
+          _answers.remove(p.id);
           setState(() => _prompts.removeWhere((e) => e.id == p.id));
         }
       } catch (e) {
@@ -1125,12 +1138,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
             if (activeQuestion != null)
               InteractiveQuestionCard(
-                key: ValueKey(activeQuestion.id),
+                key: ValueKey('${activeQuestion.id}:${_answers[activeQuestion.id]?.length}'),
                 data: activeQuestion,
                 onSubmit: (ans) => _handleQuestionSubmit(activeQuestion, ans),
                 onSkip: () {
                   HapticFeedback.selectionClick();
-                  setState(() => _dismissedQuestionIds.add(activeQuestion.id));
+                  final prompt = activeQuestion.rpcPrompt;
+                  if (prompt == null) {
+                    setState(() => _dismissedQuestionIds.add(activeQuestion.id));
+                  } else {
+                    unawaited(_skipPrompt(prompt));
+                  }
                 },
               ),
             if (changedFiles.isNotEmpty)
@@ -1524,9 +1542,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         child: CodexArcSpinner(size: 26, strokeWidth: 2.4),
       );
     }
-    final latest = _items.lastOrNull;
+    final visible = _reading ?? _items;
+    final latest = visible.lastOrNull;
     final timeline = <ChatItem>[];
-    for (final item in _items) {
+    for (final item in visible) {
       final thinking = identical(item, latest) && _status == 'active' && _prompts.isEmpty;
       if (item.kind == 'reasoning' && !thinking) {
         if (item.text.trim().isEmpty) continue;
@@ -1558,6 +1577,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             parent: AlwaysScrollableScrollPhysics()),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
         itemCount: total,
+        findChildIndexCallback: (key) {
+          final index = timeline.indexWhere((e) => ValueKey(e.id) == key);
+          return index < 0 ? null : timeline.length - 1 - index;
+        },
         itemBuilder: (context, revIndex) {
         if (_hasMore && revIndex == total - 1) {
           return Center(
@@ -1580,7 +1603,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           );
         }
         final item = timeline[timeline.length - 1 - revIndex];
-        return _buildItem(item);
+        return KeyedSubtree(key: ValueKey(item.id), child: _buildItem(item));
       },
       ),
     );
@@ -1590,7 +1613,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (item.kind == 'user') {
       final refLinkRe = RegExp(r'\[([^\]]+)\]\(((?:thread|chatgpt|file)://[^)]+)\)');
       final refChips = <({String label, String url})>[];
-      var displayText = item.text;
+      var displayText = bubbleText(item);
       for (final m in refLinkRe.allMatches(item.text)) {
         final label = (m.group(1) ?? '').trim();
         final url = (m.group(2) ?? '').trim();
@@ -1682,8 +1705,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   children: item.attachments.map((att) {
                     if (att.isImage) {
                       return RemoteImageThumb(
+                        key: ValueKey(att.path ?? att.url ?? att),
                         client: widget.client,
-                        hostId: widget.thread.hostId,
+                        hostId: _activeHostId,
                         attachment: att,
                       );
                     }

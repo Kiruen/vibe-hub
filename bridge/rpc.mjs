@@ -92,13 +92,14 @@ export class AppServer extends EventEmitter {
         this.handle(JSON.parse(line));
       } catch {}
     });
+    let initialized = false;
     const reset = () => {
       if (this.child !== child) return;
       this.child = null;
-      this.ready = null;
+      if (initialized) this.ready = null;
       for (const { reject, timer } of this.pending.values()) {
         clearTimeout(timer);
-        reject(new Error('本机 Codex 进程已断开'));
+        reject(Object.assign(new Error('本机 Codex 进程已断开，请核对送达状态'), { uncertain: true }));
       }
       this.pending.clear();
       this.emit('disconnect');
@@ -115,6 +116,7 @@ export class AppServer extends EventEmitter {
         timeout,
       );
       this.write({ method: 'initialized' });
+      initialized = true;
     } catch (error) {
       child.kill();
       throw new Error(`无法启动本机 Codex (${this.binary})`, { cause: error });
@@ -131,7 +133,7 @@ export class AppServer extends EventEmitter {
       const id = ++this.serial;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error('本机 Codex 请求超时'));
+        reject(Object.assign(new Error('本机 Codex 请求超时，请核对送达状态'), { uncertain: true }));
       }, timeout);
       this.pending.set(id, { method, resolve, reject, timer });
       try {
@@ -146,12 +148,14 @@ export class AppServer extends EventEmitter {
 
   handle(record) {
     if (record.method && record.id !== undefined) {
-      const handled = this.emit('clientRequest', record, (result) => {
-        try {
-          this.write({ id: record.id, result });
-        } catch {}
-      });
-      if (handled) return;
+      const child = this.child;
+      const reply = result => {
+        if (child !== this.child) throw new Error('请求已过期');
+        this.write({ id: record.id, result });
+      };
+      for (const handler of this.listeners('clientRequest')) {
+        if (handler(record, reply) !== false) return;
+      }
 
       const approvals = {
         'item/commandExecution/requestApproval': { decision: 'decline' },

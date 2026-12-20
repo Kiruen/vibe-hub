@@ -1,12 +1,13 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
 import { basename, extname, join, relative } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
-import { AppServer, RpcError } from './rpc.mjs';
+import { AppServer } from './rpc.mjs';
+import { answersFor, once, steer, validateUploads } from './delivery.mjs';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
 import { createT3Store } from './t3_store.mjs';
@@ -246,8 +247,8 @@ function canAcceptCommand(method, params) {
 }
 
 function resolvePrompt(promptId, entry, result) {
-  pendingPrompts.delete(promptId);
   entry.reply(result);
+  pendingPrompts.delete(promptId);
   emitThreadEvent(entry.threadId, { kind: 'prompt.resolved', promptId });
 }
 
@@ -823,6 +824,16 @@ app.on('notification', (method, params) => {
 
   if (method === 'turn/started' || method === 'turn/completed') {
     const started = method === 'turn/started';
+    if (!turn?.id) return;
+    if (!started) {
+      for (const [promptId, entry] of pendingPrompts) {
+        if (entry.threadId === threadId && entry.params.turnId === turn.id) {
+          pendingPrompts.delete(promptId);
+          emitThreadEvent(threadId, { kind: 'prompt.resolved', promptId });
+        }
+      }
+      if (activeTurns.has(threadId) && activeTurns.get(threadId) !== turn.id) return;
+    }
     if (started) activeTurns.set(threadId, turn.id);
     else activeTurns.delete(threadId);
     const status = started ? 'active' : 'idle';
@@ -938,14 +949,7 @@ app.on('clientRequest', (record, reply) => {
     'item/fileChange/requestApproval',
   ];
   if (!supported.includes(record.method) || !threadId) {
-    const fallback = {
-      'item/permissions/requestApproval': { permissions: {}, scope: 'turn' },
-      'mcpServer/elicitation/request': { action: 'decline' },
-      applyPatchApproval: { decision: 'denied' },
-      execCommandApproval: { decision: 'denied' },
-    }[record.method];
-    if (fallback) reply(fallback);
-    return;
+    return false;
   }
   const promptId = `p-${Date.now()}-${randomUUID().slice(0, 6)}`;
   pendingPrompts.set(promptId, {
@@ -966,19 +970,15 @@ app.on('disconnect', () => {
 });
 
 function saveUploadedAttachments(attachments) {
-  if (!Array.isArray(attachments) || !attachments.length) return [];
+  if (!validateUploads(attachments).length) return [];
   mkdirSync(mobileAttachmentsDir, { recursive: true });
   const saved = [];
-  for (const att of attachments.slice(0, 10)) {
-    if (!att || typeof att.dataBase64 !== 'string') continue;
+  for (const att of attachments) {
     const rawName = String(att.name || (att.kind === 'image' ? 'image.png' : 'file.bin'));
     const safeName = rawName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_').slice(0, 80) || 'attachment';
     const fileName = `${Date.now()}-${randomUUID().slice(0, 8)}-${safeName}`;
     const fullPath = join(mobileAttachmentsDir, fileName);
     const buf = Buffer.from(att.dataBase64, 'base64');
-    if (buf.length > 20 * 1024 * 1024) {
-      throw new Error(`附件过大 (${safeName} 超过 20MB)`);
-    }
     writeFileSync(fullPath, buf);
     allowMediaPath(fullPath);
     saved.push({
@@ -1024,26 +1024,28 @@ function userInput(params, savedAttachments = []) {
   return input;
 }
 
-async function queueMessage(threadId, params, messageId, savedAttachments = []) {
-  await app.call('thread/queue/add', {
-    threadId,
-    input: userInput(params, savedAttachments),
-    clientUserMessageId: messageId,
-  });
-  return { threadId, delivery: 'queued' };
-}
-
-function ownedElsewhere(error) {
-  return (
-    error instanceof RpcError &&
-    /lease|concurren|already.*(?:running|active|loaded)|another.*(?:writer|process)|locked/i.test(error.message)
-  );
-}
-
 async function deliver(params, newThread, messageId) {
-  await app.ensure();
-  const savedAttachments = saveUploadedAttachments(params.attachments);
   let threadId = params.threadId;
+  if (!params.text?.trim() && !params.attachments?.length && !params.localImagePaths?.length) {
+    throw new Error('消息不能为空');
+  }
+  if (!newThread && getRow(threadId).archived) throw new Error('已归档的会话需要先在桌面恢复');
+  await app.ensure();
+  if (!newThread) {
+    const pending = [...pendingPrompts].filter(([, p]) => p.threadId === threadId);
+    if (pending.length) {
+      const [id, p] = pending[0];
+      const questions = p.params.questions;
+      if (pending.length !== 1 || p.method !== 'item/tool/requestUserInput' ||
+          questions?.length !== 1 || questions[0].isSecret || params.attachments?.length ||
+          params.localImagePaths?.length || !params.text?.trim()) {
+        throw new Error('请先处理待回答的问题或审批，消息未排队');
+      }
+      resolvePrompt(id, p, answersFor(questions, { [questions[0].id]: params.text }));
+      return { threadId, delivery: 'answered' };
+    }
+  }
+  const savedAttachments = saveUploadedAttachments(params.attachments);
   if (newThread) {
     const cwd = params.cwd || projectData[0]?.path;
     if (!cwd) throw new Error('没有可用的项目路径');
@@ -1071,32 +1073,20 @@ async function deliver(params, newThread, messageId) {
       updated_at: Math.floor(Date.now() / 1000),
     });
   } else {
-    const row = getRow(threadId);
-    if (row.archived) throw new Error('已归档的会话需要先在桌面恢复');
-    const turnId = activeTurns.get(threadId);
+    const current = () => {
+      const last = latestTurn.get(threadId);
+      return activeTurns.get(threadId) || (recentlyStarted(last) ? last.turn_id : null);
+    };
+    const turnId = current();
     if (turnId) {
-      try {
-        await app.call('turn/steer', {
-          threadId,
-          expectedTurnId: turnId,
-          clientUserMessageId: messageId,
-          input: userInput(params, savedAttachments),
-        });
-        return { threadId, delivery: 'steered' };
-      } catch (error) {
-        if (!(error instanceof RpcError)) throw error;
-        return queueMessage(threadId, params, messageId, savedAttachments);
-      }
+      const result = await steer(app, {
+        threadId, clientUserMessageId: messageId, input: userInput(params, savedAttachments),
+      }, turnId, current);
+      if (result) return result;
     }
-    if (isThreadActive(threadId)) return queueMessage(threadId, params, messageId, savedAttachments);
-    try {
-      await app.call('thread/resume', { threadId, excludeTurns: true });
-    } catch (error) {
-      if (ownedElsewhere(error)) return queueMessage(threadId, params, messageId, savedAttachments);
-      throw error;
-    }
+    await app.call('thread/resume', { threadId, excludeTurns: true });
   }
-  try {
+  {
     const turnParams = {
       threadId,
       clientUserMessageId: messageId,
@@ -1108,10 +1098,8 @@ async function deliver(params, newThread, messageId) {
     if (typeof params.effort === 'string' && params.effort.trim()) {
       turnParams.effort = params.effort.trim();
     }
-    await app.call('turn/start', turnParams);
-  } catch (error) {
-    if (!newThread && ownedElsewhere(error)) return queueMessage(threadId, params, messageId, savedAttachments);
-    throw error;
+    const { turn } = await app.call('turn/start', turnParams);
+    if (turn?.id && turn.status === 'inProgress') activeTurns.set(threadId, turn.id);
   }
   scheduleCatalog();
   return { threadId, delivery: 'started' };
@@ -1327,14 +1315,11 @@ async function handleRequest(method, params, source, clientWs) {
       emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
       return { threadId, interrupted: true };
     }
-    try {
-      await app.ensure();
-      const turnId = activeTurns.get(threadId) || latestTurn.get(threadId)?.turn_id;
-      await app.call('turn/interrupt', turnId ? { threadId, turnId } : { threadId });
-    } catch {
-      // Turn may have already completed or exited; ensure client recovers to idle
-    }
-    emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
+    await app.ensure();
+    const last = latestTurn.get(threadId);
+    const turnId = activeTurns.get(threadId) || (recentlyStarted(last) && last.turn_id);
+    if (!turnId) throw new Error('未找到运行中的轮次');
+    await app.call('turn/interrupt', { threadId, turnId });
     return { threadId, interrupted: true };
   }
   if (method === 'thread.fork') {
@@ -1470,7 +1455,9 @@ async function handleRequest(method, params, source, clientWs) {
       }
       setCommandAutoApproval(entry.threadId, true);
     }
-    resolvePrompt(promptId, entry, result);
+    const skip = result.answers && typeof result.answers === 'object' && !Object.keys(result.answers).length;
+    resolvePrompt(promptId, entry, entry.method === 'item/tool/requestUserInput' && !skip
+      ? answersFor(entry.params.questions, result.answers) : result);
     if (autoApproveCommands === true) acceptPendingCommands(entry.threadId);
     return { ok: true, promptId };
   }
@@ -2062,23 +2049,15 @@ async function handleRequest(method, params, source, clientWs) {
 
   const operationKey = threadId ?? 'new:' + (params.cwd || 'default');
   const messageId = params.messageId || randomUUID();
-  const attSig = Array.isArray(params.attachments) ? params.attachments.map((a) => a.name).join(',') : '';
-  const signature = createHash('sha256')
-    .update(operationKey + '\n' + (params.text || '') + '\n' + attSig)
-    .digest('hex');
-  const repeat = recentMessages.get(messageId);
-  if (repeat) {
-    if (repeat.signature !== signature) throw new Error('消息标识重复');
-    return repeat.result;
-  }
-  if (busyOperation.has(operationKey)) throw new Error('上一条消息正在送达，请稍后重试');
-  busyOperation.add(operationKey);
-  const result = deliver(params, method === 'thread.start', messageId).finally(() =>
-    busyOperation.delete(operationKey),
-  );
-  recentMessages.set(messageId, { signature, result, expires: Date.now() + 10 * 60_000 });
-  if (recentMessages.size > 1000) recentMessages.delete(recentMessages.keys().next().value);
-  return result;
+  return once(recentMessages, messageId, { method, params }, async () => {
+    if (busyOperation.has(operationKey)) throw new Error('上一条消息正在送达，请稍后重试');
+    busyOperation.add(operationKey);
+    try {
+      return await deliver(params, method === 'thread.start', messageId);
+    } finally {
+      busyOperation.delete(operationKey);
+    }
+  });
 }
 
 // ============================================================

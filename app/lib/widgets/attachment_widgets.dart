@@ -102,7 +102,10 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      SizedBox(width: 200, height: 180, child: _thumbnail());
+
+  Widget _thumbnail() {
     final att = widget.attachment;
     if (att.url != null &&
         (att.url!.startsWith('http://') || att.url!.startsWith('https://'))) {
@@ -113,8 +116,7 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
           borderRadius: BorderRadius.circular(14),
           child: Image.network(
             att.url!,
-            width: 220,
-            fit: BoxFit.cover,
+            fit: BoxFit.contain,
             errorBuilder: (_, __, ___) => _expiredCard(att.name),
           ),
         ),
@@ -157,7 +159,8 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
           constraints: const BoxConstraints(maxWidth: 240, maxHeight: 280),
           child: Image.memory(
             _bytes!,
-            fit: BoxFit.cover,
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => _expiredCard(att.name),
             gaplessPlayback: true,
           ),
         ),
