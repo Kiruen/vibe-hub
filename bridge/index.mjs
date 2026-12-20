@@ -7,7 +7,7 @@ import { hostname, homedir } from 'node:os';
 import { basename, extname, join, relative } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AppServer } from './rpc.mjs';
-import { answersFor, once, steer, validateUploads } from './delivery.mjs';
+import { answersFor, once, resumeOrQueue, startOrQueue, steer, validateUploads } from './delivery.mjs';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
 import { createT3Store } from './t3_store.mjs';
@@ -1078,13 +1078,13 @@ async function deliver(params, newThread, messageId) {
       return activeTurns.get(threadId) || (recentlyStarted(last) ? last.turn_id : null);
     };
     const turnId = current();
+    const submission = {threadId, clientUserMessageId: messageId, input: userInput(params, savedAttachments)};
     if (turnId) {
-      const result = await steer(app, {
-        threadId, clientUserMessageId: messageId, input: userInput(params, savedAttachments),
-      }, turnId, current);
+      const result = await steer(app, submission, turnId, current);
       if (result) return result;
     }
-    await app.call('thread/resume', { threadId, excludeTurns: true });
+    const queued = await resumeOrQueue(app, submission);
+    if (queued) return queued;
   }
   {
     const turnParams = {
@@ -1098,7 +1098,9 @@ async function deliver(params, newThread, messageId) {
     if (typeof params.effort === 'string' && params.effort.trim()) {
       turnParams.effort = params.effort.trim();
     }
-    const { turn } = await app.call('turn/start', turnParams);
+    const response = await startOrQueue(app, turnParams, newThread);
+    if (response.delivery === 'queued') return response;
+    const { turn } = response;
     if (turn?.id && turn.status === 'inProgress') activeTurns.set(threadId, turn.id);
   }
   scheduleCatalog();

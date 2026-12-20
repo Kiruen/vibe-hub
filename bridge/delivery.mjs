@@ -13,18 +13,50 @@ export function answersFor(questions, answers) {
   })) };
 }
 
+function writerBusy(err) {
+  return err instanceof RpcError &&
+    /active writer|already (?:running|active|loaded)|another (?:writer|process)|write lease|thread .*locked/i.test(err.message);
+}
+
+async function queue(app, {threadId, input, clientUserMessageId}) {
+  await app.call('thread/queue/add', {threadId, input, clientUserMessageId});
+  return {threadId, delivery: 'queued'};
+}
+
+export async function resumeOrQueue(app, params) {
+  try {
+    await app.call('thread/resume', {threadId: params.threadId, excludeTurns: true});
+    return null;
+  } catch (err) {
+    if (!writerBusy(err)) throw err;
+    return queue(app, params);
+  }
+}
+
+export async function startOrQueue(app, params, newThread) {
+  try {
+    return await app.call('turn/start', params);
+  } catch (err) {
+    if (newThread || !writerBusy(err)) throw err;
+    return queue(app, params);
+  }
+}
+
 export async function steer(app, params, turnId, refresh) {
   try {
     await app.call('turn/steer', { ...params, expectedTurnId: turnId });
     return { threadId: params.threadId, delivery: 'steered' };
   } catch (err) {
     if (!(err instanceof RpcError)) throw err;
+    if (writerBusy(err)) return queue(app, params);
+    // An unloaded thread and a desktop-owned thread both report "thread not found".
+    // Try resume first; only a confirmed conflicting writer should force a queue.
+    if (/thread not found|thread .*not loaded|no active turn/i.test(err.message)) return null;
     if (/no active turn|turn.*(?:mismatch|not found|not active|completed)|expected.*turn/i.test(err.message)) {
       const current = refresh();
       if (!current) return null;
       if (current !== turnId) {
-        await app.call('turn/steer', { ...params, expectedTurnId: current });
-        return { threadId: params.threadId, delivery: 'steered' };
+        return steer(app, params, current, () => current);
       }
     }
     throw new Error('未插入，未排队。请检查桌面端待回答的问题或会话占用：' + err.message);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { answersFor, once, steer, validateUploads } from '../delivery.mjs';
+import { answersFor, once, resumeOrQueue, startOrQueue, steer, validateUploads } from '../delivery.mjs';
 import { AppServer, RpcError } from '../rpc.mjs';
 
 const params = { threadId: 'thread', input: [{type: 'text', text: 'hi'}], clientUserMessageId: 'id' };
@@ -27,7 +27,30 @@ test('changed turn retries once', async () => {
 test('finished turn returns control to start path', async () => {
   assert.equal(await steer(fake(rejection('no active turn')), params, 'old', () => null), null);
 });
-for (const msg of ['thread not found', 'invalid input', 'turn mismatch']) {
+test('unloaded desktop thread resumes or queues exactly once on writer conflict', async () => {
+  const calls = [];
+  const app = {async call(method, data) {
+    calls.push(method);
+    if (method === 'turn/steer') throw rejection('thread not found: thread');
+    if (method === 'thread/resume') throw rejection('thread already has an active writer');
+    assert.deepEqual(data, params);
+  }};
+  assert.equal(await steer(app, params, 'active', () => 'active'), null);
+  assert.equal((await resumeOrQueue(app, params)).delivery, 'queued');
+  assert.deepEqual(calls, ['turn/steer','thread/resume','thread/queue/add']);
+});
+test('unloaded idle thread can resume normally', async () => {
+  assert.equal(await resumeOrQueue({call: async () => ({})}, params), null);
+});
+test('writer race on start queues only existing threads', async () => {
+  const app = {async call(method) {
+    if (method === 'turn/start') throw rejection('already has an active writer');
+    assert.equal(method, 'thread/queue/add');
+  }};
+  assert.equal((await startOrQueue(app, params, false)).delivery, 'queued');
+  await assert.rejects(startOrQueue(app, params, true), /writer/);
+});
+for (const msg of ['invalid input', 'turn mismatch']) {
   test('no queue on ' + msg, async () => {
     const app = fake(rejection(msg));
     await assert.rejects(steer(app, params, 't', () => 't'), /未排队/);

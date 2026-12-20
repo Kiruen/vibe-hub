@@ -419,14 +419,14 @@ test('WS RPC: live ChatGPT audio/file asset downloads via estuary with auth and 
   }
 });
 
-test('WS RPC: thread.interrupt recovers cleanly to idle even without active turn', async (t) => {
+test('WS RPC: thread.interrupt does not claim success without an active turn', async (t) => {
   const ctx = await getLiveContext(t);
   if (!ctx) return;
   const { ws } = await openWs(ctx.WebSocket, ctx.token);
   try {
     const res = await rpc(ws, 'int-idle-1', 'thread.interrupt', { threadId: 'non-active-thread' });
-    assert.equal(res.error, undefined);
-    assert.equal(res.result.interrupted, true);
+    assert.match(res.error, /未找到运行中的轮次/);
+    assert.equal(res.result?.interrupted, undefined);
   } finally {
     ws.close();
   }
