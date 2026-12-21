@@ -191,6 +191,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _loading = true;
   bool _loadingOlder = false;
   bool _sending = false;
+  bool _releasingWriter = false;
   bool _hasMore = false;
   int? _beforeOrdinal;
   String _status = 'idle';
@@ -1604,9 +1605,32 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             IconButton(
               tooltip: '交还桌面',
               icon: const Icon(Icons.desktop_windows_outlined, color: Color(0xFFA1A1AA), size: 20),
-              onPressed: _sending ? null : () async {
+              onPressed: _sending || _releasingWriter ? null : () async {
+                final threadId = _threadId;
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (dialogContext) => AlertDialog(
+                    title: const Text('交还会话给电脑？'),
+                    content: Text(
+                      '交还后，你可以在电脑端继续这条会话。聊天记录会保留。\n\n'
+                      '${_status == 'active' ? '当前任务正在运行，完成后会自动交还。' : '如果电脑端提示会话已在其他应用中打开，稍等片刻后点击「重试」。'}',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(dialogContext, false),
+                        child: const Text('取消'),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.pop(dialogContext, true),
+                        child: const Text('交还电脑'),
+                      ),
+                    ],
+                  ),
+                );
+                if (confirmed != true || !mounted || threadId != _threadId || _sending) return;
+                setState(() => _releasingWriter = true);
                 try {
-                  final result = await c.request(hostId, 'thread.releaseWriter', {'threadId': _threadId});
+                  final result = await c.request(hostId, 'thread.releaseWriter', {'threadId': threadId});
                   if (!mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
                     result['deferred'] == true
@@ -1615,6 +1639,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   )));
                 } catch (e) {
                   if (mounted) setState(() => _error = '交还桌面失败: $e');
+                } finally {
+                  if (mounted) setState(() => _releasingWriter = false);
                 }
               },
             ),
