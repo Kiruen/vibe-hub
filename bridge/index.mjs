@@ -7,6 +7,7 @@ import { hostname, homedir } from 'node:os';
 import { basename, extname, join, relative, resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AppServer } from './rpc.mjs';
+import { recall } from './recall.mjs';
 import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, steer, validateUploads } from './delivery.mjs';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
@@ -1323,6 +1324,10 @@ function listWorkspaceFiles(cwd, query = '', limit = 80) {
 
 async function handleRequest(method, params, source, clientWs) {
   let { threadId } = params || {};
+  if (method === 'history.search') {
+    const ids = Array.isArray(params?.ids) ? params.ids.filter(id => latestThreads.has(id)) : [];
+    return recall(codexHome, ids, params?.query);
+  }
   if (method === 'thread.unsubscribe') {
     removeSubscription(threadId, source, clientWs);
     return {};

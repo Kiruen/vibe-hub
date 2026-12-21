@@ -17,6 +17,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.util.Locale
 
 class MainActivity : FlutterActivity() {
+    private var voice: JarvisVoice? = null
     private val VOICE_CHANNEL = "com.capable.vibe_hub/voice"
     private val APP_CHANNEL = "com.capable.vibe_hub/app"
     private val REQ_VOICE = 10912
@@ -81,6 +82,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onRequestPermissionsResult(code: Int, names: Array<out String>, grants: IntArray) {
         super.onRequestPermissionsResult(code, names, grants)
+        if (code == 10914) voice?.permissionResult()
         if (code == 10913) {
             permissionResult?.success(allowed())
             permissionResult = null
@@ -88,12 +90,14 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        voice?.close()
         mediaWorker.shutdown()
         super.onDestroy()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        voice = JarvisVoice(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (call.method == "draftDir") {

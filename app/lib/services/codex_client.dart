@@ -1314,6 +1314,10 @@ class CodexClient extends ChangeNotifier {
     _activeSubHostId = hostId;
     _activeSubThreadId = threadId;
     final res = await request(hostId, 'thread.subscribe', {'threadId': threadId});
+    return decodeSnapshot(hostId,threadId,res);
+  }
+
+  ThreadSnapshotData decodeSnapshot(String hostId,String threadId,Map<String,dynamic> res){
     final t = Map<String, dynamic>.from(res['thread'] as Map);
     final items = ((t['items'] as List?) ?? const [])
         .whereType<Map>()
