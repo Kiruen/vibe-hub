@@ -2,7 +2,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
 Write-Host "=== [1/4] Bridge Unit & Live Integration Tests (node --test) ===" -ForegroundColor Cyan
-node --test "$root\bridge\test\bridge.test.mjs" "$root\bridge\test\history_lag.test.mjs" "$root\bridge\test\integration.test.mjs"
+$bridgeTests = @(Get-ChildItem -LiteralPath "$root\bridge\test" -Filter '*.test.mjs' | ForEach-Object FullName)
+node --test @bridgeTests
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "`n=== [2/4] Relay Unit Tests (python unittest) ===" -ForegroundColor Cyan

@@ -662,6 +662,19 @@ class CodexClient extends ChangeNotifier {
     if (savedToken != null && savedToken.isNotEmpty) {
       token = savedToken;
     }
+    // Persist provisioned connection settings before a later public APK
+    // replaces the build-time defaults.
+    if (token.isNotEmpty) {
+      if (savedUrls == null || savedUrls.isEmpty) {
+        await prefs.setStringList(_kDirectUrls, directUrls);
+      }
+      if (!prefs.containsKey(_kRelayUrl)) {
+        await prefs.setString(_kRelayUrl, relayUrl);
+      }
+      if (savedToken == null || savedToken.isEmpty) {
+        await prefs.setString(_kToken, token);
+      }
+    }
     mode = ConnectionMode.fromString(prefs.getString(_kMode));
     exactTime = prefs.getBool(_kExactTime) ?? false;
     maxRelayFileMb = (prefs.getInt(_kMaxRelayFileMb) ?? 10).clamp(1, 50);
@@ -813,6 +826,7 @@ class CodexClient extends ChangeNotifier {
   void _closeLink(_SocketLink link) {
     link.reconnectTimer?.cancel();
     link.pingTimer?.cancel();
+    link.pingSentAt = null;
     link.sub?.cancel();
     link.sub = null;
     try {
@@ -908,12 +922,12 @@ class CodexClient extends ChangeNotifier {
       link.sub = ws.listen(
         (data) => _handleMessage(link, data),
         onError: (err) {
-          if (gen != _gen) return;
+          if (gen != _gen || link.ws != ws) return;
           link.lastError = err.toString();
           _onLinkClosed(link, url, gen, timeout);
         },
         onDone: () {
-          if (gen != _gen) return;
+          if (gen != _gen || link.ws != ws) return;
           _onLinkClosed(link, url, gen, timeout);
         },
         cancelOnError: true,
@@ -921,8 +935,17 @@ class CodexClient extends ChangeNotifier {
 
       _sendPing(link);
       link.pingTimer?.cancel();
-      link.pingTimer =
-          Timer.periodic(const Duration(seconds: 12), (_) => _sendPing(link));
+      link.pingTimer = Timer.periodic(const Duration(seconds: 12), (_) {
+        if (link.ws != ws) return;
+        final pendingPing = link.pingSentAt;
+        if (pendingPing != null &&
+            DateTime.now().difference(pendingPing) >= const Duration(seconds: 24)) {
+          unawaited(ws.close());
+          _onLinkClosed(link, url, gen, timeout);
+          return;
+        }
+        if (pendingPing == null) _sendPing(link);
+      });
     } catch (e) {
       if (_disposed || gen != _gen) return;
       link.connected = false;
@@ -944,6 +967,7 @@ class CodexClient extends ChangeNotifier {
       }
     }
     link.pingTimer?.cancel();
+    link.pingSentAt = null;
     link.ws = null;
     link.sub = null;
     link.connected = false;
@@ -1004,6 +1028,7 @@ class CodexClient extends ChangeNotifier {
     if (type == 'pong') {
       if (link.pingSentAt != null) {
         link.rttMs = DateTime.now().difference(link.pingSentAt!).inMilliseconds;
+        link.pingSentAt = null;
         notifyListeners();
       }
       return;
@@ -1188,6 +1213,8 @@ class CodexClient extends ChangeNotifier {
 
     if (type == 'event') {
       final hostId = (msg['hostId'] ?? link.hostId ?? defaultHostId ?? '').toString();
+      if (!link.isDirect && _directLinks.values.any(
+          (l) => l.connected && l.hostId == hostId)) return;
       final threadId = (msg['threadId'] ?? '').toString();
       final event = msg['event'];
       if (event is Map) {
@@ -1343,7 +1370,6 @@ class CodexClient extends ChangeNotifier {
         final res = await request(hostId, 'media.read', {'path': path},
             timeout: const Duration(seconds: 20));
         if (res['missing'] == true || res['dataBase64'] == null) {
-          _mediaCache[key] = null;
           return null;
         }
         final bytes = base64Decode(res['dataBase64'].toString());

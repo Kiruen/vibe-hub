@@ -41,6 +41,7 @@ def build_zip() -> bytes:
             "index.mjs",
             "rpc.mjs",
             "delivery.mjs",
+            "diagnostics.mjs",
             "presentation.mjs",
             "chatgpt.mjs",
             "t3_store.mjs",

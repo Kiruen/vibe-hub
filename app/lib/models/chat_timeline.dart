@@ -47,3 +47,14 @@ void mergeItems(List<ChatItem> items, List<ChatItem> updates) {
     }
   }
 }
+
+// The queue and the history are read independently. A delivered message
+// can remain in a slightly older queue response, so history takes precedence.
+List<ChatItem> pendingQueueItems(List<ChatItem> history, List<ChatItem> queued) {
+  final delivered = history.where((item) => item.kind == 'user' &&
+      !item.id.startsWith('local-')).map((item) => item.clientId).whereType<String>().toSet();
+  final seen = <String>{};
+  return queued.where((item) =>
+      !delivered.contains(item.clientId) &&
+      seen.add(item.clientId ?? item.id)).toList();
+}

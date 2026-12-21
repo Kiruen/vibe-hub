@@ -49,3 +49,12 @@
   cp /etc/nginx/conf.d/capable-https.conf.bak.codex-mobile /etc/nginx/conf.d/capable-https.conf
   nginx -t && systemctl reload nginx
   ```
+
+## 4. VibeHub 2.4.3 发布与诊断
+
+- 手机私有安装包使用 `scripts/build_apk.ps1`。脚本先检查 Flutter 退出码，再核验编译后的连接配置，成功后更新仓库根目录的 `vibe-hub-release.apk`。
+- 公共 Release 使用 `scripts/build_release.ps1 -AndroidOnly`。从 pubspec.yaml 读取版本，并校验 APK 不含本地私有连接参数。
+- 独立部署的 Bridge 在程序目录寻找已授权下载的 APK。仓库内运行的 Bridge 同时支持仓库根目录的 APK。
+- 每台主机的 Codex 数据目录内新增 `vibe-hub-diagnostics.jsonl`，2 MiB 后轮转，保留三份备份。记录消息 ID、会话 ID、送达结果、耗时、控制权交接和连接状态。内容、图片数据和令牌均不进入该诊断文件。
+- 健康接口返回 `bridgeActiveTurns` 和 `busySends`。部署前确认两项均为 0，有运行中的 Bridge 任务时等待完成再更新。
+- 更新 Bridge 时备份旧模块，复制本次修改的运行文件并重启原计划任务。回滚时将备份模块复制回原部署目录，重启同一任务并验证 `/health`。配置文件继续由私有本地文件管理。

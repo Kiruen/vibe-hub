@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { RpcError } from './rpc.mjs';
+import { toMobileItem } from './presentation.mjs';
 
 export function answersFor(questions, answers) {
   if (!questions?.length) throw new Error('问题已失效');
@@ -19,8 +20,30 @@ function writerBusy(err) {
 }
 
 async function queue(app, {threadId, input, clientUserMessageId}) {
-  await app.call('thread/queue/add', {threadId, input, clientUserMessageId});
-  return {threadId, delivery: 'queued'};
+  const result = await app.call('thread/queue/add', {threadId, input, clientUserMessageId});
+  return {threadId, delivery: 'queued', queueId: result?.queuedSubmission?.id};
+}
+
+export async function listQueuedItems(app, threadId, allowMediaPath) {
+  const items = [];
+  let cursor = null;
+  // Bound the number of RPCs and avoid looping on a repeated cursor.
+  const seen = new Set();
+  do {
+    const result = await app.call('thread/queue/list', {threadId, cursor, limit: 100}, 5000);
+    for (const submission of result.data ?? []) {
+      if (!submission.id || !Array.isArray(submission.input)) continue;
+      const item = toMobileItem({
+        type: 'userMessage', id: 'queue-' + submission.id,
+        clientId: submission.clientUserMessageId, content: submission.input,
+      }, 'queued', allowMediaPath);
+      if (item) items.push(item);
+    }
+    cursor = result.nextCursor;
+    if (!cursor || seen.has(cursor)) break;
+    seen.add(cursor);
+  } while (seen.size < 10);
+  return items;
 }
 
 export async function resumeOrQueue(app, params) {

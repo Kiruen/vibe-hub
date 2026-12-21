@@ -70,6 +70,13 @@ test('HTTP: /health returns full telemetry fields', async (t) => {
   assert.equal(typeof ctx.health.uptimeSec, 'number');
 });
 
+test('HTTP: APK downloads require authentication', async (t) => {
+  const ctx = await getLiveContext(t);
+  if (!ctx) return;
+  const r = await fetch(`${BASE}/api/apk`);
+  assert.equal(r.status, 401);
+});
+
 test('HTTP: /admin returns dark HTML dashboard', async (t) => {
   const ctx = await getLiveContext(t);
   if (!ctx) return;

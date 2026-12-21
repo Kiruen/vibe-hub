@@ -44,4 +44,13 @@ void main() {
     mergeItems(items, [remote]);
     expect(items, [local, remote]);
   });
+  test('history echoes remove only the matching queued submission', () {
+    const sent = ChatItem(id: 'history-first', clientId: 'first',
+      kind: 'user', text: 'same', status: 'completed');
+    const queuedFirst = ChatItem(id: 'queue-first', clientId: 'first',
+      kind: 'user', text: 'same', status: 'queued');
+    const queuedSecond = ChatItem(id: 'queue-second', clientId: 'second',
+      kind: 'user', text: 'same', status: 'queued');
+    expect(pendingQueueItems([sent], [queuedFirst, queuedSecond, queuedSecond]), [queuedSecond]);
+  });
 }

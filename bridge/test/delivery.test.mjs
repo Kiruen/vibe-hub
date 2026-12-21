@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { answersFor, once, resumeOrQueue, startOrQueue, steer, validateUploads } from '../delivery.mjs';
+import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, steer, validateUploads } from '../delivery.mjs';
 import { AppServer, RpcError } from '../rpc.mjs';
 
 const params = { threadId: 'thread', input: [{type: 'text', text: 'hi'}], clientUserMessageId: 'id' };
@@ -41,6 +41,21 @@ test('unloaded desktop thread resumes or queues exactly once on writer conflict'
 });
 test('unloaded idle thread can resume normally', async () => {
   assert.equal(await resumeOrQueue({call: async () => ({})}, params), null);
+});
+test('queued messages restore from official queue with original client IDs and pagination', async () => {
+  const app = {
+    async call(method, {threadId, cursor}) {
+      assert.equal(method, 'thread/queue/list');
+      assert.equal(threadId, 'thread');
+      const id = cursor ? 'second' : 'first';
+      return {data: [{id, clientUserMessageId: id + '-client',
+        input: [{type: 'text', text: 'queued ' + id}]}],
+        nextCursor: cursor ? null : 'page-2'};
+    },
+  };
+  const items = await listQueuedItems(app, 'thread');
+  assert.deepEqual(items.map(item => [item.id, item.clientId, item.status]),
+    [['queue-first', 'first-client', 'queued'], ['queue-second', 'second-client', 'queued']]);
 });
 test('writer race on start queues only existing threads', async () => {
   const app = {async call(method) {

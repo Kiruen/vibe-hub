@@ -176,6 +176,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _resyncing = false;
 
   final List<ChatItem> _items = [];
+  List<ChatItem> _queuedItems = [];
+  bool _queueLoading = false;
+  bool _queueSupported = true;
+  DateTime? _queueCheckedAt;
+  int _queueRevision = 0;
   List<ChatItem>? _reading;
   final _answers = <String, Map<String, String>>{};
   bool _paged = false;
@@ -236,6 +241,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     unawaited(_restoreDraft());
     _livenessTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       if (!mounted || _threadId.isEmpty) return;
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        unawaited(_refreshQueue());
+      }
       if (_status == 'active') {
         _activeSince ??= DateTime.now();
         // Auto-resync silently if no event arrived for >6s while active (eliminates freeze/missed WS packets)
@@ -300,6 +309,33 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _refreshQueue({bool force = false}) async {
+    if (!mounted || _isDraft || _threadId.startsWith('t3:') ||
+        !_queueSupported || _queueLoading || _sending) return;
+    if (!force && _queueCheckedAt != null &&
+        DateTime.now().difference(_queueCheckedAt!) < const Duration(seconds: 4)) return;
+    _queueLoading = true;
+    _queueCheckedAt = DateTime.now();
+    final threadId = _threadId;
+    final hostId = _activeHostId;
+    final revision = _queueRevision;
+    try {
+      final result = await widget.client.request(hostId, 'thread.queue', {'threadId': threadId},
+          timeout: const Duration(seconds: 8));
+      if (!mounted || threadId != _threadId || hostId != _activeHostId ||
+          _sending || revision != _queueRevision) return;
+      final items = ((result['items'] as List?) ?? []).whereType<Map>()
+          .map((item) => ChatItem.fromJson(Map<String, dynamic>.from(item))).toList();
+      final next = pendingQueueItems(_items, items);
+      if (next.isEmpty && _queuedItems.isEmpty) return;
+      setState(() => _queuedItems = next);
+    } catch (e) {
+      if (e.toString().contains('操作不受支持')) _queueSupported = false;
+    } finally {
+      _queueLoading = false;
+    }
+  }
+
   void _applyResyncSnapshot(ThreadSnapshotData snap) {
     _lastEventAt = DateTime.now();
     setState(() {
@@ -312,6 +348,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _activeSince = null;
       }
       mergeItems(_items, snap.items);
+      _queuedItems = pendingQueueItems(_items, _queuedItems);
       _prompts
         ..clear()
         ..addAll(snap.prompts);
@@ -411,6 +448,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _loading = false;
       });
       _scrollToLatest(animated: false);
+      unawaited(_refreshQueue(force: true));
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -532,6 +570,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         mergeItems(_items, [incoming]);
+        _queuedItems = pendingQueueItems(_items, _queuedItems);
       });
       return;
     }
@@ -918,8 +957,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               _items.removeWhere((e) => e.id == localId);
             }
             if (receipt['delivery'] == 'queued') {
+              _queueRevision++;
               final index = _items.indexWhere((e) => e.id == localId);
-              if (index >= 0) _items[index] = _items[index].copyWith(status: 'queued');
+              if (index >= 0) {
+                final item = _items.removeAt(index);
+                _queuedItems = pendingQueueItems(_items, [
+                  ..._queuedItems, item.copyWith(status: 'queued'),
+                ]);
+              }
             } else {
               _status = 'active';
               _activeSince ??= DateTime.now();
@@ -943,7 +988,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           });
         }
       }
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        setState(() => _sending = false);
+        unawaited(_refreshQueue(force: true));
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -1696,7 +1744,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         child: CodexArcSpinner(size: 26, strokeWidth: 2.4),
       );
     }
-    final visible = _reading ?? _items;
+    final visible = _reading ?? [..._items, ..._queuedItems];
     final latest = visible.lastOrNull;
     final timeline = <ChatItem>[];
     for (final item in visible) {

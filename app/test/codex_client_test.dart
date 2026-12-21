@@ -6,6 +6,11 @@ import 'package:vibe_hub/models/meta_models.dart';
 import 'package:vibe_hub/services/codex_client.dart';
 import 'package:vibe_hub/widgets/rich_markdown.dart';
 
+class _OfflineCodexClient extends CodexClient {
+  @override
+  Future<void> connect() async {}
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -162,6 +167,23 @@ void main() {
   // 2. Settings persistence & config export/import
   // ============================================================
   group('Settings Persistence', () {
+    test('provisioned endpoints and token survive a later build with different defaults', () async {
+      final first = _OfflineCodexClient()
+        ..directUrls = ['ws://127.0.0.1:1/ws', 'ws://127.0.0.1:2/ws']
+        ..token = 'test-provisioned-token';
+      // Keep both test clients on the local loopback with no external calls.
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('codex_mode', 'direct');
+      await first.init();
+      expect(prefs.getString('codex_token'), 'test-provisioned-token');
+      expect(prefs.getStringList('codex_direct_urls_v2'), first.directUrls);
+      first.dispose();
+      final upgraded = _OfflineCodexClient()..token = '';
+      await upgraded.init();
+      expect(upgraded.token, 'test-provisioned-token');
+      expect(upgraded.directUrls, ['ws://127.0.0.1:1/ws', 'ws://127.0.0.1:2/ws']);
+      upgraded.dispose();
+    });
     test('exactTime persists immediately to SharedPreferences', () async {
       final client = CodexClient();
       expect(client.exactTime, false);

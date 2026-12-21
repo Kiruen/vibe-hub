@@ -2,16 +2,17 @@ import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
-import { basename, extname, join, relative } from 'node:path';
+import { basename, extname, join, relative, resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AppServer } from './rpc.mjs';
-import { answersFor, once, resumeOrQueue, startOrQueue, steer, validateUploads } from './delivery.mjs';
+import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, steer, validateUploads } from './delivery.mjs';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
 import { createT3Store } from './t3_store.mjs';
 import { createEventBus } from './event_bus.mjs';
+import { createDiagnostics } from './diagnostics.mjs';
 import { buildContextHandoff } from './providers/handoff.mjs';
 import {
   computeHistoryLag,
@@ -24,6 +25,7 @@ import {
 import { createAntigravityProvider } from './providers/antigravity.mjs';
 
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
+const diagnostics = createDiagnostics(codexHome);
 const chatgpt = createChatGptModule(codexHome);
 const antigravity = createAntigravityProvider();
 const allowedMediaPaths = new Set();
@@ -827,6 +829,7 @@ async function releaseWriter(threadId) {
   try {
     await app.ensure();
     const result = await app.call('thread/unsubscribe', { threadId });
+    diagnostics.record('writer.release', {threadId, result: result.status || 'released'});
     return { released: true, status: result.status };
   } finally {
     busyOperation.delete(threadId);
@@ -992,6 +995,7 @@ app.on('clientRequest', (record, reply) => {
 });
 
 app.on('disconnect', () => {
+  diagnostics.record('rpc.disconnect', {result: 'disconnected'});
   activeTurns.clear();
   pendingPrompts.clear();
 });
@@ -1327,8 +1331,15 @@ async function handleRequest(method, params, source, clientWs) {
     getRow(threadId);
     if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');
     const result = await releaseWriter(threadId);
+    if (result.deferred) diagnostics.record('writer.release', {threadId, result: 'deferred'});
     if (result.deferred) releaseAfterTurn(threadId);
     return result;
+  }
+  if (method === 'thread.queue') {
+    if (String(threadId).startsWith('t3:')) return { items: [] };
+    getRow(threadId);
+    await app.ensure();
+    return { items: await listQueuedItems(app, threadId, allowMediaPath) };
   }
   if (method === 'thread.older') {
     getRow(threadId);
@@ -1500,20 +1511,31 @@ async function handleRequest(method, params, source, clientWs) {
   }
   if (method === 'media.read') {
     const rawPath = String(params?.path || '');
-    const norm = normalize(rawPath);
-    const inCodexAttachments = norm.startsWith(normalize(join(codexHome, 'attachments')) + '/');
-    const inTempCodex = norm.includes('/appdata/local/temp/codex-');
+    if (!rawPath) throw new Error('无权访问该文件路径');
+    const fullPath = resolve(rawPath);
+    const norm = normalize(fullPath);
+    const attachmentsRoot = normalize(resolve(codexHome, 'attachments'));
+    const tempRoot = normalize(resolve(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Temp'));
+    const inCodexAttachments = norm.startsWith(attachmentsRoot + '/');
+    const inTempCodex = norm.startsWith(tempRoot + '/codex-');
     if (!rawPath || (!allowedMediaPaths.has(norm) && !inCodexAttachments && !inTempCodex)) {
       throw new Error('无权访问该文件路径');
     }
-    if (!existsSync(rawPath)) {
+    if (!existsSync(fullPath)) {
       return { missing: true, name: basename(rawPath) };
     }
-    const st = statSync(rawPath);
+    const realPath = realpathSync(fullPath);
+    const realNorm = normalize(realPath);
+    if (realNorm !== norm && !allowedMediaPaths.has(realNorm) &&
+        !realNorm.startsWith(attachmentsRoot + '/') && !realNorm.startsWith(tempRoot + '/codex-')) {
+      throw new Error('无权访问该文件路径');
+    }
+    const st = statSync(realPath);
+    if (!st.isFile()) throw new Error('附件必须是普通文件');
     if (st.size > 15 * 1024 * 1024) {
       throw new Error('图片/文件体积过大 (>15MB)');
     }
-    const buf = readFileSync(rawPath);
+    const buf = readFileSync(realPath);
     return {
       missing: false,
       name: basename(rawPath),
@@ -2087,10 +2109,27 @@ async function handleRequest(method, params, source, clientWs) {
   const operationKey = threadId ?? 'new:' + (params.cwd || 'default');
   const messageId = params.messageId || randomUUID();
   return once(recentMessages, messageId, { method, params }, async () => {
-    if (busyOperation.has(operationKey)) throw new Error('上一条消息正在送达，请稍后重试');
+    const started = Date.now();
+    const trace = {threadId, messageId, method, transport: source, attachments: params.attachments?.length ?? 0};
+    diagnostics.record('delivery.request', trace);
+    if (busyOperation.has(operationKey)) {
+      diagnostics.record('delivery.result', {...trace, result: 'busy', elapsedMs: Date.now() - started});
+      throw new Error('上一条消息正在送达，请稍后重试');
+    }
     busyOperation.add(operationKey);
     try {
-      return await deliver(params, method === 'thread.start', messageId);
+      const result = await deliver(params, method === 'thread.start', messageId);
+      diagnostics.record('delivery.result', {
+        ...trace, threadId: result.threadId, queueId: result.queueId, result: result.delivery,
+        elapsedMs: Date.now() - started,
+      });
+      return result;
+    } catch (error) {
+      diagnostics.record('delivery.result', {
+        ...trace, result: error.uncertain ? 'uncertain' : 'rejected',
+        errorCode: error.code, elapsedMs: Date.now() - started,
+      });
+      throw error;
     } finally {
       busyOperation.delete(operationKey);
     }
@@ -2108,19 +2147,24 @@ const httpServer = createServer((req, res) => {
       res.end(JSON.stringify({ error: 'Unauthorized' }));
       return;
     }
-    const apkPath = join(import.meta.dirname, '..', 'vibe-hub-release.apk');
-    if (!existsSync(apkPath)) {
+    const apkPath = [process.env.VIBEHUB_APK_PATH, join(import.meta.dirname, 'vibe-hub-release.apk'),
+      join(import.meta.dirname, '..', 'vibe-hub-release.apk')]
+      .find(p => p && existsSync(p) && statSync(p).isFile());
+    if (!apkPath) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'APK not found' }));
       return;
     }
-    const buf = readFileSync(apkPath);
     res.writeHead(200, {
       'Content-Type': 'application/vnd.android.package-archive',
       'Content-Disposition': 'attachment; filename="vibe-hub-release.apk"',
-      'Content-Length': buf.length,
+      'Content-Length': statSync(apkPath).size,
+      'Cache-Control': 'no-store',
     });
-    res.end(buf);
+    const stream = createReadStream(apkPath);
+    stream.on('error', () => res.destroy());
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
     return;
   }
 
@@ -2139,6 +2183,8 @@ const httpServer = createServer((req, res) => {
         relayUrl: relayUrlRaw,
         directPort,
         uptimeSec: Math.floor(process.uptime()),
+        bridgeActiveTurns: activeTurns.size,
+        busySends: busyOperation.size,
       }),
     );
     return;
@@ -2389,6 +2435,7 @@ wss.on('connection', (ws) => {
 });
 
 httpServer.listen(directPort, directHost, () => {
+  diagnostics.record('bridge.listen', {result: 'ready'});
   console.log(`[direct] listening on http://${directHost}:${directPort} (ws:///ws, hostId=${hostId})`);
 });
 
@@ -2418,6 +2465,7 @@ function connectRelay() {
   relaySocket = ws;
 
   ws.on('open', () => {
+    diagnostics.record('relay.connect', {result: 'connected'});
     relayRetry = 300;
     relayCatalogReady = false;
     for (const sub of subscriptions.values()) sub.relay = false;
@@ -2460,6 +2508,7 @@ function connectRelay() {
   });
 
   ws.on('close', () => {
+    diagnostics.record('relay.disconnect', {result: 'disconnected'});
     if (stopping) return;
     for (const [tid, sub] of subscriptions) {
       sub.relay = false;
