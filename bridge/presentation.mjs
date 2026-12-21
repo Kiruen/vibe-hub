@@ -1,4 +1,5 @@
 import { basename, extname } from 'node:path';
+import { existsSync } from 'node:fs';
 
 const MAX_MESSAGE_CHARS = 16_000;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
@@ -79,9 +80,9 @@ function parseUserTextBlock(rawText) {
     while ((match = regex.exec(headerPart)) !== null) {
       const name = match[1].trim();
       const filePath = match[2].trim();
-      const afterSection = headerPart.slice(match.index, match.index + 320);
+      const afterSection = headerPart.slice(regex.lastIndex);
       const isImage =
-        /Image attachment:\s*true/i.test(afterSection) ||
+        /^\s*Image attachment:\s*true\b/i.test(afterSection) ||
         IMAGE_EXTS.has(extname(filePath || name).toLowerCase());
       parsedAttachments.push({
         kind: isImage ? 'image' : 'file',
@@ -143,6 +144,10 @@ export function toMobileItem(item, hint, onMediaPath) {
       kind = 'user';
       const textParts = [];
       const seenPaths = new Set();
+      const mobileImages = [];
+      let mobileImageIndex = 0;
+      const isMobileImage = att => att.kind === 'image' &&
+        /\/attachments\/mobile\/\d{13}-[a-f0-9]{8}-[^/]+$/i.test(normalizePathKey(att.path));
       const addAttachment = (att) => {
         const key = att.path ? normalizePathKey(att.path) : att.url || att.name;
         if (key && seenPaths.has(key)) return;
@@ -155,9 +160,16 @@ export function toMobileItem(item, hint, onMediaPath) {
         if (part.type === 'text' && typeof part.text === 'string') {
           const { cleanText, parsedAttachments, annotations: parsedAnn } = parseUserTextBlock(part.text);
           if (cleanText.trim()) textParts.push(cleanText.trim());
-          for (const att of parsedAttachments) addAttachment(att);
+          for (const att of parsedAttachments) {
+            addAttachment(att);
+            if (isMobileImage(att)) mobileImages.push(att);
+          }
           for (const a of parsedAnn) annotations.push(a);
         } else if (part.type === 'localImage' && part.path) {
+          if (mobileImages[mobileImageIndex] &&
+              normalizePathKey(mobileImages[mobileImageIndex].path) === normalizePathKey(part.path)) {
+            mobileImageIndex++;
+          }
           addAttachment({
             kind: 'image',
             name: basename(part.path),
@@ -167,6 +179,17 @@ export function toMobileItem(item, hint, onMediaPath) {
         } else if (part.type === 'image') {
           const url = part.url || part.image_url || '';
           if (url) {
+            // Codex can convert uploaded localImage inputs into resized data URLs.
+            // Mobile's attachment header lists those images in input order.
+            const uploaded = mobileImages[mobileImageIndex];
+            if (uploaded && /^data:image\//i.test(url)) {
+              mobileImageIndex++;
+              if (!existsSync(uploaded.path)) {
+                uploaded.url = url;
+                uploaded.mime = url.slice(5, url.indexOf(';'));
+              }
+              continue;
+            }
             addAttachment({
               kind: 'image',
               name: 'image.png',
@@ -297,6 +320,9 @@ export function toMobileItem(item, hint, onMediaPath) {
   const status = statusFor(item, hint);
   if (!value && !attachments.length && !annotations.length && status !== 'streaming') return null;
   const result = { id: item.id, kind, text: value, status };
+  if (kind === 'user' && typeof item.clientId === 'string' && item.clientId) {
+    result.clientId = item.clientId;
+  }
   const rawTs = item.completedAtMs ?? item.startedAtMs ?? item.createdAt ?? item.created_at ?? item.timestamp;
   if (rawTs !== undefined && rawTs !== null) {
     let sec = 0;

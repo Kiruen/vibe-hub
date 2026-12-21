@@ -800,6 +800,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     ].where((s) => s.isNotEmpty).join('\n');
 
     final localId = 'local-${DateTime.now().microsecondsSinceEpoch}';
+    final messageId = 'm-$localId';
     final quoteText = overrideText == null ? _quotedReplyText : null;
     final effectivePrompt = [
       if (quoteText != null && quoteText.isNotEmpty)
@@ -812,6 +813,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _error = null;
       _items.add(ChatItem(
         id: localId,
+        clientId: messageId,
         kind: 'user',
         text: displayBubble,
         status: 'completed',
@@ -862,6 +864,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 _activeHostId,
                 finalText,
                 attachments: atts,
+                messageId: messageId,
                 model: _selectedModel,
                 reasoningEffort: _selectedEffort,
               )
@@ -870,6 +873,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 widget.thread.cwd,
                 finalText,
                 attachments: atts,
+                messageId: messageId,
                 provider: _selectedProvider,
                 model: _selectedModel,
                 reasoningEffort: _selectedEffort,
@@ -902,6 +906,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _threadId,
           finalText,
           attachments: atts,
+          messageId: messageId,
           provider: _selectedProvider,
           model: _selectedModel,
           effort: _selectedEffort,
@@ -912,7 +917,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               _items.removeWhere((e) => e.id == localId);
             }
             if (receipt['delivery'] == 'queued') {
-              _error = '桌面会话正忙，消息已排队，可在桌面点「引导」';
+              final index = _items.indexWhere((e) => e.id == localId);
+              if (index >= 0) _items[index] = _items[index].copyWith(status: 'queued');
             } else {
               _status = 'active';
               _activeSince ??= DateTime.now();
@@ -1564,19 +1570,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     Row(
                     children: [
                       Container(
-                        width: 6,
-                        height: 6,
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                         decoration: BoxDecoration(
-                          color: hostColor,
-                          shape: BoxShape.circle,
+                          color: hostColor.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(5),
                         ),
+                        child: Text(hostLabel, style: TextStyle(color: hostColor,
+                          fontSize: 11, fontWeight: FontWeight.w600)),
                       ),
                       const SizedBox(width: 5),
                       Flexible(
                         child: Text(
                           subtitle.isNotEmpty
-                              ? '$subtitle · $hostLabel'
-                              : hostLabel,
+                              ? subtitle
+                              : '',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -1858,6 +1865,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
+              ),
+            if (item.status == 'queued')
+              const Padding(
+                padding: EdgeInsets.only(top: 4, right: 6),
+                child: Text('已排队 · 等待桌面处理', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11)),
               ),
             if (item.createdAt > 0)
               Padding(

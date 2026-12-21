@@ -313,6 +313,7 @@ class ChatItem {
   final List<String> annotations;
   final List<FileDiffEntry> changes;
   final int createdAt;
+  final String? clientId;
 
   const ChatItem({
     required this.id,
@@ -325,6 +326,7 @@ class ChatItem {
     this.annotations = const [],
     this.changes = const [],
     this.createdAt = 0,
+    this.clientId,
   });
 
   bool get isStreaming => status == 'streaming';
@@ -350,6 +352,7 @@ class ChatItem {
       annotations: annotations ?? this.annotations,
       changes: changes ?? this.changes,
       createdAt: createdAt ?? this.createdAt,
+      clientId: clientId,
     );
   }
 
@@ -387,6 +390,7 @@ class ChatItem {
       annotations: anns,
       changes: chgs,
       createdAt: (json['createdAt'] is num) ? (json['createdAt'] as num).toInt() : 0,
+      clientId: json['clientId']?.toString(),
     );
   }
 }

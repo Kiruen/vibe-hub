@@ -1508,8 +1508,9 @@ class CodexClient extends ChangeNotifier {
     String? provider,
     String? model,
     String? effort,
+    String? messageId,
   }) async {
-    final messageId =
+    messageId ??=
         'm-${DateTime.now().microsecondsSinceEpoch}-${_reqSerial + 1}';
     return request(
       hostId,
@@ -1538,8 +1539,9 @@ class CodexClient extends ChangeNotifier {
     String? model,
     String? reasoningEffort,
     bool autoApproveCommands = true,
+    String? messageId,
   }) async {
-    final messageId =
+    messageId ??=
         'm-${DateTime.now().microsecondsSinceEpoch}-${_reqSerial + 1}';
     return request(
       hostId,
@@ -1566,8 +1568,9 @@ class CodexClient extends ChangeNotifier {
     List<PendingAttachment> attachments = const [],
     String? model,
     String? reasoningEffort,
+    String? messageId,
   }) async {
-    final messageId =
+    messageId ??=
         'cg-${DateTime.now().microsecondsSinceEpoch}-${_reqSerial + 1}';
     return request(
       hostId,

@@ -11,7 +11,11 @@ String bubbleText(ChatItem item) {
 }
 
 bool _echo(ChatItem local, ChatItem remote) {
-  if (!local.id.startsWith('local-') || remote.kind != 'user' ||
+  if (!local.id.startsWith('local-') || remote.kind != 'user') return false;
+  if (local.clientId != null && remote.clientId != null) {
+    return local.clientId == remote.clientId;
+  }
+  if (
       bubbleText(local).trim() != bubbleText(remote).trim() ||
       local.attachments.length != remote.attachments.length ||
       local.annotations.join('\n') != remote.annotations.join('\n')) return false;

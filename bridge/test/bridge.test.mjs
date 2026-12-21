@@ -29,6 +29,37 @@ test('visibleItemTypes: contains core Codex item types', () => {
   assert.ok(visibleItemTypes.includes('agentMessage'));
 });
 
+test('mobile-uploaded images and Codex inline echoes appear once, in input order', () => {
+  const first = '/codex/attachments/mobile/1797846936028-501c7383-first.jpg';
+  const second = '/codex/attachments/mobile/1797846936029-501c7384-second.jpg';
+  const item = toMobileItem({
+    type: 'userMessage', id: 'server-item', clientId: 'mobile-id',
+    content: [
+      { type: 'text', text: `# Files mentioned by the user:\n\n## first.jpg: ${first}\nImage attachment: true\n\n## second.jpg: ${second}\nImage attachment: true\n\n## My request:\nCheck these images` },
+      { type: 'image', url: 'data:image/jpeg;base64,AA==' },
+      { type: 'image', url: 'data:image/jpeg;base64,AQ==' },
+      { type: 'image', url: 'data:image/jpeg;base64,Ag==' },
+    ],
+  });
+  assert.equal(item.clientId, 'mobile-id');
+  assert.equal(item.text, 'Check these images');
+  assert.deepEqual(item.attachments.map(a => a.name), ['first.jpg', 'second.jpg', 'image.png']);
+  assert.equal(item.attachments[0].url, 'data:image/jpeg;base64,AA==');
+  assert.equal(item.attachments[2].url, 'data:image/jpeg;base64,Ag==');
+});
+
+test('a file before a mobile picture does not consume its inline image', () => {
+  const result = toMobileItem({
+    type: 'userMessage', id: 'mixed', clientId: 'mobile-id',
+    content: [
+      { type: 'text', text: '# Files mentioned by the user:\n\n## a.pdf: /codex/attachments/mobile/1797846936028-501c7383-a.pdf\n\n## b.jpg: /codex/attachments/mobile/1797846936029-501c7384-b.jpg\nImage attachment: true\n\n## My request:\nCompare' },
+      { type: 'image', url: 'data:image/jpeg;base64,AA==' },
+    ],
+  });
+  assert.deepEqual(result.attachments.map(a => a.kind), ['file', 'image']);
+  assert.equal(result.attachments[1].url, 'data:image/jpeg;base64,AA==');
+});
+
 test('boundDelta: handles empty, short, unicode, and oversized deltas', () => {
   assert.equal(boundDelta('', ''), '');
   assert.equal(boundDelta('hello ', 'world'), 'world');

@@ -974,7 +974,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           child: Row(
             children: [
-              const CodexArcSpinner(size: 14, strokeWidth: 1.8),
+              _microHostBadge('运行中', const Color(0xFFFBBF24)),
               const SizedBox(width: 9),
               _microHostBadge(hostLabel, hostColor),
               const SizedBox(width: 8),
@@ -1298,18 +1298,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Container(
-                        width: 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          color: hostTransport != ActiveTransport.disconnected
-                              ? hColor
-                              : const Color(0xFF636366),
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(hShort),
+                      _microHostBadge(hShort, hColor, fontSize: 13),
                       const SizedBox(width: 5),
                       Text(
                         modeTag,
@@ -1358,11 +1347,10 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (activeCount > 0) ...[
-                  const CodexArcSpinner(size: 13, strokeWidth: 1.7),
-                  const SizedBox(width: 6),
-                ],
-                Text(activeCount > 0 ? '进行中 $activeCount' : '进行中'),
+                if (activeCount > 0)
+                  _microHostBadge('进行中 $activeCount', const Color(0xFFFBBF24), fontSize: 12)
+                else
+                  const Text('进行中'),
               ],
             ),
           ),
@@ -1764,7 +1752,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           ],
                           if (activeInSection > 0) ...[
                             const SizedBox(width: 7),
-                            const CodexArcSpinner(size: 13, strokeWidth: 1.7),
+                            _microHostBadge('运行中 $activeInSection', const Color(0xFFFBBF24)),
                           ],
                           const SizedBox(width: 4),
                           AnimatedRotation(
@@ -1826,8 +1814,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final isUnread = c.isThreadUnread(thread);
     final isPinned = meta.pinned ?? thread.pinned;
     final rawTitle = meta.alias ?? thread.title;
-    final displayTitle =
-        isPinned && !rawTitle.startsWith('★') ? '★ $rawTitle' : rawTitle;
+    final displayTitle = rawTitle;
     final proj = c.findProjectForHost(thread.hostId, thread.projectId);
     final projName = proj != null
         ? (c.getProjectMeta(thread.hostId, proj.id).alias ?? proj.name)
@@ -1835,6 +1822,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final hostLabel = c.hostShortLabel(thread.hostId);
     final hostColor = c.hostColor(thread.hostId);
     final relTime = _formatTime(thread.updatedAt);
+    final isActive = thread.isActive &&
+        c.transportForHost(thread.hostId) != ActiveTransport.disconnected;
 
     return InkWell(
       borderRadius: BorderRadius.circular(14),
@@ -1908,6 +1897,10 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         );
                       }),
+                      if (isPinned) ...[
+                        _microHostBadge('置顶', const Color(0xFFB5B5BD)),
+                        const SizedBox(width: 5),
+                      ],
                       Expanded(
                         child: Text(
                           displayTitle,
@@ -1929,20 +1922,11 @@ class _HomeScreenState extends State<HomeScreen> {
                   const SizedBox(height: 4),
                   Row(
                     children: [
-                      Container(
-                        width: 5.5,
-                        height: 5.5,
-                        decoration: BoxDecoration(
-                          color: hostColor,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
+                      _microHostBadge(hostLabel, hostColor),
                       const SizedBox(width: 5),
                       Flexible(
                         child: Text(
-                          projName != null
-                              ? '$projName · $hostLabel'
-                              : hostLabel,
+                          projName ?? '',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -1998,12 +1982,12 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
-            if ((thread.isActive && c.transportForHost(thread.hostId) != ActiveTransport.disconnected) || !c.exactTime) ...[
+            if (isActive || !c.exactTime) ...[
               const SizedBox(width: 10),
               Padding(
                 padding: const EdgeInsets.only(top: 2),
-                child: thread.isActive && c.transportForHost(thread.hostId) != ActiveTransport.disconnected
-                    ? const CodexArcSpinner(size: 18, strokeWidth: 2.0)
+                child: isActive
+                    ? _microHostBadge('运行中', const Color(0xFFFBBF24))
                     : Text(
                         relTime,
                         style: const TextStyle(
@@ -2434,7 +2418,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-Widget _microHostBadge(String label, Color color) {
+Widget _microHostBadge(String label, Color color, {double fontSize = 10}) {
   return Container(
     padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
     decoration: BoxDecoration(
@@ -2446,7 +2430,7 @@ Widget _microHostBadge(String label, Color color) {
       label,
       style: TextStyle(
         color: color,
-        fontSize: 10,
+        fontSize: fontSize,
         fontWeight: FontWeight.w600,
         height: 1.1,
       ),

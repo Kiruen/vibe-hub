@@ -24,4 +24,24 @@ void main() {
   }
   test('keep real caption', () => expect(bubbleText(msg('a','hello','b')), 'hello'));
   test('hide old attachment placeholder', () => expect(bubbleText(msg('a','[b]','b')), ''));
+  test('queued user message reconciles with authoritative client ID even when attachments are transformed', () {
+    const local = ChatItem(id: 'local-a', clientId: 'mobile-a',
+      kind: 'user', text: 'caption', status: 'queued',
+      attachments: [ChatAttachment(kind: 'image', name: 'photo.jpg')]);
+    const remote = ChatItem(id: 'server-a', clientId: 'mobile-a',
+      kind: 'user', text: 'caption', status: 'completed',
+      attachments: [ChatAttachment(kind: 'image', name: 'renamed.jpg')]);
+    final items = [local];
+    mergeItems(items, [remote]);
+    expect(items, [remote]);
+  });
+  test('same content from different submissions must stay distinct', () {
+    const local = ChatItem(id: 'local-a', clientId: 'mobile-a',
+      kind: 'user', text: 'caption', status: 'queued');
+    const remote = ChatItem(id: 'server-b', clientId: 'mobile-b',
+      kind: 'user', text: 'caption', status: 'completed');
+    final items = [local];
+    mergeItems(items, [remote]);
+    expect(items, [local, remote]);
+  });
 }
