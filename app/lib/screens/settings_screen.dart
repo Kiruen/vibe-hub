@@ -22,8 +22,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void initState() {
     super.initState();
-    _directUrlsCtrl =
-        TextEditingController(text: widget.client.directUrls.join('\n'));
+    _directUrlsCtrl = TextEditingController(
+      text: widget.client.directUrls.join('\n'),
+    );
     _relayCtrl = TextEditingController(text: widget.client.relayUrl);
     _tokenCtrl = TextEditingController(text: widget.client.token);
   }
@@ -67,13 +68,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF18181B),
-        title: const Text('导入配置 JSON',
-            style: TextStyle(color: Colors.white, fontSize: 16)),
+        title: const Text(
+          '导入配置 JSON',
+          style: TextStyle(color: Colors.white, fontSize: 16),
+        ),
         content: TextField(
           controller: ctrl,
           maxLines: 7,
           style: const TextStyle(
-              color: Colors.white, fontSize: 12, fontFamily: 'monospace'),
+            color: Colors.white,
+            fontSize: 12,
+            fontFamily: 'monospace',
+          ),
           decoration: InputDecoration(
             hintText: '粘贴导出的 JSON 配置…',
             hintStyle: const TextStyle(color: Color(0xFF71717A)),
@@ -104,7 +110,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 if (mounted) _toast('配置与元数据已导入并同步云端');
               } catch (e) {
                 if (mounted) {
-                  _toast('导入失败: ${e.toString().replaceFirst("Exception: ", "")}');
+                  _toast(
+                    '导入失败: ${e.toString().replaceFirst("Exception: ", "")}',
+                  );
                 }
               }
             },
@@ -122,319 +130,452 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (context, _) {
         final c = widget.client;
         final onlineHosts = c.hostList.where((h) => h.online).length;
-        return Scaffold(
-          backgroundColor: Colors.black,
-          appBar: AppBar(
+        return DefaultTabController(
+          length: 6,
+          child: Scaffold(
             backgroundColor: Colors.black,
-            foregroundColor: Colors.white,
-            title: const Text(
-              '设置',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+            appBar: AppBar(
+              backgroundColor: Colors.black,
+              foregroundColor: Colors.white,
+              title: const Text(
+                '设置',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+              ),
+              centerTitle: true,
+              bottom: const TabBar(
+                labelColor: Colors.white,
+                unselectedLabelColor: Color(0xFF8E8E93),
+                indicatorColor: Color(0xFFA5B4FC),
+                indicatorSize: TabBarIndicatorSize.label,
+                labelPadding: EdgeInsets.zero,
+                labelStyle: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+                dividerColor: Color(0xFF232328),
+                tabs: [
+                  Tab(text: '连接'),
+                  Tab(text: '显示'),
+                  Tab(text: '备份'),
+                  Tab(text: '文件'),
+                  Tab(text: '联动'),
+                  Tab(text: '关于'),
+                ],
+              ),
             ),
-            centerTitle: true,
-          ),
-          body: ListView(
-            physics: const BouncingScrollPhysics(),
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
-            children: [
-              _sectionTitle('连接与路由'),
-              _card(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-                    child: Container(
-                      padding: const EdgeInsets.all(4),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF1F1F24),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Row(
-                        children: [
-                          _modeBtn(c, ConnectionMode.auto, '自动降级'),
-                          _modeBtn(c, ConnectionMode.direct, '仅直连'),
-                          _modeBtn(c, ConnectionMode.relay, '仅中转'),
-                        ],
-                      ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 4, 14, 14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _inputField(
-                          'Tailscale 直连主机列表（每行一个地址）',
-                          _directUrlsCtrl,
-                          maxLines: 3,
-                        ),
-                        const SizedBox(height: 12),
-                        _inputField('HTTPS 中转服务地址', _relayCtrl),
-                        const SizedBox(height: 12),
-                        _inputField(
-                          '访问令牌 (Token)',
-                          _tokenCtrl,
-                          obscure: _obscureToken,
-                          suffix: IconButton(
-                            icon: Icon(
-                              _obscureToken
-                                  ? Icons.visibility_off_outlined
-                                  : Icons.visibility_outlined,
-                              size: 18,
-                              color: const Color(0xFF8E8E93),
-                            ),
-                            onPressed: () =>
-                                setState(() => _obscureToken = !_obscureToken),
+            body: TabBarView(
+              children: [
+                _settingsTab('connection', [
+                  _sectionTitle('连接与路由'),
+                  _card(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
+                        child: Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1F1F24),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              _modeBtn(c, ConnectionMode.auto, '自动降级'),
+                              _modeBtn(c, ConnectionMode.direct, '仅直连'),
+                              _modeBtn(c, ConnectionMode.relay, '仅中转'),
+                            ],
                           ),
                         ),
-                        const SizedBox(height: 14),
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton(
-                            onPressed: _saveConnection,
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.white,
-                              foregroundColor: Colors.black,
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12)),
-                            ),
-                            child: const Text('保存连接配置并重连',
-                                style: TextStyle(fontWeight: FontWeight.w600)),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              _sectionTitle('显示与交互'),
-              _card(
-                children: [
-                  SwitchListTile.adaptive(
-                    activeColor: const Color(0xFFA5B4FC),
-                    title: const Text('精确时间显示（年月日时分秒）',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    subtitle: const Text('关闭时显示相对时间，也可直接点击列表时间秒切',
-                        style: TextStyle(
-                            color: Color(0xFF71717A), fontSize: 12)),
-                    value: c.exactTime,
-                    onChanged: (v) {
-                      HapticFeedback.selectionClick();
-                      c.setExactTime(v);
-                    },
-                  ),
-                  const Divider(color: Color(0xFF232328), height: 1),
-                  SwitchListTile.adaptive(
-                    activeColor: const Color(0xFFA5B4FC),
-                    title: const Text('演示模式（虚拟数据）',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    subtitle: const Text('展示虚构主机与对话，便于宣传截屏/录屏',
-                        style: TextStyle(
-                            color: Color(0xFF71717A), fontSize: 12)),
-                    value: c.demoMode,
-                    onChanged: (v) {
-                      HapticFeedback.selectionClick();
-                      c.setDemoMode(v);
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              _sectionTitle('云端备份与配置迁移'),
-              _card(
-                children: [
-                  ListTile(
-                    leading: const Icon(Icons.cloud_upload_outlined,
-                        color: Color(0xFF34D399), size: 21),
-                    title: const Text('一键备份到云端',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    subtitle: const Text('将所有备注、标签、置顶、未读与别名备份至中转服务',
-                        style: TextStyle(
-                            color: Color(0xFF71717A), fontSize: 12)),
-                    onTap: () {
-                      final ok = c.backupToCloud();
-                      _toast(ok ? '已一键备份到云端' : '中转未连接，无法备份');
-                    },
-                  ),
-                  const Divider(color: Color(0xFF232328), height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.cloud_download_outlined,
-                        color: Color(0xFF60A5FA), size: 21),
-                    title: const Text('从云端恢复',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    subtitle: const Text('拉取云端最新元数据并同步到本地',
-                        style: TextStyle(
-                            color: Color(0xFF71717A), fontSize: 12)),
-                    onTap: () {
-                      final ok = c.restoreFromCloud();
-                      _toast(ok ? '已从云端恢复最新数据' : '中转未连接，无法恢复');
-                    },
-                  ),
-                  const Divider(color: Color(0xFF232328), height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.ios_share_rounded,
-                        color: Color(0xFFA5B4FC), size: 20),
-                    title: const Text('导出配置 JSON',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    subtitle: const Text('复制全部配置与标记到剪贴板（不含访问令牌）',
-                        style: TextStyle(
-                            color: Color(0xFF71717A), fontSize: 12)),
-                    onTap: () {
-                      Clipboard.setData(
-                          ClipboardData(text: c.exportConfigJson()));
-                      _toast('配置 JSON 已复制到剪贴板');
-                    },
-                  ),
-                  const Divider(color: Color(0xFF232328), height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.download_rounded,
-                        color: Color(0xFFFBBF24), size: 21),
-                    title: const Text('导入配置 JSON',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    subtitle: const Text('粘贴导出的 JSON 配置快速迁移或恢复',
-                        style: TextStyle(
-                            color: Color(0xFF71717A), fontSize: 12)),
-                    onTap: _showImportDialog,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              _sectionTitle('跨主机文件透传与缓存'),
-              _card(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 4, 14, 14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Icon(Icons.swap_horiz_rounded,
-                                color: Color(0xFF60A5FA), size: 20),
-                            const SizedBox(width: 10),
-                            const Expanded(
-                              child: Text('单文件透传上限',
-                                  style: TextStyle(
-                                      color: Colors.white, fontSize: 14.5)),
+                            _inputField(
+                              'Tailscale 直连主机列表（每行一个地址）',
+                              _directUrlsCtrl,
+                              maxLines: 3,
                             ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 9, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF1D3557),
-                                borderRadius: BorderRadius.circular(10),
+                            const SizedBox(height: 12),
+                            _inputField('HTTPS 中转服务地址', _relayCtrl),
+                            const SizedBox(height: 12),
+                            _inputField(
+                              '访问令牌 (Token)',
+                              _tokenCtrl,
+                              obscure: _obscureToken,
+                              suffix: IconButton(
+                                icon: Icon(
+                                  _obscureToken
+                                      ? Icons.visibility_off_outlined
+                                      : Icons.visibility_outlined,
+                                  size: 18,
+                                  color: const Color(0xFF8E8E93),
+                                ),
+                                onPressed: () => setState(
+                                  () => _obscureToken = !_obscureToken,
+                                ),
                               ),
-                              child: Text(
-                                '${c.maxRelayFileMb} MB',
-                                style: const TextStyle(
-                                  color: Color(0xFF93C5FD),
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
+                            ),
+                            const SizedBox(height: 14),
+                            SizedBox(
+                              width: double.infinity,
+                              child: ElevatedButton(
+                                onPressed: _saveConnection,
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.white,
+                                  foregroundColor: Colors.black,
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 12,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                child: const Text(
+                                  '保存连接配置并重连',
+                                  style: TextStyle(fontWeight: FontWeight.w600),
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 4),
-                        const Text(
-                          '跨主机 @ 引用图片/音视频/文件或拉取 ChatGPT 附件时的单文件大小上限（超出将自动跳过并注明）',
+                      ),
+                    ],
+                  ),
+                ]),
+                _settingsTab('display', [
+                  _sectionTitle('显示与交互'),
+                  _card(
+                    children: [
+                      SwitchListTile.adaptive(
+                        activeColor: const Color(0xFFA5B4FC),
+                        title: const Text(
+                          '精确时间显示（年月日时分秒）',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          '关闭时显示相对时间，也可直接点击列表时间秒切',
                           style: TextStyle(
-                              color: Color(0xFF71717A), fontSize: 12),
-                        ),
-                        SliderTheme(
-                          data: SliderTheme.of(context).copyWith(
-                            activeTrackColor: const Color(0xFF3B82F6),
-                            inactiveTrackColor: const Color(0xFF27272A),
-                            thumbColor: const Color(0xFF60A5FA),
-                            overlayColor: const Color(0xFF3B82F6)
-                                .withValues(alpha: 0.18),
-                            trackHeight: 3,
-                          ),
-                          child: Slider(
-                            value: c.maxRelayFileMb.toDouble().clamp(2, 50),
-                            min: 2,
-                            max: 50,
-                            divisions: 24,
-                            label: '${c.maxRelayFileMb} MB',
-                            onChanged: (v) {
-                              c.setMaxRelayFileMb(v.round());
-                            },
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                  const Divider(color: Color(0xFF232328), height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.folder_zip_outlined,
-                        color: Color(0xFF34D399), size: 21),
-                    title: const Text('管理各主机上下文缓存文件',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    subtitle: const Text(
-                        '查看或清理 ~/.codex/context-bundles/ 中落盘的跨主机附件（7 天自动过期）',
-                        style: TextStyle(
-                            color: Color(0xFF71717A), fontSize: 12)),
-                    trailing: const Icon(Icons.chevron_right_rounded,
-                        color: Color(0xFF71717A)),
-                    onTap: () => _openBundleManagerSheet(c),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              _sectionTitle('事件总线与 CapClip / CapRecord 联动'),
-              _card(
-                children: [
-                  ListTile(
-                    leading: const Icon(Icons.sensors_rounded,
-                        color: Color(0xFFA78BFA), size: 21),
-                    title: const Text('事件产生、嗅探与 Webhook 管理',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    subtitle: const Text(
-                        'AI 对话有实质性动静时自动产生完整上下文事件（JSONL / SSE / Webhook）',
-                        style: TextStyle(
-                            color: Color(0xFF71717A), fontSize: 12)),
-                    trailing: const Icon(Icons.chevron_right_rounded,
-                        color: Color(0xFF71717A)),
-                    onTap: () {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => EventsSettingsScreen(client: c),
+                        value: c.exactTime,
+                        onChanged: (v) {
+                          HapticFeedback.selectionClick();
+                          c.setExactTime(v);
+                        },
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      SwitchListTile.adaptive(
+                        activeColor: const Color(0xFFA5B4FC),
+                        title: const Text(
+                          '演示模式（虚拟数据）',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
                         ),
-                      );
-                    },
+                        subtitle: const Text(
+                          '展示虚构主机与对话，便于宣传截屏/录屏',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        value: c.demoMode,
+                        onChanged: (v) {
+                          HapticFeedback.selectionClick();
+                          c.setDemoMode(v);
+                        },
+                      ),
+                    ],
                   ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              _sectionTitle('关于 VibeHub'),
-              _card(
-                children: [
-                  ListTile(
-                    title: const Text('运行状态',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    trailing: Text(
-                      '$onlineHosts/${c.hostList.length} 主机 · ${c.allHostProjects.length} 项目 · ${c.allThreads.length} 对话',
-                      style: const TextStyle(
-                          color: Color(0xFF8E8E93), fontSize: 12.5),
-                    ),
+                ]),
+                _settingsTab('backup', [
+                  _sectionTitle('云端备份与配置迁移'),
+                  _card(
+                    children: [
+                      ListTile(
+                        leading: const Icon(
+                          Icons.cloud_upload_outlined,
+                          color: Color(0xFF34D399),
+                          size: 21,
+                        ),
+                        title: const Text(
+                          '一键备份到云端',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          '将所有备注、标签、置顶、未读与别名备份至中转服务',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        onTap: () {
+                          final ok = c.backupToCloud();
+                          _toast(ok ? '已一键备份到云端' : '中转未连接，无法备份');
+                        },
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      ListTile(
+                        leading: const Icon(
+                          Icons.cloud_download_outlined,
+                          color: Color(0xFF60A5FA),
+                          size: 21,
+                        ),
+                        title: const Text(
+                          '从云端恢复',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          '拉取云端最新元数据并同步到本地',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        onTap: () {
+                          final ok = c.restoreFromCloud();
+                          _toast(ok ? '已从云端恢复最新数据' : '中转未连接，无法恢复');
+                        },
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      ListTile(
+                        leading: const Icon(
+                          Icons.ios_share_rounded,
+                          color: Color(0xFFA5B4FC),
+                          size: 20,
+                        ),
+                        title: const Text(
+                          '导出配置 JSON',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          '复制全部配置与标记到剪贴板（不含访问令牌）',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        onTap: () {
+                          Clipboard.setData(
+                            ClipboardData(text: c.exportConfigJson()),
+                          );
+                          _toast('配置 JSON 已复制到剪贴板');
+                        },
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      ListTile(
+                        leading: const Icon(
+                          Icons.download_rounded,
+                          color: Color(0xFFFBBF24),
+                          size: 21,
+                        ),
+                        title: const Text(
+                          '导入配置 JSON',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          '粘贴导出的 JSON 配置快速迁移或恢复',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        onTap: _showImportDialog,
+                      ),
+                    ],
                   ),
-                  const Divider(color: Color(0xFF232328), height: 1),
-                  const ListTile(
-                    title: Text('版本',
-                        style: TextStyle(color: Colors.white, fontSize: 14.5)),
-                    trailing: Text('VibeHub v2.3.1',
-                        style: TextStyle(
-                            color: Color(0xFF8E8E93), fontSize: 12.5)),
+                ]),
+                _settingsTab('files', [
+                  _sectionTitle('跨主机文件透传与缓存'),
+                  _card(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.swap_horiz_rounded,
+                                  color: Color(0xFF60A5FA),
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 10),
+                                const Expanded(
+                                  child: Text(
+                                    '单文件透传上限',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 14.5,
+                                    ),
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 9,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF1D3557),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    '${c.maxRelayFileMb} MB',
+                                    style: const TextStyle(
+                                      color: Color(0xFF93C5FD),
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            const Text(
+                              '跨主机 @ 引用图片/音视频/文件或拉取 ChatGPT 附件时的单文件大小上限（超出将自动跳过并注明）',
+                              style: TextStyle(
+                                color: Color(0xFF71717A),
+                                fontSize: 12,
+                              ),
+                            ),
+                            SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                activeTrackColor: const Color(0xFF3B82F6),
+                                inactiveTrackColor: const Color(0xFF27272A),
+                                thumbColor: const Color(0xFF60A5FA),
+                                overlayColor: const Color(
+                                  0xFF3B82F6,
+                                ).withValues(alpha: 0.18),
+                                trackHeight: 3,
+                              ),
+                              child: Slider(
+                                value: c.maxRelayFileMb.toDouble().clamp(2, 50),
+                                min: 2,
+                                max: 50,
+                                divisions: 24,
+                                label: '${c.maxRelayFileMb} MB',
+                                onChanged: (v) {
+                                  c.setMaxRelayFileMb(v.round());
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      ListTile(
+                        leading: const Icon(
+                          Icons.folder_zip_outlined,
+                          color: Color(0xFF34D399),
+                          size: 21,
+                        ),
+                        title: const Text(
+                          '管理各主机上下文缓存文件',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          '查看或清理 ~/.codex/context-bundles/ 中落盘的跨主机附件（7 天自动过期）',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        trailing: const Icon(
+                          Icons.chevron_right_rounded,
+                          color: Color(0xFF71717A),
+                        ),
+                        onTap: () => _openBundleManagerSheet(c),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ],
+                ]),
+                _settingsTab('events', [
+                  _sectionTitle('事件总线与 CapClip / CapRecord 联动'),
+                  _card(
+                    children: [
+                      ListTile(
+                        leading: const Icon(
+                          Icons.sensors_rounded,
+                          color: Color(0xFFA78BFA),
+                          size: 21,
+                        ),
+                        title: const Text(
+                          '事件产生、嗅探与 Webhook 管理',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          'AI 对话有实质性动静时自动产生完整上下文事件（JSONL / SSE / Webhook）',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        trailing: const Icon(
+                          Icons.chevron_right_rounded,
+                          color: Color(0xFF71717A),
+                        ),
+                        onTap: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => EventsSettingsScreen(client: c),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ]),
+                _settingsTab('about', [
+                  _sectionTitle('关于 VibeHub'),
+                  _card(
+                    children: [
+                      ListTile(
+                        title: const Text(
+                          '运行状态',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        trailing: Text(
+                          '$onlineHosts/${c.hostList.length} 主机 · ${c.allHostProjects.length} 项目 · ${c.allThreads.length} 对话',
+                          style: const TextStyle(
+                            color: Color(0xFF8E8E93),
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      const ListTile(
+                        title: Text(
+                          '版本',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        trailing: Text(
+                          'VibeHub v2.4.4',
+                          style: TextStyle(
+                            color: Color(0xFF8E8E93),
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ]),
+              ],
+            ),
           ),
         );
       },
     );
   }
+
+  Widget _settingsTab(String id, List<Widget> children) => ListView(
+    key: PageStorageKey<String>('settings-$id'),
+    physics: const BouncingScrollPhysics(),
+    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+    padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
+    children: children,
+  );
 
   Future<void> _openBundleManagerSheet(CodexClient c) async {
     final hosts = c.hostList;
@@ -529,8 +670,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       padding: const EdgeInsets.fromLTRB(18, 14, 14, 8),
                       child: Row(
                         children: [
-                          const Icon(Icons.folder_zip_outlined,
-                              color: Color(0xFF34D399), size: 20),
+                          const Icon(
+                            Icons.folder_zip_outlined,
+                            color: Color(0xFF34D399),
+                            size: 20,
+                          ),
                           const SizedBox(width: 8),
                           const Expanded(
                             child: Text(
@@ -549,14 +693,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   context: sheetCtx,
                                   builder: (dCtx) => AlertDialog(
                                     backgroundColor: const Color(0xFF1C1C20),
-                                    title: const Text('清空全部缓存？',
-                                        style: TextStyle(
-                                            color: Colors.white, fontSize: 16)),
+                                    title: const Text(
+                                      '清空全部缓存？',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 16,
+                                      ),
+                                    ),
                                     content: Text(
                                       '将删除该主机上全部 ${bundles.length} 个上下文目录（共 ${formatBytes(totalBytes)}）。不影响原聊天记录。',
                                       style: const TextStyle(
-                                          color: Color(0xFFA1A1AA),
-                                          fontSize: 13.5),
+                                        color: Color(0xFFA1A1AA),
+                                        fontSize: 13.5,
+                                      ),
                                     ),
                                     actions: [
                                       TextButton(
@@ -567,30 +716,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                       TextButton(
                                         onPressed: () =>
                                             Navigator.pop(dCtx, true),
-                                        child: const Text('全部清空',
-                                            style: TextStyle(
-                                                color: Color(0xFFF87171))),
+                                        child: const Text(
+                                          '全部清空',
+                                          style: TextStyle(
+                                            color: Color(0xFFF87171),
+                                          ),
+                                        ),
                                       ),
                                     ],
                                   ),
                                 );
                                 if (ok == true) {
-                                  await c.deleteHostBundle(selectedHostId,
-                                      all: true);
+                                  await c.deleteHostBundle(
+                                    selectedHostId,
+                                    all: true,
+                                  );
                                   _toast('已清空该主机上下文缓存');
                                   await loadBundles(selectedHostId);
                                 }
                               },
-                              icon: const Icon(Icons.delete_sweep_outlined,
-                                  size: 16, color: Color(0xFFF87171)),
-                              label: const Text('清空全部',
-                                  style: TextStyle(
-                                      color: Color(0xFFF87171), fontSize: 12.5)),
+                              icon: const Icon(
+                                Icons.delete_sweep_outlined,
+                                size: 16,
+                                color: Color(0xFFF87171),
+                              ),
+                              label: const Text(
+                                '清空全部',
+                                style: TextStyle(
+                                  color: Color(0xFFF87171),
+                                  fontSize: 12.5,
+                                ),
+                              ),
                             ),
                           IconButton(
                             onPressed: () => loadBundles(selectedHostId),
-                            icon: const Icon(Icons.refresh_rounded,
-                                color: Color(0xFFA1A1AA), size: 19),
+                            icon: const Icon(
+                              Icons.refresh_rounded,
+                              color: Color(0xFFA1A1AA),
+                              size: 19,
+                            ),
                             tooltip: '刷新',
                           ),
                         ],
@@ -642,18 +806,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                  color: Color(0xFF71717A),
-                                  fontSize: 11.5,
-                                  fontFamily: 'monospace'),
+                                color: Color(0xFF71717A),
+                                fontSize: 11.5,
+                                fontFamily: 'monospace',
+                              ),
                             ),
                           ),
                           const SizedBox(width: 8),
                           Text(
                             '${bundles.length} 项 · ${formatBytes(totalBytes)}',
                             style: const TextStyle(
-                                color: Color(0xFF93C5FD),
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600),
+                              color: Color(0xFF93C5FD),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ],
                       ),
@@ -665,93 +831,93 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               padding: EdgeInsets.all(36),
                               child: Center(
                                 child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Color(0xFF60A5FA)),
+                                  strokeWidth: 2,
+                                  color: Color(0xFF60A5FA),
+                                ),
                               ),
                             )
                           : errorText != null
-                              ? Padding(
-                                  padding: const EdgeInsets.all(24),
-                                  child: Text(
-                                    '读取失败：$errorText',
+                          ? Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Text(
+                                '读取失败：$errorText',
+                                style: const TextStyle(
+                                  color: Color(0xFFF87171),
+                                  fontSize: 13,
+                                ),
+                              ),
+                            )
+                          : bundles.isEmpty
+                          ? const Padding(
+                              padding: EdgeInsets.all(36),
+                              child: Text(
+                                '当前主机暂无落盘的上下文缓存文件',
+                                style: TextStyle(
+                                  color: Color(0xFF71717A),
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            )
+                          : ListView.separated(
+                              shrinkWrap: true,
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              itemCount: bundles.length,
+                              separatorBuilder: (_, __) => const Divider(
+                                color: Color(0xFF232328),
+                                height: 1,
+                              ),
+                              itemBuilder: (_, idx) {
+                                final b = bundles[idx];
+                                final id = (b['id'] ?? '').toString();
+                                final bytes =
+                                    (b['totalBytes'] as num?)?.toInt() ?? 0;
+                                final fileCount =
+                                    (b['fileCount'] as num?)?.toInt() ?? 0;
+                                final updatedAt =
+                                    (b['updatedAt'] as num?)?.toInt() ?? 0;
+                                final files =
+                                    ((b['files'] as List?) ?? const [])
+                                        .map((e) => e.toString())
+                                        .toList();
+                                return ListTile(
+                                  dense: true,
+                                  title: Text(
+                                    id,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
-                                        color: Color(0xFFF87171),
-                                        fontSize: 13),
-                                  ),
-                                )
-                              : bundles.isEmpty
-                                  ? const Padding(
-                                      padding: EdgeInsets.all(36),
-                                      child: Text(
-                                        '当前主机暂无落盘的上下文缓存文件',
-                                        style: TextStyle(
-                                            color: Color(0xFF71717A),
-                                            fontSize: 13.5),
-                                      ),
-                                    )
-                                  : ListView.separated(
-                                      shrinkWrap: true,
-                                      padding: const EdgeInsets.symmetric(
-                                          vertical: 6),
-                                      itemCount: bundles.length,
-                                      separatorBuilder: (_, __) =>
-                                          const Divider(
-                                              color: Color(0xFF232328),
-                                              height: 1),
-                                      itemBuilder: (_, idx) {
-                                        final b = bundles[idx];
-                                        final id = (b['id'] ?? '').toString();
-                                        final bytes =
-                                            (b['totalBytes'] as num?)
-                                                    ?.toInt() ??
-                                                0;
-                                        final fileCount =
-                                            (b['fileCount'] as num?)
-                                                    ?.toInt() ??
-                                                0;
-                                        final updatedAt =
-                                            (b['updatedAt'] as num?)
-                                                    ?.toInt() ??
-                                                0;
-                                        final files =
-                                            ((b['files'] as List?) ?? const [])
-                                                .map((e) => e.toString())
-                                                .toList();
-                                        return ListTile(
-                                          dense: true,
-                                          title: Text(
-                                            id,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 13.5,
-                                                fontWeight: FontWeight.w500),
-                                          ),
-                                          subtitle: Text(
-                                            '$fileCount 个文件 · ${formatBytes(bytes)} · ${formatTime(updatedAt)}'
-                                            '${files.isNotEmpty ? '\n${files.take(4).join(', ')}${files.length > 4 ? ' …' : ''}' : ''}',
-                                            style: const TextStyle(
-                                                color: Color(0xFF8E8E93),
-                                                fontSize: 11.5),
-                                          ),
-                                          trailing: IconButton(
-                                            icon: const Icon(
-                                                Icons.delete_outline_rounded,
-                                                color: Color(0xFFF87171),
-                                                size: 19),
-                                            tooltip: '删除此缓存',
-                                            onPressed: () async {
-                                              await c.deleteHostBundle(
-                                                  selectedHostId,
-                                                  id: id);
-                                              _toast('已删除 $id');
-                                              await loadBundles(selectedHostId);
-                                            },
-                                          ),
-                                        );
-                                      },
+                                      color: Colors.white,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w500,
                                     ),
+                                  ),
+                                  subtitle: Text(
+                                    '$fileCount 个文件 · ${formatBytes(bytes)} · ${formatTime(updatedAt)}'
+                                    '${files.isNotEmpty ? '\n${files.take(4).join(', ')}${files.length > 4 ? ' …' : ''}' : ''}',
+                                    style: const TextStyle(
+                                      color: Color(0xFF8E8E93),
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                  trailing: IconButton(
+                                    icon: const Icon(
+                                      Icons.delete_outline_rounded,
+                                      color: Color(0xFFF87171),
+                                      size: 19,
+                                    ),
+                                    tooltip: '删除此缓存',
+                                    onPressed: () async {
+                                      await c.deleteHostBundle(
+                                        selectedHostId,
+                                        id: id,
+                                      );
+                                      _toast('已删除 $id');
+                                      await loadBundles(selectedHostId);
+                                    },
+                                  ),
+                                );
+                              },
+                            ),
                     ),
                   ],
                 ),
@@ -827,21 +993,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label,
-            style: const TextStyle(color: Color(0xFF8E8E93), fontSize: 12)),
+        Text(
+          label,
+          style: const TextStyle(color: Color(0xFF8E8E93), fontSize: 12),
+        ),
         const SizedBox(height: 5),
         TextField(
           controller: ctrl,
           maxLines: obscure ? 1 : maxLines,
           obscureText: obscure,
           style: const TextStyle(
-              color: Colors.white, fontSize: 13, fontFamily: 'monospace'),
+            color: Colors.white,
+            fontSize: 13,
+            fontFamily: 'monospace',
+          ),
           decoration: InputDecoration(
             filled: true,
             fillColor: const Color(0xFF1C1C20),
             suffixIcon: suffix,
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 10,
+            ),
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(10),
               borderSide: BorderSide.none,
