@@ -2,6 +2,14 @@ package com.capable.vibe_hub
 
 import android.app.Activity
 import android.content.Intent
+import android.content.ContentUris
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.MediaStore
+import android.net.Uri
+import android.graphics.Bitmap
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
 import android.speech.RecognizerIntent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -13,12 +21,120 @@ class MainActivity : FlutterActivity() {
     private val APP_CHANNEL = "com.capable.vibe_hub/app"
     private val REQ_VOICE = 10912
     private var pendingVoiceResult: MethodChannel.Result? = null
+    private var permissionResult: MethodChannel.Result? = null
+    private var captureResult: MethodChannel.Result? = null
+    private val mediaWorker = Executors.newSingleThreadExecutor()
+    private val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    private val permissions get() = when {
+        Build.VERSION.SDK_INT >= 34 -> arrayOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
+        Build.VERSION.SDK_INT >= 33 -> arrayOf("android.permission.READ_MEDIA_IMAGES")
+        else -> arrayOf("android.permission.READ_EXTERNAL_STORAGE")
+    }
+
+    private fun allowed() = Build.VERSION.SDK_INT < 23 ||
+        permissions.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+    private fun background(result: MethodChannel.Result, work: () -> Any?) {
+        mediaWorker.execute {
+            try {
+                val value = work()
+                runOnUiThread { result.success(value) }
+            } catch (e: Exception) {
+                runOnUiThread { result.error("MEDIA", e.message, null) }
+            }
+        }
+    }
+
+    private fun recent(onlyScreenshots: Boolean): List<Map<String, Any>> {
+        val rows = mutableListOf<Map<String, Any>>()
+        if (!allowed()) return rows
+        val columns = arrayOf("_id", "_display_name", "date_added", "bucket_display_name", "mime_type")
+        val since = if (onlyScreenshots) System.currentTimeMillis()/1000 - 120 else 0L
+        contentResolver.query(images, columns, "date_added >= ? AND _size > 0",
+            arrayOf(since.toString()), "date_added DESC, _id DESC")?.use { c ->
+            while (c.moveToNext() && rows.size < 90) {
+                val name = c.getString(1) ?: continue
+                val shot = Regex("screen[ _-]?(shot|capture)|截图|截屏|螢幕截圖|屏幕快照", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(name + " " + c.getString(3))
+                if (onlyScreenshots && !shot) continue
+                rows.add(mapOf("id" to c.getLong(0), "name" to name, "time" to c.getLong(2),
+                    "mime" to (c.getString(4) ?: "image/jpeg"), "shot" to shot))
+                if (onlyScreenshots) break
+            }
+        }
+        return rows
+    }
+
+    private fun readBytes(uri: Uri): ByteArray {
+        val out = ByteArrayOutputStream()
+        contentResolver.openInputStream(uri)!!.use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                require(out.size() + n <= 15 * 1024 * 1024) { "附件超过 15MB" }
+                out.write(buffer, 0, n)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, names: Array<out String>, grants: IntArray) {
+        super.onRequestPermissionsResult(code, names, grants)
+        if (code == 10913) {
+            permissionResult?.success(allowed())
+            permissionResult = null
+        }
+    }
+
+    override fun onDestroy() {
+        mediaWorker.shutdown()
+        super.onDestroy()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_CHANNEL)
             .setMethodCallHandler { call, result ->
-                if (call.method == "moveToBackground") {
+                if (call.method == "draftDir") {
+                    result.success(noBackupFilesDir.absolutePath)
+                } else if (call.method == "photoPermission") {
+                    if (allowed() || Build.VERSION.SDK_INT < 23) result.success(true)
+                    else if (permissionResult != null) result.success(false)
+                    else {
+                        permissionResult = result
+                        requestPermissions(permissions, 10913)
+                    }
+                } else if (call.method == "recent") {
+                    background(result) { recent(call.arguments == true) }
+                } else if (call.method == "thumb" || call.method == "imageBytes") {
+                    val id = (call.arguments as Number).toLong()
+                    background(result) {
+                        val uri = ContentUris.withAppendedId(images, id)
+                        if (call.method == "imageBytes") readBytes(uri) else {
+                            val bmp = if (Build.VERSION.SDK_INT >= 29)
+                                contentResolver.loadThumbnail(uri, android.util.Size(240,240), null)
+                            else MediaStore.Images.Thumbnails.getThumbnail(contentResolver, id, 1, null)
+                            val out = ByteArrayOutputStream()
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                            bmp.recycle()
+                            out.toByteArray()
+                        }
+                    }
+                } else if (call.method == "capture") {
+                    if (captureResult != null) return@setMethodCallHandler result.error("BUSY","正在录制",null)
+                    val audio = call.arguments == "audio"
+                    val intent = Intent(if (audio) MediaStore.Audio.Media.RECORD_SOUND_ACTION else MediaStore.ACTION_VIDEO_CAPTURE)
+                        .putExtra(MediaStore.EXTRA_SIZE_LIMIT, 15L * 1024 * 1024)
+                        .putExtra(MediaStore.EXTRA_VIDEO_QUALITY, 0)
+                    try {
+                        captureResult = result
+                        startActivityForResult(intent, 10914)
+                    } catch (e: Exception) {
+                        captureResult = null
+                        result.error("UNAVAILABLE", "未安装对应录制应用", null)
+                    }
+                } else if (call.method == "moveToBackground") {
                     moveTaskToBack(true)
                     result.success(true)
                 } else {
@@ -55,6 +171,19 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == 10914) {
+            val cb = captureResult ?: return
+            captureResult = null
+            val uri = data?.data
+            if (resultCode != Activity.RESULT_OK || uri == null) cb.success(null)
+            else background(cb) {
+                require(uri.scheme == "content") { "录制应用未返回可读文件" }
+                val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+                val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
+                mapOf("name" to "capture_${System.currentTimeMillis()}.$ext", "mime" to mime, "bytes" to readBytes(uri))
+            }
+            return
+        }
         if (requestCode == REQ_VOICE) {
             val cb = pendingVoiceResult
             pendingVoiceResult = null

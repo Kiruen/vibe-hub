@@ -643,7 +643,7 @@ class _HomeScreenState extends State<HomeScreen> {
         final key = '${t.hostId}::${t.projectId ?? ""}';
         if (key != _selectedProjectKey) return false;
       }
-      if (_onlyActive && !t.isActive) return false;
+      if (_onlyActive && (!t.isActive || c.transportForHost(t.hostId) == ActiveTransport.disconnected)) return false;
       if (_onlyChatGpt &&
           !t.cwd.toLowerCase().contains('chatgpt-chats')) {
         return false;
@@ -817,6 +817,7 @@ class _HomeScreenState extends State<HomeScreen> {
         final activeThreads = widget.client.allThreads
             .where((t) =>
                 t.isActive &&
+                widget.client.transportForHost(t.hostId) != ActiveTransport.disconnected &&
                 !t.isArchived &&
                 !widget.client.getThreadMeta(t.hostId, t.id).hidden)
             .toList();
@@ -1202,6 +1203,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final activeCount = c.allThreads
         .where((t) =>
             t.isActive &&
+            c.transportForHost(t.hostId) != ActiveTransport.disconnected &&
             !t.isArchived &&
             !c.getThreadMeta(t.hostId, t.id).hidden)
         .length;
@@ -1693,9 +1695,11 @@ class _HomeScreenState extends State<HomeScreen> {
             .where((t) => widget.client.isThreadUnread(t))
             .length;
         final activeInSection =
-            section.threads.where((t) => t.isActive).length;
+            section.threads.where((t) => t.isActive &&
+              widget.client.transportForHost(t.hostId) != ActiveTransport.disconnected).length;
 
         return Column(
+          key: ValueKey(section.key),
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             GestureDetector(
@@ -1994,11 +1998,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
-            if (thread.isActive || !c.exactTime) ...[
+            if ((thread.isActive && c.transportForHost(thread.hostId) != ActiveTransport.disconnected) || !c.exactTime) ...[
               const SizedBox(width: 10),
               Padding(
                 padding: const EdgeInsets.only(top: 2),
-                child: thread.isActive
+                child: thread.isActive && c.transportForHost(thread.hostId) != ActiveTransport.disconnected
                     ? const CodexArcSpinner(size: 18, strokeWidth: 2.0)
                     : Text(
                         relTime,

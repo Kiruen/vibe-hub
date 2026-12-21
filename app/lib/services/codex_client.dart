@@ -104,6 +104,7 @@ class CodexClient extends ChangeNotifier {
   final _SocketLink _relayLink = _SocketLink(key: 'relay', isDirect: false);
 
   final Map<String, Completer<Map<String, dynamic>>> _pending = {};
+  final Map<String, _SocketLink> _pendingLinks = {};
   final Set<ThreadEventHandler> _eventListeners = {};
   final Map<String, Uint8List?> _mediaCache = {};
   final Map<String, Future<Uint8List?>> _mediaInFlight = {};
@@ -834,6 +835,7 @@ class CodexClient extends ChangeNotifier {
       if (!c.isCompleted) c.completeError(Exception('连接已重置'));
     }
     _pending.clear();
+    _pendingLinks.clear();
   }
 
   Future<WebSocket> _dial(String url, Duration timeout) async {
@@ -933,6 +935,14 @@ class CodexClient extends ChangeNotifier {
   }
 
   void _onLinkClosed(_SocketLink link, String url, int gen, Duration timeout) {
+    for (final id in _pendingLinks.keys.toList()) {
+      if (_pendingLinks[id] != link) continue;
+      _pendingLinks.remove(id);
+      final pending = _pending.remove(id);
+      if (pending != null && !pending.isCompleted) {
+        pending.completeError(Exception('连接中断，请核对消息是否送达后重试'));
+      }
+    }
     link.pingTimer?.cancel();
     link.ws = null;
     link.sub = null;
@@ -974,11 +984,9 @@ class CodexClient extends ChangeNotifier {
         if (l.connected && l.hostId == hostId) return l;
       }
     }
-    if (mode != ConnectionMode.direct && _relayLink.connected) {
+    if (mode != ConnectionMode.direct && _relayLink.connected &&
+        (hosts[hostId]?.online ?? false)) {
       return _relayLink;
-    }
-    for (final l in _directLinks.values) {
-      if (l.connected) return l;
     }
     return null;
   }
@@ -1163,6 +1171,8 @@ class CodexClient extends ChangeNotifier {
 
     if (type == 'response') {
       final id = msg['id']?.toString();
+      if (id != null && _pendingLinks[id] != link) return;
+      _pendingLinks.remove(id);
       final completer = id != null ? _pending.remove(id) : null;
       if (completer != null && !completer.isCompleted) {
         if (msg['error'] != null) {
@@ -1216,18 +1226,22 @@ class CodexClient extends ChangeNotifier {
     final id = 'r${++_reqSerial}';
     final completer = Completer<Map<String, dynamic>>();
     _pending[id] = completer;
-    _sendRaw(link, {
+    _pendingLinks[id] = link;
+    try {
+      if (link.ws?.readyState != WebSocket.open) throw Exception('目标主机连接已断开');
+      _sendRaw(link, {
       'type': 'request',
       'id': id,
       'hostId': hostId,
       'method': method,
       'params': params,
-    });
-    try {
+      });
       return await completer.future.timeout(timeout);
     } on TimeoutException {
-      _pending.remove(id);
       throw Exception('请求超时，请检查网络连接');
+    } finally {
+      _pending.remove(id);
+      _pendingLinks.remove(id);
     }
   }
 
@@ -1301,7 +1315,7 @@ class CodexClient extends ChangeNotifier {
   }
 
   Future<void> unsubscribeThread(String hostId, String threadId) async {
-    if (_activeSubThreadId == threadId) {
+    if (_activeSubHostId == hostId && _activeSubThreadId == threadId) {
       _activeSubHostId = null;
       _activeSubThreadId = null;
     }

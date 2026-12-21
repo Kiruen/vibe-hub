@@ -480,8 +480,7 @@ function buildCatalog() {
           : baseTitle;
       const effectivePreview = (ovMeta?.preview || row.preview || '').slice(0, 350);
       const effectiveUpdated = Math.max(
-        Number(row.recency_at) || 0,
-        Number(row.updated_at) || 0,
+        Number(row.recency_at) || Number(row.updated_at) || 0,
         Number(ovMeta?.updatedAt) || 0,
       );
       return [
@@ -757,8 +756,8 @@ async function snapshotThread(threadId) {
       status: row.archived ? 'archived' : isThreadActive(threadId) ? 'active' : 'idle',
       autoApproveCommands: autoApproveThreads.has(threadId),
       ...(lastProv ? { provider: lastProv } : {}),
-      ...(ovMeta?.model ? { model: ovMeta.model } : {}),
-      ...(ovMeta?.reasoningEffort ? { reasoningEffort: ovMeta.reasoningEffort } : {}),
+      model: lastProv === 'antigravity' ? ovMeta?.model : row.model,
+      reasoningEffort: lastProv === 'antigravity' ? ovMeta?.reasoningEffort : row.reasoning_effort,
       items: [...items.values()],
       prompts: activePrompts,
       more: records.more,
@@ -817,6 +816,33 @@ function scheduleCatalog() {
   }, 40);
 }
 
+// Release the app-server subscription after a completed turn. History polling
+// uses read-only snapshots, so the phone can keep showing the conversation.
+async function releaseWriter(threadId) {
+  if (activeTurns.has(threadId) || busyOperation.has(threadId) ||
+      [...pendingPrompts.values()].some(p => p.threadId === threadId)) {
+    return { released: false, deferred: true };
+  }
+  busyOperation.add(threadId);
+  try {
+    await app.ensure();
+    const result = await app.call('thread/unsubscribe', { threadId });
+    return { released: true, status: result.status };
+  } finally {
+    busyOperation.delete(threadId);
+  }
+}
+
+function releaseAfterTurn(threadId) {
+  setTimeout(async () => {
+    if (activeTurns.has(threadId)) return;
+    try {
+      const result = await releaseWriter(threadId);
+      if (result.deferred) releaseAfterTurn(threadId);
+    } catch {}
+  }, 800).unref();
+}
+
 app.on('notification', (method, params) => {
   const { threadId, turn } = params;
   if (method === 'thread/started') return scheduleCatalog();
@@ -851,6 +877,7 @@ app.on('notification', (method, params) => {
       emitThreadEvent(threadId, { kind: 'item', item: errItem });
     }
     if (!started) {
+      releaseAfterTurn(threadId);
       if (turn?.error?.message) {
         emitConversationEvent('turn.failed', threadId, {
           turnId: turn?.id || '',
@@ -1095,8 +1122,9 @@ async function deliver(params, newThread, messageId) {
     if (typeof params.model === 'string' && params.model.trim()) {
       turnParams.model = params.model.trim();
     }
-    if (typeof params.effort === 'string' && params.effort.trim()) {
-      turnParams.effort = params.effort.trim();
+    const effort = params.effort ?? params.reasoningEffort;
+    if (typeof effort === 'string' && effort.trim()) {
+      turnParams.effort = effort.trim();
     }
     const response = await startOrQueue(app, turnParams, newThread);
     if (response.delivery === 'queued') return response;
@@ -1294,6 +1322,13 @@ async function handleRequest(method, params, source, clientWs) {
   if (method === 'thread.unsubscribe') {
     removeSubscription(threadId, source, clientWs);
     return {};
+  }
+  if (method === 'thread.releaseWriter') {
+    getRow(threadId);
+    if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');
+    const result = await releaseWriter(threadId);
+    if (result.deferred) releaseAfterTurn(threadId);
+    return result;
   }
   if (method === 'thread.older') {
     getRow(threadId);

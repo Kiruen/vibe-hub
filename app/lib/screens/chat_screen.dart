@@ -9,6 +9,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../models/chat_timeline.dart';
 import '../services/codex_client.dart';
+import '../services/attachment_drafts.dart';
+import '../widgets/recent_photos.dart';
 import '../widgets/attachment_widgets.dart';
 import '../widgets/codex_spinner.dart';
 import '../widgets/connection_sheet.dart';
@@ -46,44 +48,130 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Timer? _draftSaveTimer;
 
   String get _draftStorageKey {
-    final tid = _threadId.isEmpty ? 'new_${_activeHostId}_${widget.thread.cwd}' : _threadId;
+    final tid = _threadId.isEmpty ? '${_isChatGptDraft ? "chatgpt" : "new"}_${_activeHostId}_${widget.thread.cwd}' : _threadId;
     return 'vibe_draft_${_activeHostId}_$tid';
   }
 
   Future<void> _restoreDraft() async {
+    final key = _draftStorageKey;
+    final generation = ++_draftGeneration;
+    if (mounted) setState(() => _restoringDraft = true);
     try {
       final prefs = await SharedPreferences.getInstance();
-      final saved = prefs.getString(_draftStorageKey);
+      if (!mounted || generation != _draftGeneration || key != _draftStorageKey) return;
+      final saved = prefs.getString(key);
       if (saved != null && saved.isNotEmpty && mounted && _inputCtrl.text.isEmpty) {
         _inputCtrl.text = saved;
         _inputCtrl.selection = TextSelection.collapsed(offset: saved.length);
       }
-    } catch (_) {}
+      if (Platform.isAndroid) {
+        final restored = await AttachmentDrafts.shared.load(key);
+        if (mounted && generation == _draftGeneration && key == _draftStorageKey && restored.isNotEmpty) {
+          setState(() => _pendingAttachments.insertAll(0, restored));
+          _saveAttachments();
+        }
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = '恢复草稿失败: $e');
+    } finally {
+      if (mounted && generation == _draftGeneration) setState(() => _restoringDraft = false);
+    }
+  }
+  int _draftGeneration = 0;
+  bool _restoringDraft = false;
+  Future<void> _draftWrites = Future.value();
+
+  final _thumbBytes = Expando<Uint8List>();
+  void _saveAttachments({String? clearKey}) {
+    if (!Platform.isAndroid) return;
+    unawaited(AttachmentDrafts.shared.save(clearKey ?? _draftStorageKey,
+        clearKey == null ? _pendingAttachments : []).catchError((Object e) {
+      if (mounted) setState(() => _error = '附件未能保存到草稿: $e');
+    }));
+  }
+
+  void _addFiles(List<PendingAttachment> files) {
+    if (!mounted || _sending || _restoringDraft) return;
+    if (files.length + _pendingAttachments.length > 10 ||
+        files.any((f) => f.bytes.isEmpty || f.bytes.length > 15 * 1024 * 1024)) {
+      setState(() => _error = '最多 10 个附件，每个需非空且不超过 15MB');
+      return;
+    }
+    setState(() => _pendingAttachments.addAll(files));
+    _saveAttachments();
+  }
+
+  Future<void> _capture(String type) async {
+    Navigator.pop(context);
+    try {
+      final data = await mediaChannel.invokeMapMethod<String,dynamic>('capture', type);
+      if (data != null) _addFiles([PendingAttachment(kind: 'file',
+          name: data['name'], mime: data['mime'], bytes: data['bytes'])]);
+    } catch (e) {
+      if (mounted) setState(() => _error = '录制附件失败: $e');
+    }
+  }
+
+  Future<void> _recent([List<Map>? selection]) async {
+    try {
+      if (selection == null) Navigator.pop(context);
+      final remaining = 10 - _pendingAttachments.length;
+      if (remaining <= 0) throw Exception('附件已满');
+      final photos = selection ?? await pickRecent(context, remaining);
+      if (photos == null) return;
+      final files = <PendingAttachment>[];
+      for (final photo in photos) {
+        final bytes = await mediaChannel.invokeMethod<Uint8List>('imageBytes', photo['id']);
+        if (bytes != null) files.add(PendingAttachment(kind: 'image',
+          name: photo['name'], mime: photo['mime'], bytes: bytes));
+      }
+      _addFiles(files);
+    } catch (e) {
+      if (mounted) setState(() => _error = '读取图片失败: $e');
+    }
   }
 
   void _onDraftChanged() {
+    final key = _draftStorageKey;
+    final txt = _inputCtrl.text;
     _draftSaveTimer?.cancel();
-    _draftSaveTimer = Timer(const Duration(milliseconds: 250), () async {
+    _draftSaveTimer = Timer(const Duration(milliseconds: 250), () => _writeTextDraft(key, txt));
+  }
+
+  Future<void> _writeTextDraft(String key, String txt) {
+    _draftWrites = _draftWrites.then((_) async {
       try {
         final prefs = await SharedPreferences.getInstance();
-        final txt = _inputCtrl.text;
         if (txt.trim().isEmpty) {
-          await prefs.remove(_draftStorageKey);
+          await prefs.remove(key);
         } else {
-          await prefs.setString(_draftStorageKey, txt);
+          await prefs.setString(key, txt);
         }
       } catch (_) {}
     });
+    return _draftWrites;
   }
 
-  Future<void> _clearDraft() async {
+  void _flushDraft() {
     _draftSaveTimer?.cancel();
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_draftStorageKey);
-    } catch (_) {}
+    if (!_restoringDraft && !_sending) {
+      unawaited(_writeTextDraft(_draftStorageKey, _inputCtrl.text));
+    }
   }
   DateTime _lastEventAt = DateTime.now();
+  void _switchDraft(VoidCallback change) {
+    if (_sending) return;
+    _flushDraft();
+    final before = _draftStorageKey;
+    setState(change);
+    if (before == _draftStorageKey) return;
+    _inputCtrl.removeListener(_onDraftChanged);
+    _inputCtrl.clear();
+    _inputCtrl.addListener(_onDraftChanged);
+    _pendingAttachments.clear();
+    _pendingMentions.clear();
+    unawaited(_restoreDraft());
+  }
   DateTime? _activeSince;
   bool _resyncing = false;
 
@@ -192,6 +280,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && _threadId.isNotEmpty) {
       unawaited(_silentResync());
+    } else if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      _flushDraft();
     }
   }
 
@@ -237,10 +327,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _livenessTimer?.cancel();
     widget.client.removeThreadEventListener(_onThreadEvent);
     if (_threadId.isNotEmpty) {
-      unawaited(widget.client.unsubscribeThread(widget.thread.hostId, _threadId));
+      unawaited(widget.client.unsubscribeThread(_activeHostId, _threadId));
     }
     _scrollCtrl.dispose();
-    _draftSaveTimer?.cancel();
+    _flushDraft();
     _inputCtrl.removeListener(_onDraftChanged);
     _inputCtrl.dispose();
     _focusNode.dispose();
@@ -262,8 +352,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _scrollToLatest({bool animated = true}) {
+    if (mounted && _reading != null) {
+      setState(() {
+        _reading = null;
+        _showScrollDown = false;
+      });
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scrollCtrl.hasClients) return;
+      if (!mounted || !_scrollCtrl.hasClients) return;
       if (animated) {
         _scrollCtrl.animateTo(
           0,
@@ -283,7 +379,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     });
     try {
       final snap = await widget.client
-          .subscribeThread(widget.thread.hostId, _threadId);
+          .subscribeThread(_activeHostId, _threadId);
       if (!mounted) return;
       setState(() {
         _title = snap.title;
@@ -328,7 +424,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     setState(() => _loadingOlder = true);
     try {
       final res = await widget.client
-          .loadOlder(widget.thread.hostId, _threadId, _beforeOrdinal!);
+          .loadOlder(_activeHostId, _threadId, _beforeOrdinal!);
       if (!mounted) return;
       final older = ((res['items'] as List?) ?? const [])
           .whereType<Map>()
@@ -345,8 +441,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             (res['before'] is num) ? (res['before'] as num).toInt() : null;
         _loadingOlder = false;
       });
-    } catch (_) {
-      if (mounted) setState(() => _loadingOlder = false);
+    } catch (e) {
+      if (mounted) setState(() {
+        _loadingOlder = false;
+        _error = '加载历史消息失败，请重试: $e';
+      });
     }
   }
 
@@ -476,7 +575,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final files = await _imagePicker.pickMultiImage(imageQuality: 88);
       if (files.isEmpty || !mounted) return;
       final added = <PendingAttachment>[];
-      for (final f in files.take(6)) {
+      for (final f in files.take(10 - _pendingAttachments.length)) {
         final bytes = await f.readAsBytes();
         added.add(PendingAttachment(
           kind: 'image',
@@ -485,12 +584,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           bytes: bytes,
         ));
       }
-      if (mounted) {
-        setState(() {
-          _pendingAttachments.addAll(added);
-
-        });
-      }
+      _addFiles(added);
+      if (mounted && added.length < files.length) setState(() => _error = '最多添加 10 个附件，已添加 ${added.length} 张图片');
     } catch (e) {
       if (mounted) setState(() => _error = '选择图片失败: $e');
     }
@@ -503,17 +598,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           source: ImageSource.camera, imageQuality: 88);
       if (f == null || !mounted) return;
       final bytes = await f.readAsBytes();
-      if (mounted) {
-        setState(() {
-          _pendingAttachments.add(PendingAttachment(
-            kind: 'image',
-            name: f.name,
-            mime: _guessMime(f.name),
-            bytes: bytes,
-          ));
-
-        });
-      }
+      _addFiles([PendingAttachment(kind: 'image', name: f.name,
+          mime: _guessMime(f.name), bytes: bytes)]);
     } catch (e) {
       if (mounted) setState(() => _error = '拍照失败: $e');
     }
@@ -524,11 +610,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     try {
       final res = await FilePicker.platform.pickFiles(
         allowMultiple: true,
-        withData: true,
+        withData: false,
       );
       if (res == null || res.files.isEmpty || !mounted) return;
       final added = <PendingAttachment>[];
-      for (final f in res.files.take(6)) {
+      for (final f in res.files.take(10 - _pendingAttachments.length)) {
+        if (f.size > 15 * 1024 * 1024) {
+          if (mounted) setState(() => _error = '文件 ${f.name} 超过 15MB 限制');
+          continue;
+        }
         List<int>? bytes = f.bytes;
         if (bytes == null && f.path != null) {
           bytes = await File(f.path!).readAsBytes();
@@ -547,12 +637,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           bytes: bytes,
         ));
       }
-      if (mounted) {
-        setState(() {
-          _pendingAttachments.addAll(added);
-
-        });
-      }
+      _addFiles(added);
+      if (mounted && added.length < res.files.length) setState(() => _error = '已添加 ${added.length} 个附件，其余超过数量或大小限制，或无法读取');
     } catch (e) {
       if (mounted) setState(() => _error = '选择文件失败: $e');
     }
@@ -605,6 +691,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ),
                 ],
               ),
+              if (Platform.isAndroid) ...[
+                const SizedBox(height: 12),
+                Row(children: [
+                  _attachAction(icon: Icons.collections_outlined, label: '最近图片', onTap: () => _recent()),
+                  const SizedBox(width: 12),
+                  _attachAction(icon: Icons.videocam_outlined, label: '录像', onTap: () => _capture('video')),
+                  const SizedBox(width: 12),
+                  _attachAction(icon: Icons.mic_none, label: '录音', onTap: () => _capture('audio')),
+                ]),
+              ],
             ],
           ),
         ),
@@ -681,6 +777,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _send([String? overrideText]) async {
+    if (_sending || _restoringDraft) return;
+    final draftKey = _draftStorageKey;
     final rawText = (overrideText ?? _inputCtrl.text).trim();
     final atts = overrideText == null ? List.of(_pendingAttachments) : <PendingAttachment>[];
     final mentions = overrideText == null ? List.of(_pendingMentions) : <MentionItem>[];
@@ -690,10 +788,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     if ((rawText.isEmpty && atts.isEmpty && mentions.isEmpty) || _sending) return;
     HapticFeedback.lightImpact();
-    if (overrideText == null) {
-      _inputCtrl.clear();
-      unawaited(_clearDraft());
-    }
+    _draftSaveTimer?.cancel();
 
     final missingMentions = mentions
         .where((m) => !rawText.contains('@${m.title}'))
@@ -706,7 +801,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
     final localId = 'local-${DateTime.now().microsecondsSinceEpoch}';
     final quoteText = overrideText == null ? _quotedReplyText : null;
-    final quoteAuthor = _quotedReplyAuthor;
     final effectivePrompt = [
       if (quoteText != null && quoteText.isNotEmpty)
         '<quoted_message>\n$quoteText\n</quoted_message>',
@@ -716,13 +810,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     setState(() {
       _sending = true;
       _error = null;
-      if (overrideText == null) {
-        _pendingAttachments.clear();
-        _pendingMentions.clear();
-        _quotedReplyText = null;
-        _quotedReplyAuthor = null;
-        _editingMessageIndex = null;
-      }
       _items.add(ChatItem(
         id: localId,
         kind: 'user',
@@ -744,10 +831,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _scrollToLatest();
 
     try {
+      if (overrideText == null) {
+        await _writeTextDraft(draftKey, rawText);
+        if (Platform.isAndroid && atts.isNotEmpty) {
+          await AttachmentDrafts.shared.save(draftKey, atts);
+        }
+      }
       final finalText = mentions.isEmpty
           ? effectivePrompt
           : await widget.client.compileMentionsPrompt(
-              targetHostId: widget.thread.hostId,
+              targetHostId: _activeHostId,
               userText: effectivePrompt.isEmpty
                   ? '请结合以上引用内容继续处理。'
                   : effectivePrompt,
@@ -773,7 +866,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 reasoningEffort: _selectedEffort,
               )
             : await widget.client.startThread(
-                widget.thread.hostId,
+                _activeHostId,
                 widget.thread.cwd,
                 finalText,
                 attachments: atts,
@@ -783,7 +876,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 autoApproveCommands: _draftAutoApproveCommands,
               );
         final newId = (res['threadId'] ?? '').toString();
-        final targetHost = _isChatGptDraft ? _activeHostId : widget.thread.hostId;
+        final targetHost = _activeHostId;
+        if (newId.isEmpty) throw Exception('未收到新会话 ID，请检查连接');
         if (newId.isNotEmpty) {
           _threadId = newId;
           try {
@@ -793,7 +887,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
         if (mounted) {
           setState(() {
-            _sending = false;
             _status = 'active';
             if ((_title.isEmpty || _title == '新对话' || _title == '新 ChatGPT 对话') &&
                 rawText.isNotEmpty) {
@@ -815,12 +908,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         );
         if (mounted) {
           setState(() {
-            _sending = false;
             if (receipt['delivery'] == 'answered') {
               _items.removeWhere((e) => e.id == localId);
             }
             if (receipt['delivery'] == 'queued') {
-              _error = '旧版 Bridge 已排队，请在桌面检查引导';
+              _error = '桌面会话正忙，消息已排队，可在桌面点「引导」';
             } else {
               _status = 'active';
               _activeSince ??= DateTime.now();
@@ -828,19 +920,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           });
         }
       }
+      if (overrideText == null) {
+        await _writeTextDraft(draftKey, '');
+        if (atts.isNotEmpty) _saveAttachments(clearKey: draftKey);
+        if (mounted) {
+          _inputCtrl.removeListener(_onDraftChanged);
+          _inputCtrl.clear();
+          _inputCtrl.addListener(_onDraftChanged);
+          setState(() {
+            _pendingAttachments.clear();
+            _pendingMentions.clear();
+            _quotedReplyText = null;
+            _quotedReplyAuthor = null;
+            _editingMessageIndex = null;
+          });
+        }
+      }
+      if (mounted) setState(() => _sending = false);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _sending = false;
         _items.removeWhere((item) => item.id == localId);
-        if (overrideText == null) {
-          final next = _inputCtrl.text;
-          _inputCtrl.text = next.isEmpty ? rawText : '$rawText\n$next';
-          _quotedReplyText ??= quoteText;
-          _quotedReplyAuthor ??= quoteAuthor;
-        }
-        _pendingAttachments.addAll(atts);
-        _pendingMentions.addAll(mentions);
         _error = e.toString().replaceFirst('Exception: ', '');
       });
     }
@@ -1113,6 +1214,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               child: Stack(
                 children: [
                   _buildTimeline(),
+                  if (Platform.isAndroid && !_sending)
+                    Positioned(left: 0, bottom: 0, child: ScreenshotSuggestion(onSelect: _recent)),
                   if (_showScrollDown)
                     Positioned(
                       right: 16,
@@ -1288,7 +1391,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Widget _buildTopBar(String subtitle) {
     final c = widget.client;
-    final hostId = widget.thread.hostId;
+    final hostId = _activeHostId;
     final hostColor = c.hostColor(hostId);
     final hostLabel = c.hostShortLabel(hostId);
     final hostTransport = c.transportForHost(hostId);
@@ -1360,7 +1463,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           GestureDetector(
                             onTap: () {
                               HapticFeedback.selectionClick();
-                              setState(() {
+                              _switchDraft(() {
                                 _isChatGptDraft = false;
                                 _activeHostId = widget.thread.hostId;
                                 _selectedModel = null;
@@ -1392,7 +1495,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           GestureDetector(
                             onTap: () {
                               HapticFeedback.selectionClick();
-                              setState(() {
+                              _switchDraft(() {
                                 _isChatGptDraft = true;
                                 _activeHostId = widget.client
                                         .preferredChatGptHostId(
@@ -1490,6 +1593,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 8),
+          if (!_isDraft && !_threadId.startsWith('t3:') && _selectedProvider == 'codex')
+            IconButton(
+              tooltip: '交还桌面',
+              icon: const Icon(Icons.desktop_windows_outlined, color: Color(0xFFA1A1AA), size: 20),
+              onPressed: _sending ? null : () async {
+                try {
+                  final result = await c.request(hostId, 'thread.releaseWriter', {'threadId': _threadId});
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
+                    result['deferred'] == true
+                      ? '任务结束后自动交还桌面'
+                      : '已请求释放会话，约 2 秒后在电脑端点击重试',
+                  )));
+                } catch (e) {
+                  if (mounted) setState(() => _error = '交还桌面失败: $e');
+                }
+              },
+            ),
           if (_status == 'active')
             const Padding(
               padding: EdgeInsets.only(right: 4),
@@ -2833,13 +2954,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         itemBuilder: (_, idx) {
           final att = _pendingAttachments[idx];
           return Stack(
+            key: ObjectKey(att),
             clipBehavior: Clip.none,
             children: [
               if (att.isImage)
                 ClipRRect(
                   borderRadius: BorderRadius.circular(12),
                   child: Image.memory(
-                    Uint8List.fromList(att.bytes),
+                    _thumbBytes[att] ??= att.bytes is Uint8List
+                        ? att.bytes as Uint8List : Uint8List.fromList(att.bytes),
+                    cacheWidth: 192,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined),
                     width: 64,
                     height: 64,
                     fit: BoxFit.cover,
@@ -2878,8 +3004,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 top: -4,
                 right: -4,
                 child: GestureDetector(
-                  onTap: () =>
-                      setState(() => _pendingAttachments.removeAt(idx)),
+                  onTap: () {
+                    if (_sending || _restoringDraft) return;
+                    setState(() => _pendingAttachments.remove(att));
+                    _saveAttachments();
+                  },
                   child: Container(
                     width: 20,
                     height: 20,
@@ -3054,7 +3183,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               color: Color(0xFF38BDF8), size: 18)
                           : null,
                       onTap: () {
-                        setState(() {
+                        _switchDraft(() {
                           _activeHostId = h.id;
                           _selectedModel = null;
                           _selectedEffort = null;
@@ -3913,7 +4042,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 4),
                   child: GestureDetector(
-                    onTap: _openAttachmentMenu,
+                    onTap: _sending || _restoringDraft ? null : _openAttachmentMenu,
                     child: Container(
                       width: 32,
                       height: 36,
@@ -3926,7 +4055,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 4),
                   child: GestureDetector(
-                    onTap: () => _openMentionPicker(),
+                    onTap: _sending || _restoringDraft ? null : () => _openMentionPicker(),
                     child: Container(
                       width: 28,
                       height: 36,
@@ -3945,7 +4074,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 4),
                   child: GestureDetector(
-                    onTap: _openModelEffortSheet,
+                    onTap: _sending ? null : _openModelEffortSheet,
                     child: Container(
                       width: 30,
                       height: 36,
@@ -3964,6 +4093,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 Expanded(
                   child: TextField(
                     controller: _inputCtrl,
+                    readOnly: _sending || _restoringDraft,
                     focusNode: _focusNode,
                     minLines: 1,
                     maxLines: 5,
@@ -4026,7 +4156,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: GestureDetector(
-                      onTap: !_sending ? () => _send() : null,
+                      onTap: !_sending && !_restoringDraft ? () => _send() : null,
                       child: Container(
                         width: 36,
                         height: 36,

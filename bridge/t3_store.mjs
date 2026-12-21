@@ -29,7 +29,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           t.title,
           t.default_provider,
           t.created_at,
-          t.updated_at,
+          COALESCE((SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m
+                    WHERE m.thread_id = t.thread_id AND m.role IN ('user','assistant')), t.created_at) AS activity_at,
           p.title AS project_title,
           p.workspace_root AS workspace_root
         FROM orchestration_v2_projection_threads t
@@ -38,7 +39,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           AND t.archived_at IS NULL
           AND t.thread_id NOT LIKE 'import:codex:%'
           AND t.thread_id NOT LIKE 'thread:subagent:%'
-        ORDER BY t.updated_at DESC
+        ORDER BY activity_at DESC
         LIMIT 200
       `);
       activeRunsStmt = db.prepare(`
@@ -154,7 +155,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         defaultProvider: String(r.default_provider || 'antigravity'),
         status: activeIds.has(String(r.thread_id)) ? 'active' : 'idle',
         createdAt: toEpochSec(r.created_at),
-        updatedAt: toEpochSec(r.updated_at),
+        updatedAt: toEpochSec(r.activity_at),
       }));
     } catch {
       return [];
