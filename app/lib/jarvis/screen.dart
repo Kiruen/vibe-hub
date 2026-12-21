@@ -1,11 +1,9 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import '../services/codex_client.dart';
 import '../screens/chat_screen.dart';
 import 'dispatcher.dart';
 import 'attention.dart';
+import 'session.dart';
 
 class JarvisScreen extends StatefulWidget {
   final CodexClient client;
@@ -15,206 +13,51 @@ class JarvisScreen extends StatefulWidget {
 }
 
 class _JarvisState extends State<JarvisScreen> {
-  static const voice = MethodChannel('vibe/jarvis');
   static const green = Color(0xff65dcba);
-  late final d = Dispatcher(widget.client);
+  late final session = JarvisSession.of(widget.client);
+  Dispatcher get d => session.d;
+  Attention get attention => session.attention;
   final input = TextEditingController();
-  final attention = Attention();
-  final log = <(String, String)>[];
-  bool active = false, busy = false, speaking = false, ready = false;
-  String status = '准备中', partial = '', asr = '', tts = '';
-  double rate = 1;
-  Map engines = {};
-  Timer? timer;
-  int errors = 0;
+  List<(String, String)> get log => session.log;
+  bool get active => session.active;
+  bool get busy => session.busy;
+  bool get ready => session.ready;
+  String get status => session.status;
+  String get partial => session.partial;
+  String get asr => session.asr;
+  set asr(String value) => session.asr = value;
+  String get tts => session.tts;
+  set tts(String value) => session.tts = value;
+  double get rate => session.rate;
+  set rate(double value) => session.rate = value;
+  Map get engines => session.engines;
+
   @override
   void initState() {
     super.initState();
-    voice.setMethodCallHandler(event);
-    init();
-  }
-
-  Future<void> init() async {
-    final p = await SharedPreferences.getInstance();
-    asr = p.getString('j.asr') ?? '';
-    tts = p.getString('j.tts') ?? '';
-    rate = p.getDouble('j.rate') ?? 1;
-    attention
-      ..words = p.getString('j.wake') ?? '贾维斯,Jarvis'
-      ..requireWake = p.getBool('j.require') ?? true
-      ..confirmWake = p.getBool('j.confirm') ?? true
-      ..filter = p.getBool('j.filter') ?? true
-      ..follow = p.getBool('j.follow') ?? true
-      ..seconds = p.getInt('j.seconds') ?? 12
-      ..min = p.getDouble('j.min') ?? .65
-      ..confirmMin = p.getDouble('j.confirmMin') ?? .85;
-    d.count = p.getInt('j.count') ?? 4;
-    d.length = p.getInt('j.length') ?? 140;
-    d.ai.base = p.getString('j.base') ?? '';
-    d.ai.model = p.getString('j.model') ?? '';
-    d.ai.embedding = p.getString('j.embedding') ?? '';
-    d.ai.temperature = p.getDouble('j.temperature') ?? .1;
-    try {
-      engines = await voice.invokeMapMethod('engines') ?? {};
-    } catch (_) {}
-    if (!mounted) return;
-    ready = true;
-    await start();
-  }
-
-  Future<void> start() async {
-    try {
-      final ok = await voice.invokeMethod('start');
-      if (!mounted) return;
-      if (ok == true) {
-        errors = 0;
-        setState(() {
-          active = true;
-          status = '待命';
-        });
-        listen();
-      } else {
-        stop('未获得麦克风权限');
-      }
-    } catch (_) {
-      stop('语音不可用，可输入文字');
-    }
-  }
-
-  Future<void> native(String method, [Map? args]) async {
-    try {
-      await voice.invokeMethod(method, args);
-    } catch (_) {
-      if (mounted && method != 'stop') stop('语音服务不可用');
-    }
-  }
-
-  void stop([String message = '已暂停']) {
-    attention.lastReply = null;
-    timer?.cancel();
-    d.cancel();
-    native('stop');
-    if (mounted)
-      setState(() {
-        active = false;
-        partial = '';
-        speaking = false;
-        status = message;
-      });
-  }
-
-  void listen([int delay = 350]) {
-    timer?.cancel();
-    timer = Timer(Duration(milliseconds: delay), () {
-      if (!mounted || !active || busy || speaking) return;
-      setState(() {
-        status = attention.requireWake
-            ? '待命 · ${attention.names.first}'
-            : '自由聆听';
-        partial = '';
-      });
-      native('listen', {'asr': asr});
+    session.screenOpen = true;
+    session.addListener(refresh);
+    session.init().then((_) {
+      if (mounted && !session.active) session.start();
     });
   }
 
-  Future<void> event(MethodCall call) async {
-    if (!mounted || !active) return;
-    switch (call.method) {
-      case 'stopped':
-        stop();
-      case 'partial':
-        if (!attention.requireWake || attention.wake.hasMatch(call.arguments))
-          setState(() => partial = call.arguments);
-      case 'spoken':
-        if (call.arguments != true) {
-          stop('播报失败，请切换语音引擎');
-          return;
-        }
-        attention.lastReply = DateTime.now();
-        setState(() => speaking = false);
-        listen();
-      case 'heard':
-        final s = call.arguments['text'] as String;
-        final error = call.arguments['error'] as int;
-        if (s.trim().isEmpty) {
-          if (![0, 6, 7].contains(error) && ++errors >= 3) {
-            stop('识别异常 $error，请切换引擎');
-            return;
-          }
-          listen(450 + errors * 700);
-        } else {
-          errors = 0;
-          final q = attention.accept(
-            s,
-            call.arguments['confidence'] ?? -1.0,
-            DateTime.now(),
-            pending: d.pending,
-          );
-          if (q == null) {
-            listen();
-            return;
-          }
-          await ask(q);
-        }
-    }
+  void refresh() {
+    if (mounted) setState(() {});
   }
 
-  Future<void> ask(String s) async {
-    s = s.trim();
-    if (!ready || busy || s.isEmpty) return;
-    if (['停止待命', '退出贾维斯', '停止监听'].contains(s)) {
-      stop();
-      return;
-    }
+  Future<void> ask(String text) {
     input.clear();
-    timer?.cancel();
-    setState(() {
-      busy = true;
-      speaking = false;
-      partial = '';
-      status = '调度中';
-      log.insert(0, ('我', s));
-    });
-    if (active) await native('quiet');
-    final timerMs = Stopwatch()..start();
-    String reply;
-    try {
-      d.confirmationPrefix = attention.confirmWake ? attention.names.first : '';
-      reply = await d.ask(s);
-      if (tts == 'mute') attention.lastReply = DateTime.now();
-    } on StateError {
-      reply = '主机或会话不明确，请核对名称。';
-    } catch (_) {
-      d.cancel();
-      reply = '未能获取会话，请检查连接。';
-    }
-    if (!mounted) return;
-    setState(() {
-      busy = false;
-      log.insert(0, (
-        'Jarvis  ·  ${timerMs.elapsedMilliseconds} ms${d.ai.degraded ? "  ·  本地回退" : ""}${d.ai.cached==null?"":"  ·  KV ${d.ai.cached} tokens"}',
-        reply,
-      ));
-      if (log.length > 60) log.removeRange(60, log.length);
-      speaking = active && tts != 'mute';
-      status = speaking
-          ? '播报中'
-          : active
-          ? '待命'
-          : '文字模式';
-    });
-    if (speaking) {
-      await native('speak', {'text': reply, 'rate': rate, 'tts': tts});
-    } else if (active) {
-      listen();
-    }
+    return session.ask(text);
   }
+
+  Future<void> start() => session.start();
+  void stop() => session.stop();
 
   @override
   void dispose() {
-    timer?.cancel();
-    voice.setMethodCallHandler(null);
-    native('stop');
+    session.screenOpen = false;
+    session.removeListener(refresh);
     input.dispose();
     super.dispose();
   }
@@ -236,6 +79,8 @@ class _JarvisState extends State<JarvisScreen> {
           ) {
             final options = {
               '': '系统默认',
+              if (field == 'asr') 'auto': '自动（优先阿里云 NLS）',
+              if (field == 'asr') 'nls': '阿里云 NLS',
               if (field == 'tts') 'mute': '不播报',
               ...Map<String, String>.from(engines[field] ?? {}),
             };
@@ -310,6 +155,19 @@ class _JarvisState extends State<JarvisScreen> {
                   ],
                 ),
                 engine('语音识别', 'asr', asr, (v) => asr = v),
+                SwitchListTile(
+                  title: const Text('跨应用悬浮窗'),
+                  subtitle: Text(
+                    session.overlayAllowed ? '后台显示识别和回复' : '需要系统悬浮窗权限',
+                  ),
+                  value: session.overlay,
+                  onChanged: (v) => update(() => session.overlay = v),
+                ),
+                if (session.overlay && !session.overlayAllowed)
+                  TextButton(
+                    onPressed: session.requestOverlay,
+                    child: const Text('授予悬浮窗权限'),
+                  ),
                 engine('语音合成', 'tts', tts, (v) => tts = v),
                 slider('语速', rate, .6, 2, 14, (v) => rate = v),
                 SwitchListTile(
@@ -409,28 +267,7 @@ class _JarvisState extends State<JarvisScreen> {
         },
       ),
     );
-    final p = await SharedPreferences.getInstance();
-    for (final e in {
-      'asr': asr,
-      'tts': tts,
-      'base': d.ai.base,
-      'model': d.ai.model,
-      'embedding': d.ai.embedding,
-    }.entries) {
-      await p.setString('j.${e.key}', e.value);
-    }
-    await p.setDouble('j.rate', rate);
-    await p.setString('j.wake', attention.words);
-    await p.setBool('j.require', attention.requireWake);
-    await p.setBool('j.confirm', attention.confirmWake);
-    await p.setBool('j.filter', attention.filter);
-    await p.setBool('j.follow', attention.follow);
-    await p.setInt('j.seconds', attention.seconds);
-    await p.setDouble('j.min', attention.min);
-    await p.setDouble('j.confirmMin', attention.confirmMin);
-    await p.setDouble('j.temperature', d.ai.temperature);
-    await p.setInt('j.length', d.length);
-    await p.setInt('j.count', d.count);
+    await session.save();
     if (!mounted) return;
     setState(() {});
     if (resume) await start();
@@ -445,6 +282,15 @@ class _JarvisState extends State<JarvisScreen> {
       appBar: AppBar(
         title: const Text('Jarvis'),
         actions: [
+          IconButton(
+            tooltip: '悬浮窗权限',
+            onPressed: session.requestOverlay,
+            icon: Icon(
+              session.overlayAllowed
+                  ? Icons.picture_in_picture_alt
+                  : Icons.picture_in_picture_alt_outlined,
+            ),
+          ),
           IconButton(
             tooltip: '语音与模型',
             onPressed: busy || !ready ? null : settings,
@@ -515,8 +361,48 @@ class _JarvisState extends State<JarvisScreen> {
                         ),
                       ),
               ),
-              if (partial.isNotEmpty)
-                Text(partial, maxLines: 2, overflow: TextOverflow.ellipsis),
+              if (active) ...[
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: LinearProgressIndicator(
+                    value: session.level,
+                    backgroundColor: Colors.white12,
+                    color: green,
+                    minHeight: 4,
+                  ),
+                ),
+                if (partial.isNotEmpty || session.heard.isNotEmpty)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      partial.isNotEmpty ? partial : session.heard,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                  ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        session.feedback,
+                        maxLines: 2,
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '识别 ${session.finalCount} · 响应 ${session.acceptedCount}',
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               if (!busy && d.choices.isNotEmpty)
                 SizedBox(
                   height: 48,
@@ -605,7 +491,6 @@ class _JarvisState extends State<JarvisScreen> {
                   ),
                   trailing: const Icon(Icons.open_in_new),
                   onTap: () {
-                    stop();
                     Navigator.push(
                       context,
                       MaterialPageRoute(
@@ -619,9 +504,7 @@ class _JarvisState extends State<JarvisScreen> {
                 children: [
                   IconButton.filledTonal(
                     tooltip: active ? '停止待命' : '开始待命',
-                    onPressed: busy || !ready
-                        ? null
-                        : () => active ? stop() : start(),
+                    onPressed: !ready ? null : () => active ? stop() : start(),
                     icon: Icon(active ? Icons.pause : Icons.mic),
                   ),
                   Expanded(

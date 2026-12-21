@@ -95,6 +95,21 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
+    override fun onResume() {
+        super.onResume()
+        voice?.foreground(true)
+    }
+
+    override fun onPause() {
+        voice?.foreground(false)
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra("jarvis_open", false)) voice?.open()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         voice = JarvisVoice(this, flutterEngine.dartExecutor.binaryMessenger)

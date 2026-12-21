@@ -21,6 +21,8 @@ class Attention {
   }
 
   DateTime? lastReply;
+  DateTime? wakeAt;
+  String lastReason = '';
   String? accept(
     String raw,
     double confidence,
@@ -30,18 +32,41 @@ class Attention {
     final s = raw.trim().replaceFirst(RegExp(r'[。！？!?]+$'), '');
     final addressed = wake.hasMatch(s);
     final q = s.replaceFirst(wake, '').trim();
-    if (q.isEmpty || q.length > 600) return null;
+    lastReason = '';
+    if (q.isEmpty) {
+      if (addressed && (!filter || confidence < 0 || confidence >= min)) {
+        wakeAt = now;
+        lastReason = '已唤醒，请继续说';
+      }
+      return null;
+    }
+    if (q.length > 600) {
+      lastReason = '识别内容过长';
+      return null;
+    }
     final confirmed = q == '确认执行';
     if (filter &&
         confidence >= 0 &&
-        confidence < (confirmed ? confirmMin : min))
+        confidence < (confirmed ? confirmMin : min)) {
+      lastReason = '识别置信度不足';
       return null;
-    if (confirmed) return (addressed || !confirmWake) && pending ? q : null;
-    if (addressed || !requireWake) return q;
+    }
+    if (confirmed) {
+      if ((addressed || !confirmWake) && pending) return q;
+      lastReason = '确认需要唤醒词和待执行操作';
+      return null;
+    }
+    final recentlyWoken =
+        wakeAt != null && now.difference(wakeAt!).inSeconds < seconds;
+    wakeAt = null;
+    if (addressed || !requireWake || recentlyWoken) return q;
     if (!follow ||
         lastReply == null ||
-        now.difference(lastReply!).inSeconds >= seconds)
+        now.difference(lastReply!).inSeconds >= seconds) {
+      lastReason = '未匹配唤醒词';
       return null;
+    }
+    lastReason = '未匹配追问';
     if (pending) return q == '取消' ? q : null;
     return RegExp(r'^(再详细点|第[一二三四五六七八九1-9]个|取消)$').hasMatch(q) ? q : null;
   }

@@ -58,3 +58,10 @@
 - 每台主机的 Codex 数据目录内新增 `vibe-hub-diagnostics.jsonl`，2 MiB 后轮转，保留三份备份。记录消息 ID、会话 ID、送达结果、耗时、控制权交接和连接状态。内容、图片数据和令牌均不进入该诊断文件。
 - 健康接口返回 `bridgeActiveTurns` 和 `busySends`。部署前确认两项均为 0，有运行中的 Bridge 任务时等待完成再更新。
 - 更新 Bridge 时备份旧模块，复制本次修改的运行文件并重启原计划任务。回滚时将备份模块复制回原部署目录，重启同一任务并验证 `/health`。配置文件继续由私有本地文件管理。
+
+## 5. Jarvis 2.6.0
+
+- Bridge 新增 `jarvis_nls.mjs`、`semantic_index.mjs`，更新 `index.mjs`、`recall.mjs`。将四个模块部署到现有 Bridge 目录。更新前确认健康接口无在途发送和 Bridge 任务，备份原 index 与 recall，再重启原计划任务。回滚复制备份的两个模块后重启。
+- 模型配置、NLS 凭据与向量 SQLite 均保存在本机 Codex 数据目录中。公共安装包没有这些配置。
+- 为避免索引占用推理测试资源，创建 `jarvis-index.pause` 文件暂停后续批次。恢复时删除此文件并调用 `history.index`，已缓存向量继续使用。
+- Android 前台麦克风服务由用户进入 Jarvis 启动。悬浮窗为可选权限，可在应用内关闭，通知栏或浮窗可停止语音。

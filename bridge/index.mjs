@@ -8,6 +8,7 @@ import { basename, extname, join, relative, resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AppServer } from './rpc.mjs';
 import { recall } from './recall.mjs';
+import { nlsToken } from './jarvis_nls.mjs';
 import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, steer, validateUploads } from './delivery.mjs';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
@@ -1324,9 +1325,40 @@ function listWorkspaceFiles(cwd, query = '', limit = 80) {
 
 async function handleRequest(method, params, source, clientWs) {
   let { threadId } = params || {};
+  if (method === 'jarvis.nlsToken') {
+    return nlsToken(codexHome);
+  }
+  if (method === 'jarvis.config') {
+    const path = join(codexHome, 'jarvis-model.json');
+    if (!existsSync(path)) return {};
+    const { base, model, embedding } = JSON.parse(readFileSync(path, 'utf8'));
+    return { base, model, embedding };
+  }
+  if (method === 'jarvis.infer') {
+    const cfg = JSON.parse(readFileSync(join(codexHome, 'jarvis-model.json'), 'utf8'));
+    const path = params?.path;
+    const body = params?.body;
+    if (!['embeddings','chat/completions'].includes(path) || !body ||
+        Buffer.byteLength(JSON.stringify(body)) > 32000) throw Error('Invalid Jarvis request');
+    if (path === 'embeddings' ? body.model !== cfg.embedding : body.model !== cfg.model)
+      throw Error('Model not configured');
+    if (path === 'chat/completions' && !(body.max_tokens > 0 && body.max_tokens <= 512))
+      throw Error('Invalid token budget');
+    const result = await fetch(cfg.base.replace(/\/$/, '') + '/' + path, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body), signal:AbortSignal.timeout(30000),redirect:'error'
+    });
+    if (!result.ok) throw Error('Inference HTTP '+result.status);
+    return result.json();
+  }
   if (method === 'history.search') {
     const ids = Array.isArray(params?.ids) ? params.ids.filter(id => latestThreads.has(id)) : [];
     return recall(codexHome, ids, params?.query);
+  }
+  if (method === 'history.semantic' || method === 'history.index') {
+    const ids = Array.isArray(params?.ids) ? params.ids.filter(id => latestThreads.has(id)) : [];
+    const catalog = [...latestThreads.values()].map(t=>({id:t.id,title:t.title,preview:t.preview,cwd:t.cwd}));
+    return recall(codexHome, ids, params?.query, catalog, method==='history.index'?'index':'semantic');
   }
   if (method === 'thread.unsubscribe') {
     removeSubscription(threadId, source, clientWs);

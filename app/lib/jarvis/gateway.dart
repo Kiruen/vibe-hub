@@ -4,12 +4,15 @@ import 'dart:math';
 import 'search.dart';
 
 class Gateway {
+  Future<Map> Function(String, Map)? proxy;
+  String proxyBase = '';
   int? cached;
   String base = '', model = '', key = '', embedding = '';
   bool degraded = false;
   double temperature = .1;
   bool get enabled => base.isNotEmpty && model.isNotEmpty;
   Future<Map> post(String path, Map body) async {
+    if (proxy != null && base == proxyBase) return proxy!(path, body);
     final uri = Uri.parse('${base.replaceFirst(RegExp(r'/+$'), '')}/$path');
     if (uri.userInfo.isNotEmpty ||
         uri.host.isEmpty ||
@@ -29,7 +32,7 @@ class Gateway {
 
     try {
       return await request().timeout(
-        Duration(seconds: path == 'embeddings' ? 2 : 5),
+        Duration(seconds: path == 'embeddings' ? 5 : 25),
       );
     } finally {
       http.close(force: true);
@@ -50,8 +53,8 @@ class Gateway {
       'max_tokens': 512,
       'temperature': temperature,
     });
-    final count=res['usage']?['prompt_tokens_details']?['cached_tokens'];
-    if(count is int)cached=(cached??0)+count;
+    final count = res['usage']?['prompt_tokens_details']?['cached_tokens'];
+    if (count is int) cached = (cached ?? 0) + count;
     return (res['choices'][0]['message']['content'] as String).trim();
   }
 

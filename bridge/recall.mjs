@@ -3,21 +3,22 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { toMobileItem } from './presentation.mjs';
 import { createT3Store } from './t3_store.mjs';
+import { SemanticIndex, semanticRows } from './semantic_index.mjs';
 
 let worker, serial = 0;
 const pending = new Map();
 
-export function recall(home, ids, text) {
+export function recall(home, ids, text, catalog = null, mode = 'lexical') {
   const query = String(text || '').trim().slice(0, 120);
-  if (query.length < 2 || !ids.length) return { hits: [] };
+  if (mode === 'lexical' && (query.length < 2 || !ids.length)) return { hits: [] };
   if (pending.size >= 6) throw Error('历史检索繁忙');
   if (!worker) {
     const w = worker = new Worker(new URL(import.meta.url), { workerData: { home } });
-    w.on('message', ({ id, hits }) => {
+    w.on('message', ({ id, hits, status }) => {
       const p = pending.get(id);
       if (!p) return;
       pending.delete(id);
-      if (hits) p.resolve({ hits });
+      if (hits) p.resolve({ hits, status });
       else p.reject(Error('历史读取失败'));
     });
     w.on('error', () => {});
@@ -32,7 +33,7 @@ export function recall(home, ids, text) {
   const id = ++serial;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    worker.postMessage({ id, ids, query });
+    worker.postMessage({ id, ids, query, catalog, mode });
   });
 }
 
@@ -78,11 +79,12 @@ if (parentPort && workerData?.home) {
   const stmt=db.prepare("SELECT thread_id, rollout_ordinal, item_json FROM thread_items WHERE item_type IN ('userMessage','agentMessage') ORDER BY rowid DESC");
   const t3=createT3Store(undefined,()=>{});
   let rows=[], refreshed=0;
+  let semantic, semanticRefreshed=0;
   function collect(id,item,ordinal) {
     if (!item?.text || !item.id || !['user','assistant'].includes(item.kind)) return;
     rows.push({threadId:id,itemId:item.id,kind:item.kind,ordinal,text:item.text,lower:item.text.toLowerCase()});
   }
-  parentPort.on('message',({id,ids,query})=>{
+  parentPort.on('message',async ({id,ids,query,catalog,mode})=>{
     try {
       if(Date.now()-refreshed>60000){
         rows=[];
@@ -97,7 +99,18 @@ if (parentPort && workerData?.home) {
         }
         refreshed=Date.now();
       }
-      parentPort.postMessage({id,hits:locate(rows,new Set(ids),query)});
+      if (mode !== 'lexical') {
+        semantic ??= new SemanticIndex(workerData.home);
+        if (Date.now()-semanticRefreshed>60000 && !semantic.running) {
+          semantic.update(semanticRows(catalog,rows));
+          semanticRefreshed=Date.now();
+        }
+        semantic.resume();
+        const hits=mode==='semantic'?await semantic.search(query,new Set(ids)):[];
+        parentPort.postMessage({id,hits,status:semantic.status()});
+      } else {
+        parentPort.postMessage({id,hits:locate(rows,new Set(ids),query)});
+      }
     }catch{parentPort.postMessage({id});}
   });
 }

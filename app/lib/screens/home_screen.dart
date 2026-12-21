@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../jarvis/screen.dart';
+import '../jarvis/session.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -56,6 +57,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    JarvisSession.of(widget.client).openScreen = _openJarvis;
     _quickAskCtrl.addListener(_onQuickDraftChanged);
     _restoreQuickDraft();
   }
@@ -88,6 +90,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    JarvisSession.of(widget.client).openScreen = null;
     _quickDraftTimer?.cancel();
     _quickAskCtrl.removeListener(_onQuickDraftChanged);
     _searchCtrl.dispose();
@@ -105,6 +108,15 @@ class _HomeScreenState extends State<HomeScreen> {
       backgroundColor: Colors.transparent,
       builder: (_) => ConnectionSheet(client: widget.client),
     );
+  }
+
+  void _openJarvis() {
+    final session = JarvisSession.of(widget.client);
+    if (!mounted || session.screenOpen) return;
+    session.screenOpen = true;
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => JarvisScreen(widget.client),
+    )).whenComplete(() => session.screenOpen = false);
   }
 
   void _openThread(CodexThread thread) {
@@ -1176,8 +1188,7 @@ class _HomeScreenState extends State<HomeScreen> {
           const Spacer(),
           IconButton(
             tooltip: 'Jarvis',
-            onPressed: () => Navigator.push(context, MaterialPageRoute(
-              builder: (_) => JarvisScreen(widget.client))),
+            onPressed: _openJarvis,
             icon: const Icon(Icons.graphic_eq_rounded, color: Color(0xFF65DCBA)),
           ),
           GestureDetector(
