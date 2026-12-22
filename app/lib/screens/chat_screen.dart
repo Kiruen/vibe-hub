@@ -10,6 +10,7 @@ import '../models/codex_models.dart';
 import '../models/chat_timeline.dart';
 import '../services/codex_client.dart';
 import '../services/attachment_drafts.dart';
+import '../services/draft_clipboard.dart';
 import '../widgets/recent_photos.dart';
 import '../widgets/attachment_widgets.dart';
 import '../widgets/codex_spinner.dart';
@@ -25,6 +26,7 @@ class ChatScreen extends StatefulWidget {
   final bool embedded;
   final String? initialAction;
   final bool initialChatGptMode;
+  final DraftClip? initialClip;
 
   const ChatScreen({
     super.key,
@@ -33,10 +35,78 @@ class ChatScreen extends StatefulWidget {
     this.embedded = false,
     this.initialAction,
     this.initialChatGptMode = false,
+    this.initialClip,
   });
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ClipTargetDialog extends StatefulWidget {
+  const _ClipTargetDialog({required this.threads});
+  final List<CodexThread> threads;
+
+  @override
+  State<_ClipTargetDialog> createState() => _ClipTargetDialogState();
+}
+
+class _ClipTargetDialogState extends State<_ClipTargetDialog> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final threads = widget.threads.where((thread) =>
+      '${thread.title} ${thread.hostId} ${thread.cwd}'.toLowerCase().contains(_query)).toList();
+    return AlertDialog(
+      title: const Text('投送到对话', style: TextStyle(fontSize: 16)),
+      content: SizedBox(width: 320, height: 300, child: Column(children: [
+        TextField(decoration: const InputDecoration(hintText: '搜索对话', isDense: true, prefixIcon: Icon(Icons.search, size: 18)), onChanged: (value) => setState(() => _query = value.trim().toLowerCase())),
+        Expanded(child: threads.isEmpty ? const Center(child: Text('暂无匹配会话')) : ListView.builder(
+          itemCount: threads.length,
+          itemBuilder: (_, index) {
+            final thread = threads[index];
+            return ListTile(dense: true, title: Text(thread.title, maxLines: 1, overflow: TextOverflow.ellipsis), subtitle: Text(thread.hostId, maxLines: 1), onTap: () => Navigator.pop(context, thread));
+          },
+        )),
+      ])),
+    );
+  }
+}
+
+class _ClipListDialog extends StatefulWidget {
+  const _ClipListDialog({required this.clips});
+  final List<DraftClip> clips;
+
+  @override
+  State<_ClipListDialog> createState() => _ClipListDialogState();
+}
+
+class _ClipListDialogState extends State<_ClipListDialog> {
+  late final List<DraftClip> _clips = List.of(widget.clips);
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('剪贴板', style: TextStyle(fontSize: 16)),
+    content: SizedBox(width: 320, height: 280, child: _clips.isEmpty
+      ? const Center(child: Text('暂无保存的内容'))
+      : ListView.builder(itemCount: _clips.length, itemBuilder: (_, index) {
+          final clip = _clips[index];
+          return ListTile(
+            dense: true,
+            title: Text(clip.text.trim().isEmpty ? '附件' : clip.text, maxLines: 2, overflow: TextOverflow.ellipsis),
+            subtitle: Text([if (clip.source.isNotEmpty) clip.source, if (clip.attachments.isNotEmpty) '${clip.attachments.length} 个附件'].join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis),
+            onTap: () => Navigator.pop(context, clip),
+            trailing: IconButton(icon: const Icon(Icons.close, size: 16), tooltip: '删除', onPressed: () async {
+              try {
+                await DraftClipboard.shared.remove(clip.id);
+                if (mounted) setState(() => _clips.remove(clip));
+              } catch (error) {
+                if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败: $error')));
+              }
+            }),
+          );
+        })),
+  );
 }
 
 class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
@@ -46,6 +116,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final ImagePicker _imagePicker = ImagePicker();
   Timer? _livenessTimer;
   Timer? _draftSaveTimer;
+  bool _initialClipApplied = false;
 
   String get _draftStorageKey {
     final tid = _threadId.isEmpty ? '${_isChatGptDraft ? "chatgpt" : "new"}_${_activeHostId}_${widget.thread.cwd}' : _threadId;
@@ -74,7 +145,69 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     } catch (e) {
       if (mounted) setState(() => _error = '恢复草稿失败: $e');
     } finally {
-      if (mounted && generation == _draftGeneration) setState(() => _restoringDraft = false);
+      if (mounted && generation == _draftGeneration) {
+        setState(() => _restoringDraft = false);
+        final clip = widget.initialClip;
+        if (!_initialClipApplied && clip != null) {
+          _initialClipApplied = true;
+          _applyClip(clip);
+        }
+      }
+    }
+  }
+
+  DraftClip _currentClip() {
+    final text = _inputCtrl.text;
+    final quote = _quotedReplyText;
+    final missingMentions = _pendingMentions.where((m) => !text.contains('@${m.title}')).map((m) => '@${m.title}').join(' ');
+    return DraftClip(
+      source: _title,
+      text: [
+        if (quote != null && quote.isNotEmpty) '<quoted_message>\n$quote\n</quoted_message>',
+        if (missingMentions.isNotEmpty) missingMentions,
+        text,
+      ].where((part) => part.isNotEmpty).join('\n'),
+      attachments: List.of(_pendingAttachments),
+    );
+  }
+
+  void _applyClip(DraftClip clip) {
+    if (!mounted || _sending || _restoringDraft) return;
+    if (_pendingAttachments.length + clip.attachments.length > 10) {
+      setState(() => _error = '附件超过 10 个，请先移除部分附件');
+      return;
+    }
+    final current = _inputCtrl.text;
+    final next = [current, clip.text].where((part) => part.isNotEmpty).join('\n');
+    setState(() {
+      _inputCtrl.value = TextEditingValue(text: next, selection: TextSelection.collapsed(offset: next.length));
+      _pendingAttachments.addAll(clip.copyAttachments());
+    });
+    _flushDraft();
+    _saveAttachments();
+  }
+
+  Future<void> _clipboardAction(String action) async {
+    final clip = _currentClip();
+    try {
+      if (action == 'save') {
+        await DraftClipboard.shared.save(clip);
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已存入剪贴板'), duration: Duration(seconds: 1)));
+      } else if (action == 'target') {
+        final target = await showDialog<CodexThread>(context: context, builder: (_) => _ClipTargetDialog(
+          threads: widget.client.allThreads.where((t) => !t.isArchived && (t.id != _threadId || t.hostId != _activeHostId)).toList(),
+        ));
+        if (!mounted || target == null) return;
+        _flushDraft();
+        await Navigator.of(context).push(MaterialPageRoute(builder: (_) => ChatScreen(client: widget.client, thread: target, initialClip: clip)));
+      } else {
+        final clips = await DraftClipboard.shared.list();
+        if (!mounted) return;
+        final selected = await showDialog<DraftClip>(context: context, builder: (_) => _ClipListDialog(clips: clips));
+        if (selected != null && mounted) _applyClip(selected);
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = '剪贴板操作失败: $error');
     }
   }
   int _draftGeneration = 0;
@@ -4176,6 +4309,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ),
                 ),
                 const SizedBox(width: 2),
+                SizedBox(width: 30, height: 40, child: PopupMenuButton<String>(
+                  enabled: !_sending && !_restoringDraft,
+                  tooltip: '跨会话剪贴板',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 150),
+                  icon: const Icon(Icons.content_paste_rounded, size: 17, color: Color(0xFF8E8E93)),
+                  onSelected: _clipboardAction,
+                  itemBuilder: (_) => [
+                    PopupMenuItem(value: 'target', enabled: !_currentClip().isEmpty, child: const Text('投送到其他对话')),
+                    PopupMenuItem(value: 'save', enabled: !_currentClip().isEmpty, child: const Text('存入剪贴板')),
+                    const PopupMenuItem(value: 'list', child: Text('剪贴板列表')),
+                  ],
+                )),
                 Expanded(
                   child: TextField(
                     controller: _inputCtrl,

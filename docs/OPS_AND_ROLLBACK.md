@@ -75,6 +75,6 @@
 ## 7. 桌面会话实时插话（Windows，可选）
 
 - Bridge 部署新增 `desktop_owner.mjs` 和更新后的 `index.mjs`，按第 4 节进行备份、健康检查和重启。
-- 在桌面用户登录的 Windows 主机运行 `powershell -ExecutionPolicy Bypass -File scripts/install_desktop_steering.ps1 -Enable`，完整退出并重新启动 Codex 应用后生效。适配器通过带随机令牌的本机 WebSocket 转发桌面的 App Server 通信，保留原始启动参数。
+- 桌面启动实测发现组织设置读取出现协议错误，已撤销两台主机的 CLI 路径覆盖，并暂停 `-Enable`。待兼容正式桌面启动协议后再启用。
 - 桌面运行中的回合由适配器记录在 Codex 数据目录的本机端点文件内，Bridge 优先向当前回合提交补充指令。普通会话仍可发送，端点不可用时沿用原有投递逻辑。
 - 若桌面启动异常，在同一用户下运行 `powershell -ExecutionPolicy Bypass -File scripts/install_desktop_steering.ps1 -Disable` 并重新启动 Codex 应用，恢复原 CLI 路径设置。
