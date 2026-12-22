@@ -68,6 +68,10 @@ class Attention {
     }
     lastReason = '未匹配追问';
     if (pending) return q == '取消' ? q : null;
-    return RegExp(r'^(再详细点|第[一二三四五六七八九1-9]个|取消)$').hasMatch(q) ? q : null;
+    return RegExp(
+          r'^(再详细点|第[一二三四五六七八九1-9]个|取消|还有呢|还有哪些|下一批|继续列出|继续列|更多任务)$',
+        ).hasMatch(q)
+        ? q
+        : null;
   }
 }

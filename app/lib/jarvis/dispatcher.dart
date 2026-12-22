@@ -8,8 +8,11 @@ class Dispatcher {
   final CodexClient c;
   Dispatcher(this.c);
   final ai = Gateway();
-  int count = 4, length = 140;
+  int count = 4, length = 80;
   List<Entry> choices = [];
+  List<Entry> _overview = [];
+  int _overviewOffset = 0;
+  String _overviewLabel = '';
   Entry? current;
   String action = '', body = '', question = '', context = '';
   final threads = <String, CodexThread>{};
@@ -66,9 +69,32 @@ class Dispatcher {
   bool get pending => _execute != null;
   void cancel() {
     choices = [];
+    _overview = [];
+    _overviewOffset = 0;
+    _overviewLabel = '';
     _execute = null;
     action = '';
     body = '';
+  }
+
+  String _overviewPage({bool first = false, bool countOnly = false}) {
+    final total = _overview.length;
+    if (total == 0) return '${_overviewLabel}没有任务。';
+    final active = _overview.where((e) => threads[e.id]!.isActive).length;
+    final header = '${_overviewLabel}共${total}项，运行中${active}项。';
+    if (countOnly) return header;
+    if (_overviewOffset >= total) return '已列完这$total项任务。';
+    // A spoken overview lists a few short titles. Detailed history is a separate action.
+    final page = _overview.skip(_overviewOffset).take(3).toList();
+    choices = page;
+    _overviewOffset += page.length;
+    final titles = page
+        .map((e) {
+          final title = e.title.trim().replaceAll(RegExp(r'\s+'), ' ');
+          return '${e.host} ${clip(title, 22)}${title.runes.length > 22 ? "…" : ""}${threads[e.id]!.isActive ? "（运行中）" : ""}';
+        })
+        .join('；');
+    return '${first ? header : ""}$titles。${_overviewOffset < total ? "还有${total - _overviewOffset}项。" : ""}';
   }
 
   String propose(String summary, Future<String> Function() call) {
@@ -130,6 +156,11 @@ class Dispatcher {
       cancel();
       return '已取消。';
     }
+    if (['还有呢', '还有哪些', '下一批', '继续列出', '继续列', '更多任务'].contains(s) &&
+        _overview.isNotEmpty) {
+      action = '';
+      return _overviewPage();
+    }
     final pick = RegExp(r'^第?([1-9一二三四五六七八九])个?$').firstMatch(s);
     if (pick != null && choices.isNotEmpty) {
       final k = pick[1]!;
@@ -145,6 +176,8 @@ class Dispatcher {
     citations.clear();
     var rows = catalog();
     final scope = <CodexHost>[];
+    String? timeLabel;
+    bool invalidTime = false;
     var q = s;
     String restrict(String input) {
       final filter = Scope.parse(
@@ -152,6 +185,8 @@ class Dispatcher {
         c.hostList.map((h) => c.hostShortLabel(h.id)),
         DateTime.now(),
       );
+      if (filter.invalidTime) invalidTime = true;
+      timeLabel = filter.timeLabel ?? timeLabel;
       if (filter.host != null) {
         scope.clear();
         scope.addAll(
@@ -160,7 +195,11 @@ class Dispatcher {
         if (scope.length != 1) throw StateError('主机不明确');
       }
       rows = rows
-          .where((e) => filter.allows(e.host, threads[e.id]!.updatedDateTime))
+          .where(
+            (e) =>
+                !filter.invalidTime &&
+                filter.allows(e.host, threads[e.id]!.updatedDateTime),
+          )
           .toList();
       return filter.query;
     }
@@ -176,6 +215,7 @@ class Dispatcher {
         !currentReference.hasMatch(q) &&
         !opPattern.hasMatch(q))
       q = restrict(q);
+    if (invalidTime) return '时间范围没听清，请说具体小时或天数。';
     if (!explicitSend.hasMatch(q) && (q.contains('主机状态') || q == '哪些机器在线'))
       return c.hostList
           .map((h) => '${c.hostShortLabel(h.id)}${h.online ? "在线" : "离线"}')
@@ -210,17 +250,35 @@ class Dispatcher {
         q.contains('最近任务') ||
         q.contains('最近的任务') ||
         q.contains('任务有哪些') ||
-        q.contains('未读任务');
+        q.contains('未读任务') ||
+        RegExp(
+          r'(有哪些|有什么|多少|几[个项条]|列出|统计|汇报|看下).{0,10}(任务|对话|会话)',
+        ).hasMatch(q) ||
+        (timeLabel != null &&
+            RegExp(r'^(有什么|有哪些|整体|总体)?(进展|进度|情况)$').hasMatch(q));
     if (multi && !explicitSend.hasMatch(q)) {
+      // A bare "recent tasks" query has an explicit, bounded default.
+      if (timeLabel == null && RegExp(r'最近|近期|刚才').hasMatch(q)) {
+        final after = DateTime.now().subtract(const Duration(hours: 2));
+        rows = rows
+            .where((e) => !threads[e.id]!.updatedDateTime.isBefore(after))
+            .toList();
+        timeLabel = '近2小时';
+      }
       if (q.contains('运行中'))
         rows = rows.where((e) => threads[e.id]!.isActive).toList();
       if (q.contains('未读'))
         rows = rows.where((e) => c.isThreadUnread(threads[e.id]!)).toList();
-      choices = rows.take(count).toList();
-      final reports = await Future.wait(
-        choices.map((e) => report(e, brief: true)),
-      );
-      return '共${rows.length}项。${reports.join("。")}';
+      _overview = rows;
+      current = null;
+      _overviewLabel = [
+        if (scope.length == 1) c.hostShortLabel(scope.single.id),
+        if (timeLabel != null) timeLabel!,
+      ].join(' ');
+      final countOnly =
+          RegExp(r'多少|几[个项条]|总数|统计').hasMatch(q) &&
+          !RegExp(r'哪些|有什么|列出').hasMatch(q);
+      return _overviewPage(first: true, countOnly: countOnly);
     }
     final op = opPattern.firstMatch(q);
     if (op != null) {
@@ -249,6 +307,7 @@ class Dispatcher {
       body = q.substring(2).replaceFirst(RegExp(r'^[，,：: ]+'), '');
       q = '刚才那个';
     }
+    if (invalidTime) return '时间范围没听清，请说具体小时或天数。';
     if (currentReference.hasMatch(q)) {
       if (current == null || !rows.any((e) => e.id == current!.id))
         return '请先指定对话。';

@@ -7,6 +7,7 @@ import 'package:vibe_hub/services/codex_client.dart';
 
 class Fake extends CodexClient {
   final sent = <String>[];
+  int reads = 0;
   Fake() {
     for (final h in ['201', '202']) {
       hosts[h] = CodexHost(
@@ -46,7 +47,8 @@ class Fake extends CodexClient {
     Duration timeout = const Duration(seconds: 25),
   }) async {
     if (method == 'history.search') return {'hits': []};
-    if (method == 'thread.read')
+    if (method == 'thread.read') {
+      reads++;
       return {
         'thread': {
           'hostId': h,
@@ -56,6 +58,7 @@ class Fake extends CodexClient {
           ],
         },
       };
+    }
     sent.add('$h:${p["threadId"]}:${p["text"]}');
     return {'delivery': 'queued'};
   }
@@ -137,5 +140,86 @@ void main() {
       fuseCandidates([(title, 12)], [body], [body, title]).map((e) => e.id),
       ['a', 'b'],
     );
+  });
+  test('spoken relative ranges preserve the two-hour filter', () {
+    final now = DateTime(2026, 12, 22, 15, 26);
+    for (final phrase in [
+      '最近2个小时有哪些任务',
+      '近两小时有哪些任务',
+      '过去两个小时有哪些任务',
+      '最近 ２ 个 小时有哪些任务',
+      '2小时内有哪些任务',
+      '有哪些任务在最近2个小时',
+      '202上最近2个小时有哪些任务',
+      '最近二小时202上有哪些任务',
+    ]) {
+      final range = Scope.parse(phrase, ['201', '202'], now);
+      expect(
+        range.after,
+        now.subtract(const Duration(hours: 2)),
+        reason: phrase,
+      );
+      expect(range.timeLabel, '近2小时', reason: phrase);
+      expect(range.invalidTime, false, reason: phrase);
+      expect(
+        range.allows('202', now.subtract(const Duration(minutes: 121))),
+        false,
+        reason: phrase,
+      );
+      expect(
+        range.allows('202', now.subtract(const Duration(minutes: 119))),
+        true,
+        reason: phrase,
+      );
+    }
+    expect(
+      Scope.parse('最近一个半小时有哪些任务', [], now).after,
+      now.subtract(const Duration(minutes: 90)),
+    );
+    expect(
+      Scope.parse('最近半小时有哪些任务', [], now).after,
+      now.subtract(const Duration(minutes: 30)),
+    );
+  });
+  test(
+    'recent task overview filters 900 old records without reading histories',
+    () async {
+      final host = c.hosts['201']!;
+      final now = DateTime.now();
+      for (var i = 0; i < 900; i++) {
+        host.threads['old$i'] = CodexThread(
+          id: 'old$i',
+          hostId: '201',
+          title: '历史任务$i',
+          preview: '过时的回复',
+          cwd: 'test',
+          projectId: null,
+          pinned: false,
+          status: 'idle',
+          updatedAt:
+              now.subtract(const Duration(hours: 3)).millisecondsSinceEpoch ~/
+              1000,
+          createdAt: 1,
+        );
+      }
+      final summary = await d.ask('最近2个小时有哪些任务');
+      expect(summary, startsWith('近2小时共4项'));
+      expect(summary, contains('还有1项'));
+      expect(summary, isNot(contains('历史任务')));
+      expect(summary.runes.length, lessThan(140));
+      expect(c.reads, 0);
+      expect(d.choices.length, 3);
+      final next = await d.ask('还有呢');
+      expect(next, isNot(contains('历史任务')));
+      expect(d.choices.length, 1);
+      expect(c.reads, 0);
+      await d.ask('第一个');
+      expect(c.reads, 1);
+    },
+  );
+  test('invalid time range never expands to entire catalog', () async {
+    final reply = await d.ask('最近2个月有哪些任务');
+    expect(reply, contains('时间范围'));
+    expect(c.reads, 0);
   });
 }

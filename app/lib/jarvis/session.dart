@@ -61,7 +61,13 @@ class JarvisSession extends ChangeNotifier {
       ..min = p.getDouble('j.min') ?? .65
       ..confirmMin = p.getDouble('j.confirmMin') ?? .85;
     d.count = p.getInt('j.count') ?? 4;
-    d.length = p.getInt('j.length') ?? 140;
+    final savedLength = p.getInt('j.length');
+    d.length = savedLength ?? 80;
+    if (!(p.getBool('j.conciseDefaultMigrated') ?? false)) {
+      if (savedLength == 140) d.length = 80;
+      await p.setInt('j.length', d.length);
+      await p.setBool('j.conciseDefaultMigrated', true);
+    }
     d.ai.base = p.getString('j.base') ?? '';
     d.ai.model = p.getString('j.model') ?? '';
     d.ai.embedding = p.getString('j.embedding') ?? '';
