@@ -87,7 +87,23 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
     private var active = false
     private var foreground = true
     private var display: Map<*, *> = emptyMap<Any, Any>()
-    private val pcm = JarvisPcm { bytes, error ->
+    private val route: JarvisAudioRoute by lazy { JarvisAudioRoute(a.applicationContext, main) { pcm.updateRoute() } }
+    private val pcm: JarvisPcm = JarvisPcm({ route.preferredInput() }, { device ->
+        val type=device?.type ?: -1
+        val label=when(type) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> "蓝牙耳机麦克风"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳机麦克风"
+            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB 麦克风"
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "手机麦克风"
+            else -> "音频路由切换中"
+        }
+        main.post {
+            if(active) {
+                Log.i("Jarvis","actual microphone route type=$type")
+                ch.invokeMethod("microphone",label)
+            }
+        }
+    }) { bytes, error ->
         main.post {
             if (active) {
                 if (error != null) ch.invokeMethod("pcmError",error)
@@ -105,12 +121,19 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
         JarvisService.instance?.display(display,active && !foreground && display["overlay"]==true)
     }
     private var generation = 0
+    private var speechGeneration = 0
     private val service = Intent(a, JarvisService::class.java)
     private val mic = android.Manifest.permission.RECORD_AUDIO
+    private val keyStore = JarvisKeyStore(a.applicationContext)
     init {
         ch.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
+                    "readModelKey" -> result.success(runCatching { keyStore.read() }.getOrDefault(""))
+                    "saveModelKey" -> {
+                        try { keyStore.save(call.arguments as? String ?: ""); result.success(true) }
+                        catch (_: Exception) { result.success(false) }
+                    }
                     "engines" -> {
                         fun engines(action: String) = a.packageManager.queryIntentServices(Intent(action), 0)
                             .associate { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name).flattenToString() to it.loadLabel(a.packageManager).toString() }
@@ -141,12 +164,19 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
                         if (permission != null) result.success(false)
                         else {
                             permission = result
-                            if (a.checkSelfPermission(mic) == PackageManager.PERMISSION_GRANTED) permissionResult()
-                            else a.requestPermissions(arrayOf(mic), 10914)
+                            val needed=mutableListOf<String>()
+                            if(a.checkSelfPermission(mic)!=PackageManager.PERMISSION_GRANTED) needed.add(mic)
+                            if(Build.VERSION.SDK_INT>=31 && a.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED
+                                && !a.getPreferences(0).getBoolean("jarvisBluetoothAsked",false)) {
+                                needed.add(android.Manifest.permission.BLUETOOTH_CONNECT)
+                                a.getPreferences(0).edit().putBoolean("jarvisBluetoothAsked",true).apply()
+                            }
+                            if(needed.isEmpty()) permissionResult() else a.requestPermissions(needed.toTypedArray(),10914)
                         }
                     }
                     "listen" -> { if (active) listen(call.argument<String>("asr").orEmpty()); result.success(active) }
                     "speak" -> { speak(call); result.success(null) }
+                    "stopSpeech" -> { stopSpeech(); result.success(null) }
                     "quiet" -> { quiet(); result.success(null) }
                     "stop" -> { stop(); result.success(null) }
                     else -> result.notImplemented()
@@ -163,6 +193,7 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
             JarvisService.onAction = { ch.invokeMethod(it,null) }
             JarvisService.onReady = { render() }
             if (Build.VERSION.SDK_INT >= 26) a.startForegroundService(service) else a.startService(service)
+            route.start()
         } catch (_: Exception) { stop() }
         reply.success(active)
     }
@@ -171,12 +202,17 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
         main.removeCallbacksAndMessages(null)
         pcm.stop()
         rec?.destroy(); rec = null
+        stopSpeech()
+    }
+    private fun stopSpeech() {
+        speechGeneration++
         tts?.stop(); tts?.shutdown(); tts = null
     }
     private fun stop() {
         active = false
         permission?.success(false); permission = null
         quiet()
+        route.stop()
         JarvisService.onStop = null
         JarvisService.onReady = null
         JarvisService.onAction = null
@@ -226,20 +262,23 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true))
     }
     private fun speak(call: MethodCall) {
-        quiet()
-        val g = generation
+        if(call.argument<Boolean>("duplex") != true) quiet() else stopSpeech()
+        val g = ++speechGeneration
         fun finish(ok: Boolean) { main.post {
-            if (generation == g) { quiet(); ch.invokeMethod("spoken", ok) }
+            if (speechGeneration == g) { stopSpeech(); ch.invokeMethod("spoken", ok) }
         } }
         main.postDelayed({ finish(false) }, 90000)
         val engine = call.argument<String>("tts")?.substringBefore('/')?.takeIf { it.isNotEmpty() }
         tts = TextToSpeech(a.applicationContext, { status -> main.post {
-            if (generation != g) return@post
+            if (speechGeneration != g) return@post
             val voice = tts ?: return@post
             if (status != TextToSpeech.SUCCESS || voice.setLanguage(Locale.SIMPLIFIED_CHINESE) < 0) {
                 finish(false); return@post
             }
             voice.setSpeechRate(call.argument<Double>("rate")!!.toFloat())
+            voice.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             voice.setOnUtteranceProgressListener(object: UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
                 override fun onDone(id: String?) = finish(true)

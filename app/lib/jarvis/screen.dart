@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../services/codex_client.dart';
 import '../screens/chat_screen.dart';
 import 'dispatcher.dart';
 import 'attention.dart';
 import 'session.dart';
+import 'model_settings.dart';
 
 class JarvisScreen extends StatefulWidget {
   final CodexClient client;
@@ -53,6 +55,51 @@ class _JarvisState extends State<JarvisScreen> {
 
   Future<void> start() => session.start();
   void stop() => session.stop();
+  Future<void> modelSettings() async {
+    final resume = active;
+    if (resume) stop();
+    await Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => JarvisModelSettings(session)));
+    if (mounted && resume) await start();
+  }
+
+  Future<void> jumpToReference(Map source) async {
+    final target = d.threads[d.current?.id];
+    if (target == null) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ChatScreen(
+          client: widget.client,
+          thread: target,
+          initialAnchorId: source['itemId']?.toString(),
+          initialAnchorOrdinal: (source['ordinal'] as num?)?.toInt(),
+          initialAnchorExcerpt: source['excerpt']?.toString(),
+        ),
+      ),
+    );
+  }
+
+  Future<void> referenceMenu(Map source, Offset position) async {
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final selected = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        Rect.fromLTWH(position.dx, position.dy, 1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        const PopupMenuItem(value: 'jump', child: Text('跳转原文并高亮')),
+        const PopupMenuItem(value: 'copy', child: Text('复制原文片段')),
+      ],
+    );
+    if (!mounted) return;
+    if (selected == 'jump') await jumpToReference(source);
+    if (selected == 'copy')
+      await Clipboard.setData(
+        ClipboardData(text: source['excerpt']?.toString() ?? ''),
+      );
+  }
 
   @override
   void dispose() {
@@ -235,31 +282,15 @@ class _JarvisState extends State<JarvisScreen> {
                   (v) => d.length = v.round(),
                 ),
                 const Divider(),
-                const Text('LiteLLM · 16K', style: TextStyle(fontSize: 17)),
-                const Text(
-                  '配置后将向该地址发送口述文字及相关对话片段。仅使用可信地址。',
-                  style: TextStyle(color: Colors.white60),
-                ),
-                field('API 地址（含 /v1）', d.ai.base, (v) => d.ai.base = v),
-                field('模型', d.ai.model, (v) => d.ai.model = v),
-                field(
-                  'Embedding 模型（可选）',
-                  d.ai.embedding,
-                  (v) => d.ai.embedding = v,
-                ),
-                field(
-                  'API Key（仅本次）',
-                  d.ai.key,
-                  (v) => d.ai.key = v,
-                  secret: true,
-                ),
-                slider(
-                  '温度',
-                  d.ai.temperature,
-                  0,
-                  1,
-                  10,
-                  (v) => d.ai.temperature = v,
+                ListTile(
+                  title: const Text('LLM 配置'),
+                  subtitle: Text(d.ai.model.isEmpty ? '自动发现' : d.ai.model),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(ctx).push(
+                    MaterialPageRoute(
+                      builder: (_) => JarvisModelSettings(session),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -282,6 +313,11 @@ class _JarvisState extends State<JarvisScreen> {
       appBar: AppBar(
         title: const Text('Jarvis'),
         actions: [
+          IconButton(
+            tooltip: 'LLM 配置',
+            onPressed: busy || !ready ? null : modelSettings,
+            icon: const Icon(Icons.memory),
+          ),
           IconButton(
             tooltip: '悬浮窗权限',
             onPressed: session.requestOverlay,
@@ -311,8 +347,20 @@ class _JarvisState extends State<JarvisScreen> {
                   ),
                   const SizedBox(width: 10),
                   Expanded(child: Text(status)),
+                  if (session.speaking)
+                    IconButton(
+                      tooltip: '打断播报',
+                      onPressed: session.interruptSpeech,
+                      icon: const Icon(Icons.stop_circle_outlined),
+                    ),
                   Text(
-                    d.ai.enabled ? 'LiteLLM 16K' : '本地检索',
+                    d.ai.enabled
+                        ? (d.ai.provider == 'auto'
+                              ? 'LiteLLM'
+                              : d.ai.provider == 'custom'
+                              ? '自定义'
+                              : d.ai.provider)
+                        : '本地检索',
                     style: const TextStyle(color: Colors.white54),
                   ),
                 ],
@@ -385,7 +433,7 @@ class _JarvisState extends State<JarvisScreen> {
                   children: [
                     Expanded(
                       child: Text(
-                        session.feedback,
+                        '${session.microphone} · ${session.feedback}',
                         maxLines: 2,
                         style: const TextStyle(
                           color: Colors.white54,
@@ -418,52 +466,66 @@ class _JarvisState extends State<JarvisScreen> {
                   ),
                 ),
               if (!busy && source != null)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.format_quote),
-                  title: Text(
-                    '原文 · 第${source["line"]}行 · 字符偏移 ${source["offset"]}',
-                  ),
-                  subtitle: Text(
-                    source['excerpt'],
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  onTap: () => showModalBottomSheet(
-                    context: context,
-                    useSafeArea: true,
-                    builder: (_) {
-                      final text = source['excerpt'] as String;
-                      final i = source['mark'] as int;
-                      return SingleChildScrollView(
-                        padding: const EdgeInsets.all(22),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            SelectableText(
-                              '${d.current!.label}\n${source["itemId"]} · 第${source["line"]}行',
-                            ),
-                            const Divider(),
-                            SelectableText.rich(
-                              TextSpan(
-                                children: [
-                                  TextSpan(text: text.substring(0, i)),
-                                  const TextSpan(
-                                    text: '▸ ',
-                                    style: TextStyle(color: green),
-                                  ),
-                                  TextSpan(
-                                    text: text.substring(i),
-                                    style: const TextStyle(color: green),
-                                  ),
-                                ],
+                GestureDetector(
+                  onLongPressStart: (event) =>
+                      referenceMenu(source, event.globalPosition),
+                  onSecondaryTapDown: (event) =>
+                      referenceMenu(source, event.globalPosition),
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.format_quote),
+                    title: Text(
+                      '原文 · 第${source["line"]}行 · 字符偏移 ${source["offset"]}',
+                    ),
+                    subtitle: Text(
+                      source['excerpt'],
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onTap: () => showModalBottomSheet(
+                      context: context,
+                      useSafeArea: true,
+                      builder: (_) {
+                        final text = source['excerpt'] as String;
+                        final i = source['mark'] as int;
+                        return SingleChildScrollView(
+                          padding: const EdgeInsets.all(22),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              SelectableText(
+                                '${d.current!.label}\n${source["itemId"]} · 第${source["line"]}行',
                               ),
-                            ),
-                          ],
-                        ),
-                      );
-                    },
+                              const Divider(),
+                              TextButton.icon(
+                                onPressed: () {
+                                  Navigator.pop(context);
+                                  jumpToReference(source);
+                                },
+                                icon: const Icon(Icons.open_in_new),
+                                label: const Text('跳转原文并高亮'),
+                              ),
+                              SelectableText.rich(
+                                TextSpan(
+                                  children: [
+                                    TextSpan(text: text.substring(0, i)),
+                                    const TextSpan(
+                                      text: '▸ ',
+                                      style: TextStyle(color: green),
+                                    ),
+                                    TextSpan(
+                                      text: text.substring(i),
+                                      style: const TextStyle(color: green),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
               if (!busy && d.pending)

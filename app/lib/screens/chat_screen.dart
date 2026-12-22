@@ -27,6 +27,9 @@ class ChatScreen extends StatefulWidget {
   final String? initialAction;
   final bool initialChatGptMode;
   final DraftClip? initialClip;
+  final String? initialAnchorId;
+  final int? initialAnchorOrdinal;
+  final String? initialAnchorExcerpt;
 
   const ChatScreen({
     super.key,
@@ -36,6 +39,9 @@ class ChatScreen extends StatefulWidget {
     this.initialAction,
     this.initialChatGptMode = false,
     this.initialClip,
+    this.initialAnchorId,
+    this.initialAnchorOrdinal,
+    this.initialAnchorExcerpt,
   });
 
   @override
@@ -117,6 +123,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Timer? _livenessTimer;
   Timer? _draftSaveTimer;
   bool _initialClipApplied = false;
+  bool _initialAnchorHandled = false;
+  bool _referenceMode = false;
+  String? _highlightedItemId;
 
   String get _draftStorageKey {
     final tid = _threadId.isEmpty ? '${_isChatGptDraft ? "chatgpt" : "new"}_${_activeHostId}_${widget.thread.cwd}' : _threadId;
@@ -511,6 +520,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // With reverse: true, offset 0.0 IS the very bottom (newest message)!
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
+    if (_referenceMode) return;
     final shouldShow = _scrollCtrl.offset > 24;
     if (shouldShow) {
       _reading ??= List.of(_items);
@@ -523,6 +533,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _scrollToLatest({bool animated = true}) {
+    if (_referenceMode) {
+      setState(() {
+        _referenceMode = false;
+        _highlightedItemId = null;
+        _reading = null;
+        _paged = false;
+        _showScrollDown = false;
+      });
+      unawaited(_loadInitial());
+      return;
+    }
     if (mounted && _reading != null) {
       setState(() {
         _reading = null;
@@ -580,6 +601,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _beforeOrdinal = snap.before;
         _loading = false;
       });
+      if (!_initialAnchorHandled && widget.initialAnchorId != null) {
+        _initialAnchorHandled=true;
+        if (await _openAnchor(snap.items)) return;
+        if (!mounted) return;
+      }
       _scrollToLatest(animated: false);
       unawaited(_refreshQueue(force: true));
     } catch (e) {
@@ -589,6 +615,40 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _error = e.toString().replaceFirst('Exception: ', '');
       });
     }
+  }
+
+  Future<bool> _openAnchor(List<ChatItem> items) async {
+    final id=widget.initialAnchorId!;
+    var page=List<ChatItem>.of(items);
+    var more=_hasMore;
+    var before=_beforeOrdinal;
+    if(!page.any((item)=>item.id==id) && widget.initialAnchorOrdinal!=null){
+      try{
+        final result=await widget.client.loadOlder(_activeHostId,_threadId,widget.initialAnchorOrdinal!+1);
+        page=((result['items'] as List?)??[]).whereType<Map>().map((e)=>ChatItem.fromJson(Map<String,dynamic>.from(e))).toList();
+        more=result['more']==true;
+        before=(result['before'] as num?)?.toInt();
+      }catch(_){}
+    }
+    if(!mounted)return false;
+    final index=page.indexWhere((item)=>item.id==id);
+    if(index<0){
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('未找到引用消息，已显示最新位置')));
+      return false;
+    }
+    setState((){
+      _referenceMode = true;
+      _highlightedItemId = id;
+      _reading = page.take(index + 1).toList();
+      _hasMore = more;
+      _beforeOrdinal = before;
+      _paged = true;
+      _showScrollDown = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if(mounted&&_scrollCtrl.hasClients)_scrollCtrl.jumpTo(0);
+    });
+    return true;
   }
 
   Future<void> _loadOlder() async {
@@ -602,10 +662,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           .whereType<Map>()
           .map((e) => ChatItem.fromJson(Map<String, dynamic>.from(e)))
           .toList();
-      final existingIds = _items.map((e) => e.id).toSet();
+      final existingIds = (_referenceMode ? _reading! : _items).map((e) => e.id).toSet();
       final uniqueOlder = older.where((e) => !existingIds.contains(e.id));
       setState(() {
-        _items.insertAll(0, uniqueOlder);
+        if(!_referenceMode)_items.insertAll(0, uniqueOlder);
         _reading?.insertAll(0, uniqueOlder);
         _paged = true;
         _hasMore = res['more'] == true;
@@ -1938,7 +1998,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           );
         }
         final item = timeline[timeline.length - 1 - revIndex];
-        return KeyedSubtree(key: ValueKey(item.id), child: _buildItem(item));
+        return KeyedSubtree(key: ValueKey(item.id), child: item.id==_highlightedItemId
+            ? Container(
+                margin:const EdgeInsets.symmetric(vertical:4),
+                padding:const EdgeInsets.all(8),
+                decoration:BoxDecoration(color:const Color(0xFF143F38),
+                  border:Border.all(color:const Color(0xFF65DCBA)),borderRadius:BorderRadius.circular(8)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _buildItem(item),
+                    if (widget.initialAnchorExcerpt?.isNotEmpty == true)
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF275D50),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: SelectableText(
+                          widget.initialAnchorExcerpt!,
+                          style: const TextStyle(color: Color(0xFFD5FFF1)),
+                        ),
+                      ),
+                  ],
+                ))
+            : _buildItem(item));
       },
       ),
     );

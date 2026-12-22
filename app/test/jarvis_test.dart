@@ -1,7 +1,13 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vibe_hub/jarvis/dispatcher.dart';
 import 'package:vibe_hub/jarvis/scope.dart';
 import 'package:vibe_hub/jarvis/search.dart';
+import 'package:vibe_hub/jarvis/utterance.dart';
+import 'package:vibe_hub/jarvis/attention.dart';
+import 'package:vibe_hub/jarvis/gateway.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/services/codex_client.dart';
 
@@ -222,4 +228,112 @@ void main() {
     expect(reply, contains('时间范围'));
     expect(c.reads, 0);
   });
+  test(
+    'actual voice sequence preserves number-only intent across time followups',
+    () async {
+      final today = c.hostList.expand((h) => h.threads.values).where((t) {
+        final now = DateTime.now();
+        return t.updatedDateTime.isAfter(
+          DateTime(
+            now.year,
+            now.month,
+            now.day,
+          ).subtract(const Duration(seconds: 1)),
+        );
+      }).length;
+      expect(await d.ask('今天我一共执行了多少个任务，直接跟我说数字'), today.toString());
+      expect(await d.ask('那近1个小时呢'), '2');
+      expect(c.reads, 0);
+      expect(await d.ask('昨天'), matches(RegExp(r'^\d+$')));
+      expect(c.reads, 0);
+      expect(await d.ask('那近2个小时呢'), '4');
+      expect(await d.ask('具体有哪些'), contains('共4项'));
+      expect(c.reads, 0);
+    },
+  );
+  test(
+    'selecting a list item reads current progress, not previous aggregate question',
+    () async {
+      await d.ask('最近2个小时有哪些任务');
+      await d.ask('第1个');
+      expect(d.question, '最新进展');
+      final id = d.current!.id;
+      await d.ask('它完成了吗');
+      expect(d.current!.id, id);
+    },
+  );
+  test('sentence fragments combine and incomplete requests are detected', () {
+    final u = Utterance();
+    u.add('我记得有一个任务是。');
+    expect(u.incomplete, true);
+    u.add('测试跨端检索');
+    expect(u.incomplete, false);
+    expect(u.take(), '我记得有一个任务是，测试跨端检索');
+    expect(u.isEmpty, true);
+    expect(Utterance.echoes('当前未运行', '测试任务，当前未运行。'), true);
+    expect(Utterance.echoes('那近一个小时呢', '今天共七项，运行中一项'), false);
+  });
+  test(
+    'natural time followup passes wake filter while unrelated speech is ignored',
+    () {
+      final now = DateTime.now();
+      final attention = Attention()..lastReply = now;
+      expect(attention.accept('那近1个小时呢', 1, now, pending: false), '那近1个小时呢');
+      expect(attention.accept('昨天', 1, now, pending: false), '昨天');
+      expect(attention.accept('今天吃什么', 1, now, pending: false), isNull);
+      expect(attention.accept('确认执行', 1, now, pending: true), isNull);
+    },
+  );
+  test(
+    'OpenAI-compatible providers use configured API and token limits',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final requests = <Map>[];
+      server.listen((request) async {
+        request.response.headers.contentType = ContentType.json;
+        if (request.uri.path == '/v1/models') {
+          request.response.write(
+            jsonEncode({
+              'data': [
+                {'id': 'test-model'},
+              ],
+            }),
+          );
+        } else {
+          final body =
+              jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+          requests.add(body);
+          expect(request.uri.path, '/v1/chat/completions');
+          expect(request.headers.value('authorization'), 'Bearer test-key');
+          request.response.write(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {'content': 'OK'},
+                },
+              ],
+            }),
+          );
+        }
+        await request.response.close();
+      });
+      final gateway = Gateway()
+        ..base = 'http://127.0.0.1:${server.port}/v1'
+        ..model = 'test-model'
+        ..key = 'test-key'
+        ..outputTokens = 1024
+        ..topP = .8;
+      expect(await gateway.models(), ['test-model']);
+      for (final provider in ['ollama', 'deepseek', 'custom']) {
+        gateway.provider = provider;
+        expect(await gateway.complete('Reply OK', 'ping'), 'OK');
+        final body = requests.last;
+        expect(body['model'], 'test-model');
+        expect(body['max_tokens'], 1024);
+        expect(body['top_p'], .8);
+        expect(body.containsKey('thinking'), provider == 'deepseek');
+      }
+    },
+  );
 }

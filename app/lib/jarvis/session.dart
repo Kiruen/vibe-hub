@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,6 +7,7 @@ import '../services/codex_client.dart';
 import 'attention.dart';
 import 'dispatcher.dart';
 import 'nls.dart';
+import 'utterance.dart';
 
 /// The voice session belongs to the client, independently of its screen.
 class JarvisSession extends ChangeNotifier {
@@ -33,6 +35,10 @@ class JarvisSession extends ChangeNotifier {
   double rate = 1, level = 0;
   Map engines = {};
   Timer? _timer;
+  Timer? _utteranceTimer;
+  final _utterance = Utterance();
+  String? _queuedAsk;
+  String microphone = '麦克风待命';
   int _errors = 0, _epoch = 0;
   int finalCount = 0, acceptedCount = 0;
   bool _starting = false, screenOpen = false;
@@ -42,6 +48,16 @@ class JarvisSession extends ChangeNotifier {
   Future<void> init() => _initializing ??= _load();
   Future<void> _load() async {
     final p = await SharedPreferences.getInstance();
+    try {
+      final saved = jsonDecode(p.getString('j.recentLog') ?? '[]') as List;
+      log.addAll(
+        saved
+            .whereType<List>()
+            .where((e) => e.length == 2)
+            .take(60)
+            .map((e) => (e[0].toString(), e[1].toString())),
+      );
+    } catch (_) {}
     asr = p.getString('j.asr') ?? 'auto';
     if (!(p.getBool('j.nlsMigrated') ?? false)) {
       if (asr.isEmpty) asr = 'auto';
@@ -72,6 +88,18 @@ class JarvisSession extends ChangeNotifier {
     d.ai.model = p.getString('j.model') ?? '';
     d.ai.embedding = p.getString('j.embedding') ?? '';
     d.ai.temperature = p.getDouble('j.temperature') ?? .1;
+    d.ai.provider = p.getString('j.provider') ?? 'auto';
+    d.ai.embeddingBase = p.getString('j.embeddingBase') ?? '';
+    d.ai.outputTokens = p.getInt('j.outputTokens') ?? 256;
+    d.ai.contextWindow = p.getInt('j.contextWindow') ?? 16384;
+    d.ai.timeoutSeconds = p.getInt('j.timeoutSeconds') ?? 25;
+    d.ai.topP = p.getDouble('j.topP') ?? .9;
+    d.ai.rememberKey = p.getBool('j.rememberKey') ?? false;
+    if (d.ai.rememberKey) {
+      try {
+        d.ai.key = await voice.invokeMethod<String>('readModelKey') ?? '';
+      } catch (_) {}
+    }
     try {
       engines = await voice.invokeMapMethod('engines') ?? {};
       overlayAllowed = await voice.invokeMethod('overlayAllowed') == true;
@@ -89,6 +117,8 @@ class JarvisSession extends ChangeNotifier {
       'base': d.ai.base,
       'model': d.ai.model,
       'embedding': d.ai.embedding,
+      'provider': d.ai.provider,
+      'embeddingBase': d.ai.embeddingBase,
       'wake': attention.words,
     }.entries) {
       await p.setString('j.${e.key}', e.value);
@@ -103,6 +133,17 @@ class JarvisSession extends ChangeNotifier {
     await p.setDouble('j.confirmMin', attention.confirmMin);
     await p.setDouble('j.rate', rate);
     await p.setDouble('j.temperature', d.ai.temperature);
+    await p.setDouble('j.topP', d.ai.topP);
+    await p.setInt('j.outputTokens', d.ai.outputTokens);
+    await p.setInt('j.contextWindow', d.ai.contextWindow);
+    await p.setInt('j.timeoutSeconds', d.ai.timeoutSeconds);
+    await p.setBool('j.rememberKey', d.ai.rememberKey);
+    try {
+      await voice.invokeMethod(
+        'saveModelKey',
+        d.ai.rememberKey ? d.ai.key : '',
+      );
+    } catch (_) {}
     await p.setInt('j.length', d.length);
     await p.setInt('j.count', d.count);
     changed();
@@ -116,7 +157,7 @@ class JarvisSession extends ChangeNotifier {
             .invokeMethod('display', {
               'status': status,
               'heard': partial.isNotEmpty ? partial : heard,
-              'feedback': feedback,
+              'feedback': '$microphone · $feedback',
               'reply': reply,
               'pending': d.pending && !busy,
               'overlay': overlay,
@@ -162,6 +203,7 @@ class JarvisSession extends ChangeNotifier {
   }
 
   Future<void> configureGateway() async {
+    if (d.ai.provider != 'auto') return;
     if (d.ai.enabled && d.ai.proxy != null) return;
     for (final h in d.c.hostList.where((h) => h.online)) {
       try {
@@ -203,6 +245,9 @@ class JarvisSession extends ChangeNotifier {
     attention.lastReply = null;
     attention.wakeAt = null;
     _timer?.cancel();
+    _utteranceTimer?.cancel();
+    _utterance.clear();
+    _queuedAsk = null;
     nls.stop();
     _usingNls = false;
     d.cancel();
@@ -219,6 +264,11 @@ class JarvisSession extends ChangeNotifier {
     _timer?.cancel();
     _timer = Timer(Duration(milliseconds: delay), () {
       if (!active || busy || speaking) return;
+      if (_usingNls && nls.connected) {
+        status = 'NLS 聆听中';
+        changed();
+        return;
+      }
       status = '连接麦克风';
       partial = '';
       level = 0;
@@ -247,13 +297,21 @@ class JarvisSession extends ChangeNotifier {
             },
             partial: (value) {
               if (_usingNls && active) {
+                if (speaking &&
+                    !Utterance.echoes(value, reply) &&
+                    value.runes.length >= 3) {
+                  unawaited(interruptSpeech());
+                }
+                if (speaking) return;
+                // Hold the previous fragment while another sentence is being spoken.
+                if (!_utterance.isEmpty) _scheduleUtterance();
                 partial = value;
                 status = 'NLS 识别中';
                 changed();
               }
             },
             sentence: (value) {
-              if (_usingNls && active && !busy)
+              if (_usingNls && active)
                 unawaited(recognized(value, -1, streaming: true));
             },
             error: nlsFailed,
@@ -291,8 +349,55 @@ class JarvisSession extends ChangeNotifier {
     bool streaming = false,
   }) async {
     finalCount++;
+    if (speaking && Utterance.echoes(s, reply)) return;
+    if (speaking) await interruptSpeech();
     heard = s;
     partial = '';
+    if (streaming) {
+      _utterance.add(s);
+      _scheduleUtterance();
+      changed();
+      return;
+    }
+    await _consume(s, confidence);
+  }
+
+  void _scheduleUtterance() {
+    _utteranceTimer?.cancel();
+    _utteranceTimer = Timer(
+      Duration(milliseconds: _utterance.incomplete ? 3500 : 650),
+      () {
+        if (!active || _utterance.isEmpty) return;
+        if (_utterance.incomplete) {
+          // Wait for the rest of the thought rather than search an incomplete sentence.
+          feedback = '等待补充';
+          _utteranceTimer = Timer(
+            const Duration(seconds: 12),
+            () => _utterance.clear(),
+          );
+          changed();
+          return;
+        }
+        unawaited(_consume(_utterance.take(), -1, streaming: true));
+      },
+    );
+  }
+
+  Future<void> interruptSpeech() async {
+    if (!speaking) return;
+    speaking = false;
+    await native('stopSpeech');
+    status = '聆听中';
+    attention.lastReply = DateTime.now();
+    if (!_usingNls) listen(0);
+    changed();
+  }
+
+  Future<void> _consume(
+    String s,
+    double confidence, {
+    bool streaming = false,
+  }) async {
     final q = attention.accept(
       s,
       confidence,
@@ -309,6 +414,7 @@ class JarvisSession extends ChangeNotifier {
       return;
     }
     acceptedCount++;
+    attention.lastReply = DateTime.now();
     feedback = '已识别';
     await ask(q);
   }
@@ -325,8 +431,11 @@ class JarvisSession extends ChangeNotifier {
     }
     if (!active) return;
     switch (call.method) {
+      case 'microphone':
+        microphone = call.arguments.toString();
+        changed();
       case 'pcm':
-        if (_usingNls && !busy) {
+        if (_usingNls) {
           final bytes = call.arguments as Uint8List;
           nls.audio(bytes);
           final samples = ByteData.sublistView(bytes);
@@ -347,11 +456,7 @@ class JarvisSession extends ChangeNotifier {
       case 'cancel':
         if (!busy) await ask('取消');
       case 'skipSpeech':
-        if (speaking) {
-          await native('quiet');
-          speaking = false;
-          listen(0);
-        }
+        await interruptSpeech();
       case 'ready':
         status = attention.requireWake
             ? '聆听中 · ${attention.names.first}'
@@ -400,15 +505,26 @@ class JarvisSession extends ChangeNotifier {
 
   Future<void> ask(String s) async {
     s = s.trim();
-    if (!ready || busy || s.isEmpty) return;
+    if (!ready || s.isEmpty) return;
     if (['停止待命', '退出贾维斯', '停止监听'].contains(s)) {
       stop();
       return;
     }
+    if (speaking) await interruptSpeech();
+    attention.lastReply = DateTime.now();
+    if (busy) {
+      _queuedAsk = s;
+      feedback = '收到新指令';
+      changed();
+      return;
+    }
     final epoch = _epoch;
     _timer?.cancel();
-    nls.stop();
-    _usingNls = false;
+    final duplex = active && _usingNls && nls.connected;
+    if (!duplex) {
+      nls.stop();
+      _usingNls = false;
+    }
     busy = true;
     speaking = false;
     status = '调度中';
@@ -416,7 +532,7 @@ class JarvisSession extends ChangeNotifier {
     partial = '';
     log.insert(0, ('我', s));
     changed();
-    if (active) await native('quiet');
+    if (active && !duplex) await native('quiet');
     final stopwatch = Stopwatch()..start();
     String result;
     try {
@@ -442,6 +558,13 @@ class JarvisSession extends ChangeNotifier {
       result,
     ));
     if (log.length > 60) log.removeRange(60, log.length);
+    unawaited(_persistRecentLog());
+    if (_queuedAsk != null) {
+      final next = _queuedAsk!;
+      _queuedAsk = null;
+      await ask(next);
+      return;
+    }
     speaking = active && tts != 'mute';
     status = speaking
         ? '播报中'
@@ -450,10 +573,25 @@ class JarvisSession extends ChangeNotifier {
         : '文字模式';
     changed();
     if (speaking) {
-      await native('speak', {'text': result, 'rate': rate, 'tts': tts});
+      await native('speak', {
+        'text': result,
+        'rate': rate,
+        'tts': tts,
+        'duplex': duplex && _usingNls && nls.connected,
+      });
     } else if (active) {
       attention.lastReply = DateTime.now();
       listen();
     }
+  }
+
+  Future<void> _persistRecentLog() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setString(
+        'j.recentLog',
+        jsonEncode(log.map((row) => [row.$1, row.$2]).toList()),
+      );
+    } catch (_) {}
   }
 }

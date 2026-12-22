@@ -8,12 +8,21 @@ class Gateway {
   String proxyBase = '';
   int? cached;
   String base = '', model = '', key = '', embedding = '';
+  String provider = 'auto', embeddingBase = '', embeddingKey = '';
+  double topP = .9;
+  int outputTokens = 256, timeoutSeconds = 25, contextWindow = 16384;
+  bool rememberKey = false;
   bool degraded = false;
   double temperature = .1;
   bool get enabled => base.isNotEmpty && model.isNotEmpty;
   Future<Map> post(String path, Map body) async {
-    if (proxy != null && base == proxyBase) return proxy!(path, body);
-    final uri = Uri.parse('${base.replaceFirst(RegExp(r'/+$'), '')}/$path');
+    final target = path == 'embeddings' && embeddingBase.isNotEmpty
+        ? embeddingBase
+        : base;
+    if (provider == 'auto' && proxy != null && target == proxyBase) {
+      return proxy!(path, body).timeout(Duration(seconds: timeoutSeconds));
+    }
+    final uri = Uri.parse('${target.replaceFirst(RegExp(r'/+$'), '')}/$path');
     if (uri.userInfo.isNotEmpty ||
         uri.host.isEmpty ||
         !['https', 'http'].contains(uri.scheme))
@@ -23,7 +32,10 @@ class Gateway {
       final req = await http.postUrl(uri);
       req.followRedirects = false;
       req.headers.contentType = ContentType.json;
-      if (key.isNotEmpty) req.headers.set('Authorization', 'Bearer $key');
+      final auth = path == 'embeddings' && embeddingBase.isNotEmpty
+          ? embeddingKey
+          : key;
+      if (auth.isNotEmpty) req.headers.set('Authorization', 'Bearer $auth');
       req.add(utf8.encode(jsonEncode(body)));
       final res = await req.close();
       if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
@@ -31,9 +43,7 @@ class Gateway {
     }
 
     try {
-      return await request().timeout(
-        Duration(seconds: path == 'embeddings' ? 5 : 25),
-      );
+      return await request().timeout(Duration(seconds: timeoutSeconds));
     } finally {
       http.close(force: true);
     }
@@ -42,7 +52,7 @@ class Gateway {
   Future<String> complete(
     String system,
     Object data, {
-    int maxTokens = 512,
+    int? maxTokens,
     double? randomness,
   }) async {
     final messages = [
@@ -50,17 +60,49 @@ class Gateway {
       {'role': 'user', 'content': jsonEncode(data)},
     ];
     // Conservative byte budget reserves space for chat template and output.
-    if (utf8.encode(jsonEncode(messages)).length > 14000)
+    final configuredLimit = min(maxTokens ?? outputTokens, outputTokens);
+    final tokenLimit = provider == 'auto' && proxy != null && base == proxyBase
+        ? min(configuredLimit, 512)
+        : configuredLimit;
+    if (utf8.encode(jsonEncode(messages)).length >
+        contextWindow - tokenLimit - 1024)
       throw FormatException();
     final res = await post('chat/completions', {
       'model': model,
       'messages': messages,
-      'max_tokens': maxTokens,
+      'max_tokens': tokenLimit,
       'temperature': randomness ?? temperature,
+      'top_p': topP,
+      if (provider == 'deepseek') 'thinking': {'type': 'disabled'},
     });
     final count = res['usage']?['prompt_tokens_details']?['cached_tokens'];
     if (count is int) cached = (cached ?? 0) + count;
     return (res['choices'][0]['message']['content'] as String).trim();
+  }
+
+  Future<List<String>> models() async {
+    final uri = Uri.parse('${base.replaceFirst(RegExp(r'/+$'), '')}/models');
+    if (uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        !['http', 'https'].contains(uri.scheme))
+      throw FormatException();
+    final http = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      return await (() async {
+        final req = await http.getUrl(uri);
+        req.followRedirects = false;
+        if (key.isNotEmpty) req.headers.set('Authorization', 'Bearer $key');
+        final response = await req.close();
+        if (response.statusCode != 200)
+          throw HttpException('HTTP ${response.statusCode}');
+        final data = jsonDecode(await response.transform(utf8.decoder).join());
+        return (data['data'] as List)
+            .map((row) => row['id'].toString())
+            .toList();
+      })().timeout(Duration(seconds: timeoutSeconds));
+    } finally {
+      http.close(force: true);
+    }
   }
 
   Future<Map> plan(String text, List<Entry> hits, String context) async {
