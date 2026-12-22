@@ -10,9 +10,14 @@ export class SemanticIndex {
     this.db = new DatabaseSync(join(home,'jarvis-vectors.sqlite'));
     this.db.exec('CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, hash TEXT NOT NULL, model TEXT NOT NULL, vector BLOB NOT NULL)');
     this.db.exec('CREATE INDEX IF NOT EXISTS vectors_content ON vectors(model,hash)');
+    this.db.exec('CREATE TABLE IF NOT EXISTS rejected_vectors (model TEXT NOT NULL, hash TEXT NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY(model,hash))');
     this.read = this.db.prepare('SELECT hash,model,vector FROM vectors WHERE key=?');
     this.write = this.db.prepare('INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)');
     this.byHash = this.db.prepare('SELECT vector FROM vectors WHERE model=? AND hash=? LIMIT 1');
+    this.rejected = this.db.prepare('SELECT retry_at FROM rejected_vectors WHERE model=? AND hash=?');
+    this.rejectVector = this.db.prepare('INSERT OR REPLACE INTO rejected_vectors VALUES (?,?,?)');
+    this.clearRejected = this.db.prepare('DELETE FROM rejected_vectors WHERE model=? AND hash=?');
+    this.failed = new Set();
     this.rows = new Map();
     this.total = 0;
     this.lastError = '';
@@ -25,10 +30,14 @@ export class SemanticIndex {
   async embed(input) {
     const response = await fetch(this.config.base.replace(/\/$/,'')+'/embeddings', {
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({model:this.config.embedding,input}),
+      body:JSON.stringify({model:this.config.embedding,input:input.map(text=>text.toWellFormed().replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,' '))}),
       signal:AbortSignal.timeout(25000),redirect:'error'
     });
-    if(!response.ok)throw Error('Embedding HTTP '+response.status);
+    if(!response.ok){
+      const error=Error('Embedding HTTP '+response.status);
+      error.status=response.status;
+      throw error;
+    }
     const result=await response.json();
     const vectors=result.data.sort((a,b)=>a.index-b.index).map(x=>Float32Array.from(x.embedding));
     if(vectors.length!==input.length||vectors.some(v=>!v.length||!v.every(Number.isFinite)))throw Error('Invalid vectors');
@@ -42,6 +51,7 @@ export class SemanticIndex {
   update(rows) {
     this.total=rows.length;
     this.queue=[];
+    this.failed.clear();
     const keys=new Set();
     for(const row of rows){
       const key=row.threadId+'::'+row.itemId+'::'+row.offset;
@@ -55,6 +65,8 @@ export class SemanticIndex {
         const bytes=Buffer.from(saved.vector);
         const vector=new Float32Array(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength));
         this.rows.set(key,{...row,hash,vector});
+      }else if((this.rejected.get(this.config.embedding,hash)?.retry_at??0)>Date.now()){
+        this.failed.add(key);
       }else this.queue.push({key,row,hash});
     }
     for(const key of this.rows.keys())if(!keys.has(key))this.rows.delete(key);
@@ -62,6 +74,24 @@ export class SemanticIndex {
   }
   get paused(){return existsSync(this.pauseFile);}
   resume(){if(!this.running&&!this.paused&&this.queue.length)void this.build();}
+
+  async embedRecover(entries, vectorsByHash) {
+    if(!entries.length)return;
+    try {
+      const vectors=await this.embed(entries.map(([,text])=>text));
+      entries.forEach(([hash],i)=>vectorsByHash.set(hash,vectors[i]));
+    } catch(error) {
+      if(![400,413,422].includes(error.status))throw error;
+      if(entries.length===1){
+        const [hash]=entries[0];
+        this.rejectVector.run(this.config.embedding,hash,Date.now()+600000);
+        return;
+      }
+      const middle=Math.ceil(entries.length/2);
+      await this.embedRecover(entries.slice(0,middle),vectorsByHash);
+      await this.embedRecover(entries.slice(middle),vectorsByHash);
+    }
+  }
 
   async build() {
     this.running=true;
@@ -81,8 +111,7 @@ export class SemanticIndex {
         }
         if(missing.size){
           try{
-            const vectors=await this.embed([...missing.values()]);
-            [...missing.keys()].forEach((hash,i)=>vectorsByHash.set(hash,vectors[i]));
+            await this.embedRecover([...missing],vectorsByHash);
           }catch(e){
             if(this.batchSize>12){this.batchSize=Math.max(12,Math.floor(this.batchSize/2));continue;}
             throw e;
@@ -92,13 +121,16 @@ export class SemanticIndex {
         try{
         for(let i=0;i<batch.length;i++){
           const {key,row,hash}=batch[i],vector=vectorsByHash.get(hash);
+          if(!vector){this.failed.add(key);continue;}
           this.write.run(key,hash,this.config.embedding,Buffer.from(vector.buffer));
+          this.clearRejected.run(this.config.embedding,hash);
+          this.failed.delete(key);
           this.rows.set(key,{...row,hash,vector});
         }
         this.db.exec('COMMIT');
         }catch(e){this.db.exec('ROLLBACK');throw e;}
         this.queue.splice(0,batch.length);
-        this.lastError='';
+        this.lastError=this.failed.size?'Some inputs were rejected; retry is scheduled':'';
         await new Promise(resolve=>setTimeout(resolve,350));
       }
     }catch(e){this.lastError=e.message;}
@@ -111,7 +143,7 @@ export class SemanticIndex {
     }
   }
 
-  status(){return {indexed:this.rows.size,total:this.total,running:this.running,paused:this.paused,error:this.lastError};}
+  status(){return {indexed:this.rows.size,total:this.total,failed:this.failed.size,running:this.running,paused:this.paused,error:this.lastError};}
 
   async search(query,allowed){
     if(!this.rows.size)return [];
