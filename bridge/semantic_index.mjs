@@ -9,13 +9,17 @@ export class SemanticIndex {
     this.config = JSON.parse(readFileSync(join(home,'jarvis-model.json'),'utf8'));
     this.db = new DatabaseSync(join(home,'jarvis-vectors.sqlite'));
     this.db.exec('CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, hash TEXT NOT NULL, model TEXT NOT NULL, vector BLOB NOT NULL)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS vectors_content ON vectors(model,hash)');
     this.read = this.db.prepare('SELECT hash,model,vector FROM vectors WHERE key=?');
     this.write = this.db.prepare('INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)');
+    this.byHash = this.db.prepare('SELECT vector FROM vectors WHERE model=? AND hash=? LIMIT 1');
     this.rows = new Map();
     this.total = 0;
     this.lastError = '';
     this.running = false;
     this.queue = [];
+    this.batchSize = 48;
+    this.searches = 0;
   }
 
   async embed(input) {
@@ -63,26 +67,58 @@ export class SemanticIndex {
     this.running=true;
     try {
       while(this.queue.length&&!this.paused){
-        const batch=this.queue.slice(0,12);
-        const vectors=await this.embed(batch.map(x=>x.row.excerpt));
+        if(this.searches>0){await new Promise(resolve=>setTimeout(resolve,150));continue;}
+        const batch=this.queue.slice(0,this.batchSize);
+        const missing=new Map();
+        const vectorsByHash=new Map();
+        for(const item of batch){
+          if(vectorsByHash.has(item.hash)||missing.has(item.hash))continue;
+          const saved=this.byHash.get(this.config.embedding,item.hash);
+          if(saved){
+            const bytes=Buffer.from(saved.vector);
+            vectorsByHash.set(item.hash,new Float32Array(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength)));
+          }else missing.set(item.hash,item.row.excerpt);
+        }
+        if(missing.size){
+          try{
+            const vectors=await this.embed([...missing.values()]);
+            [...missing.keys()].forEach((hash,i)=>vectorsByHash.set(hash,vectors[i]));
+          }catch(e){
+            if(this.batchSize>12){this.batchSize=Math.max(12,Math.floor(this.batchSize/2));continue;}
+            throw e;
+          }
+        }
+        this.db.exec('BEGIN');
+        try{
         for(let i=0;i<batch.length;i++){
-          const {key,row,hash}=batch[i],vector=vectors[i];
+          const {key,row,hash}=batch[i],vector=vectorsByHash.get(hash);
           this.write.run(key,hash,this.config.embedding,Buffer.from(vector.buffer));
           this.rows.set(key,{...row,hash,vector});
         }
-        this.queue=this.queue.filter(x=>!batch.includes(x));
+        this.db.exec('COMMIT');
+        }catch(e){this.db.exec('ROLLBACK');throw e;}
+        this.queue.splice(0,batch.length);
         this.lastError='';
         await new Promise(resolve=>setTimeout(resolve,350));
       }
     }catch(e){this.lastError=e.message;}
-    finally{this.running=false;}
+    finally{
+      this.running=false;
+      if(this.queue.length&&!this.paused){
+        const retry=setTimeout(()=>this.resume(),10000);
+        retry.unref?.();
+      }
+    }
   }
 
   status(){return {indexed:this.rows.size,total:this.total,running:this.running,paused:this.paused,error:this.lastError};}
 
   async search(query,allowed){
     if(!this.rows.size)return [];
-    const [vector]=await this.embed([query]);
+    this.searches++;
+    let vector;
+    try{[vector]=await this.embed([query]);}
+    finally{this.searches--;}
     const best=new Map();
     for(const row of this.rows.values()){
       if(!allowed.has(row.threadId)||row.vector.length!==vector.length)continue;
@@ -102,7 +138,8 @@ export function semanticRows(catalog,messages){
     excerpt:[row.title,row.preview,row.cwd].filter(Boolean).join(' ').slice(0,750)
   }));
   const allowed=new Set(catalog.map(x=>x.id));
-  for(const row of messages){
+  // User messages are most useful for recovering the user's earlier requests.
+  for(const row of [...messages].sort((a,b)=>Number(b.kind==='user')-Number(a.kind==='user'))){
     if(!allowed.has(row.threadId))continue;
     for(let offset=0;offset<row.text.length;offset+=640){
       const excerpt=row.text.slice(offset,offset+760);

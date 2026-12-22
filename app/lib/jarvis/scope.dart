@@ -10,29 +10,36 @@ class Scope {
 
   static Scope parse(String raw, Iterable<String> hosts, DateTime now) {
     var s = raw.trim().replaceFirst(
-      RegExp(r'^(请|帮我|查一下|看看|查看|找一下|搜索|告诉我|汇报一下|那个|关于|查询|一下)+'),
+      RegExp(
+        r'^(?:(?:请|帮我|查一下|看看|查看|找一下|搜索|告诉我|汇报一下|那个|关于|查询|一下|我想知道|我想问)\s*)+',
+      ),
       '',
     );
     final labels = hosts.where((h) => h.isNotEmpty).toList()
       ..sort((a, b) => b.length.compareTo(a.length));
     String? host;
-    for (final h in labels) {
-      final rx = RegExp(
-        r'^(?:在|主机|机器)?\s*' +
-            RegExp.escape(h) +
-            r'(?!\d)\s*(?:号机|机器|主机|号)?(?:上面|上)?的?\s*',
-        caseSensitive: false,
-      );
-      if (rx.hasMatch(s)) {
-        host = h;
-        s = s.replaceFirst(rx, '');
-        break;
+    void readHost() {
+      if (host != null) return;
+      for (final h in labels) {
+        final rx = RegExp(
+          r'^(?:在|主机|机器|服务器)?\s*' +
+              RegExp.escape(h) +
+              r'(?!\d)\s*(?:号机|机器|主机|服务器|号)?(?:上面的|上面|上的|上)?(?:这台机器)?的?\s*[，,：:]?\s*',
+          caseSensitive: false,
+        );
+        if (rx.hasMatch(s)) {
+          host = h;
+          s = s.replaceFirst(rx, '');
+          break;
+        }
       }
+      final unknown = RegExp(
+        r'^(?:在|主机|机器|服务器)?(\d{2,4})(?:上|号机|主机|机器|服务器)',
+      ).firstMatch(s);
+      if (host == null && unknown != null) host = unknown[1];
     }
-    final unknown = RegExp(
-      r'^(?:在|主机|机器)?(\d{2,4})(?:上|号机|主机|机器)',
-    ).firstMatch(s);
-    if (host == null && unknown != null) host = unknown[1];
+
+    readHost();
     DateTime? after, before;
     final day = DateTime(now.year, now.month, now.day);
     s = s.trim();
@@ -54,7 +61,9 @@ class Scope {
       }
       s = s.substring(when.end);
     }
-    s = s.replaceFirst(RegExp(r'^(聊过|聊|讨论过|讨论|说过|说|的|那个|关于|\s)+'), '');
+    s = s.trim().replaceFirst(RegExp(r'^的'), '').trim();
+    readHost();
+    s = s.replaceFirst(RegExp(r'^(聊过|聊|讨论过|讨论|说过|说|的|那个|关于|[，,：:\s])+'), '');
     return Scope(s, host, after, before);
   }
 }

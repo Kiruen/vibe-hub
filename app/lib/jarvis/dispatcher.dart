@@ -22,6 +22,7 @@ class Dispatcher {
   }) async {
     final byId = {for (final e in rows) e.id: e};
     final result = <Entry>[];
+    final scores = <String, num>{};
     await Future.wait(
       c.hostList.where((h) => h.online).map((h) async {
         final ids = rows
@@ -40,6 +41,7 @@ class Dispatcher {
             final key = c.threadMetaKey(h.id, hit['threadId']);
             final e = byId[key];
             if (e == null) continue;
+            scores[key] = hit['score'] as num? ?? 0;
             if (hit['itemId'] is String &&
                 (hit['itemId'] as String).isNotEmpty) {
               if (!semantic || !citations.containsKey(key))
@@ -54,11 +56,7 @@ class Dispatcher {
         }
       }),
     );
-    result.sort(
-      (a, b) => ((citations[b.id]?['score'] as num?) ?? 0).compareTo(
-        (citations[a.id]?['score'] as num?) ?? 0,
-      ),
-    );
+    result.sort((a, b) => (scores[b.id] ?? 0).compareTo(scores[a.id] ?? 0));
     return result;
   }
 
@@ -137,7 +135,10 @@ class Dispatcher {
       final k = pick[1]!;
       final i = (int.tryParse(k) ?? '零一二三四五六七八九'.indexOf(k)) - 1;
       if (i >= choices.length) return '没有这个选项。';
-      return select(choices[i]);
+      final previous = List<Entry>.of(choices);
+      final result = await select(choices[i]);
+      choices = previous;
+      return result;
     }
     cancel();
     question = s;
@@ -152,6 +153,7 @@ class Dispatcher {
         DateTime.now(),
       );
       if (filter.host != null) {
+        scope.clear();
         scope.addAll(
           c.hostList.where((h) => c.hostShortLabel(h.id) == filter.host),
         );
@@ -163,8 +165,18 @@ class Dispatcher {
       return filter.query;
     }
 
-    if (!RegExp(r'^(?:请|帮我)?(?:发给|告诉|给|让|通知)').hasMatch(q)) q = restrict(q);
-    if (q.contains('主机状态') || q == '哪些机器在线')
+    final currentReference = RegExp(
+      r'^(它|这个|那个|刚才那个|当前对话|上一个|再详细点|接着说|继续汇报)(的)?(进展|进度|情况)?$',
+    );
+    final explicitSend = RegExp(r'^(?:请|帮我)?(?:发给|告诉(?!我)|给|让|通知|补充|插话)');
+    final opPattern = RegExp(
+      r'^(取消置顶|置顶|标为已读|标为未读|中断|交给电脑|查队列|查看变更|查看提问|查看模型|创建分支|隐藏会话|重命名|添加标签|添加备注|关闭自动批准|开启自动批准|回退一轮)[，,：: ]*',
+    );
+    if (!explicitSend.hasMatch(q) &&
+        !currentReference.hasMatch(q) &&
+        !opPattern.hasMatch(q))
+      q = restrict(q);
+    if (!explicitSend.hasMatch(q) && (q.contains('主机状态') || q == '哪些机器在线'))
       return c.hostList
           .map((h) => '${c.hostShortLabel(h.id)}${h.online ? "在线" : "离线"}')
           .join('。');
@@ -186,6 +198,12 @@ class Dispatcher {
       choices = list.take(9).toList();
       return '在哪个项目新建？${[for (int i = 0; i < choices.length; i++) "第${i + 1}个，${choices[i].label}"].join("。")}';
     }
+    final hostQuery = RegExp(r'^(模型列表|项目列表|索引进度|可用模型|可用引擎|事件记录|配额|额度)$');
+    if (hostQuery.hasMatch(q)) {
+      final hostList = scope.isEmpty ? c.hostList : scope;
+      final reports = await Future.wait(hostList.map((h) => hostReport(h, q)));
+      return reports.join('。');
+    }
     final multi =
         q.contains('运行中') ||
         q.contains('哪些任务') ||
@@ -193,7 +211,7 @@ class Dispatcher {
         q.contains('最近的任务') ||
         q.contains('任务有哪些') ||
         q.contains('未读任务');
-    if (multi && !q.startsWith('给')) {
+    if (multi && !explicitSend.hasMatch(q)) {
       if (q.contains('运行中'))
         rows = rows.where((e) => threads[e.id]!.isActive).toList();
       if (q.contains('未读'))
@@ -204,12 +222,18 @@ class Dispatcher {
       );
       return '共${rows.length}项。${reports.join("。")}';
     }
-    final op = RegExp(
-      r'^(取消置顶|置顶|标为已读|标为未读|中断|交给电脑|查队列|查看变更|查看提问|创建分支)[，,：: ]*',
-    ).firstMatch(q);
+    final op = opPattern.firstMatch(q);
     if (op != null) {
       action = op[1]!;
       q = q.substring(op.end);
+      if (['重命名', '添加标签', '添加备注'].contains(action)) {
+        final split = RegExp(r'[，,：:]').firstMatch(q);
+        if (split == null) return '请同时指定会话和新内容。';
+        body = q.substring(split.end).trim();
+        q = q.substring(0, split.start);
+        if (body.isEmpty) return '新内容不能为空。';
+      }
+      if (!currentReference.hasMatch(q)) q = restrict(q);
     }
     final send = RegExp(
       r'^(?:请|帮我)?(?:发给|告诉(?!我)|给|让|通知)(.+?)(?:[，,：:]+|说|继续|执行)(.+)$',
@@ -225,7 +249,7 @@ class Dispatcher {
       body = q.substring(2).replaceFirst(RegExp(r'^[，,：: ]+'), '');
       q = '刚才那个';
     }
-    if (['它', '这个', '那个', '刚才那个', '当前对话', '上一个', '再详细点'].contains(q)) {
+    if (currentReference.hasMatch(q)) {
       if (current == null || !rows.any((e) => e.id == current!.id))
         return '请先指定对话。';
       return select(current!);
@@ -279,7 +303,8 @@ class Dispatcher {
       current = choices.first;
       return report(current!);
     }
-    var hits = index.find(q, 18);
+    final ranked = index.rank(q, 18);
+    var hits = ranked.map((r) => r.$1).toList();
     final exact = hits.where((e) => e.name == norm(topic(q))).toList();
     if (exact.isNotEmpty) {
       hits = exact;
@@ -287,31 +312,38 @@ class Dispatcher {
         norm(topic(q)).length >= 3) {
       hits = hits.where((e) => e.name.contains(norm(topic(q)))).toList();
     } else {
-      final history = await recall(rows, topic(q));
-      final semantic = ai.embedding.isNotEmpty
-          ? await recall(rows, topic(q), semantic: true)
-          : <Entry>[];
-      final known = {...history.map((e) => e.id), ...hits.map((e) => e.id)};
-      hits = await ai.rerank(q, [
-        ...history,
-        ...hits.where((e) => !history.any((h) => h.id == e.id)),
-        ...semantic.where((e) => !known.contains(e.id)),
+      final signals = await Future.wait([
+        recall(rows, topic(q)),
+        if (ai.embedding.isNotEmpty) recall(rows, topic(q), semantic: true),
       ]);
-      final plan = await ai.plan(s, hits, context);
+      hits = fuseCandidates(
+        ranked,
+        signals.first,
+        signals.length > 1 ? signals[1] : [],
+      );
+      // A clear lexical title should not be displaced by a generic model guess.
+      final clearTitle =
+          ranked.isNotEmpty &&
+          ranked.first.$2 >= 9 &&
+          (ranked.length == 1 || ranked[1].$2 < 9);
+      final plan = clearTitle ? {} : await ai.plan(s, hits, context);
       if (plan['action'] == 'send' &&
           action.isEmpty &&
+          explicitSend.hasMatch(s) &&
           plan['message'] is String) {
         action = '发送';
         body = plan['message'];
       }
       final i = plan['index'];
-      if (i is int && i > 0 && i <= hits.length) {
+      if (i is int && i > 0 && i <= hits.length && i <= 10) {
         hits.insert(0, hits.removeAt(i - 1));
       } else if (plan['topic'] is String) {
         final more = index.find(plan['topic'], 10);
         if (hits.isEmpty && more.isEmpty)
           more.addAll(await recall(rows, plan['topic']));
-        hits = {...more, ...hits}.toList();
+        hits = {
+          for (final item in [...hits, ...more]) item.id: item,
+        }.values.toList();
       }
     }
     if (hits.isEmpty) return '没有找到对应会话。要新建吗？请说新建会话和具体任务。';
@@ -349,8 +381,10 @@ class Dispatcher {
     final snap = await snapshot(t);
     if (op == '查看变更')
       return '最近变更：${snap.items.expand((i) => i.changes).map((d) => d.name).toSet().take(10).join("，")}';
+    if (op == '查看模型')
+      return '${e.label}，${snap.provider ?? "未知引擎"}，模型 ${snap.model ?? "未知"}，推理强度 ${snap.reasoningEffort ?? "未知"}。';
     if (op == '查看提问')
-      return '待处理 ${snap.prompts.length} 项。${snap.prompts.map((p) => p.method).join("，")}';
+      return '待处理 ${snap.prompts.length} 项。${snap.prompts.map((p) => clip((p.params["questions"] ?? p.params["command"] ?? p.params["reason"] ?? p.method).toString(), 200)).join("。")}';
     if (op == '发送' && (text.isEmpty || text.length > 600))
       return '请把指令控制在一到六百字。';
     return propose('$op，${describe(e)}。$text', () async {
@@ -383,6 +417,32 @@ class Dispatcher {
           return r['deferred'] == true ? '任务结束后交接。' : '已请求释放，请在电脑上重试。';
         case '创建分支':
           await c.request(t.hostId, 'thread.fork', {'threadId': t.id});
+        case '隐藏会话':
+          c.updateThreadMeta(t.hostId, t.id, m.copyWith(hidden: true));
+        case '重命名':
+          c.updateThreadMeta(t.hostId, t.id, m.copyWith(alias: text));
+        case '添加标签':
+          c.updateThreadMeta(
+            t.hostId,
+            t.id,
+            m.copyWith(tags: {...m.tags, text}.toList()),
+          );
+        case '添加备注':
+          c.updateThreadMeta(
+            t.hostId,
+            t.id,
+            m.copyWith(
+              note: [if (m.note?.isNotEmpty == true) m.note!, text].join('\n'),
+            ),
+          );
+        case '开启自动批准':
+        case '关闭自动批准':
+          await c.request(t.hostId, 'thread.setCommandAutoApproval', {
+            'threadId': t.id,
+            'enabled': op == '开启自动批准',
+          });
+        case '回退一轮':
+          await c.rollbackThread(t.hostId, t.id, numTurns: 1);
         case '标为已读':
           c.markThreadRead(t);
         case '标为未读':
@@ -403,6 +463,47 @@ class Dispatcher {
     if (data.hostId != t.hostId || data.threadId != t.id)
       throw StateError('会话不匹配');
     return data;
+  }
+
+  Future<String> hostReport(CodexHost h, String query) async {
+    final label = c.hostShortLabel(h.id);
+    if (!h.online) return '$label 离线。';
+    try {
+      switch (query) {
+        case '模型列表':
+        case '可用模型':
+          final models = await c.fetchHostModels(h.id);
+          return '$label 共${models.length}个模型：${models.take(12).map((m) => m["name"] ?? m["slug"]).join("，")}';
+        case '可用引擎':
+          final providers = await c.fetchHostProviders(h.id);
+          return '$label：${providers.map((p) => p["name"] ?? p["id"]).join("，")}';
+        case '项目列表':
+          return '$label 共${h.projects.length}个项目：${h.projects.take(12).map((p) => p.name).join("，")}';
+        case '索引进度':
+          final r = await c.request(
+            h.id,
+            'history.index',
+            {},
+            timeout: const Duration(seconds: 10),
+          );
+          final st = r['status'] as Map;
+          return '$label 已索引 ${st["indexed"]}/${st["total"]}，${st["paused"] == true
+              ? "暂停"
+              : st["running"] == true
+              ? "构建中"
+              : "就绪"}';
+        case '事件记录':
+          final r = await c.request(h.id, 'events.recent', {'limit': 5});
+          return '$label：${clip(r.toString(), 300)}';
+        case '配额':
+        case '额度':
+          final r = await c.fetchHostQuota(h.id, force: true);
+          return '$label：${clip(r.toString(), 350)}';
+      }
+    } catch (_) {
+      return '$label 查询失败。';
+    }
+    return '$label 暂无结果。';
   }
 
   Future<String> report(Entry e, {bool brief = false}) async {

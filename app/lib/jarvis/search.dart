@@ -25,6 +25,24 @@ Set<String> _grams(String s) => {
   for (int i = 1; i < s.length; i++) s.substring(i - 1, i + 1),
 };
 
+// A bounded edit distance catches a one-character ASR substitution,
+// insertion or deletion without sweeping unrelated long titles.
+bool _nearTitle(String query, String title) {
+  if (query.length < 6 || (query.length - title.length).abs() > 1) return false;
+  var i = 0, j = 0, edits = 0;
+  while (i < query.length && j < title.length) {
+    if (query.codeUnitAt(i) == title.codeUnitAt(j)) {
+      i++;
+      j++;
+      continue;
+    }
+    if (++edits > 1) return false;
+    if (query.length >= title.length) i++;
+    if (title.length >= query.length) j++;
+  }
+  return edits + (query.length - i) + (title.length - j) <= 1;
+}
+
 class SearchIndex {
   final List<Entry> data;
   final df = <String, int>{};
@@ -36,7 +54,10 @@ class SearchIndex {
     }
   }
 
-  List<Entry> find(String raw, int limit) {
+  List<Entry> find(String raw, int limit) =>
+      rank(raw, limit).map((r) => r.$1).toList();
+
+  List<(Entry, double)> rank(String raw, int limit) {
     final q = norm(topic(raw));
     if (q.isEmpty) return [];
     final grams = _grams(q);
@@ -50,6 +71,8 @@ class SearchIndex {
       double score = 0;
       if (e.name == q) {
         score = 100;
+      } else if (_nearTitle(q, e.name)) {
+        score = 18;
       } else if (e.name.contains(q)) {
         score = 12 + q.length / e.name.length;
       } else if (q.contains(e.name) && e.name.length >= 3) {
@@ -65,6 +88,39 @@ class SearchIndex {
       if (score > 0) ranked.add((e, score));
     }
     ranked.sort((a, b) => b.$2.compareTo(a.$2));
-    return ranked.take(limit).map((e) => e.$1).toList();
+    return ranked.take(limit).toList();
   }
+}
+
+/// Combine distinct retrieval signals with bounded reciprocal-rank contributions.
+/// Strong title evidence stays ahead of broad historical keyword matches.
+List<Entry> fuseCandidates(
+  List<(Entry, double)> titles,
+  List<Entry> lexical,
+  List<Entry> semantic, {
+  int limit = 12,
+}) {
+  final entries = <String, Entry>{};
+  final scores = <String, double>{};
+  void add(List<Entry> rows, double weight) {
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      entries.putIfAbsent(row.id, () => row);
+      scores.update(
+        row.id,
+        (score) => score + weight / (4 + i),
+        ifAbsent: () => weight / (4 + i),
+      );
+    }
+  }
+
+  add(titles.map((r) => r.$1).toList(), 2.5);
+  add(lexical, 1.5);
+  add(semantic, 1.5);
+  for (final (entry, score) in titles) {
+    if (score >= 9) scores[entry.id] = scores[entry.id]! + 3;
+  }
+  final result = entries.values.toList()
+    ..sort((a, b) => scores[b.id]!.compareTo(scores[a.id]!));
+  return result.take(limit).toList();
 }

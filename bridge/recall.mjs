@@ -86,6 +86,10 @@ if (parentPort && workerData?.home) {
   }
   parentPort.on('message',async ({id,ids,query,catalog,mode})=>{
     try {
+      if(mode==='index'&&semantic?.running){
+        parentPort.postMessage({id,hits:[],status:semantic.status()});
+        return;
+      }
       if(Date.now()-refreshed>60000){
         rows=[];
         for(const r of stmt.iterate()){

@@ -614,6 +614,20 @@ function publishCatalog() {
   announcedProjects = projectsJson;
 }
 
+// Keep the persisted vector cache moving even when no phone is connected.
+let jarvisIndexPolling = false;
+async function refreshJarvisIndex() {
+  if (jarvisIndexPolling || !latestThreads.size ||
+      !existsSync(join(codexHome,'jarvis-model.json'))) return;
+  jarvisIndexPolling = true;
+  try {
+    const catalog = [...latestThreads.values()].map(t=>({id:t.id,title:t.title,preview:t.preview,cwd:t.cwd}));
+    await recall(codexHome, [], '', catalog, 'index');
+  } catch (_) {
+    // The next periodic refresh retries transient failures.
+  } finally { jarvisIndexPolling = false; }
+}
+
 function getRow(threadId) {
   const ov = threadOverlayMeta.get(threadId);
   const row =
@@ -2602,6 +2616,8 @@ const listTimer = setInterval(() => {
 }, 1200);
 
 const liveTimer = setInterval(syncOpenThreads, 150);
+const jarvisIndexTimer = setInterval(refreshJarvisIndex, 60000);
+jarvisIndexTimer.unref();
 
 const relayHeartbeat = setInterval(() => {
   if (relaySocket?.readyState === WebSocket.OPEN) {
