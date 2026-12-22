@@ -52,6 +52,7 @@ class Fake extends CodexClient {
     Map<String, dynamic> p, {
     Duration timeout = const Duration(seconds: 25),
   }) async {
+    if (method == 'jarvis.refresh') return {'refreshedAt': 1};
     if (method == 'history.search') return {'hits': []};
     if (method == 'thread.read') {
       reads++;
@@ -282,6 +283,87 @@ void main() {
       expect(attention.accept('昨天', 1, now, pending: false), '昨天');
       expect(attention.accept('今天吃什么', 1, now, pending: false), isNull);
       expect(attention.accept('确认执行', 1, now, pending: true), isNull);
+    },
+  );
+  test('real SSD interaction keeps its target and ignores noise', () async {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    for (final entry in [
+      ('ssd', '201', '问题SSD备份'),
+      ('qq', '202', '查找2020年前的QQ聊天记录'),
+      ('health', '202', '本地心电图分析模型与报告生成'),
+    ]) {
+      c.hosts[entry.$2]!.threads[entry.$1] = CodexThread(
+        id: entry.$1,
+        hostId: entry.$2,
+        title: entry.$3,
+        preview: '',
+        cwd: 'test',
+        projectId: null,
+        pinned: false,
+        status: 'idle',
+        updatedAt: now,
+        createdAt: now,
+      );
+    }
+    for (final phrase in [
+      '备份的问题还在查吗',
+      '我问的是硬盘备份的问题',
+      '那个SSD备份现在有新的进展了吧',
+      '你看一下他最新的那个，那个那个内容结论',
+      '你看一下对不对',
+      '那个SSD备份现在有新的进展了吧，你看一下他最新的那个内容结论',
+    ]) {
+      expect(await d.ask(phrase, voice: true), contains('完成'), reason: phrase);
+      expect(d.current?.id, '201::ssd', reason: phrase);
+    }
+    final before = c.reads;
+    expect(await d.ask('亲爱的这个人，人生', voice: true), '');
+    expect(await d.ask('三种力三种力三种力三种力', voice: true), '');
+    expect(c.reads, before);
+  });
+
+  test(
+    'uncommitted request state is isolated and new sentences merge',
+    () async {
+      await d.ask('201上刚才聊的那个跨端检索');
+      final abandoned = d.fork();
+      await abandoned.ask('202上刚才聊的那个跨端检索');
+      expect(d.current?.id, '201::2');
+      final replacement = d.fork();
+      final speech = Utterance.mergeRequest('202上刚才聊的那个跨端检索', '你看一下对不对');
+      expect(speech, '202上刚才聊的那个跨端检索，你看一下对不对');
+      await replacement.ask(speech, voice: true);
+      expect(replacement.current?.id, '202::2');
+      expect(d.current?.id, '201::2');
+      expect(Utterance.isIncomplete('帮我看一下105手机上'), true);
+      expect(Utterance.isIncomplete('现在那个，呃，怎么被硬盘被'), true);
+      expect(Utterance.noise('三种力三种力三种力三种力'), true);
+    },
+  );
+  test(
+    'discussion range constrains catalog and removes previous context',
+    () async {
+      await d.ask('202上刚才聊的那个跨端检索');
+      expect(d.current?.id, '202::2');
+      expect(await d.ask('讨论范围只看201和Codex最近三天'), contains('近3天'));
+      expect(d.current, isNull);
+      expect(d.context, isEmpty);
+      expect(d.catalog().map((e) => e.host).toSet(), {'201'});
+      expect(d.range.minutes, 4320);
+      expect(d.range.kinds, {'Codex'});
+      expect(await d.ask('恢复默认范围'), contains('近7天'));
+      expect(d.catalog().map((e) => e.host).toSet(), {'201', '202'});
+      final now = DateTime.now();
+      expect(
+        d.range.allows(
+          '201',
+          'Codex',
+          now.subtract(const Duration(days: 8)),
+          now,
+        ),
+        false,
+      );
+      expect(d.range.allows('201', 'T3', now, now), true);
     },
   );
   test(

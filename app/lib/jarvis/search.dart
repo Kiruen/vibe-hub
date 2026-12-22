@@ -4,12 +4,24 @@ String clip(String s, int n) => String.fromCharCodes(s.runes.take(n));
 String norm(String s) =>
     s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9\u3400-\u9fff]'), '');
 String topic(String s) => s
+    .replaceFirst(
+      RegExp(r'[，,]\s*(?:你|请|帮我)?(?:再)?(?:看一下|看看|看下|说一下|告诉我|具体说说).*$'),
+      '',
+    )
+    .replaceAll(RegExp(r'[，,、]\s*(那个|呃|嗯)(?=[，,、])'), '')
     .replaceAll(
       RegExp(
-        r'^(贾维斯|请|帮我|查一下|看看|查看|找一下|搜索|告诉我|汇报一下|那个|关于|查询|一下)+|((的)?(进展如何|进度如何|怎么样了|怎么样|进度|进展|情况|对话|会话|任务|到哪了|了吗|如何|呢|了|[？?。]))+$',
+        r'^(?:贾维斯|请|帮我|我问的是|我问的|我记得)*(?:你?(?:查一下|看一下|看看|查看|找一下|搜索|告诉我|汇报一下|查询)|那个|关于|一下)?|(?:[啊呀吧呢吗了？?。！!]+)$',
       ),
       '',
     )
+    .replaceAll(
+      RegExp(
+        r'的?(?:现在|目前|最新)?(?:有(?:什么|没有|新的?)?)?(?:进展如何|进度如何|最新进展|新的进展|怎么样|进度|进展|情况|到哪|还在查|还在处理|还在运行|还在做|查得怎样|处理得怎样|做得怎样|做完|完成|结果如何|结论)$',
+      ),
+      '',
+    )
+    .replaceFirst(RegExp(r'的(?:问题|对话|会话|任务)$'), '')
     .trim();
 
 class Entry {
@@ -58,23 +70,32 @@ class SearchIndex {
       rank(raw, limit).map((r) => r.$1).toList();
 
   List<(Entry, double)> rank(String raw, int limit) {
+    final literal = norm(raw);
     final q = norm(topic(raw));
-    if (q.isEmpty) return [];
+    if (q.isEmpty && literal.isEmpty) return [];
+    final storageQuery = q.replaceAll(RegExp(r'固态硬盘|硬盘|磁盘'), 'ssd');
     final grams = _grams(q);
     final weights = {
       for (final g in grams) g: log(2 + data.length / (1 + (df[g] ?? 0))),
     };
     final total = weights.values.fold(0.0, (a, b) => a + b);
     final ranked = <(Entry, double)>[];
+    final order = {for (var i = 0; i < data.length; i++) data[i].id: i};
     for (final e in data) {
       if (e.name.isEmpty) continue;
       double score = 0;
-      if (e.name == q) {
+      if (e.name == literal) {
+        score = 110;
+      } else if (e.name == q) {
         score = 100;
+      } else if (literal.length >= 3 && e.name.contains(literal)) {
+        score = 24 + literal.length / e.name.length;
+      } else if (q.isNotEmpty && e.name.contains(q)) {
+        score = 20 + q.length / e.name.length;
+      } else if (storageQuery != q && e.name.contains(storageQuery)) {
+        score = 16 + storageQuery.length / e.name.length;
       } else if (_nearTitle(q, e.name)) {
         score = 18;
-      } else if (e.name.contains(q)) {
-        score = 12 + q.length / e.name.length;
       } else if (q.contains(e.name) && e.name.length >= 3) {
         score = 9 + e.name.length / q.length;
       } else {
@@ -83,11 +104,14 @@ class SearchIndex {
           if (e.grams.contains(g)) sum += weights[g]!;
         }
         if (total > 0 && sum / total >= .24) score = sum / total * 7;
-        if (e.body.contains(q)) score += 4;
+        if (q.isNotEmpty && e.body.contains(q)) score += 4;
       }
       if (score > 0) ranked.add((e, score));
     }
-    ranked.sort((a, b) => b.$2.compareTo(a.$2));
+    ranked.sort((a, b) {
+      final score = b.$2.compareTo(a.$2);
+      return score != 0 ? score : order[a.$1.id]!.compareTo(order[b.$1.id]!);
+    });
     return ranked.take(limit).toList();
   }
 }

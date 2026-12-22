@@ -8,6 +8,8 @@ import 'attention.dart';
 import 'dispatcher.dart';
 import 'nls.dart';
 import 'utterance.dart';
+import 'journal.dart';
+import 'scope.dart';
 
 /// The voice session belongs to the client, independently of its screen.
 class JarvisSession extends ChangeNotifier {
@@ -18,12 +20,14 @@ class JarvisSession extends ChangeNotifier {
 
   JarvisSession(CodexClient client)
     : d = Dispatcher(client),
-      nls = NlsStream(client) {
+      nls = NlsStream(client),
+      journal = JarvisJournal(client) {
     voice.setMethodCallHandler(event);
   }
 
-  final Dispatcher d;
+  Dispatcher d;
   final NlsStream nls;
+  final JarvisJournal journal;
   bool _fallback = false, _usingNls = false;
   int _nlsFailures = 0;
   final attention = Attention();
@@ -37,7 +41,11 @@ class JarvisSession extends ChangeNotifier {
   Timer? _timer;
   Timer? _utteranceTimer;
   final _utterance = Utterance();
+  String _inFlightText = '';
+  bool _inFlightVoice = false;
+  bool _executingConfirmation = false;
   String? _queuedAsk;
+  int _requestSerial = 0;
   String microphone = '麦克风待命';
   int _errors = 0, _epoch = 0;
   int finalCount = 0, acceptedCount = 0;
@@ -58,6 +66,7 @@ class JarvisSession extends ChangeNotifier {
             .map((e) => (e[0].toString(), e[1].toString())),
       );
     } catch (_) {}
+    await journal.init(log);
     asr = p.getString('j.asr') ?? 'auto';
     if (!(p.getBool('j.nlsMigrated') ?? false)) {
       if (asr.isEmpty) asr = 'auto';
@@ -72,11 +81,17 @@ class JarvisSession extends ChangeNotifier {
       ..requireWake = p.getBool('j.require') ?? true
       ..confirmWake = p.getBool('j.confirm') ?? true
       ..filter = p.getBool('j.filter') ?? true
+      ..guardIncomplete = p.getBool('j.guardIncomplete') ?? true
       ..follow = p.getBool('j.follow') ?? true
       ..seconds = p.getInt('j.seconds') ?? 12
       ..min = p.getDouble('j.min') ?? .65
       ..confirmMin = p.getDouble('j.confirmMin') ?? .85;
     d.count = p.getInt('j.count') ?? 4;
+    d.range = DiscussionRange(
+      minutes: p.getInt('j.scopeMinutes') ?? 10080,
+      hosts: (p.getStringList('j.scopeHosts') ?? []).toSet(),
+      kinds: (p.getStringList('j.scopeKinds') ?? []).toSet(),
+    );
     final savedLength = p.getInt('j.length');
     d.length = savedLength ?? 80;
     if (!(p.getBool('j.conciseDefaultMigrated') ?? false)) {
@@ -127,6 +142,7 @@ class JarvisSession extends ChangeNotifier {
     await p.setBool('j.require', attention.requireWake);
     await p.setBool('j.confirm', attention.confirmWake);
     await p.setBool('j.filter', attention.filter);
+    await p.setBool('j.guardIncomplete', attention.guardIncomplete);
     await p.setBool('j.follow', attention.follow);
     await p.setInt('j.seconds', attention.seconds);
     await p.setDouble('j.min', attention.min);
@@ -146,7 +162,15 @@ class JarvisSession extends ChangeNotifier {
     } catch (_) {}
     await p.setInt('j.length', d.length);
     await p.setInt('j.count', d.count);
+    await saveRange();
     changed();
+  }
+
+  Future<void> saveRange() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setInt('j.scopeMinutes', d.range.minutes);
+    await p.setStringList('j.scopeHosts', d.range.hosts.toList());
+    await p.setStringList('j.scopeKinds', d.range.kinds.toList());
   }
 
   void changed({bool publish = true}) {
@@ -248,6 +272,10 @@ class JarvisSession extends ChangeNotifier {
     _utteranceTimer?.cancel();
     _utterance.clear();
     _queuedAsk = null;
+    _inFlightText = '';
+    _requestSerial++;
+    busy = false;
+    _executingConfirmation = false;
     nls.stop();
     _usingNls = false;
     d.cancel();
@@ -263,7 +291,7 @@ class JarvisSession extends ChangeNotifier {
   void listen([int delay = 120]) {
     _timer?.cancel();
     _timer = Timer(Duration(milliseconds: delay), () {
-      if (!active || busy || speaking) return;
+      if (!active || speaking) return;
       if (_usingNls && nls.connected) {
         status = 'NLS 聆听中';
         changed();
@@ -349,13 +377,24 @@ class JarvisSession extends ChangeNotifier {
     bool streaming = false,
   }) async {
     finalCount++;
-    if (speaking && Utterance.echoes(s, reply)) return;
+    if (speaking && Utterance.echoes(s, reply)) {
+      journal.record('recognized', request: s, reason: 'echo');
+      return;
+    }
+    if (attention.guardIncomplete && Utterance.noise(s)) {
+      journal.record('recognized', request: s, reason: 'noise');
+      if (!streaming) listen();
+      return;
+    }
     if (speaking) await interruptSpeech();
     heard = s;
     partial = '';
-    if (streaming) {
+    if (streaming ||
+        (attention.guardIncomplete &&
+            (!_utterance.isEmpty || Utterance.isIncomplete(s)))) {
       _utterance.add(s);
       _scheduleUtterance();
+      if (!streaming) listen(180);
       changed();
       return;
     }
@@ -365,16 +404,25 @@ class JarvisSession extends ChangeNotifier {
   void _scheduleUtterance() {
     _utteranceTimer?.cancel();
     _utteranceTimer = Timer(
-      Duration(milliseconds: _utterance.incomplete ? 3500 : 650),
+      Duration(
+        milliseconds: attention.guardIncomplete && _utterance.incomplete
+            ? 3500
+            : 850,
+      ),
       () {
         if (!active || _utterance.isEmpty) return;
-        if (_utterance.incomplete) {
+        if (attention.guardIncomplete && _utterance.incomplete) {
           // Wait for the rest of the thought rather than search an incomplete sentence.
           feedback = '等待补充';
-          _utteranceTimer = Timer(
-            const Duration(seconds: 12),
-            () => _utterance.clear(),
-          );
+          _utteranceTimer = Timer(const Duration(seconds: 12), () {
+            journal.record(
+              'recognized',
+              request: _utterance.take(),
+              reason: 'incomplete',
+            );
+            feedback = '已忽略未完成句子';
+            changed();
+          });
           changed();
           return;
         }
@@ -403,8 +451,15 @@ class JarvisSession extends ChangeNotifier {
       confidence,
       DateTime.now(),
       pending: d.pending,
+      continuing: busy && _inFlightVoice && !_executingConfirmation,
     );
     if (q == null) {
+      journal.record(
+        'recognized',
+        request: s,
+        reason: attention.lastReason,
+        confidence: confidence,
+      );
       feedback = attention.lastReason;
       if (!streaming)
         listen();
@@ -414,9 +469,15 @@ class JarvisSession extends ChangeNotifier {
       return;
     }
     acceptedCount++;
+    journal.record(
+      'recognized',
+      request: s,
+      reason: 'accepted',
+      confidence: confidence,
+    );
     attention.lastReply = DateTime.now();
     feedback = '已识别';
-    await ask(q);
+    await ask(q, voiceInput: true);
   }
 
   Future<void> event(MethodCall call) async {
@@ -503,7 +564,7 @@ class JarvisSession extends ChangeNotifier {
     }
   }
 
-  Future<void> ask(String s) async {
+  Future<void> ask(String s, {bool voiceInput = false}) async {
     s = s.trim();
     if (!ready || s.isEmpty) return;
     if (['停止待命', '退出贾维斯', '停止监听'].contains(s)) {
@@ -512,45 +573,87 @@ class JarvisSession extends ChangeNotifier {
     }
     if (speaking) await interruptSpeech();
     attention.lastReply = DateTime.now();
-    if (busy) {
-      _queuedAsk = s;
+    if (_executingConfirmation) {
+      _queuedAsk = Utterance.mergeRequest(_queuedAsk ?? '', s);
       feedback = '收到新指令';
       changed();
       return;
     }
+    if (busy && voiceInput && _inFlightVoice) {
+      journal.record('superseded', request: _inFlightText, reason: 'merged');
+      s = Utterance.mergeRequest(_inFlightText, s);
+      feedback = '已合并补充，重新调度';
+    }
+    // Confirmation cannot be performed by a speculative or superseded turn.
+    if (busy && s == '确认执行') return;
+    final serial = ++_requestSerial;
     final epoch = _epoch;
+    _inFlightText = s;
+    _inFlightVoice = voiceInput;
+    _executingConfirmation = s == '确认执行' && d.pending;
     _timer?.cancel();
     final duplex = active && _usingNls && nls.connected;
-    if (!duplex) {
-      nls.stop();
-      _usingNls = false;
-    }
     busy = true;
     speaking = false;
     status = '调度中';
     level = 0;
     partial = '';
-    log.insert(0, ('我', s));
     changed();
-    if (active && !duplex) await native('quiet');
+    if (active && !duplex && voiceInput) listen(180);
     final stopwatch = Stopwatch()..start();
+    journal.record('request', request: s);
     String result;
+    if (!d.ai.enabled || (d.ai.provider == 'auto' && d.ai.proxy == null)) {
+      await configureGateway();
+    }
+    if (epoch != _epoch || serial != _requestSerial) return;
+    final work = d.fork();
     try {
-      if (!d.ai.enabled || d.ai.proxy == null) unawaited(configureGateway());
-      d.confirmationPrefix = attention.confirmWake ? attention.names.first : '';
-      result = await d.ask(s);
+      work.confirmationPrefix = attention.confirmWake
+          ? attention.names.first
+          : '';
+      result = await work.ask(
+        s,
+        voice: voiceInput && attention.guardIncomplete,
+      );
     } on StateError {
       result = '主机或会话不明确，请核对名称。';
     } catch (_) {
-      d.cancel();
+      work.cancel();
       result = '未能获取会话，请检查连接。';
     }
+    // A new ASR fragment may already be forming when the RPC finishes.
+    if (voiceInput && !_executingConfirmation) {
+      final wait = Stopwatch()..start();
+      while (epoch == _epoch &&
+          serial == _requestSerial &&
+          (partial.isNotEmpty || !_utterance.isEmpty) &&
+          wait.elapsedMilliseconds < 4000) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }
+    if (epoch != _epoch || serial != _requestSerial) return;
+    _executingConfirmation = false;
+    _inFlightText = '';
     busy = false;
-    if (epoch != _epoch) {
-      d.cancel();
+    journal.record(
+      'result',
+      request: s,
+      response: result,
+      reason: work.decision,
+      target: result.isEmpty ? '' : work.current?.id ?? '',
+      elapsedMs: stopwatch.elapsedMilliseconds,
+    );
+    if (result.isEmpty) {
+      feedback = '已忽略无关或未说完的语音';
+      status = active ? '聆听中' : '文字模式';
+      if (active && !duplex) listen();
       changed();
       return;
     }
+    d = work;
+    if (work.decision == 'scope-change') unawaited(saveRange());
+    log.insert(0, ('我', s));
     reply = result;
     final cache = d.ai.cached;
     log.insert(0, (

@@ -6,6 +6,7 @@ import 'dispatcher.dart';
 import 'attention.dart';
 import 'session.dart';
 import 'model_settings.dart';
+import 'scope.dart';
 
 class JarvisScreen extends StatefulWidget {
   final CodexClient client;
@@ -62,6 +63,135 @@ class _JarvisState extends State<JarvisScreen> {
       context,
     ).push(MaterialPageRoute(builder: (_) => JarvisModelSettings(session)));
     if (mounted && resume) await start();
+  }
+
+  Future<void> scopeSettings() async {
+    final resume = active;
+    if (resume) stop();
+    var minutes = d.range.minutes;
+    final hosts = d.range.hosts.toSet();
+    final kinds = d.range.kinds.toSet();
+    final durations = {
+      60,
+      1440,
+      4320,
+      10080,
+      20160,
+      43200,
+      129600,
+      0,
+      minutes,
+    }.toList();
+    final applied = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text('讨论范围', style: TextStyle(fontSize: 20)),
+                    ),
+                    TextButton(
+                      onPressed: () => update(() {
+                        minutes = 10080;
+                        hosts.clear();
+                        kinds.clear();
+                      }),
+                      child: const Text('恢复默认'),
+                    ),
+                  ],
+                ),
+                const Text('时间'),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final value in durations)
+                      ChoiceChip(
+                        label: Text(DiscussionRange(minutes: value).timeLabel),
+                        selected: minutes == value,
+                        onSelected: (_) => update(() => minutes = value),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                const Text('机器'),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('全部'),
+                      selected: hosts.isEmpty,
+                      onSelected: (_) => update(hosts.clear),
+                    ),
+                    for (final h in widget.client.hostList)
+                      FilterChip(
+                        label: Text(widget.client.hostShortLabel(h.id)),
+                        selected: hosts.contains(
+                          widget.client.hostShortLabel(h.id),
+                        ),
+                        onSelected: (v) => update(() {
+                          final label = widget.client.hostShortLabel(h.id);
+                          if (v) {
+                            hosts.add(label);
+                          } else {
+                            hosts.remove(label);
+                          }
+                        }),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                const Text('Harness'),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('全部'),
+                      selected: kinds.isEmpty,
+                      onSelected: (_) => update(kinds.clear),
+                    ),
+                    for (final kind in DiscussionRange.harnesses)
+                      FilterChip(
+                        label: Text(kind),
+                        selected: kinds.contains(kind),
+                        onSelected: (v) => update(() {
+                          if (v) {
+                            kinds.add(kind);
+                          } else {
+                            kinds.remove(kind);
+                          }
+                        }),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: const Text('应用范围'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (applied == true) {
+      d.setRange(DiscussionRange(minutes: minutes, hosts: hosts, kinds: kinds));
+      await session.saveRange();
+      refresh();
+    }
+    if (resume) await start();
   }
 
   Future<void> jumpToReference(Map source) async {
@@ -265,6 +395,12 @@ class _JarvisState extends State<JarvisScreen> {
                     (v) => attention.confirmMin = v / 100,
                   ),
                 ],
+                SwitchListTile(
+                  title: const Text('过滤未成句、噪音和无关语音'),
+                  subtitle: const Text('等待话说完，再发出查询'),
+                  value: attention.guardIncomplete,
+                  onChanged: (v) => update(() => attention.guardIncomplete = v),
+                ),
                 slider(
                   '候选数',
                   d.count.toDouble(),
@@ -364,6 +500,18 @@ class _JarvisState extends State<JarvisScreen> {
                     style: const TextStyle(color: Colors.white54),
                   ),
                 ],
+              ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: busy || !ready ? null : scopeSettings,
+                  icon: const Icon(Icons.filter_alt_outlined, size: 18),
+                  label: Text(
+                    d.range.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ),
               const Divider(),
               Expanded(

@@ -15,6 +15,7 @@ import { createChatGptModule } from './chatgpt.mjs';
 import { createT3Store } from './t3_store.mjs';
 import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
+import { createJarvisJournal } from './jarvis_journal.mjs';
 import { steerDesktop } from './desktop_owner.mjs';
 import { buildContextHandoff } from './providers/handoff.mjs';
 import {
@@ -29,6 +30,7 @@ import { createAntigravityProvider } from './providers/antigravity.mjs';
 
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
+const jarvisJournal = createJarvisJournal(codexHome);
 const chatgpt = createChatGptModule(codexHome);
 const antigravity = createAntigravityProvider();
 const allowedMediaPaths = new Set();
@@ -505,6 +507,7 @@ function buildCatalog() {
               : 'idle',
           updatedAt: effectiveUpdated,
           createdAt: row.created_at || ovMeta?.createdAt || effectiveUpdated,
+          provider: threadLastProvider.get(row.id) || ovMeta?.provider || 'codex',
         },
       ];
     }),
@@ -525,6 +528,7 @@ function buildCatalog() {
       status: antigravity.isRunning(tid) ? 'active' : 'idle',
       updatedAt: Number(ovMeta.updatedAt) || Math.floor(Date.now() / 1000),
       createdAt: Number(ovMeta.createdAt) || Math.floor(Date.now() / 1000),
+      provider: ovMeta.provider || 'antigravity',
     });
   }
 
@@ -670,7 +674,7 @@ function page(threadId, before) {
   };
 }
 
-async function snapshotThread(threadId) {
+async function snapshotThread(threadId, { fresh = false } = {}) {
   if (String(threadId || '').startsWith('t3:')) {
     const t3 = t3Store.readThread(threadId);
     if (!t3) throw new Error('本机没有找到该 T3 会话');
@@ -731,8 +735,14 @@ async function snapshotThread(threadId) {
     }
   }
   // 历史库落后于 rollout（paginated 长对话）：以官方 app-server 的完整历史为准
-  if (!hasOverlay && !freshThreads.has(threadId) && historyLagInfo(threadId).lagging) {
-    const full = await loadAppHistory(threadId);
+  if (!hasOverlay && !freshThreads.has(threadId) &&
+      (historyLagInfo(threadId).lagging || (fresh && row.history_mode === 'paginated'))) {
+    let full;
+    if (fresh) {
+      try { full = await fetchAppHistoryPage(threadId); } catch { full = null; }
+    } else {
+      full = await loadAppHistory(threadId);
+    }
     if (full?.items?.length) {
       records.items = full.items;
       records.more = full.more;
@@ -1344,6 +1354,12 @@ function listWorkspaceFiles(cwd, query = '', limit = 80) {
 
 async function handleRequest(method, params, source, clientWs) {
   let { threadId } = params || {};
+  if (method === 'jarvis.journal.append') return jarvisJournal.append(params?.events);
+  if (method === 'jarvis.journal.read') return jarvisJournal.read(params);
+  if (method === 'jarvis.refresh') {
+    publishCatalog();
+    return { refreshedAt: Date.now() };
+  }
   if (method === 'jarvis.nlsToken') {
     return nlsToken(codexHome);
   }
@@ -1404,7 +1420,7 @@ async function handleRequest(method, params, source, clientWs) {
     return page(threadId, params.before);
   }
   if (method === 'thread.read' || method === 'thread.subscribe') {
-    const value = await snapshotThread(threadId);
+    const value = await snapshotThread(threadId, { fresh: method === 'thread.read' && params?.fresh === true });
     if (method === 'thread.subscribe') {
       addSubscription(threadId, value, source, clientWs);
     }
@@ -2206,6 +2222,25 @@ async function handleRequest(method, params, source, clientWs) {
 // ============================================================
 const httpServer = createServer((req, res) => {
   const url = new URL(req.url || '/', 'http://localhost');
+  if (url.pathname === '/api/jarvis/journal' && req.method === 'GET') {
+    if (!safeEqual(extractToken(req), accessToken)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    try {
+      const result = jarvisJournal.read({
+        limit: url.searchParams.get('limit'),
+        before: url.searchParams.get('before'),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(result));
+    } catch {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Journal unavailable' }));
+    }
+    return;
+  }
   if (url.pathname === '/api/apk' && req.method === 'GET') {
     if (!safeEqual(extractToken(req), accessToken)) {
       res.writeHead(401, { 'Content-Type': 'application/json' });

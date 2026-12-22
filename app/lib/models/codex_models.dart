@@ -78,6 +78,7 @@ class CodexThread {
   final String status; // active, idle, archived
   final int updatedAt; // unix seconds
   final int createdAt; // unix seconds
+  final String provider;
 
   const CodexThread({
     required this.id,
@@ -90,6 +91,7 @@ class CodexThread {
     required this.status,
     required this.updatedAt,
     required this.createdAt,
+    this.provider = '',
   });
 
   bool get isActive => status == 'active';
@@ -117,6 +119,7 @@ class CodexThread {
       status: status ?? this.status,
       updatedAt: updatedAt ?? this.updatedAt,
       createdAt: createdAt,
+      provider: provider,
     );
   }
 
@@ -132,6 +135,7 @@ class CodexThread {
       status: (json['status'] ?? 'idle').toString(),
       updatedAt: (json['updatedAt'] is num) ? (json['updatedAt'] as num).toInt() : 0,
       createdAt: (json['createdAt'] is num) ? (json['createdAt'] as num).toInt() : 0,
+      provider: (json['provider'] ?? '').toString(),
     );
   }
 
@@ -146,6 +150,7 @@ class CodexThread {
         'status': status,
         'updatedAt': updatedAt,
         'createdAt': createdAt,
+        if (provider.isNotEmpty) 'provider': provider,
       };
 }
 

@@ -161,3 +161,98 @@ class Scope {
     );
   }
 }
+
+/// A persistent browsing boundary. Per-turn time/host restrictions are
+/// intersected with this boundary before any titles, bodies or context are read.
+class DiscussionRange {
+  const DiscussionRange({
+    this.minutes = 7 * 24 * 60,
+    this.hosts = const {},
+    this.kinds = const {},
+  });
+  final int minutes;
+  final Set<String> hosts;
+  final Set<String> kinds;
+  static const harnesses = ['Codex', 'T3', 'Antigravity', 'ChatGPT'];
+
+  String get timeLabel => minutes == 0
+      ? '全部历史'
+      : minutes % 1440 == 0
+      ? '近' + (minutes ~/ 1440).toString() + '天'
+      : minutes % 60 == 0
+      ? '近' + (minutes ~/ 60).toString() + '小时'
+      : '近' + minutes.toString() + '分钟';
+  String get label => [
+    timeLabel,
+    hosts.isEmpty ? '所有机器' : hosts.join('、'),
+    kinds.isEmpty ? '所有 Harness' : kinds.join('、'),
+  ].join(' · ');
+
+  bool allows(String host, String kind, DateTime time, DateTime now) =>
+      (hosts.isEmpty || hosts.contains(host)) &&
+      (kinds.isEmpty || kinds.contains(kind)) &&
+      (minutes == 0 ||
+          !time.isBefore(now.subtract(Duration(minutes: minutes))));
+
+  DiscussionRange? change(
+    String raw,
+    Iterable<String> knownHosts,
+    DateTime now,
+  ) {
+    final text = raw.trim();
+    if (!RegExp(
+      r'^(?:请|帮我|把|将)*(?:讨论范围|检索范围|搜索范围|范围|只看|仅看|限定|限制|恢复默认范围|重置范围)',
+    ).hasMatch(text))
+      return null;
+    if (RegExp(r'恢复默认范围|重置范围').hasMatch(text)) return const DiscussionRange();
+    var nextMinutes = minutes;
+    var nextHosts = hosts;
+    var nextKinds = kinds;
+    var matched = false;
+    final range = Scope.parse(text, knownHosts, now);
+    if (range.after != null) {
+      nextMinutes = now.difference(range.after!).inMinutes;
+      matched = true;
+    }
+    if (RegExp(r'全部历史|所有时间|不限时间|时间不限').hasMatch(text)) {
+      nextMinutes = 0;
+      matched = true;
+    }
+    final selected = knownHosts
+        .where(
+          (host) => RegExp(
+            r'(?<![0-9])' + RegExp.escape(host) + r'(?![0-9])',
+            caseSensitive: false,
+          ).hasMatch(text),
+        )
+        .toSet();
+    if (selected.isNotEmpty) {
+      nextHosts = selected;
+      matched = true;
+    }
+    if (RegExp(r'所有(?:机器|主机|服务器)|全部(?:机器|主机|服务器)').hasMatch(text)) {
+      nextHosts = {};
+      matched = true;
+    }
+    final selectedKinds = harnesses
+        .where((kind) => text.toLowerCase().contains(kind.toLowerCase()))
+        .toSet();
+    if (selectedKinds.isNotEmpty) {
+      nextKinds = selectedKinds;
+      matched = true;
+    }
+    if (RegExp(
+      r'(?:所有|全部)(?:\s*harness|引擎|客户端|会话类型)',
+      caseSensitive: false,
+    ).hasMatch(text)) {
+      nextKinds = {};
+      matched = true;
+    }
+    if (!matched) return null;
+    return DiscussionRange(
+      minutes: nextMinutes,
+      hosts: nextHosts,
+      kinds: nextKinds,
+    );
+  }
+}
