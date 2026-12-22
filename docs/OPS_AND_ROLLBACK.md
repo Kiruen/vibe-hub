@@ -78,3 +78,9 @@
 - 桌面启动实测发现组织设置读取出现协议错误，已撤销两台主机的 CLI 路径覆盖，并暂停 `-Enable`。待兼容正式桌面启动协议后再启用。
 - 桌面运行中的回合由适配器记录在 Codex 数据目录的本机端点文件内，Bridge 优先向当前回合提交补充指令。普通会话仍可发送，端点不可用时沿用原有投递逻辑。
 - 若桌面启动异常，在同一用户下运行 `powershell -ExecutionPolicy Bypass -File scripts/install_desktop_steering.ps1 -Disable` 并重新启动 Codex 应用，恢复原 CLI 路径设置。
+
+## 8. Antigravity 后台任务超时
+
+- Bridge 部署更新 `index.mjs` 与 `providers/antigravity.mjs`，备份原文件后重启原计划任务。回滚时恢复两个文件并重启。
+- 普通静默超时为 180 秒。运行中的命令或 CLI 明确报告等待后台任务时，静默上限延长到 30 分钟，界面显示等待状态。中断或超时后保留已输出内容，避免重新执行可能已产生副作用的命令。
+- `/health` 新增 `antigravityActiveTurns`，更新前与 `bridgeActiveTurns`、`busySends` 一起确认无在途工作。

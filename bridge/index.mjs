@@ -1898,6 +1898,9 @@ async function handleRequest(method, params, source, clientWs) {
     ? 'antigravity'
     : String(params?.provider || 'codex').trim().toLowerCase();
   if ((method === 'thread.send' || method === 'thread.start') && targetProvider === 'antigravity') {
+    if (threadId && antigravity.isRunning(threadId)) {
+      throw new Error('Antigravity 正在执行该会话，请等待当前任务完成');
+    }
     if (method === 'thread.start' && !threadId) {
       await app.ensure();
       const cwd = params.cwd || projectData[0]?.path;
@@ -2113,6 +2116,12 @@ async function handleRequest(method, params, source, clientWs) {
           thinkingItem.status = 'completed';
           emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
         }
+        for (const tItem of toolItems.values()) {
+          if (tItem.status === 'inProgress') {
+            tItem.status = 'failed';
+            emitThreadEvent(threadId, { kind: 'item', item: { ...tItem } });
+          }
+        }
         assistantItem.text = assistantItem.text
           ? `${assistantItem.text}\n\n⚠️ Antigravity 中断：${err.message}`
           : `⚠️ Antigravity 调用失败：${err.message}`;
@@ -2240,6 +2249,7 @@ const httpServer = createServer((req, res) => {
         directPort,
         uptimeSec: Math.floor(process.uptime()),
         bridgeActiveTurns: activeTurns.size,
+        antigravityActiveTurns: antigravity.activeCount(),
         busySends: busyOperation.size,
       }),
     );

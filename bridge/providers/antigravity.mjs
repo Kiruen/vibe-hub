@@ -92,7 +92,7 @@ export function extractStreamJsonText(ev) {
   return { text: '', replace: false };
 }
 
-export function createAntigravityProvider() {
+export function createAntigravityProvider({ spawnProcess = spawn, idleMs = 180_000, backgroundIdleMs = 30 * 60_000 } = {}) {
   let cachedModels = null;
   let cachedAt = 0;
   let cachedLoggedIn = false;
@@ -183,7 +183,7 @@ export function createAntigravityProvider() {
         return await sendTurnOnce(opts);
       } catch (err) {
         const msg = err?.message || String(err || '');
-        if (attempt < maxAttempts && isTransientAgyError(msg)) {
+        if (attempt < maxAttempts && err.retrySafe && isTransientAgyError(msg)) {
           opts.onThinkingDelta?.(
             `\n[自愈重试 ${attempt}/${maxAttempts - 1}] 检测到临时波动（${msg.slice(0, 80)}），2.5 秒后自动重试...\n`,
             `[自愈重试 ${attempt}/${maxAttempts - 1}] 检测到临时波动，正在自动重试...`,
@@ -226,40 +226,47 @@ export function createAntigravityProvider() {
     args.push('-p', promptText);
 
     return new Promise((resolve, reject) => {
-      const child = spawn(bin, args, {
+      if (activeProcs.has(threadId)) {
+        reject(new Error('Antigravity 正在执行该会话，请等待当前任务完成'));
+        return;
+      }
+      const child = spawnProcess(bin, args, {
         cwd: cwd && existsSync(cwd) ? cwd : homedir(),
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      activeProcs.set(threadId, child);
+      const operation = { child, stopReason: '' };
+      activeProcs.set(threadId, operation);
 
       let buf = '';
-      let rawStdout = '';
       let stderrText = '';
       let fullReply = '';
       let fullThinking = '';
       let stepSeq = 0;
       let settled = false;
+      let waitingForBackground = false;
+      const runningCommands = new Set();
 
-      // Safety watchdog: if agy produces zero output for 180s, terminate cleanly
+      // Background commands may be silent for several minutes (e.g. Gradle builds).
       let idleTimer = null;
       const resetIdleTimer = () => {
         if (idleTimer) clearTimeout(idleTimer);
+        const limit = waitingForBackground || runningCommands.size ? backgroundIdleMs : idleMs;
         idleTimer = setTimeout(() => {
           if (!settled && !child.killed) {
-            stderrText += '\nAntigravity 响应超时（超过 180 秒无新输出），已自动中断';
+            operation.stopReason = `Antigravity 响应超时（${Math.round(limit / 1000)} 秒无新输出），已中断；请检查后台任务状态后继续`;
             child.kill();
           }
-        }, 180_000);
+        }, limit);
       };
       resetIdleTimer();
 
       const handleLine = (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
-        rawStdout += trimmed + '\n';
         try {
           const ev = JSON.parse(trimmed);
+          waitingForBackground = false;
           const cid =
             ev.conversation_id ||
             ev.conversationId ||
@@ -384,6 +391,10 @@ export function createAntigravityProvider() {
                   stateUpper === 'DONE' || stateUpper === 'COMPLETED' || stateUpper === 'SUCCESS' || su.done === true
                     ? 'completed'
                     : (stateUpper === 'FAILED' || stateUpper === 'ERROR' ? 'failed' : 'inProgress');
+                if (/run_command|execute_command|shell_command/i.test(toolName)) {
+                  if (status === 'inProgress') runningCommands.add(stepId);
+                  else runningCommands.delete(stepId);
+                }
                 onToolStep?.({
                   stepId,
                   title: shortTarget ? `${toolName} · ${shortTarget.slice(0, 60)}` : toolName.slice(0, 80),
@@ -416,7 +427,6 @@ export function createAntigravityProvider() {
       };
 
       child.stdout.on('data', (chunk) => {
-        resetIdleTimer();
         buf += chunk.toString('utf8');
         let nl;
         while ((nl = buf.indexOf('\n')) >= 0) {
@@ -424,12 +434,19 @@ export function createAntigravityProvider() {
           buf = buf.slice(nl + 1);
           handleLine(line);
         }
+        resetIdleTimer();
       });
 
       child.stderr.on('data', (chunk) => {
-        resetIdleTimer();
         const s = chunk.toString('utf8');
         stderrText += s;
+        if (!waitingForBackground && /root agent idle;\s*waiting for \d+ background task\(s\) to finish/i.test(stderrText.slice(-1024))) {
+          waitingForBackground = true;
+          const notice = '\n正在等待 Antigravity 后台任务完成，请稍候。\n';
+          fullThinking += notice;
+          onThinkingDelta?.(notice, fullThinking);
+        }
+        resetIdleTimer();
         if (/authentication required|please sign in/i.test(stderrText) && !child.killed) {
           cachedLoggedIn = false;
           child.kill();
@@ -440,16 +457,17 @@ export function createAntigravityProvider() {
         if (idleTimer) clearTimeout(idleTimer);
         settled = true;
         activeProcs.delete(threadId);
-        reject(new Error(`启动 Antigravity 失败: ${err.message}`));
+        reject(Object.assign(new Error(`启动 Antigravity 失败: ${err.message}`), { retrySafe: !child.pid }));
       });
 
       child.on('close', (code) => {
+        if (settled) return;
         if (idleTimer) clearTimeout(idleTimer);
         settled = true;
         activeProcs.delete(threadId);
         if (buf.trim()) handleLine(buf);
-        if (code !== 0 && !fullReply) {
-          const msg = stderrText.trim() || `Antigravity 退出码 ${code}`;
+        if (operation.stopReason || code !== 0) {
+          const msg = operation.stopReason || stderrText.trim() || `Antigravity 退出码 ${code}`;
           if (/sign in|authentication required/i.test(msg)) {
             cachedLoggedIn = false;
             reject(new Error('当前主机 Antigravity CLI 尚未登录，请打开主机管理页 http://127.0.0.1:17880/ 点「登录 Antigravity」'));
@@ -465,10 +483,10 @@ export function createAntigravityProvider() {
   }
 
   function interrupt(threadId) {
-    const proc = activeProcs.get(threadId);
-    if (proc && !proc.killed) {
-      proc.kill();
-      activeProcs.delete(threadId);
+    const operation = activeProcs.get(threadId);
+    if (operation && !operation.child.killed) {
+      operation.stopReason = '用户已中断 Antigravity 任务';
+      operation.child.kill();
       return true;
     }
     return false;
@@ -506,8 +524,7 @@ export function createAntigravityProvider() {
   }
 
   function isRunning(threadId) {
-    const proc = activeProcs.get(threadId);
-    return Boolean(proc && !proc.killed);
+    return activeProcs.has(threadId);
   }
 
   function hasConversation(threadId) {
@@ -526,6 +543,7 @@ export function createAntigravityProvider() {
     sendTurn,
     interrupt,
     isRunning,
+    activeCount: () => activeProcs.size,
     hasConversation,
     resetConversation,
     getUsage,
