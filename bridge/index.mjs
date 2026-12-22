@@ -15,6 +15,7 @@ import { createChatGptModule } from './chatgpt.mjs';
 import { createT3Store } from './t3_store.mjs';
 import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
+import { steerDesktop } from './desktop_owner.mjs';
 import { buildContextHandoff } from './providers/handoff.mjs';
 import {
   computeHistoryLag,
@@ -1126,6 +1127,10 @@ async function deliver(params, newThread, messageId) {
     };
     const turnId = current();
     const submission = {threadId, clientUserMessageId: messageId, input: userInput(params, savedAttachments)};
+    if (!activeTurns.has(threadId)) {
+      const desktopResult = await steerDesktop(codexHome, submission, turnId);
+      if (desktopResult) return desktopResult;
+    }
     if (turnId) {
       const result = await steer(app, submission, turnId, current);
       if (result) return result;
