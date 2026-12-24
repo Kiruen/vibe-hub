@@ -72,3 +72,28 @@ test('explicit interruption after partial output is not reported as success or r
   assert.equal(completed, false);
   assert.equal(launches(), 1);
 });
+
+test('default background idle timeout is 10 minutes and invokes killProcess hook', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const child = new EventEmitter();
+  child.pid = 456;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  let killedPid = null;
+  const provider = createAntigravityProvider({
+    spawnProcess: () => child,
+    killProcess: (c) => {
+      killedPid = c.pid;
+      c.killed = true;
+      c.emit('close', null);
+    },
+  });
+  const turn = provider.sendTurn({ threadId: 'default-bg', text: 'build' });
+  const rejected = assert.rejects(turn, /600 秒.*进程树/);
+  child.stderr.write('root agent idle; waiting for 1 background task(s) to finish\n');
+  t.mock.timers.tick(599_000);
+  assert.equal(killedPid, null);
+  t.mock.timers.tick(1_000);
+  await rejected;
+  assert.equal(killedPid, 456);
+});

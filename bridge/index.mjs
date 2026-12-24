@@ -27,6 +27,7 @@ import {
   toSeconds,
 } from './history_lag.mjs';
 import { createAntigravityProvider } from './providers/antigravity.mjs';
+import { createT3CliClient } from './providers/t3_cli.mjs';
 
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
@@ -43,6 +44,7 @@ function allowMediaPath(p) {
   }
 }
 const t3Store = createT3Store(undefined, allowMediaPath);
+const t3Cli = createT3CliClient();
 
 function readCodexDefaults() {
   try {
@@ -60,6 +62,7 @@ function readCodexDefaults() {
   }
 }
 const threadLastProvider = new Map(); // threadId -> 'codex' | 'antigravity'
+const pendingAgyQueue = new Map(); // threadId -> Array<queued send payload>
 const threadProviderOverlays = new Map(); // threadId -> ChatItem[]
 const threadOverlayMeta = new Map(); // threadId -> { title, preview, cwd, createdAt, updatedAt, provider }
 const overlayStorePath = join(codexHome, 'antigravity-overlays.json');
@@ -1427,9 +1430,13 @@ async function handleRequest(method, params, source, clientWs) {
     return value;
   }
   if (method === 'thread.interrupt') {
+    pendingAgyQueue.delete(threadId);
     if (antigravity.interrupt(threadId)) {
       emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
       return { threadId, interrupted: true };
+    }
+    if (String(threadId || '').startsWith('t3:')) {
+      throw new Error('该会话由 T3 管理，暂不支持从手机端中断，请在 T3 桌面端操作');
     }
     if (threadLastProvider.get(threadId) === 'antigravity') {
       emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
@@ -1910,12 +1917,123 @@ async function handleRequest(method, params, source, clientWs) {
   }
 
   const isT3Thread = String(threadId || '').startsWith('t3:');
-  const targetProvider = isT3Thread
-    ? 'antigravity'
-    : String(params?.provider || 'codex').trim().toLowerCase();
+  if (method === 'thread.send' && isT3Thread) {
+    const rawUserText = String(params?.text || '').trim();
+    const savedAttachments = saveUploadedAttachments(params?.attachments);
+    if (!rawUserText && !savedAttachments.length && !params?.localImagePaths?.length) {
+      throw new Error('消息不能为空');
+    }
+    let messageText = rawUserText;
+    const attachmentPaths = [
+      ...savedAttachments.map((att) => att.path),
+      ...(Array.isArray(params?.localImagePaths)
+        ? params.localImagePaths.filter((p) => typeof p === 'string' && p && existsSync(p))
+        : []),
+    ];
+    if (attachmentPaths.length) {
+      const attLines = attachmentPaths.map((p) => `- ${p}`).join('\n');
+      messageText = messageText
+        ? `${messageText}\n\n[Attachments]\n${attLines}`
+        : `请查看以下附件：\n${attLines}`;
+    }
+
+    const t3Before = t3Store.readThread(threadId);
+    const wasActive = t3Before?.status === 'active';
+    const result = await t3Cli.sendMessage(threadId, messageText);
+    const delivery = wasActive ? 'queued' : 'started';
+    const resolvedProvider = t3Before?.provider || 'antigravity';
+    const prevOvMeta = threadOverlayMeta.get(threadId);
+    threadOverlayMeta.set(threadId, {
+      title: prevOvMeta?.title || t3Before?.title || rawUserText.slice(0, 150) || 'T3 对话',
+      preview: (rawUserText || '已发送附件').slice(0, 350),
+      cwd: t3Before?.cwd || prevOvMeta?.cwd || '',
+      createdAt: prevOvMeta?.createdAt || Math.floor(Date.now() / 1000),
+      updatedAt: Math.floor(Date.now() / 1000),
+      provider: resolvedProvider,
+      model: t3Before?.model || prevOvMeta?.model || '',
+      reasoningEffort: t3Before?.reasoningEffort || prevOvMeta?.reasoningEffort || '',
+    });
+    persistOverlaysSoon();
+    scheduleCatalog();
+    emitConversationEvent('user.message', threadId, {
+      role: 'user',
+      provider: resolvedProvider,
+      transport: 't3-cli',
+      text: messageText,
+      summary: messageText.slice(0, 200),
+    });
+    if (result?.data && typeof result.data === 'object') {
+      diagnostics.record('t3.send', { threadId, delivery, status: result.data.status || 'accepted' });
+    }
+    return {
+      threadId,
+      provider: resolvedProvider,
+      delivery,
+      transport: 't3-cli',
+      accepted: true,
+      queued: wasActive,
+    };
+  }
+  const targetProvider = String(params?.provider || 'codex').trim().toLowerCase();
   if ((method === 'thread.send' || method === 'thread.start') && targetProvider === 'antigravity') {
-    if (threadId && antigravity.isRunning(threadId)) {
-      throw new Error('Antigravity 正在执行该会话，请等待当前任务完成');
+    const parseUserMessage = (raw) => {
+      const rawUserText = String(raw || '');
+      const extractedQuotes = [];
+      const cleanUserText = rawUserText
+        .replace(/<quoted_message>\s*([\s\S]*?)\s*<\/quoted_message>\s*/g, (_m, q) => {
+          const qt = String(q || '').trim();
+          if (qt) extractedQuotes.push(qt);
+          return '';
+        })
+        .trim();
+      return { rawUserText, cleanUserText, extractedQuotes };
+    };
+
+    const appendAgyUserItem = (tid, overlays, parsed, model, reasoningEffort, queued = false) => {
+      const userItem = {
+        id: `agy-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'user',
+        text: parsed.cleanUserText || parsed.rawUserText,
+        annotations: queued
+          ? [...parsed.extractedQuotes, '已排队：当前任务完成后自动发送']
+          : parsed.extractedQuotes,
+        status: 'completed',
+      };
+      overlays.push(userItem);
+      emitThreadEvent(tid, { kind: 'item', item: userItem });
+      emitConversationEvent('user.message', tid, {
+        itemId: userItem.id,
+        role: 'user',
+        provider: 'antigravity',
+        model: model ? String(model) : '',
+        reasoningEffort: reasoningEffort ? String(reasoningEffort) : '',
+        text: userItem.text,
+        summary: userItem.text.slice(0, 200),
+      });
+      return userItem;
+    };
+
+    if (method === 'thread.send' && threadId && antigravity.isRunning(threadId)) {
+      const parsed = parseUserMessage(params?.text);
+      const overlays = threadProviderOverlays.get(threadId) || [];
+      threadProviderOverlays.set(threadId, overlays);
+      appendAgyUserItem(threadId, overlays, parsed, params?.model, params?.reasoningEffort, true);
+      const queue = pendingAgyQueue.get(threadId) || [];
+      queue.push({
+        text: parsed.rawUserText,
+        model: params?.model ? String(params.model) : undefined,
+        effort: params?.reasoningEffort ? String(params.reasoningEffort) : undefined,
+        cwd: params?.cwd ? String(params.cwd) : undefined,
+      });
+      pendingAgyQueue.set(threadId, queue);
+      const meta = threadOverlayMeta.get(threadId);
+      if (meta) {
+        meta.updatedAt = Math.floor(Date.now() / 1000);
+        meta.preview = (parsed.cleanUserText || parsed.rawUserText).slice(0, 350);
+      }
+      persistOverlaysSoon();
+      scheduleCatalog();
+      return { threadId, provider: 'antigravity', accepted: true, queued: true, queueLength: queue.length };
     }
     if (method === 'thread.start' && !threadId) {
       await app.ensure();
@@ -1966,42 +2084,17 @@ async function handleRequest(method, params, source, clientWs) {
       emitThreadEvent(threadId, { kind: 'item', item: handoffItem });
     }
 
-    const rawUserText = String(params?.text || '');
-    const extractedQuotes = [];
-    const cleanUserText = rawUserText
-      .replace(/<quoted_message>\s*([\s\S]*?)\s*<\/quoted_message>\s*/g, (_m, q) => {
-        const qt = String(q || '').trim();
-        if (qt) extractedQuotes.push(qt);
-        return '';
-      })
-      .trim();
-    const userItem = {
-      id: `agy-u-${Date.now()}`,
-      kind: 'user',
-      text: cleanUserText || rawUserText,
-      annotations: extractedQuotes,
-      status: 'completed',
-    };
-    overlays.push(userItem);
-    emitThreadEvent(threadId, { kind: 'item', item: userItem });
-    emitConversationEvent('user.message', threadId, {
-      itemId: userItem.id,
-      role: 'user',
-      provider: 'antigravity',
-      model: params?.model ? String(params.model) : '',
-      reasoningEffort: params?.reasoningEffort ? String(params.reasoningEffort) : '',
-      text: userItem.text,
-      summary: userItem.text.slice(0, 200),
-    });
+    const parsed = parseUserMessage(params?.text);
+    appendAgyUserItem(threadId, overlays, parsed, params?.model, params?.reasoningEffort, false);
 
     const threadMeta = latestThreads.get(threadId);
     const nowSec = Math.floor(Date.now() / 1000);
     const prevOvMeta = threadOverlayMeta.get(threadId);
     const effectiveCwd = threadMeta?.cwd || prevOvMeta?.cwd || params?.cwd || '';
-    const effectiveTitle = prevOvMeta?.title || (cleanUserText || rawUserText).slice(0, 150) || '新会话';
+    const effectiveTitle = prevOvMeta?.title || (parsed.cleanUserText || parsed.rawUserText).slice(0, 150) || '新会话';
     threadOverlayMeta.set(threadId, {
       title: effectiveTitle,
-      preview: (cleanUserText || rawUserText).slice(0, 350),
+      preview: (parsed.cleanUserText || parsed.rawUserText).slice(0, 350),
       cwd: effectiveCwd,
       createdAt: prevOvMeta?.createdAt || nowSec,
       updatedAt: nowSec,
@@ -2012,147 +2105,179 @@ async function handleRequest(method, params, source, clientWs) {
     persistOverlaysSoon();
     scheduleCatalog();
 
-    let thinkingItem = null;
-    const toolItems = new Map();
+    const runAgyTurn = ({ text: turnText, model: turnModel, effort: turnEffort, cwd: turnCwd, handoff: turnHandoff }) => {
+      let thinkingItem = null;
+      const toolItems = new Map();
 
-    const assistantId = `agy-a-${Date.now()}`;
-    const assistantItem = {
-      id: assistantId,
-      kind: 'assistant',
-      text: '',
-      status: 'inProgress',
-      provider: 'antigravity',
-    };
-    overlays.push(assistantItem);
-    emitThreadEvent(threadId, { kind: 'status', status: 'active' });
-    emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
+      const assistantId = `agy-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const assistantItem = {
+        id: assistantId,
+        kind: 'assistant',
+        text: '',
+        status: 'inProgress',
+        provider: 'antigravity',
+      };
+      overlays.push(assistantItem);
+      emitThreadEvent(threadId, { kind: 'status', status: 'active' });
+      emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
 
-    threadLastProvider.set(threadId, 'antigravity');
+      threadLastProvider.set(threadId, 'antigravity');
 
-    antigravity
-      .sendTurn({
-        threadId,
-        cwd: effectiveCwd,
-        model: params?.model ? String(params.model) : undefined,
-        effort: params?.reasoningEffort ? String(params.reasoningEffort) : undefined,
-        text: String(params?.text || ''),
-        handoffContext,
-        onThinkingDelta: (_delta, fullThinking) => {
-          if (!thinkingItem) {
-            thinkingItem = {
-              id: `agy-think-${Date.now()}`,
-              kind: 'reasoning',
-              title: '思考过程',
-              text: fullThinking,
-              status: 'inProgress',
-            };
-            const aIdx = overlays.indexOf(assistantItem);
-            if (aIdx >= 0) overlays.splice(aIdx, 0, thinkingItem);
-            else overlays.push(thinkingItem);
-          } else {
-            thinkingItem.text = fullThinking;
-          }
-          emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
-        },
-        onToolStep: ({ stepId, title, detail, status }) => {
-          let tItem = toolItems.get(stepId);
-          if (!tItem) {
-            tItem = {
-              id: `agy-tool-${assistantItem.id}-${stepId}`,
-              kind: 'tool',
-              title: title || '工具调用',
-              text: detail || '',
-              detail: detail || '',
-              status: status || 'inProgress',
-            };
-            toolItems.set(stepId, tItem);
-            const aIdx = overlays.indexOf(assistantItem);
-            if (aIdx >= 0) overlays.splice(aIdx, 0, tItem);
-            else overlays.push(tItem);
-          } else {
-            if (title) tItem.title = title;
-            if (detail) {
-              tItem.text = detail;
-              tItem.detail = detail;
+      const drainQueued = () => {
+        const queued = pendingAgyQueue.get(threadId);
+        if (!queued?.length) {
+          emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
+          return;
+        }
+        pendingAgyQueue.delete(threadId);
+        const last = queued[queued.length - 1];
+        const mergedText = queued.map((q) => q.text).filter(Boolean).join('\n\n');
+        if (!mergedText) {
+          emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
+          return;
+        }
+        runAgyTurn({
+          text: mergedText,
+          model: last.model || turnModel,
+          effort: last.effort || turnEffort,
+          cwd: last.cwd || turnCwd,
+          handoff: '',
+        });
+      };
+
+      antigravity
+        .sendTurn({
+          threadId,
+          cwd: turnCwd,
+          model: turnModel,
+          effort: turnEffort,
+          text: turnText,
+          handoffContext: turnHandoff,
+          onThinkingDelta: (_delta, fullThinking) => {
+            if (!thinkingItem) {
+              thinkingItem = {
+                id: `agy-think-${Date.now()}`,
+                kind: 'reasoning',
+                title: '思考过程',
+                text: fullThinking,
+                status: 'inProgress',
+              };
+              const aIdx = overlays.indexOf(assistantItem);
+              if (aIdx >= 0) overlays.splice(aIdx, 0, thinkingItem);
+              else overlays.push(thinkingItem);
+            } else {
+              thinkingItem.text = fullThinking;
             }
-            tItem.status = status || tItem.status;
-          }
-          persistOverlaysSoon();
-          emitThreadEvent(threadId, { kind: 'item', item: { ...tItem } });
-        },
-        onDelta: (_delta, full) => {
-          if (thinkingItem && thinkingItem.status === 'inProgress') {
-            thinkingItem.status = 'completed';
             emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
-          }
-          assistantItem.text = full;
-          persistOverlaysSoon();
-          emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
-        },
-        onComplete: (full) => {
+          },
+          onToolStep: ({ stepId, title, detail, status }) => {
+            let tItem = toolItems.get(stepId);
+            if (!tItem) {
+              tItem = {
+                id: `agy-tool-${assistantItem.id}-${stepId}`,
+                kind: 'tool',
+                title: title || '工具调用',
+                text: detail || '',
+                detail: detail || '',
+                status: status || 'inProgress',
+              };
+              toolItems.set(stepId, tItem);
+              const aIdx = overlays.indexOf(assistantItem);
+              if (aIdx >= 0) overlays.splice(aIdx, 0, tItem);
+              else overlays.push(tItem);
+            } else {
+              if (title) tItem.title = title;
+              if (detail) {
+                tItem.text = detail;
+                tItem.detail = detail;
+              }
+              tItem.status = status || tItem.status;
+            }
+            persistOverlaysSoon();
+            emitThreadEvent(threadId, { kind: 'item', item: { ...tItem } });
+          },
+          onDelta: (_delta, full) => {
+            if (thinkingItem && thinkingItem.status === 'inProgress') {
+              thinkingItem.status = 'completed';
+              emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
+            }
+            assistantItem.text = full;
+            persistOverlaysSoon();
+            emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
+          },
+          onComplete: (full) => {
+            if (thinkingItem && thinkingItem.status === 'inProgress') {
+              thinkingItem.status = 'completed';
+              emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
+            }
+            for (const tItem of toolItems.values()) {
+              if (tItem.status === 'inProgress') {
+                tItem.status = 'completed';
+                emitThreadEvent(threadId, { kind: 'item', item: { ...tItem } });
+              }
+            }
+            assistantItem.text = full || assistantItem.text;
+            assistantItem.status = 'completed';
+            const meta = threadOverlayMeta.get(threadId);
+            if (meta) {
+              meta.updatedAt = Math.floor(Date.now() / 1000);
+              if (assistantItem.text) meta.preview = assistantItem.text.slice(0, 350);
+            }
+            persistOverlaysSoon();
+            scheduleCatalog();
+            emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
+            emitConversationEvent('assistant.reply', threadId, {
+              itemId: assistantItem.id,
+              role: 'assistant',
+              provider: 'antigravity',
+              model: turnModel || '',
+              reasoningEffort: turnEffort || '',
+              text: assistantItem.text,
+              summary: assistantItem.text.slice(0, 240),
+            });
+            emitConversationEvent('turn.completed', threadId, {
+              provider: 'antigravity',
+              model: turnModel || '',
+              summary: assistantItem.text.slice(0, 200) || 'Antigravity 回复完成',
+            });
+            drainQueued();
+          },
+        })
+        .catch((err) => {
           if (thinkingItem && thinkingItem.status === 'inProgress') {
             thinkingItem.status = 'completed';
             emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
           }
           for (const tItem of toolItems.values()) {
             if (tItem.status === 'inProgress') {
-              tItem.status = 'completed';
+              tItem.status = 'failed';
               emitThreadEvent(threadId, { kind: 'item', item: { ...tItem } });
             }
           }
-          assistantItem.text = full || assistantItem.text;
-          assistantItem.status = 'completed';
-          const meta = threadOverlayMeta.get(threadId);
-          if (meta) {
-            meta.updatedAt = Math.floor(Date.now() / 1000);
-            if (assistantItem.text) meta.preview = assistantItem.text.slice(0, 350);
-          }
+          assistantItem.text = assistantItem.text
+            ? `${assistantItem.text}\n\n⚠️ Antigravity 中断：${err.message}`
+            : `⚠️ Antigravity 调用失败：${err.message}`;
+          assistantItem.status = 'failed';
           persistOverlaysSoon();
           scheduleCatalog();
           emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
-          emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
-          emitConversationEvent('assistant.reply', threadId, {
-            itemId: assistantItem.id,
-            role: 'assistant',
+          emitConversationEvent('turn.failed', threadId, {
             provider: 'antigravity',
-            model: params?.model ? String(params.model) : '',
-            reasoningEffort: params?.reasoningEffort ? String(params.reasoningEffort) : '',
-            text: assistantItem.text,
-            summary: assistantItem.text.slice(0, 240),
+            model: turnModel || '',
+            error: String(err?.message || err),
+            summary: String(err?.message || err).slice(0, 200),
           });
-          emitConversationEvent('turn.completed', threadId, {
-            provider: 'antigravity',
-            model: params?.model ? String(params.model) : '',
-            summary: assistantItem.text.slice(0, 200) || 'Antigravity 回复完成',
-          });
-        },
-      })
-      .catch((err) => {
-        if (thinkingItem && thinkingItem.status === 'inProgress') {
-          thinkingItem.status = 'completed';
-          emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
-        }
-        for (const tItem of toolItems.values()) {
-          if (tItem.status === 'inProgress') {
-            tItem.status = 'failed';
-            emitThreadEvent(threadId, { kind: 'item', item: { ...tItem } });
-          }
-        }
-        assistantItem.text = assistantItem.text
-          ? `${assistantItem.text}\n\n⚠️ Antigravity 中断：${err.message}`
-          : `⚠️ Antigravity 调用失败：${err.message}`;
-        assistantItem.status = 'failed';
-        persistOverlaysSoon();
-        scheduleCatalog();
-        emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
-        emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
-        emitConversationEvent('turn.failed', threadId, {
-          provider: 'antigravity',
-          model: params?.model ? String(params.model) : '',
-          error: String(err?.message || err),
-          summary: String(err?.message || err).slice(0, 200),
+          drainQueued();
         });
-      });
+    };
+
+    runAgyTurn({
+      text: parsed.rawUserText,
+      model: params?.model ? String(params.model) : undefined,
+      effort: params?.reasoningEffort ? String(params.reasoningEffort) : undefined,
+      cwd: effectiveCwd,
+      handoff: handoffContext,
+    });
 
     return { threadId, provider: 'antigravity', accepted: true };
   }
@@ -2325,12 +2450,24 @@ const httpServer = createServer((req, res) => {
       return;
     }
     const provider = String(url.searchParams.get('provider') || '').trim().toLowerCase();
-    const cmdMap = {
-      codex: 'codex login',
-      antigravity: 'agy',
-    };
-    const launchCmd = cmdMap[provider];
-    if (!launchCmd) {
+    let launchCmd = '';
+    if (provider === 'codex') {
+      launchCmd = 'codex login';
+    } else if (provider === 'antigravity') {
+      if (!antigravity.isAvailable()) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: '当前主机未找到 Antigravity CLI (agy)，请先运行官方安装脚本后再点登录',
+          }),
+        );
+        return;
+      }
+      const agyBin = antigravity.findBinary();
+      launchCmd = agyBin.includes(' ') || agyBin.includes('\\')
+        ? `& '${agyBin.replace(/'/g, "''")}'`
+        : agyBin;
+    } else {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: '未知登录目标' }));
       return;

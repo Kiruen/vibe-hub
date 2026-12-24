@@ -92,7 +92,34 @@ export function extractStreamJsonText(ev) {
   return { text: '', replace: false };
 }
 
-export function createAntigravityProvider({ spawnProcess = spawn, idleMs = 180_000, backgroundIdleMs = 30 * 60_000 } = {}) {
+function defaultKillProcessTree(child) {
+  if (!child || child.killed) return;
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.on('error', () => {
+        try { child.kill(); } catch {}
+      });
+      killer.unref?.();
+      return;
+    } catch {}
+  }
+  try { child.kill(); } catch {}
+}
+
+export function createAntigravityProvider({
+  spawnProcess = spawn,
+  killProcess = null,
+  idleMs = 180_000,
+  backgroundIdleMs = 10 * 60_000,
+} = {}) {
+  const terminateChild =
+    typeof killProcess === 'function'
+      ? killProcess
+      : (spawnProcess === spawn ? defaultKillProcessTree : (child) => { try { child.kill(); } catch {} });
   let cachedModels = null;
   let cachedAt = 0;
   let cachedLoggedIn = false;
@@ -254,8 +281,8 @@ export function createAntigravityProvider({ spawnProcess = spawn, idleMs = 180_0
         const limit = waitingForBackground || runningCommands.size ? backgroundIdleMs : idleMs;
         idleTimer = setTimeout(() => {
           if (!settled && !child.killed) {
-            operation.stopReason = `Antigravity 响应超时（${Math.round(limit / 1000)} 秒无新输出），已中断；请检查后台任务状态后继续`;
-            child.kill();
+            operation.stopReason = `Antigravity 响应超时（${Math.round(limit / 1000)} 秒无新输出），已中断进程树；请检查后台任务状态后继续`;
+            terminateChild(child);
           }
         }, limit);
       };
@@ -449,7 +476,7 @@ export function createAntigravityProvider({ spawnProcess = spawn, idleMs = 180_0
         resetIdleTimer();
         if (/authentication required|please sign in/i.test(stderrText) && !child.killed) {
           cachedLoggedIn = false;
-          child.kill();
+          terminateChild(child);
         }
       });
 
@@ -486,7 +513,7 @@ export function createAntigravityProvider({ spawnProcess = spawn, idleMs = 180_0
     const operation = activeProcs.get(threadId);
     if (operation && !operation.child.killed) {
       operation.stopReason = '用户已中断 Antigravity 任务';
-      operation.child.kill();
+      terminateChild(operation.child);
       return true;
     }
     return false;
@@ -538,6 +565,7 @@ export function createAntigravityProvider({ spawnProcess = spawn, idleMs = 180_0
   return {
     id: 'antigravity',
     name: 'Antigravity (Gemini)',
+    findBinary,
     isAvailable,
     listModels,
     sendTurn,
