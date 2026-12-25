@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -73,12 +73,35 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let threadStmt = null;
   let msgsStmt = null;
   let turnItemsStmt = null;
+  let cachedListVersion = '';
+  let cachedList = [];
+  let cachedActiveVersion = '';
+  let cachedActiveStarts = new Map();
+  const cachedThreads = new Map(); // rawId -> { version, value }
+
+  function getDbVersion() {
+    if (!existsSync(dbPath)) return '';
+    try {
+      const dbStat = statSync(dbPath);
+      const walPath = `${dbPath}-wal`;
+      const walKey = existsSync(walPath)
+        ? (() => { const w = statSync(walPath); return `${w.mtimeMs}:${w.size}`; })()
+        : '0:0';
+      return `${dbStat.mtimeMs}:${dbStat.size}|${walKey}`;
+    } catch {
+      return '';
+    }
+  }
 
   function ensureDb() {
     if (db) return true;
     if (!existsSync(dbPath)) return false;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
+      // Speed up cold reads against T3's large WAL database without mutating anything.
+      try {
+        db.exec('PRAGMA mmap_size = 268435456; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;');
+      } catch {}
       listStmt = db.prepare(`
         SELECT
           t.thread_id,
@@ -98,6 +121,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         ORDER BY activity_at DESC
         LIMIT 200
       `);
+      // Match T3's partial index orchestration_v2_projection_turn_items_shell_pending_idx
+      // so active-task lookup reads ~2 index rows instead of scanning all 37k+ rows.
       activeRunsStmt = db.prepare(`
         SELECT thread_id, requested_at AS started_at
         FROM orchestration_v2_projection_runs
@@ -106,8 +131,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         UNION ALL
         SELECT thread_id, COALESCE(json_extract(payload_json, '$.startedAt'), updated_at) AS started_at
         FROM orchestration_v2_projection_turn_items
-        WHERE type IN ('command_execution', 'dynamic_tool')
-          AND status IN ('running', 'in_progress', 'waiting')
+        WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
+          AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
       `);
       threadStmt = db.prepare(`
         SELECT
@@ -192,7 +217,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     return existsSync(full) ? full : '';
   }
 
-  function getActiveThreadStarts() {
+  function getActiveThreadStarts(version = getDbVersion()) {
+    if (version && version === cachedActiveVersion) return cachedActiveStarts;
     if (!ensureDb()) return new Map();
     try {
       const starts = new Map();
@@ -205,6 +231,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           starts.set(tid, ts);
         }
       }
+      cachedActiveVersion = version;
+      cachedActiveStarts = starts;
       return starts;
     } catch {
       return new Map();
@@ -212,11 +240,13 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   }
 
   function listThreads() {
+    const version = getDbVersion();
+    if (version && version === cachedListVersion) return cachedList;
     if (!ensureDb()) return [];
     try {
-      const activeStarts = getActiveThreadStarts();
+      const activeStarts = getActiveThreadStarts(version);
       const rows = listStmt.all();
-      return rows.map((r) => {
+      const result = rows.map((r) => {
         const rawId = String(r.thread_id);
         const isActive = activeStarts.has(rawId);
         const activeSince = isActive ? (activeStarts.get(rawId) || 0) : 0;
@@ -234,15 +264,21 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           updatedAt: Math.max(toEpochSec(r.activity_at), activeSince),
         };
       });
+      cachedListVersion = version;
+      cachedList = result;
+      return result;
     } catch {
       return [];
     }
   }
 
   function readThread(prefixedId) {
-    if (!ensureDb()) return null;
     const rawId = String(prefixedId || '').replace(/^t3:/, '');
     if (!rawId) return null;
+    const version = getDbVersion();
+    const hit = cachedThreads.get(rawId);
+    if (version && hit && hit.version === version) return hit.value;
+    if (!ensureDb()) return null;
     try {
       const row = threadStmt.get(rawId);
       if (!row) return null;
@@ -402,10 +438,10 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           if (efOpt?.value) reasoningEffort = String(efOpt.value).trim();
         }
       } catch {}
-      const activeStarts = getActiveThreadStarts();
+      const activeStarts = getActiveThreadStarts(version);
       const isActive = activeStarts.has(rawId);
       const activeSince = isActive ? (activeStarts.get(rawId) || 0) : 0;
-      return {
+      const value = {
         id: `t3:${rawId}`,
         title: String(row.title || 'T3 对话').slice(0, 300),
         cwd: String(row.workspace_root || ''),
@@ -419,6 +455,13 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         more: false,
         before: null,
       };
+      if (version) {
+        if (cachedThreads.size >= 40) {
+          cachedThreads.delete(cachedThreads.keys().next().value);
+        }
+        cachedThreads.set(rawId, { version, value });
+      }
+      return value;
     } catch {
       return null;
     }
@@ -427,7 +470,10 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   function close() {
     try { db?.close(); } catch {}
     db = null;
+    cachedListVersion = '';
+    cachedActiveVersion = '';
+    cachedThreads.clear();
   }
 
-  return { listThreads, readThread, getHtmlAttachmentPath, close };
+  return { listThreads, readThread, getHtmlAttachmentPath, getDbVersion, close };
 }

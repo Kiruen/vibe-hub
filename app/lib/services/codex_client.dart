@@ -106,6 +106,19 @@ class CodexClient extends ChangeNotifier {
   final Map<String, Completer<Map<String, dynamic>>> _pending = {};
   final Map<String, _SocketLink> _pendingLinks = {};
   final Map<String, String> _pendingMethods = {};
+  final Map<String, ThreadSnapshotData> _snapshotCache = {};
+
+  ThreadSnapshotData? getCachedSnapshot(String hostId, String threadId) =>
+      _snapshotCache['$hostId::$threadId'];
+
+  void _cacheSnapshot(ThreadSnapshotData snap) {
+    final key = '${snap.hostId}::${snap.threadId}';
+    _snapshotCache.remove(key);
+    _snapshotCache[key] = snap;
+    if (_snapshotCache.length > 30) {
+      _snapshotCache.remove(_snapshotCache.keys.first);
+    }
+  }
   final Set<ThreadEventHandler> _eventListeners = {};
   final Map<String, Uint8List?> _mediaCache = {};
   final Map<String, Future<Uint8List?>> _mediaInFlight = {};
@@ -1392,7 +1405,7 @@ class CodexClient extends ChangeNotifier {
         .whereType<Map>()
         .map((e) => PromptRequest.fromJson(Map<String, dynamic>.from(e)))
         .toList();
-    return ThreadSnapshotData(
+    final snap = ThreadSnapshotData(
       threadId: (t['id'] ?? threadId).toString(),
       autoApproveCommands: t['autoApproveCommands'] == true,
       hostId: (t['hostId'] ?? hostId).toString(),
@@ -1411,6 +1424,8 @@ class CodexClient extends ChangeNotifier {
       more: t['more'] == true,
       before: (t['before'] is num) ? (t['before'] as num).toInt() : null,
     );
+    _cacheSnapshot(snap);
+    return snap;
   }
 
   Future<void> unsubscribeThread(String hostId, String threadId) async {

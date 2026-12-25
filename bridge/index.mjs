@@ -813,6 +813,14 @@ function syncOpenThreads() {
       ? (hasDirect ? 250 : 600)
       : (hasDirect ? 650 : 1200);
     if (sub.syncing || now - sub.lastPoll < intervalMs) continue;
+    if (String(threadId).startsWith('t3:')) {
+      const dbVer = t3Store.getDbVersion();
+      if (dbVer && sub.t3Version === dbVer) {
+        sub.lastPoll = now;
+        continue;
+      }
+      sub.t3Version = dbVer;
+    }
     sub.syncing = true;
     sub.lastPoll = now;
     snapshotThread(threadId)
@@ -2953,7 +2961,7 @@ const listTimer = setInterval(() => {
   } catch (err) {
     console.error('[catalog] poll error:', err.message);
   }
-}, 1200);
+}, 2000);
 
 const liveTimer = setInterval(syncOpenThreads, 150);
 const jarvisIndexTimer = setInterval(refreshJarvisIndex, 60000);

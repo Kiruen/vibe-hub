@@ -842,10 +842,35 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _loadInitial() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+    final cached = widget.client.getCachedSnapshot(_activeHostId, _threadId);
+    if (cached != null) {
+      setState(() {
+        _title = cached.title;
+        _status = cached.status;
+        if (_status == 'active') {
+          _activeSince = _epochToDateTime(cached.activeSince) ?? _activeSince ?? DateTime.now();
+        } else {
+          _activeSince = null;
+        }
+        _autoApproveCommands = cached.autoApproveCommands;
+        _items
+          ..clear()
+          ..addAll(cached.items);
+        _prompts
+          ..clear()
+          ..addAll(cached.prompts);
+        _hasMore = cached.more;
+        _beforeOrdinal = cached.before;
+        _loading = false;
+        _error = null;
+      });
+      _scrollToLatest(animated: false);
+    } else {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
       ThreadSnapshotData snap;
       try {
@@ -889,6 +914,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _hasMore = snap.more;
         _beforeOrdinal = snap.before;
         _loading = false;
+        _error = null;
       });
       if (!_initialAnchorHandled && widget.initialAnchorId != null) {
         _initialAnchorHandled=true;
@@ -899,6 +925,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       unawaited(_refreshQueue(force: true));
     } catch (e) {
       if (!mounted) return;
+      if (cached != null) {
+        // Keep instant cached view visible while _livenessTimer retries silently.
+        return;
+      }
       setState(() {
         _loading = false;
         _error = e.toString().replaceFirst('Exception: ', '');
