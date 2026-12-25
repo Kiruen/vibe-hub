@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createT3CliClient, resolveT3CliCommand } from '../providers/t3_cli.mjs';
+import { extractInlineT3Attachments } from '../t3_store.mjs';
 
 test('resolveT3CliCommand parses official t3.cmd wrapper into direct binary invocation', () => {
   const existing = new Set([
@@ -90,4 +91,18 @@ test('createT3CliClient surfaces clear error when CLI exits non-zero', async () 
   });
 
   await assert.rejects(() => client.sendMessage('t3:abc', 'hello'), /T3 server is not running/);
+});
+
+test('extractInlineT3Attachments strips bridge attachment block and restores original filename', () => {
+  const path = 'C:\\Users\\39237\\.codex\\attachments\\mobile\\1798176646315-53afae9b-Screenshot_2026-12-25.jpg';
+  const allowed = [];
+  const res = extractInlineT3Attachments(
+    `拍照 开始录像超时\n\n[Attachments]\n- ${path}`,
+    { fileExists: (p) => p === path, onAllowPath: (p) => allowed.push(p) },
+  );
+  assert.equal(res.text, '拍照 开始录像超时');
+  assert.equal(res.attachments.length, 1);
+  assert.equal(res.attachments[0].name, 'Screenshot_2026-12-25.jpg');
+  assert.equal(res.attachments[0].kind, 'image');
+  assert.deepEqual(allowed, [path]);
 });

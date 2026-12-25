@@ -1,7 +1,43 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+
+function guessAttachmentMime(filePath) {
+  const lower = String(filePath || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return 'application/octet-stream';
+}
+
+function originalAttachmentName(filePath) {
+  const base = basename(String(filePath || ''));
+  const m = base.match(/^\d{10,}-[0-9a-f]{6,}-(.+)$/i);
+  return m ? m[1] : base;
+}
+
+export function extractInlineT3Attachments(rawText, { fileExists = existsSync, onAllowPath = null } = {}) {
+  const text = String(rawText || '');
+  const match = text.match(/(?:^|\n\n)(?:\[Attachments\]|请查看以下附件：)\n((?:-\s+.+(?:\n|$))+)\s*$/);
+  if (!match) return { text, attachments: [] };
+  const stripped = text.slice(0, match.index).trim();
+  const attachments = [];
+  for (const line of match[1].split(/\r?\n/)) {
+    const p = line.replace(/^-\s+/, '').trim();
+    if (!p || !fileExists(p)) continue;
+    onAllowPath?.(p);
+    const mime = guessAttachmentMime(p);
+    attachments.push({
+      kind: mime.startsWith('image/') ? 'image' : 'file',
+      name: originalAttachmentName(p),
+      path: p,
+      mime,
+    });
+  }
+  return { text: stripped, attachments };
+}
 
 function toEpochSec(iso) {
   if (!iso) return 0;
@@ -207,6 +243,16 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
               path: filePath,
               mime,
             });
+          }
+        }
+        if (m.role === 'user') {
+          const extracted = extractInlineT3Attachments(text, {
+            fileExists: existsSync,
+            onAllowPath: allowMediaPath,
+          });
+          if (extracted.attachments.length) {
+            text = extracted.text;
+            attachments.push(...extracted.attachments);
           }
         }
         if (!text && attachments.length === 0) continue;
