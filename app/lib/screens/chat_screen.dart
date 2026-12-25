@@ -376,7 +376,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         : widget.thread.hostId;
     _title = widget.thread.title;
     _status = widget.thread.status;
-    if (_status == 'active') _activeSince = DateTime.now();
+    if (_status == 'active') {
+      _activeSince = _epochToDateTime(widget.thread.activeSince) ?? DateTime.now();
+    }
     widget.client.addThreadEventListener(_onThreadEvent);
     _scrollCtrl.addListener(_onScroll);
     _inputCtrl.addListener(_onDraftChanged);
@@ -478,6 +480,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
+  DateTime? _epochToDateTime(int? epoch) {
+    if (epoch == null || epoch <= 0) return null;
+    final ms = epoch > 1000000000000 ? epoch : epoch * 1000;
+    return DateTime.fromMillisecondsSinceEpoch(ms);
+  }
+
   void _applyResyncSnapshot(ThreadSnapshotData snap) {
     _lastEventAt = DateTime.now();
     setState(() {
@@ -485,7 +493,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _status = snap.status;
       _autoApproveCommands = snap.autoApproveCommands;
       if (_status == 'active') {
-        _activeSince ??= DateTime.now();
+        _activeSince = _epochToDateTime(snap.activeSince) ?? _activeSince ?? DateTime.now();
       } else {
         _activeSince = null;
       }
@@ -576,6 +584,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       setState(() {
         _title = snap.title;
         _status = snap.status;
+        if (_status == 'active') {
+          _activeSince = _epochToDateTime(snap.activeSince) ?? _activeSince ?? DateTime.now();
+        } else {
+          _activeSince = null;
+        }
         _autoApproveCommands = snap.autoApproveCommands;
         if (_selectedModel == null &&
             _selectedEffort == null &&
@@ -728,7 +741,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         setState(() {
           _status = next;
           if (next == 'active') {
-            _activeSince ??= DateTime.now();
+            final rawSince = event['activeSince'];
+            final serverSince = rawSince is num ? _epochToDateTime(rawSince.toInt()) : null;
+            _activeSince = serverSince ?? _activeSince ?? DateTime.now();
           } else {
             _activeSince = null;
           }
@@ -4314,7 +4329,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         const CodexArcSpinner(size: 11, strokeWidth: 1.5),
                         const SizedBox(width: 5),
                         Text(
-                          '运行中 ${DateTime.now().difference(_activeSince!).inSeconds}s',
+                          '运行中 ${DateTime.now().difference(_activeSince!).inSeconds.clamp(0, 864000)}s',
                           style: const TextStyle(
                             color: Color(0xFFA1A1AA),
                             fontSize: 11,

@@ -1,0 +1,118 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createT3Store } from '../t3_store.mjs';
+
+function makeTempT3Db() {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-hub-t3-'));
+  const dbPath = join(dir, 'statev2.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE projection_projects (
+      project_id TEXT PRIMARY KEY,
+      title TEXT,
+      workspace_root TEXT
+    );
+    CREATE TABLE orchestration_v2_projection_threads (
+      thread_id TEXT PRIMARY KEY,
+      project_id TEXT,
+      title TEXT,
+      default_provider TEXT,
+      created_at TEXT,
+      updated_at TEXT,
+      deleted_at TEXT,
+      archived_at TEXT,
+      payload_json TEXT
+    );
+    CREATE TABLE orchestration_v2_projection_messages (
+      message_id TEXT PRIMARY KEY,
+      thread_id TEXT,
+      role TEXT,
+      streaming INTEGER,
+      created_at TEXT,
+      payload_json TEXT
+    );
+    CREATE TABLE orchestration_v2_projection_runs (
+      run_id TEXT PRIMARY KEY,
+      thread_id TEXT,
+      status TEXT,
+      requested_at TEXT,
+      completed_at TEXT
+    );
+    CREATE TABLE orchestration_v2_projection_turn_items (
+      turn_item_id TEXT PRIMARY KEY,
+      thread_id TEXT,
+      type TEXT,
+      status TEXT,
+      ordinal INTEGER,
+      updated_at TEXT,
+      payload_json TEXT
+    );
+    INSERT INTO projection_projects VALUES ('p1', 'Capable', 'C:\\Projects\\Capable');
+  `);
+  return {
+    dir,
+    db,
+    cleanup: () => {
+      try { db.close(); } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('t3_store reports waiting runs and background command executions as active with real activeSince', () => {
+  const { dir, db, cleanup } = makeTempT3Db();
+  const store = createT3Store(dir);
+  try {
+    const runStart = '2026-12-25T06:10:00.000Z';
+    const cmdStart = '2026-12-25T06:15:30.000Z';
+    const msgTime = '2026-12-25T06:09:00.000Z';
+
+    // Thread 1: waiting run
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-waiting', 'p1', 'Waiting Thread', 'antigravity', ?, ?, NULL, NULL, '{}')`).run(msgTime, runStart);
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 't-waiting', 'user', 0, ?, '{"text":"hi"}')`).run(msgTime);
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't-waiting', 'waiting', ?, NULL)`).run(runStart);
+
+    // Thread 2: completed run, but background command_execution still running with payload.input
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-bg', 'p1', 'BG Thread', 'antigravity', ?, ?, NULL, NULL, '{}')`).run(msgTime, cmdStart);
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m2', 't-bg', 'assistant', 0, ?, '{"text":"compiling"}')`).run(msgTime);
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('r2', 't-bg', 'completed', ?, ?)`).run(msgTime, cmdStart);
+    db.prepare(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-bg', 't-bg', 'command_execution', 'running', 1, ?, ?)`).run(
+      cmdStart,
+      JSON.stringify({ title: 'Ran command', startedAt: cmdStart, input: 'pio run -e esp32s3' }),
+    );
+
+    // Thread 3: stale todo_list marked running should NOT make thread active
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-stale', 'p1', 'Stale Todo Thread', 'antigravity', ?, ?, NULL, NULL, '{}')`).run(msgTime, msgTime);
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m3', 't-stale', 'assistant', 0, ?, '{"text":"done"}')`).run(msgTime);
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('r3', 't-stale', 'completed', ?, ?)`).run(msgTime, msgTime);
+    db.prepare(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-todo', 't-stale', 'todo_list', 'running', 1, ?, '{}')`).run(msgTime);
+
+    const list = Object.fromEntries(store.listThreads().map((t) => [t.id, t]));
+
+    assert.equal(list['t3:t-waiting'].status, 'active');
+    assert.equal(list['t3:t-waiting'].activeSince, Math.floor(Date.parse(runStart) / 1000));
+
+    assert.equal(list['t3:t-bg'].status, 'active');
+    assert.equal(list['t3:t-bg'].activeSince, Math.floor(Date.parse(cmdStart) / 1000));
+    assert.ok(list['t3:t-bg'].updatedAt >= Math.floor(Date.parse(cmdStart) / 1000));
+
+    assert.equal(list['t3:t-stale'].status, 'idle');
+    assert.equal(list['t3:t-stale'].activeSince, null);
+
+    // Verify readThread also exposes activeSince and command input text
+    const detail = store.readThread('t3:t-bg');
+    assert.equal(detail.status, 'active');
+    assert.equal(detail.activeSince, Math.floor(Date.parse(cmdStart) / 1000));
+    const tool = detail.items.find((it) => it.id === 'ti-bg');
+    assert.ok(tool);
+    assert.equal(tool.status, 'inProgress');
+    assert.match(tool.detail, /pio run -e esp32s3/);
+  } finally {
+    store.close();
+    cleanup();
+  }
+});

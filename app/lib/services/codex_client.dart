@@ -1220,9 +1220,16 @@ class CodexClient extends ChangeNotifier {
       if (event is Map) {
         final ev = Map<String, dynamic>.from(event);
         if (ev['kind'] == 'status' && hosts[hostId]?.threads[threadId] != null) {
+          final nextStatus = ev['status']?.toString();
+          final rawSince = ev['activeSince'];
+          final nextSince = (rawSince is num && rawSince > 0) ? rawSince.toInt() : null;
           hosts[hostId]!.threads[threadId] = hosts[hostId]!
               .threads[threadId]!
-              .copyWith(status: ev['status']?.toString());
+              .copyWith(
+                status: nextStatus,
+                activeSince: nextSince,
+                clearActiveSince: nextStatus != 'active',
+              );
           notifyListeners();
         }
         for (final listener in List<ThreadEventHandler>.from(_eventListeners)) {
@@ -1335,6 +1342,9 @@ class CodexClient extends ChangeNotifier {
       cwd: (t['cwd'] ?? '').toString(),
       projectId: t['projectId']?.toString(),
       status: (t['status'] ?? 'idle').toString(),
+      activeSince: (t['activeSince'] is num && (t['activeSince'] as num) > 0)
+          ? (t['activeSince'] as num).toInt()
+          : null,
       provider: t['provider']?.toString(),
       model: t['model']?.toString(),
       reasoningEffort: t['reasoningEffort']?.toString(),

@@ -76,6 +76,7 @@ class CodexThread {
   final String? projectId;
   final bool pinned;
   final String status; // active, idle, archived
+  final int? activeSince; // unix seconds when current active run started
   final int updatedAt; // unix seconds
   final int createdAt; // unix seconds
   final String provider;
@@ -89,6 +90,7 @@ class CodexThread {
     required this.projectId,
     required this.pinned,
     required this.status,
+    this.activeSince,
     required this.updatedAt,
     required this.createdAt,
     this.provider = '',
@@ -105,6 +107,8 @@ class CodexThread {
   CodexThread copyWith({
     String? title,
     String? status,
+    int? activeSince,
+    bool clearActiveSince = false,
     int? updatedAt,
     bool? pinned,
   }) {
@@ -117,6 +121,7 @@ class CodexThread {
       projectId: projectId,
       pinned: pinned ?? this.pinned,
       status: status ?? this.status,
+      activeSince: clearActiveSince ? null : (activeSince ?? this.activeSince),
       updatedAt: updatedAt ?? this.updatedAt,
       createdAt: createdAt,
       provider: provider,
@@ -124,6 +129,7 @@ class CodexThread {
   }
 
   factory CodexThread.fromJson(Map<String, dynamic> json, [String fallbackHostId = '']) {
+    final rawActiveSince = json['activeSince'];
     return CodexThread(
       id: (json['id'] ?? '').toString(),
       hostId: (json['hostId'] ?? fallbackHostId).toString(),
@@ -133,6 +139,7 @@ class CodexThread {
       projectId: json['projectId']?.toString(),
       pinned: json['pinned'] == true,
       status: (json['status'] ?? 'idle').toString(),
+      activeSince: (rawActiveSince is num && rawActiveSince > 0) ? rawActiveSince.toInt() : null,
       updatedAt: (json['updatedAt'] is num) ? (json['updatedAt'] as num).toInt() : 0,
       createdAt: (json['createdAt'] is num) ? (json['createdAt'] as num).toInt() : 0,
       provider: (json['provider'] ?? '').toString(),
@@ -148,6 +155,7 @@ class CodexThread {
         'projectId': projectId,
         'pinned': pinned,
         'status': status,
+        if (activeSince != null) 'activeSince': activeSince,
         'updatedAt': updatedAt,
         'createdAt': createdAt,
         if (provider.isNotEmpty) 'provider': provider,
@@ -408,6 +416,7 @@ class ThreadSnapshotData {
   final String cwd;
   final String? projectId;
   final String status;
+  final int? activeSince; // unix seconds when current active run started
   final String? provider;
   final String? model;
   final String? reasoningEffort;
@@ -424,6 +433,7 @@ class ThreadSnapshotData {
     required this.cwd,
     required this.projectId,
     required this.status,
+    this.activeSince,
     this.provider,
     this.model,
     this.reasoningEffort,

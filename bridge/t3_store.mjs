@@ -79,12 +79,12 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         LIMIT 200
       `);
       activeRunsStmt = db.prepare(`
-        SELECT DISTINCT thread_id
+        SELECT thread_id, requested_at AS started_at
         FROM orchestration_v2_projection_runs
         WHERE completed_at IS NULL
           AND status IN ('running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
-        UNION
-        SELECT DISTINCT thread_id
+        UNION ALL
+        SELECT thread_id, COALESCE(json_extract(payload_json, '$.startedAt'), updated_at) AS started_at
         FROM orchestration_v2_projection_turn_items
         WHERE type IN ('command_execution', 'dynamic_tool')
           AND status IN ('running', 'in_progress', 'waiting')
@@ -172,32 +172,48 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     return existsSync(full) ? full : '';
   }
 
-  function getActiveThreadIds() {
-    if (!ensureDb()) return new Set();
+  function getActiveThreadStarts() {
+    if (!ensureDb()) return new Map();
     try {
-      return new Set(activeRunsStmt.all().map((r) => String(r.thread_id || '')));
+      const starts = new Map();
+      for (const r of activeRunsStmt.all()) {
+        const tid = String(r.thread_id || '');
+        if (!tid) continue;
+        const ts = toEpochSec(r.started_at);
+        const prev = starts.get(tid);
+        if (prev === undefined || (ts > 0 && (prev === 0 || ts < prev))) {
+          starts.set(tid, ts);
+        }
+      }
+      return starts;
     } catch {
-      return new Set();
+      return new Map();
     }
   }
 
   function listThreads() {
     if (!ensureDb()) return [];
     try {
-      const activeIds = getActiveThreadIds();
+      const activeStarts = getActiveThreadStarts();
       const rows = listStmt.all();
-      return rows.map((r) => ({
-        id: `t3:${r.thread_id}`,
-        rawId: r.thread_id,
-        title: String(r.title || 'T3 对话').slice(0, 300),
-        preview: `T3 · ${r.default_provider || 'antigravity'}`,
-        cwd: String(r.workspace_root || ''),
-        projectTitle: String(r.project_title || ''),
-        defaultProvider: String(r.default_provider || 'antigravity'),
-        status: activeIds.has(String(r.thread_id)) ? 'active' : 'idle',
-        createdAt: toEpochSec(r.created_at),
-        updatedAt: toEpochSec(r.activity_at),
-      }));
+      return rows.map((r) => {
+        const rawId = String(r.thread_id);
+        const isActive = activeStarts.has(rawId);
+        const activeSince = isActive ? (activeStarts.get(rawId) || 0) : 0;
+        return {
+          id: `t3:${rawId}`,
+          rawId,
+          title: String(r.title || 'T3 对话').slice(0, 300),
+          preview: `T3 · ${r.default_provider || 'antigravity'}`,
+          cwd: String(r.workspace_root || ''),
+          projectTitle: String(r.project_title || ''),
+          defaultProvider: String(r.default_provider || 'antigravity'),
+          status: isActive ? 'active' : 'idle',
+          activeSince: activeSince > 0 ? activeSince : null,
+          createdAt: toEpochSec(r.created_at),
+          updatedAt: Math.max(toEpochSec(r.activity_at), activeSince),
+        };
+      });
     } catch {
       return [];
     }
@@ -359,7 +375,9 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           if (efOpt?.value) reasoningEffort = String(efOpt.value).trim();
         }
       } catch {}
-      const activeIds = getActiveThreadIds();
+      const activeStarts = getActiveThreadStarts();
+      const isActive = activeStarts.has(rawId);
+      const activeSince = isActive ? (activeStarts.get(rawId) || 0) : 0;
       return {
         id: `t3:${rawId}`,
         title: String(row.title || 'T3 对话').slice(0, 300),
@@ -367,7 +385,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         provider: String(row.default_provider || 'antigravity'),
         model,
         reasoningEffort,
-        status: activeIds.has(rawId) ? 'active' : 'idle',
+        status: isActive ? 'active' : 'idle',
+        activeSince: activeSince > 0 ? activeSince : null,
         items: items.slice(-120),
         prompts: [],
         more: false,
@@ -378,5 +397,10 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  return { listThreads, readThread, getHtmlAttachmentPath };
+  function close() {
+    try { db?.close(); } catch {}
+    db = null;
+  }
+
+  return { listThreads, readThread, getHtmlAttachmentPath, close };
 }

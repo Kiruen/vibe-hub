@@ -1,0 +1,149 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vibe_hub/models/chat_timeline.dart';
+import 'package:vibe_hub/models/codex_models.dart';
+import 'package:vibe_hub/screens/chat_screen.dart';
+import 'package:vibe_hub/screens/home_screen.dart';
+import 'package:vibe_hub/services/codex_client.dart';
+
+class _OnlineStubClient extends CodexClient {
+  @override
+  ActiveTransport transportForHost(String hostId) => ActiveTransport.direct;
+
+  @override
+  Future<ThreadSnapshotData> subscribeThread(String hostId, String threadId) async {
+    final t = hosts[hostId]?.threads[threadId];
+    return ThreadSnapshotData(
+      threadId: threadId,
+      hostId: hostId,
+      title: t?.title ?? 'Test',
+      cwd: t?.cwd ?? '',
+      projectId: t?.projectId,
+      status: t?.status ?? 'idle',
+      activeSince: t?.activeSince,
+      provider: t?.provider,
+      items: const [],
+      more: false,
+      before: null,
+    );
+  }
+
+  @override
+  Future<void> unsubscribeThread(String hostId, String threadId) async {}
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('CodexThread preserves activeSince across JSON and copyWith', () {
+    final t = CodexThread.fromJson({
+      'id': 't3:abc',
+      'hostId': 'h1',
+      'title': 'CoCamera build',
+      'preview': 'T3 · antigravity',
+      'cwd': 'C:/Projects/Capable',
+      'status': 'active',
+      'activeSince': 1798179900,
+      'updatedAt': 1798179950,
+      'createdAt': 1798179800,
+      'provider': 'antigravity',
+    });
+    expect(t.activeSince, 1798179900);
+    expect(t.toJson()['activeSince'], 1798179900);
+    expect(t.copyWith(status: 'idle', clearActiveSince: true).activeSince, isNull);
+  });
+
+  test('mergeItems deduplicates optimistic user image bubble against stripped T3 echo', () {
+    final local = ChatItem(
+      id: 'local-123',
+      clientId: 'm-local-123',
+      kind: 'user',
+      text: '拍照 开始录像超时',
+      status: 'completed',
+      attachments: const [ChatAttachment(kind: 'image', name: 'shot.jpg', mime: 'image/jpeg')],
+    );
+    final remote = ChatItem(
+      id: 't3-msg-999',
+      kind: 'user',
+      text: '拍照 开始录像超时',
+      status: 'completed',
+      attachments: const [ChatAttachment(kind: 'image', name: 'shot.jpg', mime: 'image/jpeg', path: 'C:/tmp/shot.jpg')],
+    );
+    final items = [local];
+    mergeItems(items, [remote]);
+    expect(items.length, 1);
+    expect(items.first.id, 't3-msg-999');
+  });
+
+  testWidgets('HomeScreen displays 运行中 badge for active T3 thread', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _OnlineStubClient();
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final activeThread = CodexThread(
+      id: 't3:cam-1',
+      hostId: 'h1',
+      title: 'Capclip 协摄像头卡顿与连接优化',
+      preview: 'T3 · antigravity',
+      cwd: 'C:/Projects/Capable',
+      projectId: 'p1',
+      pinned: false,
+      status: 'active',
+      activeSince: nowSec - 125,
+      updatedAt: nowSec,
+      createdAt: nowSec - 300,
+      provider: 'antigravity',
+    );
+    client.hosts['h1'] = CodexHost(
+      id: 'h1',
+      name: '168',
+      online: true,
+      projects: const [CodexProject(id: 'p1', name: 'Capable', path: 'C:/Projects/Capable')],
+      threads: {'t3:cam-1': activeThread},
+    );
+
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+    await tester.pump();
+
+    expect(find.text('运行中'), findsWidgets);
+    expect(find.text('Capclip 协摄像头卡顿与连接优化'), findsWidgets);
+  });
+
+  testWidgets('ChatScreen initializes elapsed timer from server activeSince instead of 0s', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _OnlineStubClient();
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final activeThread = CodexThread(
+      id: 't3:cam-1',
+      hostId: 'h1',
+      title: 'Capclip 协摄像头卡顿与连接优化',
+      preview: 'T3 · antigravity',
+      cwd: 'C:/Projects/Capable',
+      projectId: 'p1',
+      pinned: false,
+      status: 'active',
+      activeSince: nowSec - 125,
+      updatedAt: nowSec,
+      createdAt: nowSec - 300,
+      provider: 'antigravity',
+    );
+    client.hosts['h1'] = CodexHost(
+      id: 'h1',
+      name: '168',
+      online: true,
+      projects: const [CodexProject(id: 'p1', name: 'Capable', path: 'C:/Projects/Capable')],
+      threads: {'t3:cam-1': activeThread},
+    );
+
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: activeThread)));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final match = find.byWidgetPredicate(
+      (w) => w is Text && (w.data ?? '').startsWith('运行中 ') && (w.data ?? '').endsWith('s'),
+    );
+    expect(match, findsOneWidget);
+    final label = (tester.widget(match) as Text).data!;
+    final seconds = int.parse(RegExp(r'(\d+)s').firstMatch(label)!.group(1)!);
+    expect(seconds, greaterThanOrEqualTo(120));
+  });
+}

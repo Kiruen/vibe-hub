@@ -516,9 +516,10 @@ function buildCatalog() {
     }),
   );
 
-  // Include overlay-only Antigravity threads that haven't been flushed to Codex SQLite yet
+  // Include overlay-only Antigravity threads that haven't been flushed to Codex SQLite yet.
+  // Skip t3: threads here so the live T3 store below is never shadowed by stale overlay metadata.
   for (const [tid, ovMeta] of threadOverlayMeta) {
-    if (all.has(tid)) continue;
+    if (all.has(tid) || String(tid).startsWith('t3:')) continue;
     const fakeRow = { id: tid, cwd: ovMeta.cwd || '', title: ovMeta.title || '新会话' };
     all.set(tid, {
       id: tid,
@@ -540,6 +541,7 @@ function buildCatalog() {
     if (all.has(t3t.id)) continue;
     const ovMeta = threadOverlayMeta.get(t3t.id);
     const fakeRow = { id: t3t.id, cwd: t3t.cwd, title: t3t.title };
+    const isActive = t3t.status === 'active' || antigravity.isRunning(t3t.id);
     all.set(t3t.id, {
       id: t3t.id,
       hostId,
@@ -548,9 +550,11 @@ function buildCatalog() {
       cwd: t3t.cwd,
       projectId: resolveProjectId(fakeRow),
       pinned: pinnedThreadIds.has(t3t.id),
-      status: t3t.status === 'active' || antigravity.isRunning(t3t.id) ? 'active' : 'idle',
+      status: isActive ? 'active' : 'idle',
+      activeSince: isActive ? (t3t.activeSince || null) : null,
       updatedAt: Math.max(t3t.updatedAt, Number(ovMeta?.updatedAt) || 0),
       createdAt: t3t.createdAt,
+      provider: t3t.defaultProvider || 'antigravity',
     });
   }
   return { projects, all };
@@ -708,6 +712,7 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
         projectId: resolveProjectId(fakeRow),
         pinned: pinnedThreadIds.has(threadId),
         status: t3.status === 'active' || antigravity.isRunning(threadId) ? 'active' : 'idle',
+        activeSince: t3.activeSince || null,
         provider: t3.provider || 'antigravity',
         model: t3.model || '',
         reasoningEffort: t3.reasoningEffort || '',
@@ -808,7 +813,11 @@ function syncOpenThreads() {
       .then(({ thread }) => {
         if (subscriptions.get(threadId) !== sub) return;
         if (sub.status !== thread.status) {
-          emitThreadEvent(threadId, { kind: 'status', status: thread.status });
+          emitThreadEvent(threadId, {
+            kind: 'status',
+            status: thread.status,
+            ...(thread.activeSince ? { activeSince: thread.activeSince } : {}),
+          });
         }
         sub.status = thread.status;
         const visible = new Map();

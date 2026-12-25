@@ -449,13 +449,25 @@ test('WS RPC: providers.list exposes host defaultModel & snapshot includes T3 Co
     assert.equal(typeof prov.result.defaultModel, 'string');
     assert.ok(prov.result.defaultModel.length > 0, 'host defaultModel should be read from config.toml');
 
-    // Also verify T3 thread read if any t3: thread is present on this host
-    const t3Thread = (welcome?.snapshot?.hosts?.[0]?.threads || []).find((x) => String(x.id || '').startsWith('t3:'));
-    if (t3Thread) {
-      const read = await rpc(ws, 't3-read-1', 'thread.read', { threadId: t3Thread.id });
+    // Also verify T3 thread read & catalog status consistency if any t3: thread is present on this host
+    const t3Threads = (welcome?.snapshot?.hosts?.[0]?.threads || []).filter((x) => String(x.id || '').startsWith('t3:'));
+    for (const t3Thread of t3Threads.slice(0, 5)) {
+      const read = await rpc(ws, `t3-read-${t3Thread.id}`, 'thread.read', { threadId: t3Thread.id });
       assert.equal(read.error, undefined);
       assert.equal(read.result.thread.id, t3Thread.id);
       assert.ok(Array.isArray(read.result.thread.items));
+      assert.equal(
+        t3Thread.status,
+        read.result.thread.status,
+        `snapshot status must match live thread.read status for ${t3Thread.id}`,
+      );
+      if (read.result.thread.status === 'active') {
+        assert.ok(
+          Number(read.result.thread.activeSince) > 0,
+          `active T3 thread ${t3Thread.id} must expose positive activeSince`,
+        );
+        assert.equal(t3Thread.activeSince, read.result.thread.activeSince);
+      }
     }
   } finally {
     ws.close();
