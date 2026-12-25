@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A multi-host **Codex aggregation hub** with a persistent **Tailscale Direct connection pool**, **HTTPS Relay fallback**, **elastic multi-observer groups**, and an **independent metadata sync service** (aliases, notes, tags, pins, unread tracking, and local mute—completely decoupled from Codex Desktop).
+A multi-host **AI coding aggregation hub** for **Codex**, **T3 Code**, **Antigravity**, and **ChatGPT** — with smart **LAN / Tailscale Direct / HTTPS Relay** routing (`permessage-deflate`), **0ms instant-open caching**, **per-thread notebook & draft badges**, **hot SQLite backup/restore**, **elastic multi-observer groups**, and an **independent metadata sync service**.
 
 ## Highlights
 
@@ -25,8 +25,8 @@ A multi-host **Codex aggregation hub** with a persistent **Tailscale Direct conn
 
 ## Architecture
 
-- `bridge/` — Node.js 24 dual-transport Codex Bridge (direct WS server + outbound relay tunnel + SQLite/RPC/media/file reader)
-- `relay/` — Zero-dependency Python 3.12 `asyncio` multi-host / multi-observer WebSocket relay & metadata store
+- `bridge/` — Node.js 24 dual-transport VibeHub Bridge (direct WS server + outbound deflated relay tunnel + Codex/T3/Antigravity/ChatGPT integration + hot SQLite backup)
+- `relay/` — Zero-dependency Python 3.12 `asyncio` multi-host / multi-observer WebSocket relay (`permessage-deflate`, `TCP_NODELAY`) & metadata store
 - `app/` — Flutter Android client (`VibeHub`)
 - `tray/` — Windows system tray manager & self-healing watchdog
 - `scripts/` — Deployment, APK build, E2E, and multi-observer group test scripts

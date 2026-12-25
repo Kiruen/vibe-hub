@@ -1,8 +1,8 @@
-# Codex Hub（Codex 聚合）
+# VibeHub（多引擎 AI 编程聚合工作台）
 
 [English](README.md) | **简体中文**
 
-面向多台 Codex 主机与多观察端的 **Codex 聚合工作台**：支持 **Tailscale 直连持久连接池 + HTTPS 中转无缝降级**，可随时扩缩主机节点与观察端，并内置独立于 Codex 的元数据服务（别名、备注、标签索引、置顶、未读状态、本地隐藏与云端一键备份）。
+面向多台主机与多观察端的 **AI 编程聚合工作台**，统一接入 **Codex、T3 Code、Antigravity 与 ChatGPT**：支持 **局域网 / Tailscale 智能 RTT 选路直连 + 压缩 HTTPS 中转无缝切换**、**0ms 会话秒开缓存**、**对话笔记本与首页草稿/笔记徽标**、**各端 SQLite 热快照一键备份与跨设备恢复**，以及独立元数据同步（别名、备注、标签、置顶、未读、本地隐藏）。
 
 ## 核心特性
 
@@ -25,9 +25,9 @@
 
 ## 目录结构
 
-- `bridge/`：Node.js 24 双通道 Codex Bridge（本地直连 WS + 中转隧道 + SQLite/RPC/媒体/文件读取）
-- `relay/`：零依赖 Python 3.12 `asyncio` 多主机/多观察端中转与独立元数据存储服务
-- `app/`：Flutter Android 客户端（Codex Hub）
+- `bridge/`：Node.js 24 双通道 VibeHub Bridge（本地直连 WS + 压缩中转隧道 + Codex/T3/Antigravity/ChatGPT 接入 + 热快照备份）
+- `relay/`：零依赖 Python 3.12 `asyncio` 多主机/多观察端中转（`permessage-deflate`、`TCP_NODELAY`）与独立元数据存储服务
+- `app/`：Flutter Android 客户端（VibeHub）
 - `tray/`：Windows 系统托盘管理与自愈守护脚本
 - `scripts/`：一键部署、APK 构建与全链路/多观察端并发压测脚本
 - `docs/OPS_AND_ROLLBACK.md`：防火墙、计划任务、systemd 与 Nginx 运维留痕及一键回滚手册
