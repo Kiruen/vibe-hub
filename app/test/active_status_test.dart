@@ -9,6 +9,9 @@ import 'package:vibe_hub/services/codex_client.dart';
 
 class _OnlineStubClient extends CodexClient {
   @override
+  bool get initialized => true;
+
+  @override
   ActiveTransport transportForHost(String hostId) => ActiveTransport.direct;
 
   @override
@@ -162,17 +165,17 @@ void main() {
       threads: {
         't3:draft-1': CodexThread(
           id: 't3:draft-1', hostId: 'h1', title: 'Text Draft Thread', preview: '',
-          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: false,
+          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: true,
           status: 'idle', updatedAt: nowSec, createdAt: nowSec - 10, provider: 'antigravity',
         ),
         't3:draft-2': CodexThread(
           id: 't3:draft-2', hostId: 'h1', title: 'Image Draft Thread', preview: '',
-          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: false,
+          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: true,
           status: 'idle', updatedAt: nowSec - 5, createdAt: nowSec - 20, provider: 'antigravity',
         ),
         't3:clean': CodexThread(
           id: 't3:clean', hostId: 'h1', title: 'Clean Thread', preview: '',
-          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: false,
+          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: true,
           status: 'idle', updatedAt: nowSec - 10, createdAt: nowSec - 30, provider: 'antigravity',
         ),
       },
@@ -182,6 +185,9 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
+    expect(find.text('Text Draft Thread'), findsOneWidget);
+    expect(find.text('Image Draft Thread'), findsOneWidget);
+    expect(find.text('Clean Thread'), findsOneWidget);
     expect(find.text('草稿'), findsNWidgets(2));
   });
 }
