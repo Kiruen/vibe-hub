@@ -54,6 +54,7 @@ class _HomeScreenState extends State<HomeScreen> {
   static const _kHomeDraftKey = 'vibe_draft_home_quick_ask';
   Timer? _quickDraftTimer;
   Set<String> _draftThreadKeys = const {};
+  Set<String> _noteThreadKeys = const {};
 
   @override
   void initState() {
@@ -67,23 +68,36 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _refreshDraftKeys() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final next = <String>{};
+      final nextDrafts = <String>{};
+      final nextNotes = <String>{};
       for (final key in prefs.getKeys()) {
         if (key.startsWith('vibe_draft_')) {
           final v = prefs.getString(key);
           if (v != null && v.trim().isNotEmpty) {
-            next.add(key.substring('vibe_draft_'.length));
+            nextDrafts.add(key.substring('vibe_draft_'.length));
           }
         } else if (key.startsWith('attachments:vibe_draft_')) {
           final list = prefs.getStringList(key);
           if (list != null && list.isNotEmpty) {
-            next.add(key.substring('attachments:vibe_draft_'.length));
+            nextDrafts.add(key.substring('attachments:vibe_draft_'.length));
+          }
+        } else if (key.startsWith('vibe_notes_')) {
+          final list = prefs.getStringList(key);
+          if (list != null && list.isNotEmpty) {
+            nextNotes.add(key.substring('vibe_notes_'.length));
           }
         }
       }
       if (!mounted) return;
-      if (next.length != _draftThreadKeys.length || !next.containsAll(_draftThreadKeys)) {
-        setState(() => _draftThreadKeys = next);
+      final draftsChanged = nextDrafts.length != _draftThreadKeys.length ||
+          !nextDrafts.containsAll(_draftThreadKeys);
+      final notesChanged = nextNotes.length != _noteThreadKeys.length ||
+          !nextNotes.containsAll(_noteThreadKeys);
+      if (draftsChanged || notesChanged) {
+        setState(() {
+          _draftThreadKeys = nextDrafts;
+          _noteThreadKeys = nextNotes;
+        });
       }
     } catch (_) {}
   }
@@ -1970,6 +1984,10 @@ class _HomeScreenState extends State<HomeScreen> {
                     children: [
                       if (_draftThreadKeys.contains('${thread.hostId}_${thread.id}')) ...[
                         _microHostBadge('草稿', const Color(0xFFF59E0B)),
+                        const SizedBox(width: 5),
+                      ],
+                      if (_noteThreadKeys.contains('${thread.hostId}_${thread.id}')) ...[
+                        _microHostBadge('笔记', const Color(0xFF60A5FA)),
                         const SizedBox(width: 5),
                       ],
                       _microHostBadge(hostLabel, hostColor),

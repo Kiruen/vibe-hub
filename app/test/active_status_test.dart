@@ -150,10 +150,11 @@ void main() {
     expect(seconds, greaterThanOrEqualTo(120));
   });
 
-  testWidgets('HomeScreen displays 草稿 badge on row 2 when text or attachment draft exists', (tester) async {
+  testWidgets('HomeScreen displays 草稿 and 笔记 badges on row 2 when drafts or notes exist', (tester) async {
     SharedPreferences.setMockInitialValues({
       'vibe_draft_h1_t3:draft-1': '按钮一定要修哦',
       'attachments:vibe_draft_h1_t3:draft-2': ['{"id":"vh-1-1","kind":"image","name":"a.png","mime":"image/png"}'],
+      'vibe_notes_h1_t3:draft-1': ['{"id":"n1","text":"记住修复结论","createdAt":1,"updatedAt":1}'],
     });
     final client = _OnlineStubClient();
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -189,5 +190,6 @@ void main() {
     expect(find.text('Image Draft Thread'), findsOneWidget);
     expect(find.text('Clean Thread'), findsOneWidget);
     expect(find.text('草稿'), findsNWidgets(2));
+    expect(find.text('笔记'), findsOneWidget);
   });
 }
