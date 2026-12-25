@@ -7,10 +7,12 @@ import hmac
 import json
 import os
 import signal
+import socket
 import struct
 import time
 import urllib.parse
 import uuid
+import zlib
 from typing import Dict, Optional, Set
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -28,17 +30,39 @@ def safe_equal(a: str, b: str) -> bool:
 
 
 class WebSocketConn:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        deflate: bool = False,
+        compress_threshold: int = 1024,
+        drain_timeout: float = 10.0,
+    ):
         self.reader = reader
         self.writer = writer
         self.closed = False
+        self.deflate = deflate
+        self.compress_threshold = compress_threshold
+        self.drain_timeout = drain_timeout
         self._write_lock = asyncio.Lock()
 
     async def send_frame(self, opcode: int, payload: bytes) -> None:
         if self.closed:
             return
+        rsv1 = 0
+        if self.deflate and opcode == 0x1 and len(payload) >= self.compress_threshold:
+            try:
+                co = zlib.compressobj(4, zlib.DEFLATED, -15)
+                compressed = co.compress(payload) + co.flush(zlib.Z_SYNC_FLUSH)
+                if compressed.endswith(b"\x00\x00\xff\xff"):
+                    compressed = compressed[:-4]
+                if len(compressed) < len(payload):
+                    payload = compressed
+                    rsv1 = 0x40
+            except Exception:
+                pass
         header = bytearray()
-        header.append(0x80 | opcode)
+        header.append(0x80 | rsv1 | opcode)
         length = len(payload)
         if length < 126:
             header.append(length)
@@ -53,9 +77,13 @@ class WebSocketConn:
                 return
             try:
                 self.writer.write(bytes(header) + payload)
-                await self.writer.drain()
+                await asyncio.wait_for(self.writer.drain(), timeout=self.drain_timeout)
             except Exception:
                 self.closed = True
+                try:
+                    self.writer.close()
+                except Exception:
+                    pass
 
     async def send_json(self, obj: dict) -> None:
         data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -81,6 +109,7 @@ class WebSocketConn:
     async def recv_text(self) -> Optional[str]:
         fragments = bytearray()
         frag_opcode = None
+        frag_compressed = False
         while not self.closed:
             try:
                 hdr = await self.reader.readexactly(2)
@@ -90,6 +119,7 @@ class WebSocketConn:
 
             b1, b2 = hdr[0], hdr[1]
             fin = (b1 & 0x80) != 0
+            rsv1 = (b1 & 0x40) != 0
             opcode = b1 & 0x0F
             masked = (b2 & 0x80) != 0
             length = b2 & 0x7F
@@ -135,15 +165,32 @@ class WebSocketConn:
 
             if opcode in (0x1, 0x2):
                 if fin:
+                    if rsv1 and self.deflate:
+                        try:
+                            dc = zlib.decompressobj(-15)
+                            payload = dc.decompress(payload + b"\x00\x00\xff\xff", 32 * 1024 * 1024)
+                        except Exception:
+                            await self.close(1007)
+                            return None
                     return payload.decode("utf-8", errors="replace")
                 frag_opcode = opcode
+                frag_compressed = rsv1 and self.deflate
                 fragments = bytearray(payload)
             elif opcode == 0x0 and frag_opcode is not None:
                 fragments.extend(payload)
                 if fin:
-                    text = fragments.decode("utf-8", errors="replace")
+                    data = bytes(fragments)
+                    if frag_compressed:
+                        try:
+                            dc = zlib.decompressobj(-15)
+                            data = dc.decompress(data + b"\x00\x00\xff\xff", 32 * 1024 * 1024)
+                        except Exception:
+                            await self.close(1007)
+                            return None
+                    text = data.decode("utf-8", errors="replace")
                     fragments.clear()
                     frag_opcode = None
+                    frag_compressed = False
                     return text
         return None
 
@@ -230,14 +277,16 @@ class RelayState:
         }
 
     async def broadcast_clients(self, packet: dict) -> None:
-        dead = []
-        for c in list(self.clients):
-            if c.closed:
-                dead.append(c)
-            else:
-                await c.send_json(packet)
+        live = [c for c in list(self.clients) if not c.closed]
+        dead = [c for c in list(self.clients) if c.closed]
         for c in dead:
             self.clients.discard(c)
+        if not live:
+            return
+        await asyncio.gather(*(c.send_json(packet) for c in live), return_exceptions=True)
+        for c in live:
+            if c.closed:
+                self.clients.discard(c)
 
     async def cleanup_client(self, ws: WebSocketConn) -> None:
         self.clients.discard(ws)
@@ -552,6 +601,21 @@ async def handle_connection(reader: asyncio.StreamReader, writer: asyncio.Stream
         await send_http(writer, "404 Not Found", b"Not Found")
         return
 
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
+    req_ext = headers.get("sec-websocket-extensions", "")
+    deflate = "permessage-deflate" in req_ext.lower()
+    ext_header = (
+        "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n"
+        if deflate
+        else ""
+    )
+
     accept_key = base64.b64encode(
         hashlib.sha1((headers["sec-websocket-key"] + WS_GUID).encode("utf-8")).digest()
     ).decode("ascii")
@@ -559,12 +623,13 @@ async def handle_connection(reader: asyncio.StreamReader, writer: asyncio.Stream
         "HTTP/1.1 101 Switching Protocols\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
+        f"{ext_header}"
         f"Sec-WebSocket-Accept: {accept_key}\r\n\r\n"
     ).encode("utf-8")
     writer.write(handshake)
     await writer.drain()
 
-    ws = WebSocketConn(reader, writer)
+    ws = WebSocketConn(reader, writer, deflate=deflate)
     if is_bridge:
         await handle_bridge(ws)
     else:

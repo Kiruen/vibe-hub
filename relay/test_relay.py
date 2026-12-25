@@ -18,6 +18,13 @@ class RelayUnitTests(unittest.TestCase):
         self.assertIn("meta.get", src)
         self.assertIn("meta.replace", src)
 
+    def test_relay_server_has_deflate_nodelay_and_bounded_drain(self):
+        src = RELAY_PATH.read_text(encoding="utf-8")
+        self.assertIn("permessage-deflate", src)
+        self.assertIn("TCP_NODELAY", src)
+        self.assertIn("drain_timeout", src)
+        self.assertIn("asyncio.gather", src)
+
 
 if __name__ == "__main__":
     unittest.main()

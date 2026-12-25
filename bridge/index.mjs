@@ -2707,7 +2707,12 @@ function connectRelay() {
   const ws = new WebSocket(endpoint, {
     headers: { Authorization: 'Bearer ' + bridgeToken },
     handshakeTimeout: 8000,
-    perMessageDeflate: false,
+    perMessageDeflate: {
+      threshold: 1024,
+      serverNoContextTakeover: true,
+      clientNoContextTakeover: true,
+      zlibDeflateOptions: { level: 4 },
+    },
   });
   relaySocket = ws;
 

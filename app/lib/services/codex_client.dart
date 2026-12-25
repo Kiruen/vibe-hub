@@ -852,15 +852,16 @@ class CodexClient extends ChangeNotifier {
     _pendingLinks.clear();
   }
 
-  Future<WebSocket> _dial(String url, Duration timeout) async {
+  Future<WebSocket> _dial(String url, Duration timeout, {required bool isDirect}) async {
     final client = HttpClient()..connectionTimeout = timeout;
     try {
       final ws = await WebSocket.connect(
         url,
         headers: {'Authorization': 'Bearer $token'},
         customClient: client,
+        compression: CompressionOptions.compressionDefault,
       ).timeout(timeout);
-      ws.pingInterval = const Duration(seconds: 15);
+      ws.pingInterval = Duration(seconds: isDirect ? 15 : 25);
       return ws;
     } catch (e) {
       client.close(force: true);
@@ -904,7 +905,7 @@ class CodexClient extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final ws = await _dial(url, timeout);
+      final ws = await _dial(url, timeout, isDirect: link.isDirect);
       if (_disposed || gen != _gen) {
         try {
           ws.close();
@@ -935,11 +936,12 @@ class CodexClient extends ChangeNotifier {
 
       _sendPing(link);
       link.pingTimer?.cancel();
-      link.pingTimer = Timer.periodic(const Duration(seconds: 12), (_) {
+      link.pingTimer = Timer.periodic(Duration(seconds: link.isDirect ? 12 : 20), (_) {
         if (link.ws != ws) return;
         final pendingPing = link.pingSentAt;
+        final maxAge = Duration(seconds: link.isDirect ? 24 : 40);
         if (pendingPing != null &&
-            DateTime.now().difference(pendingPing) >= const Duration(seconds: 24)) {
+            DateTime.now().difference(pendingPing) >= maxAge) {
           unawaited(ws.close());
           _onLinkClosed(link, url, gen, timeout);
           return;
@@ -982,7 +984,8 @@ class CodexClient extends ChangeNotifier {
     if (_disposed || gen != _gen) return;
     link.reconnectTimer?.cancel();
     final delay = link.retryMs;
-    link.retryMs = (link.retryMs * 2).clamp(500, 12000);
+    final cap = link.isDirect ? 12000 : 6000;
+    link.retryMs = (link.retryMs * 2).clamp(300, cap);
     link.reconnectTimer = Timer(Duration(milliseconds: delay), () {
       if (!_disposed && gen == _gen) {
         unawaited(_connectLink(link, url, gen, timeout));
