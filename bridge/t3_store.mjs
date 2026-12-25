@@ -82,7 +82,12 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         SELECT DISTINCT thread_id
         FROM orchestration_v2_projection_runs
         WHERE completed_at IS NULL
-          AND status IN ('running', 'queued', 'starting', 'in_progress')
+          AND status IN ('running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
+        UNION
+        SELECT DISTINCT thread_id
+        FROM orchestration_v2_projection_turn_items
+        WHERE type IN ('command_execution', 'dynamic_tool')
+          AND status IN ('running', 'in_progress', 'waiting')
       `);
       threadStmt = db.prepare(`
         SELECT
@@ -279,7 +284,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         } catch {}
         const tType = String(ti.type || '');
         const tStatus =
-          ti.status === 'running' || ti.status === 'in_progress'
+          ti.status === 'running' || ti.status === 'in_progress' || ti.status === 'waiting'
             ? 'inProgress'
             : (ti.status === 'failed' || ti.status === 'error' ? 'failed' : 'completed');
         if (tType === 'reasoning') {
@@ -299,11 +304,15 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         } else {
           // Skip htmlRender dynamic_tool here since listHtmlRenders handles it with interactive card
           if (tType === 'dynamic_tool' && String(ti.payload_json || '').includes('htmlRender')) continue;
+          const rawCmd =
+            typeof p.command === 'string' && p.command.trim()
+              ? p.command.trim()
+              : (typeof p.input === 'string' && p.input.trim() ? p.input.trim() : '');
           const toolTitle = String(
-            p.title || p.toolName || p.command || p.name || tType,
+            p.title || p.toolName || p.name || (rawCmd ? rawCmd.split(/\r?\n/)[0] : tType),
           ).trim().slice(0, 80);
           const detailParts = [];
-          if (p.command) detailParts.push(`$ ${p.command}`);
+          if (rawCmd) detailParts.push(`$ ${rawCmd}`);
           if (p.path || p.filePath) detailParts.push(`文件: ${p.path || p.filePath}`);
           if (p.output && typeof p.output === 'string') detailParts.push(p.output.slice(0, 4000));
           else if (p.text && typeof p.text === 'string') detailParts.push(p.text.slice(0, 4000));
