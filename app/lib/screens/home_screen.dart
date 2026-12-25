@@ -53,6 +53,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   static const _kHomeDraftKey = 'vibe_draft_home_quick_ask';
   Timer? _quickDraftTimer;
+  Set<String> _draftThreadKeys = const {};
 
   @override
   void initState() {
@@ -60,6 +61,31 @@ class _HomeScreenState extends State<HomeScreen> {
     JarvisSession.of(widget.client).openScreen = _openJarvis;
     _quickAskCtrl.addListener(_onQuickDraftChanged);
     _restoreQuickDraft();
+    _refreshDraftKeys();
+  }
+
+  Future<void> _refreshDraftKeys() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final next = <String>{};
+      for (final key in prefs.getKeys()) {
+        if (key.startsWith('vibe_draft_')) {
+          final v = prefs.getString(key);
+          if (v != null && v.trim().isNotEmpty) {
+            next.add(key.substring('vibe_draft_'.length));
+          }
+        } else if (key.startsWith('attachments:vibe_draft_')) {
+          final list = prefs.getStringList(key);
+          if (list != null && list.isNotEmpty) {
+            next.add(key.substring('attachments:vibe_draft_'.length));
+          }
+        }
+      }
+      if (!mounted) return;
+      if (next.length != _draftThreadKeys.length || !next.containsAll(_draftThreadKeys)) {
+        setState(() => _draftThreadKeys = next);
+      }
+    } catch (_) {}
   }
 
   Future<void> _restoreQuickDraft() async {
@@ -131,7 +157,9 @@ class _HomeScreenState extends State<HomeScreen> {
       MaterialPageRoute(
         builder: (_) => ChatScreen(client: widget.client, thread: thread),
       ),
-    );
+    ).then((_) {
+      if (mounted) _refreshDraftKeys();
+    });
   }
 
   void _openThreadActions(CodexThread thread) {
@@ -1940,6 +1968,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   const SizedBox(height: 4),
                   Row(
                     children: [
+                      if (_draftThreadKeys.contains('${thread.hostId}_${thread.id}')) ...[
+                        _microHostBadge('草稿', const Color(0xFFF59E0B)),
+                        const SizedBox(width: 5),
+                      ],
                       _microHostBadge(hostLabel, hostColor),
                       const SizedBox(width: 5),
                       Flexible(

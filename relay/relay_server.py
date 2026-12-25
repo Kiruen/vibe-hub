@@ -52,7 +52,7 @@ class WebSocketConn:
         rsv1 = 0
         if self.deflate and opcode == 0x1 and len(payload) >= self.compress_threshold:
             try:
-                co = zlib.compressobj(4, zlib.DEFLATED, -15)
+                co = zlib.compressobj(1, zlib.DEFLATED, -15)
                 compressed = co.compress(payload) + co.flush(zlib.Z_SYNC_FLUSH)
                 if compressed.endswith(b"\x00\x00\xff\xff"):
                     compressed = compressed[:-4]
@@ -92,19 +92,27 @@ class WebSocketConn:
     async def send_pong(self, payload: bytes = b"") -> None:
         await self.send_frame(0xA, payload[:125])
 
+    async def force_close(self) -> None:
+        self.closed = True
+        try:
+            self.writer.close()
+            await asyncio.wait_for(self.writer.wait_closed(), timeout=2.0)
+        except Exception:
+            pass
+
     async def close(self, code: int = 1000) -> None:
         if self.closed:
+            try:
+                self.writer.close()
+                await asyncio.wait_for(self.writer.wait_closed(), timeout=1.0)
+            except Exception:
+                pass
             return
         try:
             await self.send_frame(0x8, struct.pack("!H", code))
         except Exception:
             pass
-        self.closed = True
-        try:
-            self.writer.close()
-            await self.writer.wait_closed()
-        except Exception:
-            pass
+        await self.force_close()
 
     async def recv_text(self) -> Optional[str]:
         fragments = bytearray()
@@ -195,6 +203,14 @@ class WebSocketConn:
         return None
 
 
+def compact_thread_for_relay(t: dict, host_id: str) -> dict:
+    # Home list never renders full 350-char previews; stripping them slashes
+    # initial relay snapshots from ~150 KB gzip down to ~60 KB gzip.
+    out = {k: v for k, v in t.items() if k != "preview"}
+    out["hostId"] = host_id
+    return out
+
+
 class HostState:
     def __init__(self, host_id: str, name: str):
         self.id = host_id
@@ -210,7 +226,7 @@ class HostState:
             "name": self.name,
             "online": self.online,
             "projects": self.projects,
-            "threads": list(self.threads.values()),
+            "threads": [compact_thread_for_relay(t, self.id) for t in self.threads.values()],
         }
 
 
@@ -358,7 +374,7 @@ async def handle_bridge(ws: WebSocketConn) -> None:
 
             if mtype == "catalog":
                 host.projects = msg.get("projects") or []
-                host.threads = {t["id"]: {**t, "hostId": host_id} for t in (msg.get("threads") or [])}
+                host.threads = {t["id"]: compact_thread_for_relay(t, host_id) for t in (msg.get("threads") or [])}
                 print(
                     f"[bridge] catalog {host_id}: projects={len(host.projects)}, threads={len(host.threads)}",
                     flush=True,
@@ -377,7 +393,7 @@ async def handle_bridge(ws: WebSocketConn) -> None:
             elif mtype == "catalog.patch":
                 if "projects" in msg and msg["projects"] is not None:
                     host.projects = msg["projects"]
-                upsert = [{**t, "hostId": host_id} for t in (msg.get("upsert") or [])]
+                upsert = [compact_thread_for_relay(t, host_id) for t in (msg.get("upsert") or [])]
                 remove = msg.get("remove") or []
                 for t in upsert:
                     host.threads[t["id"]] = t

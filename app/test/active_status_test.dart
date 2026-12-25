@@ -146,4 +146,42 @@ void main() {
     final seconds = int.parse(RegExp(r'(\d+)s').firstMatch(label)!.group(1)!);
     expect(seconds, greaterThanOrEqualTo(120));
   });
+
+  testWidgets('HomeScreen displays 草稿 badge on row 2 when text or attachment draft exists', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'vibe_draft_h1_t3:draft-1': '按钮一定要修哦',
+      'attachments:vibe_draft_h1_t3:draft-2': ['{"id":"vh-1-1","kind":"image","name":"a.png","mime":"image/png"}'],
+    });
+    final client = _OnlineStubClient();
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    client.hosts['h1'] = CodexHost(
+      id: 'h1',
+      name: '168',
+      online: true,
+      projects: const [CodexProject(id: 'p1', name: 'Capable', path: 'C:/Projects/Capable')],
+      threads: {
+        't3:draft-1': CodexThread(
+          id: 't3:draft-1', hostId: 'h1', title: 'Text Draft Thread', preview: '',
+          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: false,
+          status: 'idle', updatedAt: nowSec, createdAt: nowSec - 10, provider: 'antigravity',
+        ),
+        't3:draft-2': CodexThread(
+          id: 't3:draft-2', hostId: 'h1', title: 'Image Draft Thread', preview: '',
+          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: false,
+          status: 'idle', updatedAt: nowSec - 5, createdAt: nowSec - 20, provider: 'antigravity',
+        ),
+        't3:clean': CodexThread(
+          id: 't3:clean', hostId: 'h1', title: 'Clean Thread', preview: '',
+          cwd: 'C:/Projects/Capable', projectId: 'p1', pinned: false,
+          status: 'idle', updatedAt: nowSec - 10, createdAt: nowSec - 30, provider: 'antigravity',
+        ),
+      },
+    );
+
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('草稿'), findsNWidgets(2));
+  });
 }

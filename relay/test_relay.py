@@ -24,6 +24,7 @@ class RelayUnitTests(unittest.TestCase):
         self.assertIn("TCP_NODELAY", src)
         self.assertIn("drain_timeout", src)
         self.assertIn("asyncio.gather", src)
+        self.assertIn("compact_thread_for_relay", src)
 
 
 if __name__ == "__main__":

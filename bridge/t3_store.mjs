@@ -312,7 +312,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
               id: String(ti.turn_item_id),
               kind: 'reasoning',
               title: '思考过程',
-              text: rText.length > 6000 ? `${rText.slice(0, 6000)}\n…` : rText,
+              text: rText.length > 2500 ? `${rText.slice(0, 2500)}\n…` : rText,
               status: tStatus,
               createdAt: toEpochSec(p.createdAt || ti.updated_at),
             },
@@ -330,9 +330,9 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           const detailParts = [];
           if (rawCmd) detailParts.push(`$ ${rawCmd}`);
           if (p.path || p.filePath) detailParts.push(`文件: ${p.path || p.filePath}`);
-          if (p.output && typeof p.output === 'string') detailParts.push(p.output.slice(0, 4000));
-          else if (p.text && typeof p.text === 'string') detailParts.push(p.text.slice(0, 4000));
-          const detailStr = detailParts.join('\n\n');
+          if (p.output && typeof p.output === 'string') detailParts.push(p.output.slice(0, 1200));
+          else if (p.text && typeof p.text === 'string') detailParts.push(p.text.slice(0, 1200));
+          const detailStr = detailParts.join('\n\n').slice(0, 1500);
           timeline.push({
             sortKey: String(p.createdAt || ti.updated_at || ''),
             item: {
@@ -387,7 +387,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         reasoningEffort,
         status: isActive ? 'active' : 'idle',
         activeSince: activeSince > 0 ? activeSince : null,
-        items: items.slice(-120),
+        items: items.slice(-80),
         prompts: [],
         more: false,
         before: null,

@@ -806,7 +806,11 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
 function syncOpenThreads() {
   const now = Date.now();
   for (const [threadId, sub] of subscriptions) {
-    if (sub.syncing || now - sub.lastPoll < (sub.status === 'active' ? 250 : 650)) continue;
+    const hasDirect = sub.directClients.size > 0;
+    const intervalMs = sub.status === 'active'
+      ? (hasDirect ? 250 : 600)
+      : (hasDirect ? 650 : 1200);
+    if (sub.syncing || now - sub.lastPoll < intervalMs) continue;
     sub.syncing = true;
     sub.lastPoll = now;
     snapshotThread(threadId)
