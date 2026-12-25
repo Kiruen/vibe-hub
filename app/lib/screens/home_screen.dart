@@ -1170,7 +1170,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   const Text(
-                    'Codex',
+                    'VibeHub',
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: 19,

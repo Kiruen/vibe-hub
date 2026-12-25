@@ -38,11 +38,11 @@ void main() {
     },
   );
 
-  testWidgets('CodexMobileApp renders Codex header', (
+  testWidgets('CodexMobileApp renders VibeHub header', (
     WidgetTester tester,
   ) async {
     await tester.pumpWidget(const CodexMobileApp());
-    expect(find.text('Codex'), findsOneWidget);
+    expect(find.text('VibeHub'), findsOneWidget);
   });
 
   testWidgets(
