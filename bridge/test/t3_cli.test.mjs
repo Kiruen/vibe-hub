@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createT3CliClient, resolveT3CliCommand } from '../providers/t3_cli.mjs';
-import { extractInlineT3Attachments } from '../t3_store.mjs';
+import { extractInlineT3Attachments, extractInlineT3Citations } from '../t3_store.mjs';
 
 test('resolveT3CliCommand parses official t3.cmd wrapper into direct binary invocation', () => {
   const existing = new Set([
@@ -105,4 +105,11 @@ test('extractInlineT3Attachments strips bridge attachment block and restores ori
   assert.equal(res.attachments[0].name, 'Screenshot_2026-12-25.jpg');
   assert.equal(res.attachments[0].kind, 'image');
   assert.deepEqual(allowed, [path]);
+});
+
+test('extractInlineT3Citations decodes t3-citation quote links into annotations', () => {
+  const raw = '[Assistant quote](t3-citation://v1/c3b5/4ccb/msg?text=%E9%A1%BA%E6%89%8B%E6%8F%90%E9%86%92+137+%E5%BC%82%E5%B8%B8&start=10&end=20&prefix=a&suffix=b) 修复下吧';
+  const res = extractInlineT3Citations(raw);
+  assert.equal(res.text, '修复下吧');
+  assert.deepEqual(res.annotations, ['顺手提醒 137 异常']);
 });

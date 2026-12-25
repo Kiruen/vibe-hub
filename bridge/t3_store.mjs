@@ -18,6 +18,26 @@ function originalAttachmentName(filePath) {
   return m ? m[1] : base;
 }
 
+export function extractInlineT3Citations(rawText) {
+  const input = String(rawText || '');
+  const annotations = [];
+  const re = /\[[^\]]*\]\((t3-citation:\/\/[^)\s]+)\)/g;
+  const cleaned = input
+    .replace(re, (_full, uri) => {
+      try {
+        const quoted = new URL(uri).searchParams.get('text');
+        const trimmed = String(quoted || '').trim();
+        if (trimmed) annotations.push(trimmed);
+        return '';
+      } catch {
+        return '';
+      }
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  return { text: cleaned, annotations };
+}
+
 export function extractInlineT3Attachments(rawText, { fileExists = existsSync, onAllowPath = null } = {}) {
   const text = String(rawText || '');
   const match = text.match(/(?:^|\n\n)(?:\[Attachments\]|请查看以下附件：)\n((?:-\s+.+(?:\n|$))+)\s*$/);
@@ -266,17 +286,23 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
             });
           }
         }
+        let annotations = [];
         if (m.role === 'user') {
-          const extracted = extractInlineT3Attachments(text, {
+          const extractedAtts = extractInlineT3Attachments(text, {
             fileExists: existsSync,
             onAllowPath: allowMediaPath,
           });
-          if (extracted.attachments.length) {
-            text = extracted.text;
-            attachments.push(...extracted.attachments);
+          if (extractedAtts.attachments.length) {
+            text = extractedAtts.text;
+            attachments.push(...extractedAtts.attachments);
+          }
+          const extractedCitations = extractInlineT3Citations(text);
+          if (extractedCitations.annotations.length) {
+            text = extractedCitations.text;
+            annotations = extractedCitations.annotations;
           }
         }
-        if (!text && attachments.length === 0) continue;
+        if (!text && attachments.length === 0 && annotations.length === 0) continue;
         const role = m.role === 'user' ? 'user' : 'assistant';
         timeline.push({
           sortKey: String(m.created_at || ''),
@@ -284,6 +310,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
             id: String(m.message_id || `t3m-${timeline.length}`),
             kind: role,
             text: text.length > 16000 ? `${text.slice(0, 16000)}\n…（内容已截短）` : text,
+            annotations,
             attachments,
             status: m.streaming ? 'streaming' : 'completed',
             createdAt: toEpochSec(m.created_at),

@@ -11,6 +11,7 @@ import '../models/chat_timeline.dart';
 import '../services/codex_client.dart';
 import '../services/attachment_drafts.dart';
 import '../services/draft_clipboard.dart';
+import '../services/thread_notes.dart';
 import '../widgets/recent_photos.dart';
 import '../widgets/attachment_widgets.dart';
 import '../widgets/codex_spinner.dart';
@@ -196,7 +197,267 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _saveAttachments();
   }
 
+  String get _notesStorageKey {
+    final tid = _threadId.isEmpty
+        ? '${_isChatGptDraft ? "chatgpt" : "new"}_${_activeHostId}_${widget.thread.cwd}'
+        : _threadId;
+    return ThreadNotesStore.storageKey(_activeHostId, tid);
+  }
+
+  Future<void> _addThreadNote(String text) async {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    final created = await ThreadNotesStore.shared.add(_notesStorageKey, trimmed);
+    if (!mounted || created == null) return;
+    HapticFeedback.lightImpact();
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已加入对话笔记'), duration: Duration(seconds: 1)),
+    );
+  }
+
+  void _restoreNoteToInput(String text) {
+    final current = _inputCtrl.text;
+    final next = [current, text].where((p) => p.trim().isNotEmpty).join('\n');
+    setState(() {
+      _inputCtrl.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: next.length),
+      );
+    });
+    _flushDraft();
+    _focusNode.requestFocus();
+  }
+
+  Future<bool> _openNoteEditor({ThreadNote? existing, String initialText = ''}) async {
+    final ctrl = TextEditingController(text: existing?.text ?? initialText);
+    final saved = await showDialog<String>(
+      context: context,
+      builder: (dctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1C1C1F),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: Text(
+          existing == null ? '加笔记' : '编辑笔记',
+          style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
+        ),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: TextField(
+            controller: ctrl,
+            autofocus: true,
+            maxLines: 8,
+            minLines: 4,
+            style: const TextStyle(color: Colors.white, fontSize: 14.5, height: 1.5),
+            decoration: const InputDecoration(
+              hintText: '写下这个对话的草稿、结论或待办记忆…',
+              hintStyle: TextStyle(color: Color(0xFF71717A), fontSize: 13.5),
+              border: OutlineInputBorder(borderSide: BorderSide(color: Color(0xFF3F3F46))),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dctx),
+            child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dctx, ctrl.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (saved == null || saved.isEmpty) return false;
+    if (existing == null) {
+      await ThreadNotesStore.shared.add(_notesStorageKey, saved);
+    } else {
+      await ThreadNotesStore.shared.update(_notesStorageKey, existing.id, saved);
+    }
+    return true;
+  }
+
+  Future<void> _openNoteContextMenu(BuildContext hostCtx, ThreadNote note, VoidCallback onChanged) async {
+    HapticFeedback.mediumImpact();
+    await showModalBottomSheet(
+      context: hostCtx,
+      backgroundColor: const Color(0xFF1C1C1F),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (mctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: const Color(0xFF3A3A3C),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.restore_rounded, color: Color(0xFF34D399), size: 20),
+              title: const Text('恢复到对话框', style: TextStyle(color: Colors.white, fontSize: 15)),
+              onTap: () {
+                Navigator.pop(mctx);
+                Navigator.pop(hostCtx);
+                _restoreNoteToInput(note.text);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.edit_outlined, color: Colors.white, size: 20),
+              title: const Text('编辑', style: TextStyle(color: Colors.white, fontSize: 15)),
+              onTap: () async {
+                Navigator.pop(mctx);
+                if (await _openNoteEditor(existing: note)) onChanged();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.copy_rounded, color: Colors.white, size: 20),
+              title: const Text('复制', style: TextStyle(color: Colors.white, fontSize: 15)),
+              onTap: () {
+                Navigator.pop(mctx);
+                _copyText(note.text);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline_rounded, color: Color(0xFFF87171), size: 20),
+              title: const Text('删除', style: TextStyle(color: Color(0xFFF87171), fontSize: 15)),
+              onTap: () async {
+                Navigator.pop(mctx);
+                await ThreadNotesStore.shared.remove(_notesStorageKey, note.id);
+                onChanged();
+              },
+            ),
+            const SizedBox(height: 6),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openNotesSheet() async {
+    _unfocus();
+    final key = _notesStorageKey;
+    List<ThreadNote> notes = await ThreadNotesStore.shared.list(key);
+    if (!mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF141417),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (sctx) => StatefulBuilder(
+        builder: (sctx, setSheetState) {
+          Future<void> reload() async {
+            final fresh = await ThreadNotesStore.shared.list(key);
+            setSheetState(() => notes = fresh);
+          }
+
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.of(sctx).size.height * 0.78),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 14, 12, 8),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.menu_book_rounded, color: Color(0xFFF59E0B), size: 20),
+                        const SizedBox(width: 8),
+                        Text(
+                          '对话笔记 (${notes.length})',
+                          style: const TextStyle(color: Colors.white, fontSize: 16.5, fontWeight: FontWeight.w600),
+                        ),
+                        const Spacer(),
+                        TextButton.icon(
+                          onPressed: () async {
+                            if (await _openNoteEditor(initialText: _inputCtrl.text.trim())) {
+                              await reload();
+                            }
+                          },
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                          label: const Text('加笔记'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Divider(height: 1, color: Color(0xFF27272A)),
+                  if (notes.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 42, horizontal: 24),
+                      child: Text(
+                        '还没有笔记。\n可以在聊天文字上划选「加为笔记」，或点右上角「加笔记」。',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Color(0xFF71717A), fontSize: 13.5, height: 1.5),
+                      ),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                        itemCount: notes.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                        itemBuilder: (_, i) {
+                          final note = notes[i];
+                          return Material(
+                            color: const Color(0xFF1F1F23),
+                            borderRadius: BorderRadius.circular(14),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(14),
+                              onTap: () async {
+                                if (await _openNoteEditor(existing: note)) await reload();
+                              },
+                              onLongPress: () => _openNoteContextMenu(sctx, note, reload),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        note.text,
+                                        maxLines: 5,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(color: Color(0xFFF4F4F5), fontSize: 14, height: 1.45),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      icon: const Icon(Icons.more_vert_rounded, color: Color(0xFF8E8E93), size: 18),
+                                      onPressed: () => _openNoteContextMenu(sctx, note, reload),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _clipboardAction(String action) async {
+    if (action == 'notes') {
+      await _openNotesSheet();
+      return;
+    }
+    if (action == 'add_note') {
+      await _openNoteEditor(initialText: _inputCtrl.text.trim());
+      return;
+    }
     final clip = _currentClip();
     try {
       if (action == 'save') {
@@ -2410,6 +2671,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 });
                 _focusNode.requestFocus();
               },
+              onAddNoteSelection: (picked) => _addThreadNote(picked),
             ),
             if (item.isStreaming)
               const Padding(
@@ -2575,6 +2837,30 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
                         child: SelectableText(
                           item.text,
+                          contextMenuBuilder: (tctx, editableState) {
+                            final value = editableState.textEditingValue;
+                            final selected = value.selection.isCollapsed
+                                ? ''
+                                : value.selection.textInside(value.text).trim();
+                            final buttons = List<ContextMenuButtonItem>.from(
+                                editableState.contextMenuButtonItems);
+                            if (selected.isNotEmpty) {
+                              buttons.insert(
+                                0,
+                                ContextMenuButtonItem(
+                                  label: '加为笔记',
+                                  onPressed: () {
+                                    ContextMenuController.removeAny();
+                                    _addThreadNote(selected);
+                                  },
+                                ),
+                              );
+                            }
+                            return AdaptiveTextSelectionToolbar.buttonItems(
+                              anchors: editableState.contextMenuAnchors,
+                              buttonItems: buttons,
+                            );
+                          },
                           style: const TextStyle(
                             color: Color(0xFFF4F4F5),
                             fontSize: 15.5,
@@ -2595,6 +2881,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               onTap: () {
                 Navigator.pop(ctx);
                 _confirmEditRollback(item);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.bookmark_add_outlined,
+                  color: Color(0xFFF59E0B), size: 20),
+              title: const Text('加为笔记',
+                  style: TextStyle(color: Colors.white, fontSize: 15)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _addThreadNote(item.text);
               },
             ),
             ListTile(
@@ -4410,12 +4706,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 const SizedBox(width: 2),
                 SizedBox(width: 30, height: 40, child: PopupMenuButton<String>(
                   enabled: !_sending && !_restoringDraft,
-                  tooltip: '跨会话剪贴板',
+                  tooltip: '笔记本与剪贴板',
                   padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(minWidth: 150),
-                  icon: const Icon(Icons.content_paste_rounded, size: 17, color: Color(0xFF8E8E93)),
+                  constraints: const BoxConstraints(minWidth: 168),
+                  icon: const Icon(Icons.menu_book_rounded, size: 17, color: Color(0xFF8E8E93)),
                   onSelected: _clipboardAction,
                   itemBuilder: (_) => [
+                    const PopupMenuItem(value: 'notes', child: Text('对话笔记列表')),
+                    const PopupMenuItem(value: 'add_note', child: Text('加笔记')),
+                    const PopupMenuDivider(),
                     PopupMenuItem(value: 'target', enabled: !_currentClip().isEmpty, child: const Text('投送到其他对话')),
                     PopupMenuItem(value: 'save', enabled: !_currentClip().isEmpty, child: const Text('存入剪贴板')),
                     const PopupMenuItem(value: 'list', child: Text('剪贴板列表')),

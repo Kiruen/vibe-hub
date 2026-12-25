@@ -386,6 +386,7 @@ class RichMarkdownView extends StatefulWidget {
   final void Function(String text, String? href, String title)? onTapLink;
   final VoidCallback? onOpenWeb;
   final void Function(String selectedText)? onQuoteSelection;
+  final void Function(String selectedText)? onAddNoteSelection;
 
   const RichMarkdownView({
     super.key,
@@ -396,6 +397,7 @@ class RichMarkdownView extends StatefulWidget {
     this.onTapLink,
     this.onOpenWeb,
     this.onQuoteSelection,
+    this.onAddNoteSelection,
   });
 
   @override
@@ -440,6 +442,22 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
       contextMenuBuilder: (ctx, selectableRegionState) {
         final items =
             List<ContextMenuButtonItem>.from(selectableRegionState.contextMenuButtonItems);
+        if (widget.onAddNoteSelection != null && _selectedText.isNotEmpty) {
+          items.insert(
+            0,
+            ContextMenuButtonItem(
+              label: '加为笔记',
+              onPressed: () {
+                final picked = _selectedText;
+                ContextMenuController.removeAny();
+                selectableRegionState.clearSelection();
+                if (picked.isNotEmpty) {
+                  widget.onAddNoteSelection!(picked);
+                }
+              },
+            ),
+          );
+        }
         if (widget.onQuoteSelection != null && _selectedText.isNotEmpty) {
           items.insert(
             0,
