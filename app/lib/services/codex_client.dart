@@ -301,13 +301,9 @@ class CodexClient extends ChangeNotifier {
 
   ActiveTransport transportForHost(String hostId) {
     if (demoMode) return ActiveTransport.direct;
-    for (final l in _directLinks.values) {
-      if (l.connected && l.hostId == hostId) return ActiveTransport.direct;
-    }
-    if (_relayLink.connected && (hosts[hostId]?.online ?? false)) {
-      return ActiveTransport.relay;
-    }
-    return ActiveTransport.disconnected;
+    final picked = _pickLinkForHost(hostId);
+    if (picked == null) return ActiveTransport.disconnected;
+    return picked.isDirect ? ActiveTransport.direct : ActiveTransport.relay;
   }
 
   String? directHttpBaseForHost(String hostId) {
@@ -321,10 +317,7 @@ class CodexClient extends ChangeNotifier {
 
   int? rttForHost(String hostId) {
     if (demoMode) return hostId == 'studio-pc' ? 8 : 14;
-    for (final l in _directLinks.values) {
-      if (l.connected && l.hostId == hostId) return l.rttMs;
-    }
-    return _relayLink.connected ? _relayLink.rttMs : null;
+    return _pickLinkForHost(hostId)?.rttMs;
   }
 
   List<CodexHost> get hostList => hosts.values.toList();
@@ -1043,19 +1036,37 @@ class CodexClient extends ChangeNotifier {
   }
 
   _SocketLink? _pickLinkForHost(String hostId, {_SocketLink? exclude}) {
-    // Always prefer the persistent Direct Tailscale link for this specific host!
+    final candidates = <_SocketLink>[];
     if (mode != ConnectionMode.relay) {
       for (final l in _directLinks.values) {
-        if (l != exclude && l.connected && l.hostId == hostId) return l;
+        if (l != exclude && l.connected && l.hostId == hostId) {
+          candidates.add(l);
+        }
       }
     }
     if (mode != ConnectionMode.direct &&
         _relayLink != exclude &&
         _relayLink.connected &&
         (hosts[hostId]?.online ?? false)) {
-      return _relayLink;
+      candidates.add(_relayLink);
     }
-    return null;
+    if (candidates.isEmpty) return null;
+    if (candidates.length == 1) return candidates.first;
+
+    // Never prefer a half-open direct/Tailscale link with no pong RTT (or stalled ping >3s)
+    // over a proven healthy link.
+    final now = DateTime.now();
+    bool isProven(_SocketLink l) =>
+        l.rttMs != null && (l.pingSentAt == null || now.difference(l.pingSentAt!).inSeconds < 3);
+    candidates.sort((a, b) {
+      final aProven = isProven(a);
+      final bProven = isProven(b);
+      if (aProven != bProven) return aProven ? -1 : 1;
+      final aScore = (a.rttMs ?? 999999) - (a.isDirect ? 20 : 0);
+      final bScore = (b.rttMs ?? 999999) - (b.isDirect ? 20 : 0);
+      return aScore.compareTo(bScore);
+    });
+    return candidates.first;
   }
 
   void _handleMessage(_SocketLink link, dynamic raw) {
@@ -1303,8 +1314,8 @@ class CodexClient extends ChangeNotifier {
     }
     final alternate = readOnly ? _pickLinkForHost(hostId, exclude: first) : null;
     final firstTimeout =
-        (alternate != null && timeout > const Duration(seconds: 8))
-            ? const Duration(seconds: 8)
+        (alternate != null && timeout > const Duration(seconds: 3))
+            ? const Duration(seconds: 3)
             : timeout;
 
     try {
