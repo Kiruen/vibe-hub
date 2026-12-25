@@ -105,6 +105,7 @@ class CodexClient extends ChangeNotifier {
 
   final Map<String, Completer<Map<String, dynamic>>> _pending = {};
   final Map<String, _SocketLink> _pendingLinks = {};
+  final Map<String, String> _pendingMethods = {};
   final Set<ThreadEventHandler> _eventListeners = {};
   final Map<String, Uint8List?> _mediaCache = {};
   final Map<String, Future<Uint8List?>> _mediaInFlight = {};
@@ -850,6 +851,7 @@ class CodexClient extends ChangeNotifier {
     }
     _pending.clear();
     _pendingLinks.clear();
+    _pendingMethods.clear();
   }
 
   Future<WebSocket> _dial(String url, Duration timeout, {required bool isDirect}) async {
@@ -963,9 +965,13 @@ class CodexClient extends ChangeNotifier {
     for (final id in _pendingLinks.keys.toList()) {
       if (_pendingLinks[id] != link) continue;
       _pendingLinks.remove(id);
+      final method = _pendingMethods.remove(id) ?? '';
       final pending = _pending.remove(id);
       if (pending != null && !pending.isCompleted) {
-        pending.completeError(Exception('连接中断，请核对消息是否送达后重试'));
+        final msg = isReadOnlyRpc(method)
+            ? '读取中断，正在重试'
+            : '连接中断，请核对消息是否送达后重试';
+        pending.completeError(Exception(msg));
       }
     }
     link.pingTimer?.cancel();
@@ -1004,14 +1010,35 @@ class CodexClient extends ChangeNotifier {
     _sendRaw(link, {'type': 'ping', 'ts': link.pingSentAt!.millisecondsSinceEpoch});
   }
 
-  _SocketLink? _pickLinkForHost(String hostId) {
+  static bool isReadOnlyRpc(String method) {
+    return const {
+      'thread.subscribe',
+      'thread.read',
+      'thread.older',
+      'thread.queue',
+      'providers.list',
+      'models.list',
+      'mention.catalog',
+      'backup.list',
+      'file.read',
+      'chatgpt.list',
+      'chatgpt.read',
+      'chatgpt.models',
+      'quota.get',
+      'events.config.get',
+    }.contains(method);
+  }
+
+  _SocketLink? _pickLinkForHost(String hostId, {_SocketLink? exclude}) {
     // Always prefer the persistent Direct Tailscale link for this specific host!
     if (mode != ConnectionMode.relay) {
       for (final l in _directLinks.values) {
-        if (l.connected && l.hostId == hostId) return l;
+        if (l != exclude && l.connected && l.hostId == hostId) return l;
       }
     }
-    if (mode != ConnectionMode.direct && _relayLink.connected &&
+    if (mode != ConnectionMode.direct &&
+        _relayLink != exclude &&
+        _relayLink.connected &&
         (hosts[hostId]?.online ?? false)) {
       return _relayLink;
     }
@@ -1256,29 +1283,57 @@ class CodexClient extends ChangeNotifier {
     Map<String, dynamic> params, {
     Duration timeout = const Duration(seconds: 25),
   }) async {
-    final link = _pickLinkForHost(hostId);
-    if (link == null || !link.connected) {
+    final readOnly = isReadOnlyRpc(method);
+    final first = _pickLinkForHost(hostId);
+    if (first == null || !first.connected) {
       throw Exception('目标主机当前未连接');
     }
+    final alternate = readOnly ? _pickLinkForHost(hostId, exclude: first) : null;
+    final firstTimeout =
+        (alternate != null && timeout > const Duration(seconds: 8))
+            ? const Duration(seconds: 8)
+            : timeout;
+
+    try {
+      return await _requestOnLink(first, hostId, method, params, firstTimeout);
+    } catch (_) {
+      if (!readOnly) rethrow;
+      final fallback = _pickLinkForHost(hostId, exclude: first);
+      if (fallback == null || !fallback.connected) rethrow;
+      return await _requestOnLink(fallback, hostId, method, params, timeout);
+    }
+  }
+
+  Future<Map<String, dynamic>> _requestOnLink(
+    _SocketLink link,
+    String hostId,
+    String method,
+    Map<String, dynamic> params,
+    Duration timeout,
+  ) async {
     final id = 'r${++_reqSerial}';
     final completer = Completer<Map<String, dynamic>>();
     _pending[id] = completer;
     _pendingLinks[id] = link;
+    _pendingMethods[id] = method;
     try {
-      if (link.ws?.readyState != WebSocket.open) throw Exception('目标主机连接已断开');
+      if (link.ws?.readyState != WebSocket.open) {
+        throw Exception(isReadOnlyRpc(method) ? '读取中断，正在重试' : '目标主机连接已断开');
+      }
       _sendRaw(link, {
-      'type': 'request',
-      'id': id,
-      'hostId': hostId,
-      'method': method,
-      'params': params,
+        'type': 'request',
+        'id': id,
+        'hostId': hostId,
+        'method': method,
+        'params': params,
       });
       return await completer.future.timeout(timeout);
     } on TimeoutException {
-      throw Exception('请求超时，请检查网络连接');
+      throw Exception(isReadOnlyRpc(method) ? '读取超时，正在重试' : '请求超时，请检查网络连接');
     } finally {
       _pending.remove(id);
       _pendingLinks.remove(id);
+      _pendingMethods.remove(id);
     }
   }
 

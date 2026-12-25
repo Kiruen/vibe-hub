@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
+import '../widgets/host_backup_card.dart';
 import 'events_settings_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -385,6 +386,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ],
                   ),
+                  const SizedBox(height: 18),
+                  _sectionTitle('各端对话热快照备份与恢复'),
+                  HostBackupCard(client: widget.client),
                 ]),
                 _settingsTab('files', [
                   _sectionTitle('跨主机文件透传与缓存'),

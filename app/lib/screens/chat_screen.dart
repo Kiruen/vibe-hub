@@ -659,6 +659,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         setState(() {}); // refresh live elapsed timer
       } else {
         _activeSince = null;
+        if (_items.isEmpty &&
+            !_loading &&
+            !_isDraft &&
+            widget.client.transportForHost(_activeHostId) !=
+                ActiveTransport.disconnected) {
+          unawaited(_silentResync());
+        }
       }
     });
     if (_isDraft) {
@@ -752,6 +759,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     setState(() {
       _title = snap.title;
       _status = snap.status;
+      _error = null;
       _autoApproveCommands = snap.autoApproveCommands;
       if (_status == 'active') {
         _activeSince = _epochToDateTime(snap.activeSince) ?? _activeSince ?? DateTime.now();
@@ -839,8 +847,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _error = null;
     });
     try {
-      final snap = await widget.client
-          .subscribeThread(_activeHostId, _threadId);
+      ThreadSnapshotData snap;
+      try {
+        snap = await widget.client.subscribeThread(_activeHostId, _threadId);
+      } catch (_) {
+        if (!mounted) return;
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        if (!mounted) return;
+        snap = await widget.client.subscribeThread(_activeHostId, _threadId);
+      }
       if (!mounted) return;
       setState(() {
         _title = snap.title;

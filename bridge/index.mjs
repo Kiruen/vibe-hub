@@ -28,6 +28,7 @@ import {
 } from './history_lag.mjs';
 import { createAntigravityProvider } from './providers/antigravity.mjs';
 import { createT3CliClient } from './providers/t3_cli.mjs';
+import { createBackupManager } from './backup.mjs';
 
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
@@ -157,6 +158,7 @@ function extractToken(req) {
 }
 
 const eventBus = createEventBus({ codexHome, hostId, hostName, directPort });
+const backupMgr = createBackupManager({ codexHome, hostId, hostName });
 
 function emitConversationEvent(type, threadId, extra = {}) {
   try {
@@ -1376,6 +1378,34 @@ async function handleRequest(method, params, source, clientWs) {
     publishCatalog();
     return { refreshedAt: Date.now() };
   }
+  if (method === 'backup.list') {
+    return {
+      hostId,
+      hostName,
+      backupRoot: backupMgr.backupRoot,
+      harnesses: backupMgr.listHarnesses(),
+      backups: backupMgr.listBackups(),
+    };
+  }
+  if (method === 'backup.create') {
+    return backupMgr.createBackup({
+      harnesses: Array.isArray(params?.harnesses) ? params.harnesses : null,
+      note: params?.note ? String(params.note) : '',
+    });
+  }
+  if (method === 'backup.restore') {
+    const id = String(params?.id || '').trim();
+    if (!id) throw new Error('缺少备份 ID');
+    return backupMgr.restoreBackup({
+      id,
+      harnesses: Array.isArray(params?.harnesses) ? params.harnesses : null,
+    });
+  }
+  if (method === 'backup.delete') {
+    const id = String(params?.id || '').trim();
+    if (!id) throw new Error('缺少备份 ID');
+    return backupMgr.deleteBackup(id);
+  }
   if (method === 'jarvis.nlsToken') {
     return nlsToken(codexHome);
   }
@@ -2428,6 +2458,90 @@ const httpServer = createServer((req, res) => {
     );
     return;
   }
+  if (url.pathname === '/api/backups' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      hostId,
+      hostName,
+      backupRoot: backupMgr.backupRoot,
+      harnesses: backupMgr.listHarnesses(),
+      backups: backupMgr.listBackups(),
+    }));
+    return;
+  }
+  if (url.pathname === '/api/backups/create' && req.method === 'POST') {
+    let raw = '';
+    req.on('data', (c) => { raw += c.toString('utf8'); });
+    req.on('end', () => {
+      try {
+        const body = raw ? JSON.parse(raw) : {};
+        const created = backupMgr.createBackup({
+          harnesses: Array.isArray(body.harnesses) ? body.harnesses : null,
+          note: body.note ? String(body.note) : '',
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(created));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+    });
+    return;
+  }
+  if (url.pathname === '/api/backups/restore' && req.method === 'POST') {
+    let raw = '';
+    req.on('data', (c) => { raw += c.toString('utf8'); });
+    req.on('end', () => {
+      try {
+        const body = raw ? JSON.parse(raw) : {};
+        const result = backupMgr.restoreBackup({
+          id: String(body.id || ''),
+          harnesses: Array.isArray(body.harnesses) ? body.harnesses : null,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+    });
+    return;
+  }
+  if (url.pathname === '/api/backups/delete' && req.method === 'POST') {
+    const id = url.searchParams.get('id') || '';
+    try {
+      const result = backupMgr.deleteBackup(id);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/backups/file' && req.method === 'GET') {
+    if (!requireHttpAuth(req, url)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    const id = url.searchParams.get('id') || '';
+    const rel = url.searchParams.get('rel') || '';
+    try {
+      const { filePath, item } = backupMgr.getBackupFilePath(id, rel);
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': item.sizeBytes,
+        'X-Backup-Sha256': item.sha256,
+        'Cache-Control': 'no-store',
+      });
+      createReadStream(filePath).pipe(res);
+    } catch (err) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
   if (url.pathname === '/api/accounts') {
     const force = url.searchParams.get('force') === '1';
     antigravity
@@ -2537,6 +2651,11 @@ code{background:#1f1f23;padding:3px 8px;border-radius:8px;font-size:13px;color:#
 <div id="loginMsg" style="font-size:12px;color:#34d399;margin-top:8px;min-height:16px"></div>
 </div>
 <div class="card">
+<div class="card-title"><span>各端对话一键备份与恢复</span><div class="actions"><button class="btn" onclick="refreshBackups()">刷新</button><button class="btn btn-primary" onclick="createBackup()">一键备份全部</button></div></div>
+<div id="backupMsg" style="font-size:12px;color:#34d399;margin-bottom:8px;min-height:16px"></div>
+<div id="backupList" style="font-size:13px;color:#a1a1aa">加载中…</div>
+</div>
+<div class="card">
 <div class="row"><span>主机标识 (Host ID)</span><code id="hostId">${hostId}</code></div>
 <div class="row"><span>直连监听端口</span><code>0.0.0.0:${directPort}</code></div>
 <div class="row"><span>中转服务器</span><code id="relayUrl">${relayUrlRaw || '未配置'}</code></div>
@@ -2564,7 +2683,23 @@ try{const r=await fetch('/api/accounts/login?provider='+encodeURIComponent(provi
 if(!r.ok){el.style.color='#fca5a5';el.textContent='启动失败: '+(d.error||r.status);return;}
 el.style.color='#34d399';el.textContent='已在桌面弹出 '+d.launched+' 登录窗口，完成登录后点右上角「刷新状态」即可生效。';}
 catch(e){el.style.color='#fca5a5';el.textContent='请求失败: '+e.message;}}
-refresh();refreshAccounts(false);setInterval(refresh,3000);
+async function refreshBackups(){try{const r=await fetch('/api/backups');const d=await r.json();
+const el=document.getElementById('backupList');const list=d.backups||[];
+if(!list.length){el.innerHTML='<div style="padding:8px 0;color:#71717a">暂无备份，点击右上角「一键备份全部」。</div>';return;}
+el.innerHTML=list.map(b=>'<div class="row"><div><strong>'+b.id+'</strong><div style="font-size:12px;color:#71717a;margin-top:2px">'+b.createdAt.slice(0,19).replace('T',' ')+' · '+(b.harnesses||[]).join(', ')+' · '+(b.totalBytes/1048576).toFixed(1)+' MB'+(b.note?' · '+b.note:'')+'</div></div><div class="actions"><button class="btn btn-primary" onclick="restoreBackup(\\''+b.id+'\\')">恢复</button><button class="btn" onclick="deleteBackup(\\''+b.id+'\\')">删除</button></div></div>').join('');}catch{}}
+async function createBackup(){if(!confirm('确认立即备份本机 Codex / T3 Code / Antigravity 对话数据？\\n（使用 SQLite 热快照，无需关闭桌面端）'))return;
+const el=document.getElementById('backupMsg');el.style.color='#7dd3fc';el.textContent='正在创建热快照…';
+const r=await fetch('/api/backups/create',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
+if(!r.ok){el.style.color='#fca5a5';el.textContent='备份失败: '+(d.error||r.status);return;}
+el.style.color='#34d399';el.textContent='备份完成: '+d.id+' ('+(d.totalBytes/1048576).toFixed(1)+' MB)';refreshBackups();}
+async function restoreBackup(id){if(!confirm('确认恢复备份 '+id+' 到对应 harness 目录？\\n\\n• 恢复前会自动创建 pre-restore 保护快照\\n• 恢复后建议重启 Codex / T3 桌面端使库完全生效'))return;
+const el=document.getElementById('backupMsg');el.style.color='#7dd3fc';el.textContent='正在校验并恢复…';
+const r=await fetch('/api/backups/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});const d=await r.json();
+if(!r.ok){el.style.color='#fca5a5';el.textContent='恢复失败: '+(d.error||r.status);return;}
+el.style.color='#34d399';el.textContent='已恢复 '+d.restored.length+' 个文件（保护快照: '+(d.safetyBackupId||'无')+'），建议重启对应桌面端。';refreshBackups();}
+async function deleteBackup(id){if(!confirm('确认删除备份 '+id+'？删除后不可恢复。'))return;
+await fetch('/api/backups/delete?id='+encodeURIComponent(id),{method:'POST'});refreshBackups();}
+refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
 </script></body></html>`;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
