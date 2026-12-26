@@ -2540,7 +2540,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     if (_queueCanStart && _queuedItems.firstOrNull?.id == item.id &&
                         item.id.startsWith('queue-'))
                       TextButton(
-                        onPressed: _startingQueuedItem || _sending || _status == 'active'
+                        onPressed: _startingQueuedItem || _sending
                             ? null
                             : () => _continueQueue(item),
                         child: Text(_startingQueuedItem ? '正在继续…' : '继续队列'),

@@ -60,7 +60,7 @@ export async function startQueuedItem(app, threadId, queuedSubmissionId) {
   try {
     await app.call('thread/resume', {threadId, excludeTurns: true});
   } catch (error) {
-    if (writerBusy(error)) throw new Error('桌面 Codex 正占用此会话。请在桌面点击队列的「继续」。');
+    if (writerBusy(error)) throw new Error('桌面 Codex 正占用此会话。可在桌面查看当前回复，空闲后继续这条队列。');
     throw error;
   }
   return app.call('thread/queue/start', params);

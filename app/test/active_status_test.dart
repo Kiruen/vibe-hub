@@ -39,6 +39,9 @@ class _OnlineStubClient extends CodexClient {
 class _PausedQueueClient extends _OnlineStubClient {
   final starts = <Map<String, dynamic>>[];
   static const message = 'A paused follow-up';
+  bool running = false;
+  bool delivered = false;
+  static const busyMessage = '当前回复仍在执行。回合结束后可继续队列。';
 
   @override
   Future<Map<String, dynamic>> request(String hostId, String method,
@@ -49,13 +52,15 @@ class _PausedQueueClient extends _OnlineStubClient {
       return {
         'canStart': true,
         'items': [
-          if (starts.isEmpty)
+          if (!delivered)
             {'id': 'queue-kept', 'clientId': 'original', 'kind': 'user', 'status': 'queued', 'text': message},
         ],
       };
     }
     if (method == 'thread.queueStart') {
       starts.add(params);
+      if (running) throw Exception(busyMessage);
+      delivered = true;
       return {'delivery': 'started'};
     }
     return {};
@@ -65,9 +70,9 @@ class _PausedQueueClient extends _OnlineStubClient {
   Future<ThreadSnapshotData> subscribeThread(String hostId, String threadId) async {
     return ThreadSnapshotData(
       hostId: hostId, threadId: threadId, title: 'Test', cwd: '',
-      projectId: null, status: 'idle', more: false, before: null,
+      projectId: null, status: running ? 'active' : 'idle', more: false, before: null,
       items: [
-        if (starts.isNotEmpty)
+        if (delivered)
           const ChatItem(id: 'delivered', clientId: 'original', kind: 'user', status: 'completed', text: message),
       ],
     );
@@ -202,6 +207,32 @@ void main() {
     await tester.tap(find.text('继续队列'));
     await tester.pump(const Duration(milliseconds: 300));
     expect(client.starts, [{'threadId': 'existing-thread', 'queueId': 'kept'}]);
+    expect(find.text('继续队列'), findsNothing);
+    expect(find.text(_PausedQueueClient.message), findsOneWidget);
+  });
+
+  testWidgets('ChatScreen asks the host to continue even when it shows a running turn', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _PausedQueueClient()..running = true;
+    final thread = CodexThread.fromJson({
+      'id': 'running-thread', 'hostId': 'h1', 'title': 'Test', 'status': 'active',
+    });
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: thread)));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    await tester.tap(find.text('继续队列'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text(_PausedQueueClient.busyMessage), findsOneWidget);
+    expect(find.text('已排队'), findsOneWidget);
+
+    client.running = false;
+    await tester.tap(find.text('继续队列'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(client.starts, [
+      {'threadId': 'running-thread', 'queueId': 'kept'},
+      {'threadId': 'running-thread', 'queueId': 'kept'},
+    ]);
     expect(find.text('继续队列'), findsNothing);
     expect(find.text(_PausedQueueClient.message), findsOneWidget);
   });

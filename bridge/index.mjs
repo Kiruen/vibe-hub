@@ -784,6 +784,10 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
     .map(([id, p]) => ({ id, method: p.method, params: p.params }));
   const ovMeta = threadOverlayMeta.get(threadId);
   const lastProv = threadLastProvider.get(threadId) || ovMeta?.provider || '';
+  const status = row.archived ? 'archived' : isThreadActive(threadId) ? 'active' : 'idle';
+  const activeSince = status === 'active' && lastProv !== 'antigravity' && recentlyStarted(lastTurn)
+    ? toSeconds(lastTurn.started_at)
+    : 0;
   return {
     thread: {
       id: threadId,
@@ -792,7 +796,8 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
       cwd: row.cwd,
       projectId: resolveProjectId(row),
       pinned: pinnedThreadIds.has(threadId),
-      status: row.archived ? 'archived' : isThreadActive(threadId) ? 'active' : 'idle',
+      status,
+      ...(activeSince ? { activeSince } : {}),
       autoApproveCommands: autoApproveThreads.has(threadId),
       ...(lastProv ? { provider: lastProv } : {}),
       model: lastProv === 'antigravity' ? ovMeta?.model : row.model,
@@ -1476,7 +1481,7 @@ async function handleRequest(method, params, source, clientWs) {
     if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');
     if (getRow(threadId).archived) throw new Error('已归档的会话需要先在桌面恢复');
     if (busyOperation.has(threadId) || activeTurns.has(threadId)) {
-      throw new Error('本轮仍在处理，请稍后继续队列');
+      throw new Error('当前回复仍在执行。回合结束后可继续队列。');
     }
     busyOperation.add(threadId);
     const trace = { threadId, queueId: params?.queueId };
