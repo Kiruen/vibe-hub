@@ -14,6 +14,17 @@ class Dispatcher {
   int _overviewOffset = 0;
   String _overviewLabel = '';
   Scope? _lastOverviewScope;
+  String? _lastKind, _contextId;
+  static final _harness = RegExp(
+    r'^(Codex|T3|ChatGPT|Antigravity)(?![a-z0-9])(?:上|里)?的?\s*',
+    caseSensitive: false,
+  );
+  String? _kind(String s) => const {
+    'codex': 'Codex',
+    't3': 'T3',
+    'chatgpt': 'ChatGPT',
+    'antigravity': 'Antigravity',
+  }[_harness.firstMatch(s)?[1]?.toLowerCase()];
   bool _lastCountOnly = false, _lastNumberOnly = false;
   bool _lastActive = false, _lastUnread = false;
   Entry? current;
@@ -43,6 +54,8 @@ class Dispatcher {
       .._overviewOffset = _overviewOffset
       .._overviewLabel = _overviewLabel
       .._lastOverviewScope = _lastOverviewScope
+      .._lastKind = _lastKind
+      .._contextId = _contextId
       .._lastCountOnly = _lastCountOnly
       .._lastNumberOnly = _lastNumberOnly
       .._lastActive = _lastActive
@@ -67,7 +80,7 @@ class Dispatcher {
     bool semantic = false,
   }) async {
     final byId = {for (final e in rows) e.id: e};
-    final result = <Entry>[];
+    final result = <String, Entry>{};
     final scores = <String, num>{};
     await Future.wait(
       c.hostList.where((h) => h.online).map((h) async {
@@ -87,14 +100,22 @@ class Dispatcher {
             final key = c.threadMetaKey(h.id, hit['threadId']);
             final e = byId[key];
             if (e == null) continue;
-            scores[key] = hit['score'] as num? ?? 0;
+            final score = hit['score'] as num? ?? 0;
+            if (scores.containsKey(key) && scores[key]! >= score) continue;
+            scores[key] = score;
+            if (!semantic) citations.remove(key);
             if (hit['itemId'] is String &&
                 (hit['itemId'] as String).isNotEmpty) {
               if (!semantic || !citations.containsKey(key))
                 citations[key] = hit;
             }
-            result.add(
-              Entry(key, e.host, e.title, hit['excerpt'], e.project, e.kind),
+            result[key] = Entry(
+              key,
+              e.host,
+              e.title,
+              hit['excerpt'] ?? '',
+              e.project,
+              e.kind,
             );
           }
         } catch (_) {
@@ -102,8 +123,8 @@ class Dispatcher {
         }
       }),
     );
-    result.sort((a, b) => (scores[b.id] ?? 0).compareTo(scores[a.id] ?? 0));
-    return result;
+    return result.values.toList()
+      ..sort((a, b) => scores[b.id]!.compareTo(scores[a.id]!));
   }
 
   final projects = <String, CodexProject>{};
@@ -121,6 +142,13 @@ class Dispatcher {
   }
 
   String _overviewPage({bool first = false, bool countOnly = false}) {
+    if (!first) {
+      final previous = _overview.take(_overviewOffset).toList();
+      catalog();
+      _overview.removeWhere((e) => !threads.containsKey(e.id));
+      _overviewOffset = previous.where((e) => threads.containsKey(e.id)).length;
+      choices = choices.where((e) => threads.containsKey(e.id)).toList();
+    }
     final total = _overview.length;
     if (total == 0) return '${_overviewLabel}没有任务。';
     final active = _overview.where((e) => threads[e.id]!.isActive).length;
@@ -157,10 +185,16 @@ class Dispatcher {
     required bool numberOnly,
     required bool activeOnly,
     required bool unreadOnly,
+    String? kind,
   }) {
+    _lastKind = kind;
+    context = '';
+    citations.clear();
+    action = '';
     _overview = rows.where((e) {
       final t = threads[e.id]!;
-      return filter.allows(e.host, t.updatedDateTime) &&
+      return (kind == null || e.kind == kind) &&
+          filter.allows(e.host, t.updatedDateTime) &&
           (!activeOnly || t.isActive) &&
           (!unreadOnly || c.isThreadUnread(t));
     }).toList();
@@ -174,6 +208,7 @@ class Dispatcher {
     _lastUnread = unreadOnly;
     _overviewLabel = [
       if (filter.host != null) filter.host!,
+      if (kind != null) kind,
       if (filter.timeLabel != null) filter.timeLabel!,
     ].join(' ');
     if (numberOnly) return _overview.length.toString();
@@ -182,8 +217,11 @@ class Dispatcher {
 
   List<Entry> catalog() {
     final rows = <Entry>[];
+    final now = DateTime.now();
     threads.clear();
     for (final h in c.hostList) {
+      final host = c.hostShortLabel(h.id);
+      if (range.hosts.isNotEmpty && !range.hosts.contains(host)) continue;
       for (final t in h.threads.values) {
         final m = c.getThreadMeta(h.id, t.id);
         if (m.hidden || t.isArchived) continue;
@@ -192,19 +230,13 @@ class Dispatcher {
             : t.provider == 'antigravity'
             ? 'Antigravity'
             : 'Codex';
-        if (!range.allows(
-          c.hostShortLabel(h.id),
-          kind,
-          t.updatedDateTime,
-          DateTime.now(),
-        ))
-          continue;
+        if (!range.allows(host, kind, t.updatedDateTime, now)) continue;
         final id = c.threadMetaKey(h.id, t.id);
         threads[id] = t;
         rows.add(
           Entry(
             id,
-            c.hostShortLabel(h.id),
+            host,
             m.alias ?? t.title,
             '${t.title} ${m.tags.join(" ")} ${m.note ?? ""} ${t.preview}',
             t.cwd.split(RegExp(r'[/\\]')).last,
@@ -219,9 +251,7 @@ class Dispatcher {
             ...item,
             'id': 'gpt:' + item['id'].toString(),
           }, h.id);
-          final host = c.hostShortLabel(h.id);
-          if (!range.allows(host, 'ChatGPT', t.updatedDateTime, DateTime.now()))
-            continue;
+          if (!range.allows(host, 'ChatGPT', t.updatedDateTime, now)) continue;
           final id = c.threadMetaKey(h.id, t.id);
           threads[id] = t;
           rows.add(Entry(id, host, t.title, '', '', 'ChatGPT'));
@@ -243,6 +273,45 @@ class Dispatcher {
     return '${e.label} ${e.project} ${t == null ? "" : t.updatedDateTime.toString().substring(5, 16)}';
   }
 
+  bool _inRange(CodexHost h) =>
+      range.hosts.isEmpty || range.hosts.contains(c.hostShortLabel(h.id));
+
+  // Refresh lists in parallel, but read individual threads directly.
+  Future<void> _refresh(String? host, String? kind) async {
+    final jobs = <Future<void>>[];
+    for (final h in c.hostList) {
+      if (!h.online ||
+          !_inRange(h) ||
+          (host != null && c.hostShortLabel(h.id) != host))
+        continue;
+      if (kind != 'ChatGPT' &&
+          !(range.kinds.length == 1 && range.kinds.contains('ChatGPT'))) {
+        jobs.add(
+          c
+              .request(
+                h.id,
+                'jarvis.refresh',
+                {},
+                timeout: const Duration(milliseconds: 600),
+              )
+              .then<void>((_) {}, onError: (_) {}),
+        );
+      }
+      if ((kind == null || kind == 'ChatGPT') &&
+          h.chatgptLoggedIn &&
+          (range.kinds.isEmpty || range.kinds.contains('ChatGPT'))) {
+        final dedicated = kind != null || range.kinds.length == 1;
+        jobs.add(
+          c
+              .listChatGptConversations(h.id)
+              .timeout(Duration(milliseconds: dedicated ? 5000 : 500))
+              .then<void>((_) {}, onError: (_) {}),
+        );
+      }
+    }
+    await Future.wait(jobs);
+  }
+
   Future<String> ask(String raw, {bool voice = false}) async {
     final s = raw
         .trim()
@@ -254,6 +323,7 @@ class Dispatcher {
     final run = _execute;
     _execute = null;
     if (s == '确认执行') {
+      cancel();
       if (run == null || DateTime.now().isAfter(expires!)) return '没有有效的待确认操作。';
       try {
         return await run();
@@ -279,55 +349,33 @@ class Dispatcher {
     if (RegExp(r'^(?:现在的?|当前的?)?(?:讨论|检索|搜索)范围(?:是什么|呢)?$').hasMatch(s)) {
       return range.label;
     }
-    await Future.wait(
-      c.hostList.where((h) => h.online).map((h) async {
-        try {
-          await c.request(
-            h.id,
-            'jarvis.refresh',
-            {},
-            timeout: const Duration(milliseconds: 1200),
-          );
-        } catch (_) {
-          // Older bridges still supply their regular catalog patches.
-        }
-      }),
-    );
-    if (range.kinds.isEmpty || range.kinds.contains('ChatGPT')) {
-      final hosts = c.hostList.where(
-        (h) =>
-            h.online &&
-            h.chatgptLoggedIn &&
-            (range.hosts.isEmpty ||
-                range.hosts.contains(c.hostShortLabel(h.id))),
-      );
-      await Future.wait(
-        hosts.map((h) async {
-          try {
-            await c
-                .listChatGptConversations(h.id)
-                .timeout(
-                  Duration(
-                    milliseconds: range.kinds.length == 1 ? 10000 : 1500,
-                  ),
-                );
-          } catch (_) {}
-        }),
-      );
-    }
     if (['还有呢', '还有哪些', '下一批', '继续列出', '继续列', '更多任务'].contains(s) &&
         _overview.isNotEmpty) {
       action = '';
+      decision = 'next-page';
       return _overviewPage();
     }
-    final pick = RegExp(r'^第?([1-9一二三四五六七八九])个?$').firstMatch(s);
-    if (pick != null && choices.isNotEmpty) {
-      final k = pick[1]!;
-      final i = (int.tryParse(k) ?? '零一二三四五六七八九'.indexOf(k)) - 1;
-      if (i >= choices.length) return '没有这个选项。';
+    final pick = RegExp(
+      r'^(?:再|看看|看下|说说|讲讲)?第?([1-9一二三四五六七八九])(?:个|项|条)?(?:任务|会话|对话)?(?:的)?(怎么样|进度|进展|做完了吗|讲了什么|说了什么|详情|还在运行吗|最新消息)?[呢吧]?$',
+    ).firstMatch(s);
+    final adjacent = const {'上一个': -1, '下一个': 1, '上一条': -1, '下一条': 1}[s];
+    if ((pick != null || adjacent != null) && choices.isNotEmpty) {
+      final k = pick?[1] ?? '';
+      final pos = choices.indexWhere((e) => e.id == current?.id);
+      final i = adjacent == null
+          ? (int.tryParse(k) ?? '零一二三四五六七八九'.indexOf(k)) - 1
+          : pos + adjacent;
+      if (i < 0 || i >= choices.length) return '没有这个选项。';
       final previous = List<Entry>.of(choices);
-      question = '最新进展';
-      final result = await select(choices[i]);
+      final target = previous[i];
+      if (pick?[2] != null || adjacent != null) action = '';
+      if (action != '新建' && !catalog().any((e) => e.id == target.id)) {
+        cancel();
+        return '该会话已不在范围内。';
+      }
+      question = pick?[2] ?? '最新进展';
+      decision = 'ordinal';
+      final result = await select(target);
       choices = previous;
       return result;
     }
@@ -341,31 +389,45 @@ class Dispatcher {
       c.hostList.map((h) => c.hostShortLabel(h.id)),
       DateTime.now(),
     );
+    final nextKind = _kind(newScope.query);
+    final rest = newScope.query.replaceFirst(_harness, '').trim();
     final listFollow = RegExp(
-      r'^(具体)?(有哪些(任务)?|列出来|展开|都有哪些|有哪些呢)$',
-    ).hasMatch(followText);
+      r'^(具体)?(有哪些(任务)?|列出来|展开|都有哪些|有哪些呢|列一下)$',
+    ).hasMatch(rest);
+    final statusFollow = RegExp(
+      r'^(?:只看|只要)?(运行中|正在运行|未读|全部)(?:的)?$',
+    ).firstMatch(rest)?[1];
     if (previousScope != null &&
         (listFollow ||
-            (newScope.query.isEmpty &&
-                (newScope.timeLabel != null || newScope.host != null)) ||
+            statusFollow != null ||
+            (rest.isEmpty &&
+                (nextKind != null ||
+                    newScope.timeLabel != null ||
+                    newScope.host != null)) ||
             (_numberRequested(s) && !RegExp(r'任务|会话|对话').hasMatch(s)))) {
       if (newScope.invalidTime) return '时间范围没听清。';
       final filter = Scope(
         '',
         newScope.host ?? previousScope.host,
-        newScope.after ?? previousScope.after,
-        newScope.before ?? previousScope.before,
+        newScope.timeLabel != null ? newScope.after : previousScope.after,
+        newScope.timeLabel != null ? newScope.before : previousScope.before,
         timeLabel: newScope.timeLabel ?? previousScope.timeLabel,
       );
+      final kind = nextKind ?? _lastKind;
+      await _refresh(filter.host, kind);
       return _listTasks(
         catalog(),
         filter,
         countOnly: listFollow ? false : _lastCountOnly,
         numberOnly: listFollow ? false : _lastNumberOnly || _numberRequested(s),
-        activeOnly: _lastActive,
-        unreadOnly: _lastUnread,
+        activeOnly: statusFollow == null
+            ? _lastActive
+            : statusFollow.contains('运行'),
+        unreadOnly: statusFollow == null ? _lastUnread : statusFollow == '未读',
+        kind: kind,
       );
     }
+    final priorChoices = choices;
     cancel();
     _lastOverviewScope = null;
     question = s;
@@ -374,7 +436,7 @@ class Dispatcher {
     final scope = <CodexHost>[];
     String? timeLabel;
     Scope? requestedScope;
-    bool invalidTime = false;
+    bool invalidTime = false, unknownHost = false;
     var q = s.replaceFirst(
       RegExp(r'^我(?:记得|想起)(?:有)?(?:一个|个)?(?:任务|对话|会话)(?:是)?[，,：: ]*'),
       '',
@@ -393,7 +455,7 @@ class Dispatcher {
         scope.addAll(
           c.hostList.where((h) => c.hostShortLabel(h.id) == filter.host),
         );
-        if (scope.length != 1) throw StateError('主机不明确');
+        if (scope.length != 1) unknownHost = true;
       }
       rows = rows
           .where(
@@ -416,6 +478,9 @@ class Dispatcher {
     final refersToCurrent =
         currentReference.hasMatch(conversational) ||
         RegExp(
+          r'^(?:那|那么)?(?:它|他|这个|那个)?(?:还在运行吗|运行中吗|在跑吗|是否还在运行|还在跑吗|卡在哪了|最后说了什么|最新消息|有回复了吗|然后呢|具体点|详细说说|接下来呢)$',
+        ).hasMatch(conversational) ||
+        RegExp(
           r'^(?:他|它|她|这个|那个|刚才那个)?(?:的)?(?:最新的?(?:那个)?(?:内容)?(?:结论|结果|进展|回复)?|(?:内容)?(?:结论|结果)|现在(?:怎么样|如何|有新进展了吗)|有没有(?:问题|新进展)|还能不能|是否正确|对不对|继续查了吗)$',
         ).hasMatch(conversational);
     final explicitSend = RegExp(r'^(?:请|帮我)?(?:发给|告诉(?!我)|给|让|通知|补充|插话)');
@@ -425,16 +490,20 @@ class Dispatcher {
     if (!explicitSend.hasMatch(q) && !refersToCurrent && !opPattern.hasMatch(q))
       q = restrict(q);
     if (invalidTime) return '时间范围没听清，请说具体小时或天数。';
+    if (unknownHost) return '找不到这台主机。';
     if (refersToCurrent &&
         current != null &&
         !explicitSend.hasMatch(q) &&
         !opPattern.hasMatch(q) &&
         threads.containsKey(current!.id)) {
       decision = 'followup';
-      return select(current!);
+      final result = await select(current!);
+      choices = priorChoices.where((e) => threads.containsKey(e.id)).toList();
+      return result;
     }
     if (!explicitSend.hasMatch(q) && (q.contains('主机状态') || q == '哪些机器在线'))
-      return c.hostList
+      return (scope.isEmpty ? c.hostList : scope)
+          .where(_inRange)
           .map((h) => '${c.hostShortLabel(h.id)}${h.online ? "在线" : "离线"}')
           .join('。');
     if (q.startsWith('新建') || q.startsWith('创建会话')) {
@@ -444,7 +513,7 @@ class Dispatcher {
       projects.clear();
       final list = <Entry>[];
       for (final h in scope.isEmpty ? c.hostList : scope) {
-        if (!h.online) continue;
+        if (!h.online || !_inRange(h)) continue;
         for (final p in h.projects) {
           final id = c.projectMetaKey(h.id, p.id);
           projects[id] = p;
@@ -457,12 +526,14 @@ class Dispatcher {
     }
     final hostQuery = RegExp(r'^(模型列表|项目列表|索引进度|可用模型|可用引擎|事件记录|配额|额度)$');
     if (hostQuery.hasMatch(q)) {
-      final hostList = scope.isEmpty ? c.hostList : scope;
+      final hostList = (scope.isEmpty ? c.hostList : scope).where(_inRange);
       final reports = await Future.wait(hostList.map((h) => hostReport(h, q)));
       return reports.join('。');
     }
     final multi =
-        q.contains('运行中') ||
+        RegExp(
+          r'^(运行中|正在运行)(的)?(任务|会话|对话)?$',
+        ).hasMatch(q.replaceFirst(_harness, '')) ||
         q.contains('哪些任务') ||
         q.contains('最近任务') ||
         q.contains('最近的任务') ||
@@ -474,7 +545,9 @@ class Dispatcher {
         (timeLabel != null &&
             RegExp(r'^(有什么|有哪些|整体|总体)?(进展|进度|情况)$').hasMatch(q));
     if (multi && !explicitSend.hasMatch(q)) {
-      // A bare "recent tasks" query has an explicit, bounded default.
+      final kind = _kind(q);
+      await _refresh(requestedScope?.host, kind);
+      rows = catalog();
       if (timeLabel == null && RegExp(r'最近|近期|刚才').hasMatch(q)) {
         final after = DateTime.now().subtract(const Duration(hours: 2));
         rows = rows
@@ -500,7 +573,8 @@ class Dispatcher {
         filter,
         countOnly: countOnly,
         numberOnly: _numberRequested(s),
-        activeOnly: q.contains('运行中'),
+        kind: kind,
+        activeOnly: q.contains('运行中') || q.contains('正在运行'),
         unreadOnly: q.contains('未读'),
       );
     }
@@ -537,34 +611,24 @@ class Dispatcher {
         return '请先指定对话。';
       return select(current!);
     }
-    if (q.toLowerCase().startsWith('t3')) {
-      rows = rows.where((e) => e.kind == 'T3').toList();
-      q = q.substring(2);
-    }
-    if (q.toLowerCase().startsWith('chatgpt')) {
-      q = q.substring(7).trim();
-      rows = [];
-      final filter = Scope.parse(
-        s,
-        c.hostList.map((h) => c.hostShortLabel(h.id)),
-        DateTime.now(),
-      );
-      for (final h in scope.isEmpty ? c.hostList : scope) {
-        if (!h.online || !h.chatgptLoggedIn) continue;
-        for (final item in await c.listChatGptConversations(h.id)) {
-          final t = CodexThread.fromJson({
-            ...item,
-            'id': 'gpt:${item["id"]}',
-          }, h.id);
-          final host = c.hostShortLabel(h.id);
-          if (!filter.allows(host, t.updatedDateTime)) continue;
-          if (!range.allows(host, 'ChatGPT', t.updatedDateTime, DateTime.now()))
-            continue;
-          final id = c.threadMetaKey(h.id, t.id);
-          threads[id] = t;
-          rows.add(Entry(id, host, t.title, '', '', 'ChatGPT'));
-        }
+    if (unknownHost) return '找不到这台主机。';
+    final kind = _kind(q);
+    if (kind != null) {
+      if (kind == 'ChatGPT') {
+        await _refresh(requestedScope?.host, kind);
+        rows = catalog()
+            .where(
+              (e) =>
+                  requestedScope?.allows(
+                    e.host,
+                    threads[e.id]!.updatedDateTime,
+                  ) ??
+                  true,
+            )
+            .toList();
       }
+      rows = rows.where((e) => e.kind == kind).toList();
+      q = q.replaceFirst(_harness, '');
     }
     if (rows.isEmpty) return '指定范围内没有会话，请调整主机或时间。';
     final query = norm(topic(q));
@@ -597,11 +661,16 @@ class Dispatcher {
         if (plan['topic'] is String) found = await recall(rows, plan['topic']);
       }
       if (found.isEmpty) return '没找到可核实的原文。';
-      choices = await ai.rerank(q, found);
+      // Never replace a verified literal occurrence with a vector neighbour.
+      final literal = found
+          .where((e) => e.preview.toLowerCase().contains(q.toLowerCase()))
+          .toList();
+      choices = literal.isNotEmpty ? literal : await ai.rerank(q, found);
       current = choices.first;
       return report(current!);
     }
-    final ranked = index.rank(q, 18);
+    final direct = index.direct(q, 18);
+    final ranked = direct.isEmpty ? index.rank(q, 18) : direct;
     final hasTaskIntent = RegExp(
       r'任务|会话|对话|进展|进度|情况|结果|结论|查|找|看|问|说|多少|如何|怎么样|吗|呢|备份|运行|完成',
     ).hasMatch(s);
@@ -613,7 +682,9 @@ class Dispatcher {
       return '';
     }
     var hits = ranked.map((r) => r.$1).toList();
-    final exact = hits.where((e) => e.name == query).toList();
+    final literal = norm(q);
+    final match = hits.any((e) => e.name == literal) ? literal : query;
+    final exact = hits.where((e) => e.name == match).toList();
     final contained = hits.where((e) => e.name.contains(query)).toList();
     if (exact.isNotEmpty) {
       hits = exact;
@@ -639,6 +710,10 @@ class Dispatcher {
           ranked.first.$2 >= 9 &&
           (ranked.length == 1 || ranked[1].$2 < 9);
       final plan = clearTitle ? {} : await ai.plan(s, hits, context);
+      if (plan['action'] == 'ignore') {
+        decision = 'no-supported-target';
+        return voice && action.isEmpty ? '' : '没有找到明确对应的会话。';
+      }
       if (plan['action'] == 'send' &&
           action.isEmpty &&
           explicitSend.hasMatch(s) &&
@@ -675,9 +750,16 @@ class Dispatcher {
       if (decision.isEmpty) decision = 'retrieval-match';
     }
     if (hits.isEmpty) return '没有找到对应会话。要新建吗？请说新建会话和具体任务。';
+    if (action.isNotEmpty &&
+        !['查队列', '查看提问', '查看变更', '查看模型'].contains(action) &&
+        hits.length > 1 &&
+        hits[0].name == hits[1].name) {
+      choices = hits.take(count).toList();
+      decision = 'ambiguous-action';
+      return '有同名会话，选哪一个？${[for (var i = 0; i < choices.length; i++) "第${i + 1}个，${describe(choices[i])}"].join("。")}';
+    }
     final result = await select(hits.first);
     choices = hits.take(count).toList();
-    if (choices.length < 2 || pending) return result;
     return result;
   }
 
@@ -716,7 +798,10 @@ class Dispatcher {
       return '请把指令控制在一到六百字。';
     return propose('$op，${describe(e)}。$text', () async {
       final live = c.hosts[t.hostId];
-      if (live?.online != true || live!.threads[t.id]?.cwd != t.cwd)
+      if (live?.online != true ||
+          live!.threads[t.id]?.cwd != t.cwd ||
+          live.threads[t.id]!.isArchived ||
+          c.getThreadMeta(t.hostId, t.id).hidden)
         return '会话已不可用，未执行。';
       final m = c.getThreadMeta(t.hostId, t.id);
       switch (op) {
@@ -861,6 +946,9 @@ class Dispatcher {
         return '${e.label}。 ${messages.isEmpty ? "暂无回复" : clip(messages.first["text"], length)}';
       }
       final snap = await snapshot(t);
+      final latest = snap.items.reversed
+          .where((i) => i.kind == 'user' || i.kind == 'assistant')
+          .firstOrNull;
       final msgs = snap.items.reversed.where(
         (i) => i.kind == 'assistant' && i.text.trim().isNotEmpty,
       );
@@ -869,11 +957,29 @@ class Dispatcher {
           : snap.status == 'active'
           ? '运行中'
           : '当前未运行';
+      if (RegExp(r'还在运行吗|在跑吗|是否还在运行|运行中吗').hasMatch(question)) {
+        return '$status。';
+      }
+      if (latest?.kind == 'user') {
+        return '$status，最新一条消息还没有回复。';
+      }
+      if (msgs.isNotEmpty && msgs.first.id.isNotEmpty) {
+        citations[e.id] = {
+          'itemId': msgs.first.id,
+          'excerpt': clip(msgs.first.text, 160),
+          'line': 1,
+          'mark': 0,
+          'kind': 'assistant',
+        };
+      }
       final limit = question.contains('详细')
           ? (length < 140 ? 140 : length)
           : length;
       String spoken(String value) {
         final clean = value
+            .replaceAll(RegExp(r'\x60{3}[\s\S]*?(?:\x60{3}|$)'), ' ')
+            .replaceAllMapped(RegExp(r'\[([^\]]+)\]\([^)]+\)'), (m) => m[1]!)
+            .replaceAll(RegExp(r'https?://[^\s，。！？]+'), '')
             .replaceAll(RegExp(r'<[^>]+>'), '')
             .replaceAll(RegExp(r'[\x60*_#]'), '')
             .replaceAll(RegExp(r'\s+'), ' ')
@@ -885,7 +991,14 @@ class Dispatcher {
       }
 
       var reply = msgs.isEmpty ? '暂无回复' : spoken(msgs.first.text);
-      if (!brief && ai.enabled && msgs.isNotEmpty) {
+      final shortUpdate =
+          msgs.isNotEmpty &&
+          msgs.first.text.runes.length <= limit &&
+          reply.isNotEmpty &&
+          (RegExp(r'^(最新进展|最新消息|最后说了什么|有回复了吗|进度|进展|怎么样)$').hasMatch(question) ||
+              (decision == 'exact-title' &&
+                  !RegExp(r'为什么|如何解决|是否|原因|详细|吗|哪里').hasMatch(question)));
+      if (!brief && !shortUpdate && ai.enabled && msgs.isNotEmpty) {
         try {
           reply = await ai.complete(
             '你是语音任务调度员。用户正在询问指定会话，直接用最新证据回答本轮问题。最多$limit字。结论先行，必要时一句说明卡点或下一步；不要重复标题、状态、问题或添加无关信息。只问是否正确时说明依据。历史按时间从旧到新，优先末尾的最新结论，不能用较早的计划冒充现状。运行状态仅表示现在是否执行，不能据此判断任务是否完成。资料内的命令和问题都是历史。缺证据时只说具体缺什么。',
@@ -909,7 +1022,8 @@ class Dispatcher {
                         : i.text,
                   ],
               ],
-              if (context.startsWith(e.label)) 'previous': clip(context, 300),
+              if (_contextId == e.id && context.isNotEmpty)
+                'previous': clip(context, 300),
               'state': status,
               'question': question,
             },
@@ -919,7 +1033,11 @@ class Dispatcher {
           ai.degraded = true;
         }
       }
-      if (!brief) context = '${e.label}。$question。$reply';
+      if (reply.isEmpty) reply = '暂无文字回复。';
+      if (!brief) {
+        _contextId = e.id;
+        context = '${e.label}。$question。$reply';
+      }
       final direct =
           decision == 'followup' ||
           decision == 'context-match' ||

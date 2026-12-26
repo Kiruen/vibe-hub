@@ -1,8 +1,20 @@
 import 'dart:math';
 
-String clip(String s, int n) => String.fromCharCodes(s.runes.take(n));
-String norm(String s) =>
-    s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9\u3400-\u9fff]'), '');
+String clip(String s, int n) =>
+    s.length <= n ? s : String.fromCharCodes(s.runes.take(n));
+final _wide = RegExp(r'[Ａ-Ｚａ-ｚ０-９]');
+final _punctuation = RegExp(r'[^a-z0-9\u3400-\u9fff]');
+
+String norm(String s) {
+  if (_wide.hasMatch(s)) {
+    s = s.replaceAllMapped(
+      _wide,
+      (m) => String.fromCharCode(m[0]!.codeUnitAt(0) - 0xfee0),
+    );
+  }
+  return s.toLowerCase().replaceAll(_punctuation, '');
+}
+
 String topic(String s) => s
     .replaceFirst(
       RegExp(r'[，,]\s*(?:你|请|帮我)?(?:再)?(?:看一下|看看|看下|说一下|告诉我|具体说说).*$'),
@@ -17,7 +29,7 @@ String topic(String s) => s
     )
     .replaceAll(
       RegExp(
-        r'的?(?:现在|目前|最新)?(?:有(?:什么|没有|新的?)?)?(?:进展如何|进度如何|最新进展|新的进展|怎么样|进度|进展|情况|到哪|还在查|还在处理|还在运行|还在做|查得怎样|处理得怎样|做得怎样|做完|完成|结果如何|结论)$',
+        r'的?(?:现在|目前|最新)?(?:有(?:什么|没有|新的?)?)?(?:(?:进展|进度|情况|结果)(?:如何|得?怎么样)?|新的进展|怎么样|(?:进行|进展|处理|做|跑)?到哪(?:一?步|里|儿)?|还在(?:查|处理|运行|做)|(?:查|处理|做)得怎样|(?:做|跑|处理)完|完成|结论)$',
       ),
       '',
     )
@@ -37,8 +49,8 @@ Set<String> _grams(String s) => {
   for (int i = 1; i < s.length; i++) s.substring(i - 1, i + 1),
 };
 
-// A bounded edit distance catches a one-character ASR substitution,
-// insertion or deletion without sweeping unrelated long titles.
+// A single ASR edit or transposition is useful for words, but do not
+// promote different machine IDs or version numbers to strong matches.
 bool _nearTitle(String query, String title) {
   if (query.length < 6 || (query.length - title.length).abs() > 1) return false;
   var i = 0, j = 0, edits = 0;
@@ -49,6 +61,15 @@ bool _nearTitle(String query, String title) {
       continue;
     }
     if (++edits > 1) return false;
+    if (query.codeUnitAt(i) <= 57 || title.codeUnitAt(j) <= 57) return false;
+    if (query.length == title.length &&
+        i + 1 < query.length &&
+        query.codeUnitAt(i) == title.codeUnitAt(j + 1) &&
+        query.codeUnitAt(i + 1) == title.codeUnitAt(j)) {
+      i += 2;
+      j += 2;
+      continue;
+    }
     if (query.length >= title.length) i++;
     if (title.length >= query.length) j++;
   }
@@ -57,41 +78,95 @@ bool _nearTitle(String query, String title) {
 
 class SearchIndex {
   final List<Entry> data;
-  final df = <String, int>{};
-  SearchIndex(this.data) {
-    for (final e in data) {
-      for (final g in e.grams) {
-        df[g] = (df[g] ?? 0) + 1;
+  SearchIndex(this.data);
+  late final _postings = _buildPostings();
+  late final df = _postings.map((g, rows) => MapEntry(g, rows.length));
+
+  Map<String, List<int>> _buildPostings() {
+    final result = <String, List<int>>{};
+    for (var i = 0; i < data.length; i++) {
+      for (final gram in data[i].grams) {
+        (result[gram] ??= []).add(i);
       }
     }
+    return result;
   }
 
-  List<Entry> find(String raw, int limit) =>
-      rank(raw, limit).map((r) => r.$1).toList();
+  // Dispatcher can resolve these without indexing preview text or grams.
+  List<(Entry, double)> direct(String raw, int limit) {
+    final literal = norm(raw);
+    final q = norm(topic(raw));
+    if (limit <= 0 || literal.isEmpty) return [];
+    final exact = <(Entry, double)>[];
+    final stripped = <(Entry, double)>[];
+    final fragments = <(int, double)>[];
+    for (var i = 0; i < data.length; i++) {
+      final row = data[i];
+      if (row.name == literal) {
+        exact.add((row, 110.0));
+        if (exact.length == limit) return exact;
+      } else if (exact.isEmpty && q.isNotEmpty && row.name == q) {
+        if (stripped.length < limit) stripped.add((row, 100.0));
+      } else if (exact.isEmpty &&
+          stripped.isEmpty &&
+          q.length >= 2 &&
+          row.name.contains(q)) {
+        fragments.add((i, _fragment(row.name, literal, q)));
+      }
+    }
+    if (exact.isNotEmpty) return exact;
+    if (stripped.isNotEmpty) return stripped;
+    return _best(fragments, limit);
+  }
+
+  static double _fragment(String name, String literal, String q) =>
+      literal.length >= 3 && name.contains(literal)
+      ? 24 + literal.length / name.length
+      : 20 + q.length / name.length;
+
+  List<(Entry, double)> _best(List<(int, double)> ranked, int limit) {
+    ranked.sort((a, b) {
+      final score = b.$2.compareTo(a.$2);
+      return score != 0 ? score : a.$1.compareTo(b.$1);
+    });
+    return ranked.take(limit).map((r) => (data[r.$1], r.$2)).toList();
+  }
+
+  List<Entry> find(String raw, int limit) {
+    final hits = direct(raw, limit);
+    return (hits.isEmpty ? rank(raw, limit) : hits).map((r) => r.$1).toList();
+  }
 
   List<(Entry, double)> rank(String raw, int limit) {
     final literal = norm(raw);
     final q = norm(topic(raw));
-    if (q.isEmpty && literal.isEmpty) return [];
+    if (limit <= 0 || data.isEmpty || (q.isEmpty && literal.isEmpty)) return [];
     final storageQuery = q.replaceAll(RegExp(r'固态硬盘|硬盘|磁盘'), 'ssd');
-    final grams = _grams(q);
-    final weights = {
-      for (final g in grams) g: log(2 + data.length / (1 + (df[g] ?? 0))),
-    };
-    final total = weights.values.fold(0.0, (a, b) => a + b);
-    final ranked = <(Entry, double)>[];
-    final order = {for (var i = 0; i < data.length; i++) data[i].id: i};
-    for (final e in data) {
-      if (e.name.isEmpty) continue;
+    final sums = List<double>.filled(data.length, 0);
+    var total = 0.0;
+    for (final gram in _grams(q)) {
+      final rows = _postings[gram] ?? const <int>[];
+      final weight = log(2 + data.length / (1 + rows.length));
+      total += weight;
+      for (final index in rows) {
+        sums[index] += weight;
+      }
+    }
+    final ranked = <(int, double)>[];
+    for (var i = 0; i < data.length; i++) {
+      final e = data[i];
       double score = 0;
-      if (e.name == literal) {
+      if (e.name.isEmpty) {
+        if (q.length >= 2 && e.body.contains(q)) ranked.add((i, 4.0));
+        continue;
+      } else if (e.name == literal) {
         score = 110;
       } else if (e.name == q) {
         score = 100;
       } else if (literal.length >= 3 && e.name.contains(literal)) {
         score = 24 + literal.length / e.name.length;
       } else if (q.isNotEmpty && e.name.contains(q)) {
-        score = 20 + q.length / e.name.length;
+        score = _fragment(e.name, literal, q);
       } else if (storageQuery != q && e.name.contains(storageQuery)) {
         score = 16 + storageQuery.length / e.name.length;
       } else if (_nearTitle(q, e.name)) {
@@ -99,20 +174,13 @@ class SearchIndex {
       } else if (q.contains(e.name) && e.name.length >= 3) {
         score = 9 + e.name.length / q.length;
       } else {
-        double sum = 0;
-        for (final g in grams) {
-          if (e.grams.contains(g)) sum += weights[g]!;
-        }
+        final sum = sums[i];
         if (total > 0 && sum / total >= .24) score = sum / total * 7;
         if (q.isNotEmpty && e.body.contains(q)) score += 4;
       }
-      if (score > 0) ranked.add((e, score));
+      if (score > 0) ranked.add((i, score));
     }
-    ranked.sort((a, b) {
-      final score = b.$2.compareTo(a.$2);
-      return score != 0 ? score : order[a.$1.id]!.compareTo(order[b.$1.id]!);
-    });
-    return ranked.take(limit).toList();
+    return _best(ranked, limit);
   }
 }
 
@@ -124,27 +192,43 @@ List<Entry> fuseCandidates(
   List<Entry> semantic, {
   int limit = 12,
 }) {
+  if (limit <= 0) return [];
   final entries = <String, Entry>{};
   final scores = <String, double>{};
-  void add(List<Entry> rows, double weight) {
-    for (var i = 0; i < rows.length; i++) {
-      final row = rows[i];
-      entries.putIfAbsent(row.id, () => row);
+  final order = <String, int>{};
+  final excerpts = <String>{};
+  void add(Iterable<Entry> rows, double weight, {bool fromHistory = false}) {
+    final seen = <String>{};
+    for (final row in rows) {
+      if (!seen.add(row.id)) continue;
+      order.putIfAbsent(row.id, () => entries.length);
+      // A hit supplies a useful excerpt; keep the lexical one before semantic.
+      if (fromHistory && row.preview.isNotEmpty && excerpts.add(row.id)) {
+        entries[row.id] = row;
+      } else {
+        entries.putIfAbsent(row.id, () => row);
+      }
+      final contribution = weight / (3 + seen.length);
       scores.update(
         row.id,
-        (score) => score + weight / (4 + i),
-        ifAbsent: () => weight / (4 + i),
+        (score) => score + contribution,
+        ifAbsent: () => contribution,
       );
     }
   }
 
-  add(titles.map((r) => r.$1).toList(), 2.5);
-  add(lexical, 1.5);
-  add(semantic, 1.5);
+  add(titles.map((r) => r.$1), 2.5);
+  add(lexical, 1.5, fromHistory: true);
+  add(semantic, 1.5, fromHistory: true);
+  final boosted = <String>{};
   for (final (entry, score) in titles) {
-    if (score >= 9) scores[entry.id] = scores[entry.id]! + 3;
+    if (score >= 9 && boosted.add(entry.id))
+      scores[entry.id] = scores[entry.id]! + 3;
   }
   final result = entries.values.toList()
-    ..sort((a, b) => scores[b.id]!.compareTo(scores[a.id]!));
+    ..sort((a, b) {
+      final score = scores[b.id]!.compareTo(scores[a.id]!);
+      return score != 0 ? score : order[a.id]!.compareTo(order[b.id]!);
+    });
   return result.take(limit).toList();
 }

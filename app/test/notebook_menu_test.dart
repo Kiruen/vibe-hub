@@ -1,0 +1,147 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vibe_hub/models/codex_models.dart';
+import 'package:vibe_hub/screens/home_screen.dart';
+import 'package:vibe_hub/services/codex_client.dart';
+import 'package:vibe_hub/services/thread_notes.dart';
+import 'package:vibe_hub/widgets/notebook_menu.dart';
+
+class _HomeClient extends CodexClient {
+  @override
+  bool get initialized => true;
+
+  @override
+  ActiveTransport transportForHost(String hostId) => ActiveTransport.direct;
+}
+
+void main() {
+  const global = NoteScope.global();
+  final chat = NoteScope.thread('126', 't3:offline');
+  final store = ThreadNotesStore.shared;
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  Future<void> open(WidgetTester tester, NoteScope scope) async {
+    final draft = TextEditingController(text: '待发送的草稿');
+    addTearDown(draft.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: [
+              TextField(controller: draft),
+              NotebookMenu(
+                client: CodexClient(),
+                scope: scope,
+                readDraft: () => draft.text,
+                onRestore: (text, thread) async => draft.text = text,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byIcon(Icons.menu_book_rounded));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> tap(WidgetTester tester, String label) async {
+    await tester.tap(find.text(label));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'home notebook reads the real project draft without consuming attachments',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      const draftKey = 'vibe_draft_h1_new_h1_C:/demo';
+      SharedPreferences.setMockInitialValues({
+        draftKey: '未发送的内容',
+        'attachments:$draftKey': ['file-1'],
+        'vibe_draft_home_quick_ask': '旧草稿',
+      });
+      final client = _HomeClient();
+      client.hosts['h1'] = CodexHost(
+        id: 'h1',
+        name: '126',
+        online: true,
+        projects: const [
+          CodexProject(id: 'demo', name: 'Demo', path: 'C:/demo'),
+        ],
+        threads: {},
+      );
+      await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.menu_book_rounded));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final action = find.text('对话框内容加入到笔记').hitTestable();
+      expect(action, findsOneWidget);
+      await tester.tap(action);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final prefs = await SharedPreferences.getInstance();
+      expect((await store.list(global.key)).single.text, '未发送的内容');
+      expect(prefs.getString(draftKey), '未发送的内容');
+      expect(prefs.getStringList('attachments:$draftKey'), ['file-1']);
+      await tester.pumpWidget(const SizedBox());
+      client.dispose();
+    },
+  );
+
+  for (final scope in [global, chat]) {
+    testWidgets('composer copy only writes to ${scope.key} and keeps draft', (
+      tester,
+    ) async {
+      await open(tester, scope);
+      expect(find.text(scope.isGlobal ? '加全局笔记' : '加笔记'), findsOneWidget);
+      await tap(tester, '对话框内容加入到笔记');
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        '待发送的草稿',
+      );
+      expect((await store.list(scope.key)).single.text, '待发送的草稿');
+      expect(await store.list(scope.isGlobal ? chat.key : global.key), isEmpty);
+    });
+  }
+
+  testWidgets(
+    'global notebook lists local notes first and folds offline host and chat',
+    (tester) async {
+      await store.add(global.key, '全局备忘');
+      await store.add(chat.key, '离线备忘');
+      await open(tester, global);
+      await tap(tester, '全部笔记本');
+      expect(find.text('全局备忘'), findsOneWidget);
+      expect(find.textContaining('t3:offline'), findsNothing);
+      expect(find.text('离线备忘'), findsNothing);
+      await tester.tap(find.textContaining('126'));
+      await tester.pumpAndSettle();
+      expect(find.text('离线备忘'), findsNothing);
+      await tester.tap(find.textContaining('t3:offline'));
+      await tester.pumpAndSettle();
+      expect(find.text('离线备忘'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'chat notebook edits existing note without changing global notebook',
+    (tester) async {
+      await store.add(global.key, '全局备忘');
+      final original = await store.add(chat.key, '还没整理');
+      await open(tester, chat);
+      await tap(tester, '对话笔记列表');
+      expect(find.text('全局备忘'), findsNothing);
+      await tap(tester, '还没整理');
+      await tester.enterText(find.byType(TextField).last, '已整理');
+      await tap(tester, '保存');
+      final saved = (await store.list(chat.key)).single;
+      expect(saved.id, original!.id);
+      expect(saved.text, '已整理');
+      expect((await store.list(global.key)).single.text, '全局备忘');
+    },
+  );
+}

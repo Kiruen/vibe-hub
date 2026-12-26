@@ -3,42 +3,75 @@ import 'dart:io';
 import '../lib/jarvis/search.dart';
 import '../lib/jarvis/scope.dart';
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   dynamic read(String path) => jsonDecode(File('../$path').readAsStringSync());
   final entries = <Entry>[];
   final updated = <Entry, DateTime>{};
-  final token = read('.secrets.json')['token'];
-  for (final url in read('.local-config.json')['directUrls']) {
-    final ws = await WebSocket.connect(
-      url,
-      headers: {'Authorization': 'Bearer $token'},
-    ).timeout(Duration(seconds: 10));
-    try {
-      final frame = await ws
-          .firstWhere((s) => jsonDecode(s)['type'] == 'snapshot')
-          .timeout(Duration(seconds: 10));
-      for (final h in jsonDecode(frame)['hosts']) {
-        for (final t in h['threads']) {
-          entries.add(
-            Entry(
-              h['id'] + '::' + t['id'],
-              h['name'],
-              t['title'] ?? '',
-              t['preview'] ?? '',
-              t['cwd'] ?? '',
-              t['id'].startsWith('t3:') ? 'T3' : 'Codex',
-            ),
-          );
-          final ts = t['updatedAt'] as int;
-          updated[entries.last] = DateTime.fromMillisecondsSinceEpoch(
-            ts > 1000000000000 ? ts : ts * 1000,
+  final hosts = <String, dynamic>{};
+  final snapshot = File('build/jarvis-benchmark.json');
+  if (args.contains('--replay')) {
+    hosts.addAll(jsonDecode(snapshot.readAsStringSync()));
+  } else {
+    final token = read('.secrets.json')['token'];
+    for (final url in read('.local-config.json')['directUrls']) {
+      final ws = await WebSocket.connect(
+        url,
+        headers: {'Authorization': 'Bearer $token'},
+      ).timeout(Duration(seconds: 10));
+      try {
+        final frame = await ws
+            .firstWhere((s) => jsonDecode(s)['type'] == 'snapshot')
+            .timeout(Duration(seconds: 10));
+        for (final h in jsonDecode(frame)['hosts']) {
+          hosts.putIfAbsent(
+            h['id'],
+            () => {
+              'id': h['id'],
+              'name': h['name'],
+              'threads': [
+                for (final t in h['threads'])
+                  {
+                    for (final key in [
+                      'id',
+                      'title',
+                      'preview',
+                      'cwd',
+                      'updatedAt',
+                    ])
+                      key: t[key],
+                  },
+              ],
+            },
           );
         }
+      } finally {
+        await ws.close();
       }
-    } finally {
-      await ws.close();
+    }
+    if (args.contains('--capture')) {
+      snapshot.parent.createSync(recursive: true);
+      snapshot.writeAsStringSync(jsonEncode(hosts));
     }
   }
+  for (final h in hosts.values) {
+    for (final t in h['threads']) {
+      entries.add(
+        Entry(
+          h['id'] + '::' + t['id'],
+          h['name'],
+          t['title'] ?? '',
+          t['preview'] ?? '',
+          t['cwd'] ?? '',
+          t['id'].startsWith('t3:') ? 'T3' : 'Codex',
+        ),
+      );
+      final ts = t['updatedAt'] as int;
+      updated[entries.last] = DateTime.fromMillisecondsSinceEpoch(
+        ts > 1000000000000 ? ts : ts * 1000,
+      );
+    }
+  }
+  if (updated.isEmpty) throw StateError('Empty corpus');
   final index = SearchIndex(entries);
   final labels = entries.map((e) => e.host).toSet();
   final durations = <int>[];
@@ -66,7 +99,7 @@ Future<void> main() async {
   }
   durations.sort();
   print(
-    'scoped n=${durations.length} top1=$top top5=$top5 invalid=$wrongScope p95_us=${durations[durations.length * 95 ~/ 100]}',
+    'scoped n=${durations.length} top1=$top top5=$top5 invalid=$wrongScope p95_us=${durations.isEmpty ? 0 : durations[durations.length * 95 ~/ 100]}',
   );
   print(
     'catalog=${entries.length} t3=${entries.where((e) => e.kind == "T3").length}',

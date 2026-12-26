@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/thread_notes.dart';
+import '../widgets/notebook_menu.dart';
 import '../widgets/codex_spinner.dart';
 import '../widgets/connection_sheet.dart';
 import '../widgets/meta_sheets.dart';
@@ -56,6 +57,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Timer? _quickDraftTimer;
   Set<String> _draftThreadKeys = const {};
   Set<String> _noteThreadKeys = const {};
+  SharedPreferences? _draftPrefs;
 
   @override
   void initState() {
@@ -69,6 +71,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _refreshDraftKeys() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      _draftPrefs = prefs;
       final nextDrafts = <String>{};
       final nextNotes = <String>{};
       for (final key in prefs.getKeys()) {
@@ -140,410 +143,41 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
-  Future<bool> _openHomeNoteEditor({
-    required String storageKey,
-    ThreadNote? existing,
-    String initialText = '',
-  }) async {
-    final ctrl = TextEditingController(text: existing?.text ?? initialText);
-    final isGlobal = storageKey == ThreadNotesStore.globalKey;
-    final saved = await showDialog<String>(
-      context: context,
-      builder: (dctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1C1C1F),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: Text(
-          existing == null ? (isGlobal ? '加全局笔记' : '加笔记') : '编辑笔记',
-          style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
-        ),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: TextField(
-            controller: ctrl,
-            autofocus: true,
-            maxLines: 8,
-            minLines: 4,
-            style: const TextStyle(color: Colors.white, fontSize: 14.5, height: 1.5),
-            decoration: InputDecoration(
-              hintText: isGlobal ? '记录随时冒出的想法、灵感或待办…' : '编辑这条对话笔记…',
-              hintStyle: const TextStyle(color: Color(0xFF71717A), fontSize: 13.5),
-              border: const OutlineInputBorder(borderSide: BorderSide(color: Color(0xFF3F3F46))),
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dctx),
-            child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dctx, ctrl.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    ctrl.dispose();
-    if (saved == null || saved.isEmpty) return false;
-    if (existing == null) {
-      await ThreadNotesStore.shared.add(storageKey, saved);
-    } else {
-      await ThreadNotesStore.shared.update(storageKey, existing.id, saved);
+  String _notebookDraft() {
+    final project = _draftTarget;
+    if (project == null) return _quickAskCtrl.text;
+    final key = ChatScreen.draftKey(project.hostId, '', project.project.path);
+    return _draftPrefs?.getString(key) ?? _quickAskCtrl.text;
+  }
+
+  Future<void> _restoreNotebookDraft(String text, CodexThread? thread) async {
+    final project = _draftTarget;
+    if (thread == null && project == null) {
+      _quickAskCtrl.text = [_quickAskCtrl.text, text]
+          .where((part) => part.trim().isNotEmpty).join('\n');
+      return;
     }
-    if (mounted) await _refreshDraftKeys();
-    return true;
-  }
-
-  CodexThread? _threadForNoteKey(String storageKey) {
-    for (final t in widget.client.allThreads) {
-      if (ThreadNotesStore.storageKey(t.hostId, t.id) == storageKey) return t;
-    }
-    return null;
-  }
-
-  Future<void> _openHomeNoteContextMenu({
-    required BuildContext hostCtx,
-    required String storageKey,
-    required ThreadNote note,
-    required VoidCallback onChanged,
-  }) async {
-    HapticFeedback.mediumImpact();
-    final targetThread = storageKey == ThreadNotesStore.globalKey ? null : _threadForNoteKey(storageKey);
-    await showModalBottomSheet(
-      context: hostCtx,
-      backgroundColor: const Color(0xFF1C1C1F),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (mctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: 10),
-            Container(
-              width: 36,
-              height: 4,
-              decoration: BoxDecoration(
-                color: const Color(0xFF3A3A3C),
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            ListTile(
-              leading: const Icon(Icons.restore_rounded, color: Color(0xFF34D399), size: 20),
-              title: Text(
-                targetThread != null ? '恢复到该对话输入框' : '恢复到大厅输入框',
-                style: const TextStyle(color: Colors.white, fontSize: 15),
-              ),
-              onTap: () async {
-                Navigator.pop(mctx);
-                Navigator.pop(hostCtx);
-                if (targetThread != null) {
-                  final prefs = await SharedPreferences.getInstance();
-                  final draftKey = 'vibe_draft_${targetThread.hostId}_${targetThread.id}';
-                  final prev = prefs.getString(draftKey) ?? '';
-                  final next = [prev, note.text].where((p) => p.trim().isNotEmpty).join('\n');
-                  await prefs.setString(draftKey, next);
-                  if (!mounted) return;
-                  await _refreshDraftKeys();
-                  _openThread(targetThread);
-                } else {
-                  final cur = _quickAskCtrl.text;
-                  final next = [cur, note.text].where((p) => p.trim().isNotEmpty).join('\n');
-                  setState(() {
-                    _quickAskCtrl.value = TextEditingValue(
-                      text: next,
-                      selection: TextSelection.collapsed(offset: next.length),
-                    );
-                  });
-                  _onQuickDraftChanged();
-                }
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.edit_outlined, color: Colors.white, size: 20),
-              title: const Text('编辑', style: TextStyle(color: Colors.white, fontSize: 15)),
-              onTap: () async {
-                Navigator.pop(mctx);
-                if (await _openHomeNoteEditor(storageKey: storageKey, existing: note)) {
-                  onChanged();
-                }
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.copy_rounded, color: Colors.white, size: 20),
-              title: const Text('复制', style: TextStyle(color: Colors.white, fontSize: 15)),
-              onTap: () async {
-                Navigator.pop(mctx);
-                await Clipboard.setData(ClipboardData(text: note.text));
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('已复制笔记'), duration: Duration(seconds: 1)),
-                  );
-                }
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline_rounded, color: Color(0xFFF87171), size: 20),
-              title: const Text('删除', style: TextStyle(color: Color(0xFFF87171), fontSize: 15)),
-              onTap: () async {
-                Navigator.pop(mctx);
-                await ThreadNotesStore.shared.remove(storageKey, note.id);
-                if (mounted) await _refreshDraftKeys();
-                onChanged();
-              },
-            ),
-            const SizedBox(height: 6),
-          ],
-        ),
-      ),
+    final key = ChatScreen.draftKey(
+      thread?.hostId ?? project!.hostId,
+      thread?.id ?? '',
+      thread?.cwd ?? project!.project.path,
     );
-  }
-
-  Widget _buildNoteCard({
-    required BuildContext sheetCtx,
-    required String storageKey,
-    required ThreadNote note,
-    required VoidCallback onChanged,
-  }) {
-    return Material(
-      color: const Color(0xFF1F1F23),
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: () async {
-          if (await _openHomeNoteEditor(storageKey: storageKey, existing: note)) {
-            onChanged();
-          }
-        },
-        onLongPress: () => _openHomeNoteContextMenu(
-          hostCtx: sheetCtx,
-          storageKey: storageKey,
-          note: note,
-          onChanged: onChanged,
-        ),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Text(
-                  note.text,
-                  maxLines: 5,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Color(0xFFF4F4F5), fontSize: 13.5, height: 1.45),
-                ),
-              ),
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.more_vert_rounded, color: Color(0xFF8E8E93), size: 17),
-                onPressed: () => _openHomeNoteContextMenu(
-                  hostCtx: sheetCtx,
-                  storageKey: storageKey,
-                  note: note,
-                  onChanged: onChanged,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Future<void> _openAllNotesSheet() async {
-    FocusManager.instance.primaryFocus?.unfocus();
-    Map<String, List<ThreadNote>> allBuckets = await ThreadNotesStore.shared.listAll();
-    if (!mounted) return;
-    await showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF141417),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (sctx) => StatefulBuilder(
-        builder: (sctx, setSheetState) {
-          Future<void> reload() async {
-            final fresh = await ThreadNotesStore.shared.listAll();
-            setSheetState(() => allBuckets = fresh);
-          }
-
-          final globalNotes = allBuckets[ThreadNotesStore.globalKey] ?? const [];
-          final threadKeys = allBuckets.keys
-              .where((k) => k != ThreadNotesStore.globalKey)
-              .toList()
-            ..sort((a, b) {
-              final ta = (allBuckets[a]?.first.updatedAt ?? 0);
-              final tb = (allBuckets[b]?.first.updatedAt ?? 0);
-              return tb.compareTo(ta);
-            });
-          final totalCount = globalNotes.length +
-              threadKeys.fold<int>(0, (sum, k) => sum + (allBuckets[k]?.length ?? 0));
-
-          return SafeArea(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: MediaQuery.of(sctx).size.height * 0.84),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 14, 12, 8),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.menu_book_rounded, color: Color(0xFFF59E0B), size: 20),
-                        const SizedBox(width: 8),
-                        Text(
-                          '全部笔记本 ($totalCount)',
-                          style: const TextStyle(color: Colors.white, fontSize: 16.5, fontWeight: FontWeight.w600),
-                        ),
-                        const Spacer(),
-                        TextButton.icon(
-                          onPressed: () async {
-                            if (await _openHomeNoteEditor(
-                              storageKey: ThreadNotesStore.globalKey,
-                              initialText: _quickAskCtrl.text.trim(),
-                            )) {
-                              await reload();
-                            }
-                          },
-                          icon: const Icon(Icons.add_rounded, size: 18),
-                          label: const Text('加全局笔记'),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Divider(height: 1, color: Color(0xFF27272A)),
-                  Flexible(
-                    child: ListView(
-                      shrinkWrap: true,
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-                      children: [
-                        // Global notebook ALWAYS pinned at top & expanded by default.
-                        Row(
-                          children: [
-                            const Icon(Icons.public_rounded, color: Color(0xFFF59E0B), size: 16),
-                            const SizedBox(width: 6),
-                            Text(
-                              '全局笔记本 (${globalNotes.length})',
-                              style: const TextStyle(
-                                color: Color(0xFFFDE68A),
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        if (globalNotes.isEmpty)
-                          Container(
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF1A1A1E),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: const Text(
-                              '记录无处安放的点子、跨对话灵感或待办。点右上角「加全局笔记」开始。',
-                              style: TextStyle(color: Color(0xFF71717A), fontSize: 12.5, height: 1.45),
-                            ),
-                          )
-                        else
-                          for (final note in globalNotes) ...[
-                            _buildNoteCard(
-                              sheetCtx: sctx,
-                              storageKey: ThreadNotesStore.globalKey,
-                              note: note,
-                              onChanged: reload,
-                            ),
-                            const SizedBox(height: 8),
-                          ],
-                        if (threadKeys.isNotEmpty) ...[
-                          const SizedBox(height: 12),
-                          const Divider(height: 1, color: Color(0xFF27272A)),
-                          const SizedBox(height: 8),
-                          const Text(
-                            '对话私有笔记（默认折叠）',
-                            style: TextStyle(color: Color(0xFF71717A), fontSize: 12),
-                          ),
-                          const SizedBox(height: 6),
-                          for (final key in threadKeys)
-                            Builder(builder: (_) {
-                              final t = _threadForNoteKey(key);
-                              final items = allBuckets[key] ?? const [];
-                              final label = t?.title ?? key.replaceFirst('vibe_notes_', '');
-                              final hostTag = t != null ? widget.client.hostShortLabel(t.hostId) : null;
-                              return Theme(
-                                data: Theme.of(sctx).copyWith(dividerColor: Colors.transparent),
-                                child: ExpansionTile(
-                                  initiallyExpanded: false,
-                                  tilePadding: const EdgeInsets.symmetric(horizontal: 4),
-                                  childrenPadding: const EdgeInsets.only(bottom: 10),
-                                  iconColor: const Color(0xFFA1A1AA),
-                                  collapsedIconColor: const Color(0xFF71717A),
-                                  title: Row(
-                                    children: [
-                                      if (hostTag != null) ...[
-                                        _microHostBadge(hostTag, widget.client.hostColor(t!.hostId)),
-                                        const SizedBox(width: 6),
-                                      ],
-                                      Expanded(
-                                        child: Text(
-                                          label,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(color: Color(0xFFE4E4E7), fontSize: 13.5),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 6),
-                                      Text(
-                                        '${items.length}',
-                                        style: const TextStyle(color: Color(0xFF71717A), fontSize: 12),
-                                      ),
-                                    ],
-                                  ),
-                                  children: [
-                                    for (final note in items) ...[
-                                      _buildNoteCard(
-                                        sheetCtx: sctx,
-                                        storageKey: key,
-                                        note: note,
-                                        onChanged: reload,
-                                      ),
-                                      const SizedBox(height: 8),
-                                    ],
-                                  ],
-                                ),
-                              );
-                            }),
-                        ],
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Future<void> _homeNotebookAction(String action) async {
-    if (action == 'all_notes') {
-      await _openAllNotesSheet();
-    } else if (action == 'add_global') {
-      await _openHomeNoteEditor(
-        storageKey: ThreadNotesStore.globalKey,
-        initialText: _quickAskCtrl.text.trim(),
-      );
-    } else if (action == 'input_to_note') {
-      final text = _quickAskCtrl.text.trim();
-      if (text.isEmpty) return;
-      await ThreadNotesStore.shared.add(ThreadNotesStore.globalKey, text);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final previous = prefs.getString(key) ?? '';
+      final next = [previous, text].where((part) => part.trim().isNotEmpty).join('\n');
+      if (!await prefs.setString(key, next)) throw StateError('写入草稿失败');
       if (!mounted) return;
-      HapticFeedback.lightImpact();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已将对话框内容加入全局笔记'), duration: Duration(seconds: 1)),
+      await _refreshDraftKeys();
+      if (!mounted) return;
+      if (thread != null) {
+        _openThread(thread);
+      } else {
+        _openNewThreadForProject(project!);
+      }
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('恢复草稿失败，笔记已保留')),
       );
     }
   }
@@ -628,14 +262,15 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _openDraftChat({String? initialAction}) {
+  HostProjectRef? get _draftTarget {
     final refs = widget.client.allHostProjects;
-    HostProjectRef? target = refs
-        .where((r) =>
-            r.hostId == _newThreadHostId &&
-            r.project.path == _newThreadProjectPath)
-        .firstOrNull;
-    target ??= refs.isNotEmpty ? refs.first : null;
+    return refs.where((r) =>
+        r.hostId == _newThreadHostId &&
+        r.project.path == _newThreadProjectPath).firstOrNull ?? refs.firstOrNull;
+  }
+
+  void _openDraftChat({String? initialAction}) {
+    final target = _draftTarget;
     if (target == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -2584,22 +2219,12 @@ class _HomeScreenState extends State<HomeScreen> {
               SizedBox(
                 width: 32,
                 height: 38,
-                child: PopupMenuButton<String>(
-                  tooltip: '全部笔记本',
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(minWidth: 168),
-                  icon: const Icon(Icons.menu_book_rounded,
-                      size: 18, color: Color(0xFFD4D4D8)),
-                  onSelected: _homeNotebookAction,
-                  itemBuilder: (_) => [
-                    const PopupMenuItem(value: 'all_notes', child: Text('全部笔记本')),
-                    const PopupMenuItem(value: 'add_global', child: Text('加全局笔记')),
-                    PopupMenuItem(
-                      value: 'input_to_note',
-                      enabled: _quickAskCtrl.text.trim().isNotEmpty,
-                      child: const Text('对话框加入到笔记'),
-                    ),
-                  ],
+                child: NotebookMenu(
+                  client: widget.client,
+                  scope: const NoteScope.global(),
+                  readDraft: _notebookDraft,
+                  onRestore: _restoreNotebookDraft,
+                  onChanged: _refreshDraftKeys,
                 ),
               ),
               Expanded(

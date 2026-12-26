@@ -40,6 +40,12 @@ class JarvisSession extends ChangeNotifier {
   Map engines = {};
   Timer? _timer;
   Timer? _utteranceTimer;
+  final _levelClock = Stopwatch()..start();
+  int _lastLevelMs = -100;
+  DateTime? _speechEndedAt;
+  Future<void>? _configuring;
+  bool _queuedVoice = false;
+  Completer<void>? _recognitionSettled;
   final _utterance = Utterance();
   String _inFlightText = '';
   bool _inFlightVoice = false;
@@ -226,10 +232,12 @@ class JarvisSession extends ChangeNotifier {
     }
   }
 
-  Future<void> configureGateway() async {
-    if (d.ai.provider != 'auto') return;
-    if (d.ai.enabled && d.ai.proxy != null) return;
-    for (final h in d.c.hostList.where((h) => h.online)) {
+  Future<void> configureGateway() => _configuring ??= _configureGateway()
+      .whenComplete(() => _configuring = null);
+
+  Future<void> _configureGateway() async {
+    if (d.ai.provider != 'auto' || (d.ai.enabled && d.ai.proxy != null)) return;
+    for (final h in d.c.hostList.where((h) => h.online).toList()) {
       try {
         final config = await d.c.request(
           h.id,
@@ -237,6 +245,7 @@ class JarvisSession extends ChangeNotifier {
           {},
           timeout: const Duration(seconds: 3),
         );
+        if (d.ai.provider != 'auto') return;
         if (config['base'] is! String || config['model'] is! String) continue;
         if (d.ai.base.isEmpty) {
           d.ai.base = config['base'];
@@ -257,10 +266,11 @@ class JarvisSession extends ChangeNotifier {
   }
 
   Future<void> native(String method, [Map? args]) async {
+    final epoch = _epoch;
     try {
       await voice.invokeMethod(method, args);
     } catch (_) {
-      if (method != 'stop') stop('语音服务不可用');
+      if (epoch == _epoch && method != 'stop') stop('语音服务不可用');
     }
   }
 
@@ -271,6 +281,8 @@ class JarvisSession extends ChangeNotifier {
     _timer?.cancel();
     _utteranceTimer?.cancel();
     _utterance.clear();
+    _speechEndedAt = null;
+    _settled();
     _queuedAsk = null;
     _inFlightText = '';
     _requestSerial++;
@@ -290,6 +302,7 @@ class JarvisSession extends ChangeNotifier {
 
   void listen([int delay = 120]) {
     _timer?.cancel();
+    if (!active || speaking) return;
     _timer = Timer(Duration(milliseconds: delay), () {
       if (!active || speaking) return;
       if (_usingNls && nls.connected) {
@@ -302,6 +315,7 @@ class JarvisSession extends ChangeNotifier {
       level = 0;
       changed();
       if ((asr == 'auto' || asr == 'nls') && !_fallback) {
+        final epoch = _epoch;
         _usingNls = true;
         status = '连接阿里云 NLS';
         changed();
@@ -310,37 +324,28 @@ class JarvisSession extends ChangeNotifier {
             ready: () async {
               if (!active || !_usingNls) return;
               try {
-                if (await voice.invokeMethod('pcmStart') != true) {
+                final ok = await voice.invokeMethod('pcmStart');
+                if (!active || !_usingNls || epoch != _epoch) return;
+                if (ok != true) {
                   nlsFailed('麦克风服务未启动');
                   return;
                 }
-                if (!active || !_usingNls) return;
                 status = 'NLS 聆听中';
                 _nlsFailures = 0;
                 feedback = '实时转写已连接';
                 changed();
               } catch (_) {
-                nlsFailed('NLS 麦克风启动失败');
+                if (epoch == _epoch) nlsFailed('NLS 麦克风启动失败');
               }
             },
             partial: (value) {
-              if (_usingNls && active) {
-                if (speaking &&
-                    !Utterance.echoes(value, reply) &&
-                    value.runes.length >= 3) {
-                  unawaited(interruptSpeech());
-                }
-                if (speaking) return;
-                // Hold the previous fragment while another sentence is being spoken.
-                if (!_utterance.isEmpty) _scheduleUtterance();
-                partial = value;
-                status = 'NLS 识别中';
-                changed();
-              }
+              if (_usingNls && active) _partial(value, streaming: true);
             },
             sentence: (value) {
               if (_usingNls && active)
-                unawaited(recognized(value, -1, streaming: true));
+                unawaited(
+                  recognized(value, nls.sentenceConfidence, streaming: true),
+                );
             },
             error: nlsFailed,
           ),
@@ -357,6 +362,9 @@ class JarvisSession extends ChangeNotifier {
   void nlsFailed(String message) {
     if (!active || !_usingNls) return;
     _usingNls = false;
+    partial = '';
+    level = 0;
+    if (_utterance.isEmpty) _settled();
     nls.stop();
     unawaited(native('pcmStop'));
     if (++_nlsFailures <= 1) {
@@ -371,29 +379,98 @@ class JarvisSession extends ChangeNotifier {
     changed();
   }
 
+  void _settled() {
+    _recognitionSettled?.complete();
+    _recognitionSettled = null;
+  }
+
+  bool _echo(String text, DateTime now) {
+    if (!speaking &&
+        (_speechEndedAt == null ||
+            now.difference(_speechEndedAt!).inMilliseconds > 1200))
+      return false;
+    // ASR may use another configured wake alias when it hears our own prompt.
+    if (d.pending &&
+        reply.contains('确认执行') &&
+        RegExp(
+          r'^确认执行[。！？!?]*$',
+        ).hasMatch(text.trim().replaceFirst(attention.wake, ''))) {
+      return true;
+    }
+    return Utterance.echoes(text, reply);
+  }
+
+  void _partial(String value, {bool streaming = false}) {
+    if (value == partial) return;
+    final now = DateTime.now();
+    if (value.isNotEmpty && _echo(value, now)) return;
+    if (speaking) {
+      if (!attention.canInterrupt(value, -1, now, pending: d.pending)) return;
+      unawaited(interruptSpeech());
+    }
+    partial = value;
+    if (!_utterance.isEmpty) {
+      _scheduleUtterance(streaming: streaming);
+    } else if (value.isEmpty) {
+      _settled();
+    }
+    status = value.isEmpty
+        ? '聆听中'
+        : streaming
+        ? 'NLS 识别中'
+        : '识别中';
+    changed();
+  }
+
   Future<void> recognized(
     String s,
     double confidence, {
     bool streaming = false,
   }) async {
     finalCount++;
-    if (speaking && Utterance.echoes(s, reply)) {
-      journal.record('recognized', request: s, reason: 'echo');
-      return;
-    }
-    if (attention.guardIncomplete && Utterance.noise(s)) {
-      journal.record('recognized', request: s, reason: 'noise');
-      if (!streaming) listen();
-      return;
-    }
-    if (speaking) await interruptSpeech();
-    heard = s;
     partial = '';
+    final now = DateTime.now();
+    final reason = _echo(s, now)
+        ? 'echo'
+        : attention.guardIncomplete && Utterance.noise(s)
+        ? 'noise'
+        : attention.filter && confidence >= 0 && confidence < attention.min
+        ? '识别置信度不足'
+        : speaking &&
+              !attention.canInterrupt(s, confidence, now, pending: d.pending)
+        ? 'unaddressed'
+        : null;
+    if (reason != null) {
+      journal.record('recognized', reason: reason, confidence: confidence);
+      if (_utterance.isEmpty) {
+        _settled();
+      } else {
+        _scheduleUtterance(streaming: streaming);
+      }
+      if (!speaking && !busy) {
+        status = streaming ? 'NLS 聆听中' : '聆听中';
+        if (reason == '识别置信度不足') feedback = reason;
+      }
+      if (!streaming) listen();
+      changed();
+      return;
+    }
+    if (speaking) unawaited(interruptSpeech());
+    heard = s;
+    final content = s.trim().replaceFirst(attention.wake, '');
+    // Control commands replace earlier buffered fragments, never append to them.
+    if (Utterance.cancels(content) ||
+        RegExp(r'^(确认执行|停止待命|退出贾维斯|停止监听)[。！？!?]*$').hasMatch(content)) {
+      _utteranceTimer?.cancel();
+      _utterance.clear();
+      await _consume(s, confidence, streaming: streaming);
+      return;
+    }
     if (streaming ||
         (attention.guardIncomplete &&
             (!_utterance.isEmpty || Utterance.isIncomplete(s)))) {
-      _utterance.add(s);
-      _scheduleUtterance();
+      _utterance.add(s, confidence: confidence);
+      _scheduleUtterance(streaming: streaming);
       if (!streaming) listen(180);
       changed();
       return;
@@ -401,13 +478,15 @@ class JarvisSession extends ChangeNotifier {
     await _consume(s, confidence);
   }
 
-  void _scheduleUtterance() {
+  void _scheduleUtterance({required bool streaming}) {
     _utteranceTimer?.cancel();
     _utteranceTimer = Timer(
       Duration(
-        milliseconds: attention.guardIncomplete && _utterance.incomplete
+        milliseconds: partial.isNotEmpty
+            ? 2800
+            : attention.guardIncomplete && _utterance.incomplete
             ? 3500
-            : 850,
+            : 500,
       ),
       () {
         if (!active || _utterance.isEmpty) return;
@@ -421,12 +500,16 @@ class JarvisSession extends ChangeNotifier {
               reason: 'incomplete',
             );
             feedback = '已忽略未完成句子';
+            _settled();
             changed();
           });
           changed();
           return;
         }
-        unawaited(_consume(_utterance.take(), -1, streaming: true));
+        final confidence = _utterance.confidence;
+        unawaited(
+          _consume(_utterance.take(), confidence, streaming: streaming),
+        );
       },
     );
   }
@@ -434,11 +517,13 @@ class JarvisSession extends ChangeNotifier {
   Future<void> interruptSpeech() async {
     if (!speaking) return;
     speaking = false;
-    await native('stopSpeech');
+    _speechEndedAt = DateTime.now();
+    final stopped = native('stopSpeech');
     status = '聆听中';
     attention.lastReply = DateTime.now();
     if (!_usingNls) listen(0);
     changed();
+    await stopped;
   }
 
   Future<void> _consume(
@@ -446,6 +531,7 @@ class JarvisSession extends ChangeNotifier {
     double confidence, {
     bool streaming = false,
   }) async {
+    _settled();
     final q = attention.accept(
       s,
       confidence,
@@ -499,14 +585,15 @@ class JarvisSession extends ChangeNotifier {
         if (_usingNls) {
           final bytes = call.arguments as Uint8List;
           nls.audio(bytes);
+          // Never drop audio; only throttle the UI meter and overlay updates.
+          if (!_meterDue()) return;
           final samples = ByteData.sublistView(bytes);
           var peak = 0;
           for (var i = 0; i + 1 < samples.lengthInBytes; i += 2) {
             final amp = samples.getInt16(i, Endian.little).abs();
             if (amp > peak) peak = amp;
           }
-          level = (peak / 8000).clamp(0, 1).toDouble();
-          changed();
+          _meter((peak / 8000).clamp(0, 1).toDouble());
         }
       case 'pcmError':
         nlsFailed(call.arguments.toString());
@@ -527,14 +614,14 @@ class JarvisSession extends ChangeNotifier {
         status = '检测到说话';
         changed();
       case 'rms':
-        level = ((call.arguments as num).toDouble() + 2).clamp(0, 12) / 12;
-        changed();
+        if (_meterDue())
+          _meter(((call.arguments as num).toDouble() + 2).clamp(0, 12) / 12);
       case 'partial':
-        partial = call.arguments as String;
-        status = '识别中';
-        changed();
+        _partial(call.arguments as String);
       case 'spoken':
+        if (!speaking) return;
         speaking = false;
+        _speechEndedAt = DateTime.now();
         if (call.arguments != true) feedback = '播报失败，请切换 TTS 引擎';
         attention.lastReply = DateTime.now();
         listen();
@@ -545,6 +632,7 @@ class JarvisSession extends ChangeNotifier {
         partial = '';
         level = 0;
         if (s.trim().isEmpty) {
+          if (_utterance.isEmpty) _settled();
           if (![0, 6, 7].contains(error)) {
             _errors++;
             feedback = '识别服务异常 ($error)，正在重连';
@@ -564,6 +652,19 @@ class JarvisSession extends ChangeNotifier {
     }
   }
 
+  bool _meterDue() {
+    final now = _levelClock.elapsedMilliseconds;
+    if (now - _lastLevelMs < 100) return false;
+    _lastLevelMs = now;
+    return true;
+  }
+
+  void _meter(double next) {
+    if ((level - next).abs() < .02 && (next != 0 || level == 0)) return;
+    level = next;
+    changed();
+  }
+
   Future<void> ask(String s, {bool voiceInput = false}) async {
     s = s.trim();
     if (!ready || s.isEmpty) return;
@@ -571,26 +672,34 @@ class JarvisSession extends ChangeNotifier {
       stop();
       return;
     }
-    if (speaking) await interruptSpeech();
+    final confirming = s.replaceFirst(RegExp(r'[。！!?？]+$'), '') == '确认执行';
+    if (busy && confirming) return;
+    if (speaking) unawaited(interruptSpeech());
+    if (!voiceInput) {
+      _utteranceTimer?.cancel();
+      _utterance.clear();
+      _settled();
+    }
     attention.lastReply = DateTime.now();
     if (_executingConfirmation) {
       _queuedAsk = Utterance.mergeRequest(_queuedAsk ?? '', s);
+      _queuedVoice = voiceInput;
       feedback = '收到新指令';
       changed();
       return;
     }
     if (busy && voiceInput && _inFlightVoice) {
+      final combined = Utterance.mergeRequest(_inFlightText, s);
+      if (combined == _inFlightText) return;
       journal.record('superseded', request: _inFlightText, reason: 'merged');
-      s = Utterance.mergeRequest(_inFlightText, s);
-      feedback = '已合并补充，重新调度';
+      s = combined;
+      feedback = Utterance.cancels(s) ? '正在取消' : '已合并补充，重新调度';
     }
-    // Confirmation cannot be performed by a speculative or superseded turn.
-    if (busy && s == '确认执行') return;
     final serial = ++_requestSerial;
     final epoch = _epoch;
     _inFlightText = s;
     _inFlightVoice = voiceInput;
-    _executingConfirmation = s == '确认执行' && d.pending;
+    _executingConfirmation = confirming && d.pending;
     _timer?.cancel();
     final duplex = active && _usingNls && nls.connected;
     busy = true;
@@ -603,7 +712,10 @@ class JarvisSession extends ChangeNotifier {
     final stopwatch = Stopwatch()..start();
     journal.record('request', request: s);
     String result;
-    if (!d.ai.enabled || (d.ai.provider == 'auto' && d.ai.proxy == null)) {
+    if (!confirming &&
+        !Utterance.cancels(s) &&
+        d.ai.provider == 'auto' &&
+        (!d.ai.enabled || d.ai.proxy == null)) {
       await configureGateway();
     }
     if (epoch != _epoch || serial != _requestSerial) return;
@@ -623,14 +735,17 @@ class JarvisSession extends ChangeNotifier {
       result = '未能获取会话，请检查连接。';
     }
     // A new ASR fragment may already be forming when the RPC finishes.
-    if (voiceInput && !_executingConfirmation) {
-      final wait = Stopwatch()..start();
-      while (epoch == _epoch &&
-          serial == _requestSerial &&
-          (partial.isNotEmpty || !_utterance.isEmpty) &&
-          wait.elapsedMilliseconds < 4000) {
-        await Future<void>.delayed(const Duration(milliseconds: 100));
-      }
+    if (voiceInput &&
+        !_executingConfirmation &&
+        epoch == _epoch &&
+        serial == _requestSerial &&
+        (partial.isNotEmpty || !_utterance.isEmpty)) {
+      final recognition = _recognitionSettled ??= Completer<void>();
+      await recognition.future.timeout(
+        const Duration(seconds: 4),
+        onTimeout: () {},
+      );
+      if (_recognitionSettled == recognition) _recognitionSettled = null;
     }
     if (epoch != _epoch || serial != _requestSerial) return;
     _executingConfirmation = false;
@@ -665,7 +780,7 @@ class JarvisSession extends ChangeNotifier {
     if (_queuedAsk != null) {
       final next = _queuedAsk!;
       _queuedAsk = null;
-      await ask(next);
+      await ask(next, voiceInput: _queuedVoice);
       return;
     }
     speaking = active && tts != 'mute';

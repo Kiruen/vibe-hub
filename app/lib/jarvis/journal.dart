@@ -16,6 +16,8 @@ class JarvisJournal {
   bool _ready = false, _flushing = false;
   int _sequence = 0;
   Future<void> _writes = Future.value();
+  bool _writeQueued = false;
+  Timer? _retry;
 
   Future<void> init(List<(String, String)> history) async {
     _prefs = await SharedPreferences.getInstance();
@@ -43,7 +45,6 @@ class JarvisJournal {
       await _writes;
       await _prefs.setBool('j.journalImported', true);
     }
-    Timer.periodic(const Duration(seconds: 15), (_) => unawaited(flush()));
     unawaited(flush());
   }
 
@@ -79,9 +80,11 @@ class JarvisJournal {
   }
 
   Future<void> _persist() {
-    final data = jsonEncode(_outbox);
+    if (_writeQueued) return _writes;
+    _writeQueued = true;
     _writes = _writes.catchError((_) {}).then((_) async {
-      await _prefs.setString('j.journalOutbox', data);
+      _writeQueued = false;
+      await _prefs.setString('j.journalOutbox', jsonEncode(_outbox));
     });
     return _writes;
   }
@@ -115,6 +118,10 @@ class JarvisJournal {
       }
     } finally {
       _flushing = false;
+      _retry?.cancel();
+      if (_outbox.isNotEmpty) {
+        _retry = Timer(const Duration(seconds: 15), () => unawaited(flush()));
+      }
     }
   }
 }

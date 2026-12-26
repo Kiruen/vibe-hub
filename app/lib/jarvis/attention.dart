@@ -15,10 +15,19 @@ class Attention {
     return list.isEmpty ? ['贾维斯'] : list;
   }
 
+  String? _cachedWords;
+  late RegExp _wake;
   RegExp get wake {
+    if (_cachedWords == words) return _wake;
     final sorted = names..sort((a, b) => b.length.compareTo(a.length));
-    return RegExp(
-      '^(?:' + sorted.map(RegExp.escape).join('|') + r')[\s，,。:：！!]*',
+    final tokens = sorted.map(
+      (word) =>
+          RegExp.escape(word) +
+          (RegExp(r'[a-zA-Z]$').hasMatch(word) ? r'(?![a-zA-Z])' : ''),
+    );
+    _cachedWords = words;
+    return _wake = RegExp(
+      '^(?:' + tokens.join('|') + r')[\s，,。:：！!？?]*',
       caseSensitive: false,
     );
   }
@@ -26,6 +35,29 @@ class Attention {
   DateTime? lastReply;
   DateTime? wakeAt;
   String lastReason = '';
+  bool _recent(DateTime? at, DateTime now) =>
+      at != null && !now.isBefore(at) && now.difference(at).inSeconds < seconds;
+
+  // Previewing partial ASR must not consume a wake or arm a confirmation.
+  bool canInterrupt(
+    String raw,
+    double confidence,
+    DateTime now, {
+    required bool pending,
+  }) {
+    final reason = lastReason;
+    final previous = wakeAt;
+    final accepted = accept(raw, confidence, now, pending: pending);
+    final woken = lastReason == '已唤醒，请继续说';
+    wakeAt = previous;
+    lastReason = reason;
+    return accepted != null || woken;
+  }
+
+  static final _smallTalk = RegExp(
+    r'^(?:那(?:么|个)?|他|她|你|我|我们|他们|现在|今晚|今天|明天|刚才|一起|还|去|要|想|，|,|\s)*(?:吃(?:饭|什么|啥|了吗|点)|喝(?:水|什么)|睡觉|下班|回家|买菜|打车|天气|几点了|干嘛|去哪|在家|在干嘛)',
+  );
+
   String? accept(
     String raw,
     double confidence,
@@ -44,7 +76,8 @@ class Attention {
       }
       return null;
     }
-    if (guardIncomplete && Utterance.noise(q)) {
+    if (guardIncomplete &&
+        (Utterance.noise(q) || (!addressed && _smallTalk.hasMatch(q)))) {
       lastReason = '重复或无效语音';
       return null;
     }
@@ -60,30 +93,26 @@ class Attention {
       return null;
     }
     if (confirmed) {
+      wakeAt = null;
       if ((addressed || !confirmWake) && pending) return q;
       lastReason = '确认需要唤醒词和待执行操作';
       return null;
     }
-    final recentlyWoken =
-        wakeAt != null && now.difference(wakeAt!).inSeconds < seconds;
+    final recentlyWoken = _recent(wakeAt, now);
     wakeAt = null;
     if (addressed || !requireWake || recentlyWoken) return q;
-    if (continuing && follow && !pending) return q;
-    if (follow &&
-        lastReply != null &&
-        now.difference(lastReply!).inSeconds < seconds &&
-        RegExp(r'^(讨论范围|检索范围|范围|只看|仅看|恢复默认范围|重置范围)').hasMatch(q))
-      return q;
-    if (!follow ||
-        lastReply == null ||
-        now.difference(lastReply!).inSeconds >= seconds) {
+    if (!follow || !_recent(lastReply, now)) {
       lastReason = '未匹配唤醒词';
       return null;
     }
+    if (continuing && !pending) return q;
+    if (RegExp(r'^(讨论范围|检索范围|范围|只看|仅看|恢复默认范围|重置范围)').hasMatch(q) ||
+        Utterance.cancels(q))
+      return q;
     lastReason = '未匹配追问';
-    if (pending) return q == '取消' ? q : null;
+    if (pending) return null;
     return RegExp(
-          r'^(再详细点|第[一二三四五六七八九1-9]个|取消|还有呢|还有哪些|下一批|继续列出|继续列|更多任务|昨天|今天|前天|有哪些|列出来|展开|对不对)$|^(那|那么|它|他|她|这个|刚才|再看|换成|近|过去|为什么|怎么|还差|现在|做完|完成|继续|接着|只说|直接|你看一下|我问的是|我问的|帮我看|看一下|具体).{0,100}$',
+          r'^(再详细点|第[一二三四五六七八九1-9]个|还有呢|还有哪些|下一批|继续列出|继续列|更多任务|昨天|今天|前天|有哪些|列出来|展开|对不对|再说一遍|说重点|简短点|详细点)(呢|吗|吧)?$|^(那|那么|它|他|她|这个|刚才|再看|换成|近|最近|过去|为什么|怎么|还差|现在|做完|完成|继续|接着|只说|直接|你看一下|我问的是|我问的|帮我看|看一下|具体).{0,100}$',
         ).hasMatch(q)
         ? q
         : null;

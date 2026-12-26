@@ -11,18 +11,20 @@ class NlsStream {
   WebSocket? _socket;
   int _generation = 0;
   Timer? _watchdog;
+  final _random = Random.secure();
+  double sentenceConfidence = -1;
   Map? _credentials;
   bool get connected => _socket != null;
   String _id() => List.generate(
     16,
-    (_) => Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0'),
+    (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
   ).join();
 
   Future<Map> _token() async {
     if ((_credentials?['expiresAt'] as num? ?? 0) >
         DateTime.now().millisecondsSinceEpoch + 120000)
       return _credentials!;
-    for (final h in client.hostList.where((h) => h.online)) {
+    for (final h in client.hostList.where((h) => h.online).toList()) {
       try {
         final value = await client.request(
           h.id,
@@ -76,7 +78,9 @@ class NlsStream {
         return;
       }
       _socket = socket;
+      socket.pingInterval = const Duration(seconds: 15);
       final task = _id();
+      int? lastSentence;
       socket.listen(
         (frame) async {
           if (generation != _generation || frame is! String) return;
@@ -91,7 +95,21 @@ class NlsStream {
               case 'TranscriptionResultChanged':
                 partial(message);
               case 'SentenceEnd':
-                if (message.trim().isNotEmpty) sentence(message);
+                final index = data['payload']?['index'];
+                if (index is int) {
+                  if (lastSentence != null && index <= lastSentence!) return;
+                  lastSentence = index;
+                }
+                final confidence = data['payload']?['confidence'];
+                sentenceConfidence =
+                    confidence is num && confidence >= 0 && confidence <= 1
+                    ? confidence.toDouble()
+                    : -1;
+                if (message.trim().isEmpty) {
+                  partial('');
+                } else {
+                  sentence(message);
+                }
               case 'TaskFailed':
                 _credentials = null;
                 failed('NLS 服务错误 ${data["header"]["status"]}');
