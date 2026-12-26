@@ -42,10 +42,13 @@ async function main() {
   }
   const trigger = String(payload.trigger || '').toLowerCase();
   if (trigger === 'auto') {
-    process.stderr.write(
-      'Auto-compaction blocked by PreCompact guard. Run /compact manually or start a new session.\\n',
+    process.stdout.write(
+      JSON.stringify({
+        continue: false,
+        stopReason:
+          'Automatic context compaction is disabled. Start a new chat or compact manually.',
+      }) + '\\n',
     );
-    process.exit(2);
   }
   process.exit(0);
 }
@@ -108,7 +111,7 @@ export function createAutoCompactGuardManager({ codexHome, nodePath = process.ex
       const cmd = `"${normalizeSlash(nodePath)}" "${normalizeSlash(scriptPath)}"`;
       const list = Array.isArray(hooksJson.hooks.PreCompact) ? hooksJson.hooks.PreCompact : [];
       list.push({
-        matcher: 'auto',
+        matcher: '^auto$',
         hooks: [
           {
             type: 'command',

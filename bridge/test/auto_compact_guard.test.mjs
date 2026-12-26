@@ -27,7 +27,7 @@ test('auto compact guard installs PreCompact hook once and toggles state file', 
     const hooksAfter = JSON.parse(readFileSync(hooksPath, 'utf8'));
     assert.equal(hooksAfter.hooks.SessionStart.length, 1);
     assert.equal(hooksAfter.hooks.PreCompact.length, 1);
-    assert.equal(hooksAfter.hooks.PreCompact[0].matcher, 'auto');
+    assert.equal(hooksAfter.hooks.PreCompact[0].matcher, '^auto$');
 
     // Toggling off and back on must not duplicate the hook entry.
     const disabled = mgr.setEnabled(false);
