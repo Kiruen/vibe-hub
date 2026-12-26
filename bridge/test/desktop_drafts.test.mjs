@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { desktopDraftStore, desktopDraftText } from '../desktop_drafts.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from '../desktop_drafts.mjs';
 
 const paragraph = (...content) => ({ type: 'paragraph', content });
 const text = value => ({ type: 'text', text: value });
@@ -35,4 +39,29 @@ test('uses the active owner draft store and falls back only when the owner store
   settings['electron-owner-atoms:active'][key] = {};
   assert.equal(desktopDraftText(desktopDraftStore(settings), 'a'), null);
   assert.equal(desktopDraftText({ 'local:a': draft(paragraph(text('   '))) }, 'a'), null);
+});
+
+test('reads live SQLite drafts and treats a cleared draft as authoritative', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibehub-desktop-drafts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, '.codex-global-state.sqlite');
+  assert.equal(readDesktopDraftFromDatabase(path, 'a'), undefined);
+
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID');
+    const put = db.prepare('INSERT OR REPLACE INTO settings VALUES (?, ?, ?)');
+    put.run('global', 'electron-renderer-content-owner', JSON.stringify('active'));
+    put.run('atom', key, JSON.stringify({ 'local:a': draft(paragraph(text('123'))) }));
+    put.run('electron-owner-atoms:other', key, JSON.stringify({ 'local:a': draft(paragraph(text('private'))) }));
+    assert.equal(readDesktopDraftFromDatabase(path, 'a'), '123');
+    assert.equal(readDesktopDraftFromDatabase(path, 'b'), null);
+
+    put.run('electron-owner-atoms:active', key, JSON.stringify({}));
+    assert.equal(readDesktopDraftFromDatabase(path, 'a'), null);
+    db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+    assert.equal(readDesktopDraftFromDatabase(path, 'a'), null);
+  } finally {
+    db.close();
+  }
 });

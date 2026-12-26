@@ -17,7 +17,7 @@ import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
 import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
-import { desktopDraftStore, desktopDraftText } from './desktop_drafts.mjs';
+import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from './desktop_drafts.mjs';
 import { branchProject, branchTitle as makeBranchTitle, importBranch } from './branches.mjs';
 import { buildContextHandoff } from './providers/handoff.mjs';
 import {
@@ -193,6 +193,7 @@ const state = new DatabaseSync(join(codexHome, 'state_5.sqlite'), { readOnly: tr
 const history = new DatabaseSync(join(codexHome, 'thread_history_1.sqlite'), { readOnly: true, timeout: 1500 });
 const app = new AppServer(codexHome);
 const projectFile = join(codexHome, '.codex-global-state.json');
+const desktopDraftDatabase = join(codexHome, '.codex-global-state.sqlite');
 
 const byId = state.prepare('SELECT * FROM threads WHERE id = ?');
 // 兼容不同 Codex 版本：history_mode / updated_at_ms 列可能不存在
@@ -1500,8 +1501,14 @@ async function handleRequest(method, params, source, clientWs) {
     if (typeof threadId !== 'string' || !byId.get(threadId)) {
       throw new Error('本机没有找到该 Codex 对话');
     }
-    if (!refreshProjects()) throw new Error('暂时无法读取 Codex 桌面草稿');
-    return { text: desktopDraftText(desktopDrafts, threadId) };
+    try {
+      const text = readDesktopDraftFromDatabase(desktopDraftDatabase, threadId);
+      if (text !== undefined) return { text };
+      if (refreshProjects()) return { text: desktopDraftText(desktopDrafts, threadId) };
+    } catch {
+      // A broken or busy current store must not reveal stale legacy drafts.
+    }
+    throw new Error('暂时无法读取 Codex 桌面草稿');
   }
   if (method === 'thread.queueStart') {
     if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');

@@ -1,3 +1,6 @@
+import { statSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+
 const draftKey = 'composer-prompt-drafts-v2';
 
 export function desktopDraftStore(settings) {
@@ -24,4 +27,29 @@ export function desktopDraftText(store, threadId) {
     }).join('');
   }).join('\n');
   return text.trim() ? text : null;
+}
+
+// Undefined means this installation still uses JSON. A migrated store with
+// no matching draft is authoritative, even if the old JSON has a copy.
+export function readDesktopDraftFromDatabase(path, threadId) {
+  try {
+    statSync(path);
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 1500 });
+  try {
+    const get = db.prepare('SELECT value FROM settings WHERE scope = ? AND key = ?');
+    const ownerValue = get.get('global', 'electron-renderer-content-owner')?.value;
+    const owner = ownerValue == null ? null : JSON.parse(ownerValue);
+    const scoped = typeof owner === 'string' && owner
+      ? get.get(`electron-owner-atoms:${owner}`, draftKey)
+      : undefined;
+    const entry = scoped ?? get.get('atom', draftKey);
+    return entry ? desktopDraftText(JSON.parse(entry.value), threadId) : null;
+  } finally {
+    db.close();
+  }
 }
