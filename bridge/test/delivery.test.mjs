@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, steer, validateUploads } from '../delivery.mjs';
+import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, startQueuedItem, steer, validateUploads } from '../delivery.mjs';
 import { AppServer, RpcError } from '../rpc.mjs';
 
 const params = { threadId: 'thread', input: [{type: 'text', text: 'hi'}], clientUserMessageId: 'id' };
@@ -56,6 +56,38 @@ test('queued messages restore from official queue with original client IDs and p
   const items = await listQueuedItems(app, 'thread');
   assert.deepEqual(items.map(item => [item.id, item.clientId, item.status]),
     [['queue-first', 'first-client', 'queued'], ['queue-second', 'second-client', 'queued']]);
+});
+test('resumes an unloaded thread then starts only the selected queued submission', async () => {
+  const calls = [];
+  const app = { async call(method, args) {
+    calls.push([method, args]);
+    if (calls.length === 1) throw rejection('resume the thread before starting a queued message');
+    if (method === 'thread/queue/start') return { turn: { id: 'turn' } };
+  }};
+  assert.equal((await startQueuedItem(app, 'thread', 'existing')).turn.id, 'turn');
+  assert.deepEqual(calls, [
+    ['thread/queue/start', { threadId: 'thread', queuedSubmissionId: 'existing' }],
+    ['thread/resume', { threadId: 'thread', excludeTurns: true }],
+    ['thread/queue/start', { threadId: 'thread', queuedSubmissionId: 'existing' }],
+  ]);
+});
+test('queue start retains the entry when the desktop holds the writer or delivery is uncertain', async () => {
+  const calls = [];
+  const app = { async call(method) {
+    calls.push(method);
+    if (method === 'thread/queue/start') throw rejection('resume the thread before starting a queued message');
+    throw rejection('thread already has an active writer');
+  }};
+  await assert.rejects(startQueuedItem(app, 'thread', 'existing'), /桌面 Codex 正占用/);
+  assert.deepEqual(calls, ['thread/queue/start', 'thread/resume']);
+
+  let attempts = 0;
+  const disconnected = Object.assign(new Error('connection lost'), { uncertain: true });
+  await assert.rejects(startQueuedItem({ async call() {
+    attempts++;
+    throw disconnected;
+  }}, 'thread', 'existing'), error => error === disconnected);
+  assert.equal(attempts, 1);
 });
 test('writer race on start queues only existing threads', async () => {
   const app = {async call(method) {

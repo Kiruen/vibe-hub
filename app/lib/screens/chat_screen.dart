@@ -586,6 +586,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   List<ChatItem> _queuedItems = [];
   bool _queueLoading = false;
   bool _queueSupported = true;
+  bool _queueCanStart = false;
+  bool _startingQueuedItem = false;
   DateTime? _queueCheckedAt;
   int _queueRevision = 0;
   List<ChatItem>? _reading;
@@ -727,9 +729,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Future<void> _refreshQueue({bool force = false}) async {
     if (!mounted || _isDraft || _threadId.startsWith('t3:') ||
-        !_queueSupported || _queueLoading || _sending) return;
+        !_queueSupported || _queueLoading || _sending || _startingQueuedItem) {
+      return;
+    }
     if (!force && _queueCheckedAt != null &&
-        DateTime.now().difference(_queueCheckedAt!) < const Duration(seconds: 4)) return;
+        DateTime.now().difference(_queueCheckedAt!) < const Duration(seconds: 4)) {
+      return;
+    }
     _queueLoading = true;
     _queueCheckedAt = DateTime.now();
     final threadId = _threadId;
@@ -739,16 +745,52 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final result = await widget.client.request(hostId, 'thread.queue', {'threadId': threadId},
           timeout: const Duration(seconds: 8));
       if (!mounted || threadId != _threadId || hostId != _activeHostId ||
-          _sending || revision != _queueRevision) return;
+          _sending || revision != _queueRevision) {
+        return;
+      }
       final items = ((result['items'] as List?) ?? []).whereType<Map>()
           .map((item) => ChatItem.fromJson(Map<String, dynamic>.from(item))).toList();
       final next = pendingQueueItems(_items, items);
-      if (next.isEmpty && _queuedItems.isEmpty) return;
-      setState(() => _queuedItems = next);
+      final canStart = result['canStart'] == true;
+      if (next.isEmpty && _queuedItems.isEmpty && canStart == _queueCanStart) return;
+      setState(() {
+        _queuedItems = next;
+        _queueCanStart = canStart;
+      });
     } catch (e) {
       if (e.toString().contains('操作不受支持')) _queueSupported = false;
     } finally {
       _queueLoading = false;
+    }
+  }
+
+  Future<void> _continueQueue(ChatItem item) async {
+    if (_startingQueuedItem || _sending || !item.id.startsWith('queue-')) return;
+    final threadId = _threadId;
+    final hostId = _activeHostId;
+    setState(() {
+      _startingQueuedItem = true;
+      _queueRevision++;
+    });
+    try {
+      await widget.client.request(hostId, 'thread.queueStart', {
+        'threadId': threadId,
+        'queueId': item.id.substring('queue-'.length),
+      }, timeout: const Duration(seconds: 55));
+    } catch (error) {
+      if (mounted && threadId == _threadId && hostId == _activeHostId) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(error.toString().replaceFirst('Exception: ', '')),
+        ));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _startingQueuedItem = false);
+        if (threadId == _threadId && hostId == _activeHostId) {
+          unawaited(_silentResync());
+          unawaited(_refreshQueue(force: true));
+        }
+      }
     }
   }
 
@@ -1009,6 +1051,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (!mounted || hostId != _activeHostId || _threadId.isEmpty || threadId != _threadId) return;
     _lastEventAt = DateTime.now();
     final kind = event['kind'];
+
+    if (kind == 'queue.changed') {
+      unawaited(_refreshQueue(force: true));
+      return;
+    }
 
     if (kind == 'resync' && event['thread'] is Map) {
       if (!mounted) return;
@@ -2483,9 +2530,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 ),
               ),
             if (item.status == 'queued')
-              const Padding(
-                padding: EdgeInsets.only(top: 4, right: 6),
-                child: Text('已排队 · 等待桌面处理', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11)),
+              Padding(
+                padding: const EdgeInsets.only(top: 4, right: 6),
+                child: Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  children: [
+                    const Text('已排队', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11)),
+                    if (_queueCanStart && _queuedItems.firstOrNull?.id == item.id &&
+                        item.id.startsWith('queue-'))
+                      TextButton(
+                        onPressed: _startingQueuedItem || _sending || _status == 'active'
+                            ? null
+                            : () => _continueQueue(item),
+                        child: Text(_startingQueuedItem ? '正在继续…' : '继续队列'),
+                      ),
+                  ],
+                ),
               ),
             if (item.createdAt > 0)
               Padding(

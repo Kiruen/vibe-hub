@@ -9,7 +9,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { AppServer } from './rpc.mjs';
 import { recall } from './recall.mjs';
 import { nlsToken } from './jarvis_nls.mjs';
-import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, steer, validateUploads } from './delivery.mjs';
+import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, startQueuedItem, steer, validateUploads } from './delivery.mjs';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
 import { createT3Store } from './t3_store.mjs';
@@ -904,6 +904,11 @@ app.on('notification', (method, params) => {
   if (method === 'thread/started') return scheduleCatalog();
   if (!threadId) return;
 
+  if (method === 'thread/queue/changed') {
+    emitThreadEvent(threadId, { kind: 'queue.changed' });
+    return;
+  }
+
   if (method === 'turn/started' || method === 'turn/completed') {
     const started = method === 'turn/started';
     if (!turn?.id) return;
@@ -1465,7 +1470,29 @@ async function handleRequest(method, params, source, clientWs) {
     if (String(threadId).startsWith('t3:')) return { items: [] };
     getRow(threadId);
     await app.ensure();
-    return { items: await listQueuedItems(app, threadId, allowMediaPath) };
+    return { items: await listQueuedItems(app, threadId, allowMediaPath), canStart: true };
+  }
+  if (method === 'thread.queueStart') {
+    if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');
+    if (getRow(threadId).archived) throw new Error('已归档的会话需要先在桌面恢复');
+    if (busyOperation.has(threadId) || activeTurns.has(threadId)) {
+      throw new Error('本轮仍在处理，请稍后继续队列');
+    }
+    busyOperation.add(threadId);
+    const trace = { threadId, queueId: params?.queueId };
+    try {
+      await app.ensure();
+      const { turn } = await startQueuedItem(app, threadId, params?.queueId);
+      if (turn?.id && turn.status === 'inProgress') activeTurns.set(threadId, turn.id);
+      diagnostics.record('queue.start', { ...trace, result: 'started' });
+      scheduleCatalog();
+      return { threadId, delivery: 'started', turnId: turn?.id };
+    } catch (error) {
+      diagnostics.record('queue.start', { ...trace, result: error.uncertain ? 'uncertain' : 'rejected' });
+      throw error;
+    } finally {
+      busyOperation.delete(threadId);
+    }
   }
   if (method === 'thread.older') {
     getRow(threadId);
