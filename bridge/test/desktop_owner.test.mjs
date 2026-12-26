@@ -3,10 +3,35 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ownerManifest, readDesktopOwner, steerDesktop } from '../desktop_owner.mjs';
+import { ownerManifest, readDesktopOwner, startDesktopQueue, steerDesktop } from '../desktop_owner.mjs';
+import { startQueuedItem } from '../delivery.mjs';
 import { RpcError } from '../rpc.mjs';
 
 const submission = { threadId: 'thread-1', input: [{ type: 'text', text: 'new requirement' }] };
+
+test('queue uses only the desktop-owned submission and waits for idle', async t => {
+  const {directory} = fixture(t);
+  let state = 'active';
+  const starts = [];
+  const app = {call: async method => {
+    throw new RpcError(method, {message: method === 'thread/resume' ? 'active writer' : 'thread not loaded'});
+  }};
+  const start = () => startQueuedItem(app, 'thread-1', 'original', params =>
+    startDesktopQueue(directory, params, async () => ({
+      async call(method, data) {
+        if (method === 'thread/read') return {thread:{status:{type:state}}};
+        assert.equal(method, 'thread/queue/start');
+        starts.push(data);
+        return {turn:{id:'new'}};
+      },
+      close() {},
+    })));
+  assert.equal((await start()).delivery, 'waiting');
+  assert.deepEqual(starts, []);
+  state = 'idle';
+  assert.equal((await start()).transport, 'desktop-owner');
+  assert.deepEqual(starts, [{threadId:'thread-1', queuedSubmissionId:'original'}]);
+});
 
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'vibe-owner-test-'));

@@ -46,24 +46,34 @@ export async function listQueuedItems(app, threadId, allowMediaPath) {
   return items;
 }
 
-export async function startQueuedItem(app, threadId, queuedSubmissionId) {
+export async function startQueuedItem(app, threadId, queuedSubmissionId, onWriterBusy) {
   if (typeof queuedSubmissionId !== 'string' || !queuedSubmissionId.trim() || queuedSubmissionId.length > 128) {
     throw new Error('缺少要继续的排队消息');
   }
   const params = { threadId, queuedSubmissionId };
+  const busy = () => {
+    if (onWriterBusy) return onWriterBusy(params);
+    throw new Error('桌面 Codex 正占用此会话。可在桌面查看当前回复，空闲后继续这条队列。');
+  };
   try {
     return await app.call('thread/queue/start', params);
   } catch (error) {
+    if (writerBusy(error)) return busy();
     if (!(error instanceof RpcError) ||
         !/resume the thread before starting|thread not (?:found|loaded)/i.test(error.message)) throw error;
   }
   try {
     await app.call('thread/resume', {threadId, excludeTurns: true});
   } catch (error) {
-    if (writerBusy(error)) throw new Error('桌面 Codex 正占用此会话。可在桌面查看当前回复，空闲后继续这条队列。');
+    if (writerBusy(error)) return busy();
     throw error;
   }
-  return app.call('thread/queue/start', params);
+  try {
+    return await app.call('thread/queue/start', params);
+  } catch (error) {
+    if (writerBusy(error)) return busy();
+    throw error;
+  }
 }
 
 export async function resumeOrQueue(app, params) {

@@ -14,6 +14,7 @@ import '../services/draft_clipboard.dart';
 import '../services/thread_notes.dart';
 import '../widgets/recent_photos.dart';
 import '../widgets/attachment_widgets.dart';
+import '../widgets/branch_target_sheet.dart';
 import '../widgets/codex_spinner.dart';
 import '../widgets/connection_sheet.dart';
 import '../widgets/diff_viewer.dart';
@@ -587,6 +588,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _queueLoading = false;
   bool _queueSupported = true;
   bool _queueCanStart = false;
+  bool _queueCanWait = false;
+  String? _waitingQueueId;
+  Timer? _queueRetryDelay;
   bool _startingQueuedItem = false;
   DateTime? _queueCheckedAt;
   int _queueRevision = 0;
@@ -752,11 +756,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           .map((item) => ChatItem.fromJson(Map<String, dynamic>.from(item))).toList();
       final next = pendingQueueItems(_items, items);
       final canStart = result['canStart'] == true;
-      if (next.isEmpty && _queuedItems.isEmpty && canStart == _queueCanStart) return;
+      if (next.isEmpty && _queuedItems.isEmpty && _waitingQueueId == null && canStart == _queueCanStart) return;
       setState(() {
         _queuedItems = next;
         _queueCanStart = canStart;
+        _queueCanWait = result['canWait'] == true;
+        if (_waitingQueueId != next.firstOrNull?.id) _waitingQueueId = null;
       });
+      if (_waitingQueueId != null && canStart &&
+          _queueRetryDelay?.isActive != true &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        unawaited(_continueQueue(next.first));
+      }
     } catch (e) {
       if (e.toString().contains('操作不受支持')) _queueSupported = false;
     } finally {
@@ -770,15 +782,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final hostId = _activeHostId;
     setState(() {
       _startingQueuedItem = true;
+      _waitingQueueId = null;
       _queueRevision++;
     });
     try {
-      await widget.client.request(hostId, 'thread.queueStart', {
+      final result = await widget.client.request(hostId, 'thread.queueStart', {
         'threadId': threadId,
         'queueId': item.id.substring('queue-'.length),
       }, timeout: const Duration(seconds: 55));
+      if (result['delivery'] == 'waiting' && mounted && threadId == _threadId && hostId == _activeHostId) {
+        _waitForQueue(item);
+      }
     } catch (error) {
       if (mounted && threadId == _threadId && hostId == _activeHostId) {
+        // Earlier bridges reported a confirmed writer conflict as an error.
+        if (error.toString().contains('桌面 Codex 正占用此会话')) {
+          _waitForQueue(item);
+          return;
+        }
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(error.toString().replaceFirst('Exception: ', '')),
         ));
@@ -792,6 +813,35 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
       }
     }
+  }
+
+  void _waitForQueue(ChatItem item) {
+    setState(() {
+      _waitingQueueId = item.id;
+      _queueRetryDelay?.cancel();
+      _queueRetryDelay = Timer(const Duration(seconds: 10), () {
+        if (_waitingQueueId == item.id) unawaited(_refreshQueue(force: true));
+      });
+    });
+  }
+
+  Widget _queueAction(ChatItem item) {
+    if (_waitingQueueId == item.id) {
+      return TextButton(
+        onPressed: () => setState(() => _waitingQueueId = null),
+        child: const Text('等待空闲 · 取消自动继续'),
+      );
+    }
+    return TextButton(
+      onPressed: _startingQueuedItem || _sending ? null : () {
+        if (_queueCanStart) {
+          unawaited(_continueQueue(item));
+        } else {
+          _waitForQueue(item);
+        }
+      },
+      child: Text(_startingQueuedItem ? '正在继续…' : _queueCanStart ? '继续队列' : '空闲后继续'),
+    );
   }
 
   DateTime? _epochToDateTime(int? epoch) {
@@ -828,6 +878,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _livenessTimer?.cancel();
+    _queueRetryDelay?.cancel();
     widget.client.removeThreadEventListener(_onThreadEvent);
     if (_threadId.isNotEmpty) {
       unawaited(widget.client.unsubscribeThread(_activeHostId, _threadId));
@@ -2537,14 +2588,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   spacing: 8,
                   children: [
                     const Text('已排队', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11)),
-                    if (_queueCanStart && _queuedItems.firstOrNull?.id == item.id &&
+                    if ((_queueCanStart || _queueCanWait) && _queuedItems.firstOrNull?.id == item.id &&
                         item.id.startsWith('queue-'))
-                      TextButton(
-                        onPressed: _startingQueuedItem || _sending
-                            ? null
-                            : () => _continueQueue(item),
-                        child: Text(_startingQueuedItem ? '正在继续…' : '继续队列'),
-                      ),
+                      _queueAction(item),
                   ],
                 ),
               ),
@@ -3103,15 +3149,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
+  bool _forking = false;
+
   Future<void> _forkFromReply(ChatItem item) async {
-    if (_threadId.isEmpty) return;
-    final idx = _items.indexOf(item);
-    int trailingTurns = 0;
-    if (idx >= 0) {
-      for (var i = idx + 1; i < _items.length; i++) {
-        if (_items[i].kind == 'user') trailingTurns++;
-      }
+    if (_threadId.isEmpty || _forking) return;
+    final sourceId = _activeHostId;
+    final threadId = _threadId;
+    final source = widget.client.hosts[sourceId]?.threads[threadId] ?? widget.thread;
+    final target = await showBranchTargetSheet(context, widget.client, sourceId, source);
+    if (!mounted || target == null || _forking ||
+        _threadId != threadId || _activeHostId != sourceId) return;
+    final items = _reading ?? _items;
+    final idx = items.indexWhere((m) => m.id == item.id);
+    if (idx < 0) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('原回复已更新，请重新选择')));
+      return;
     }
+    _forking = true;
     HapticFeedback.mediumImpact();
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -3121,23 +3175,27 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ),
     );
     try {
-      final res = await widget.client.forkThread(
-        widget.thread.hostId,
-        _threadId,
-        itemId: item.id,
-        trailingTurns: trailingTurns,
-      );
+      final res = target.hostId == sourceId
+          ? await widget.client.forkThread(
+              sourceId, threadId, project: target.project, itemId: item.id,
+              trailingTurns: items.skip(idx + 1).where((m) => m.kind == 'user').length,
+            )
+          : await widget.client.importBranch(
+              sourceId: sourceId, threadId: threadId, hostId: target.hostId,
+              project: target.project!, title: _title,
+              history: items.sublist(0, idx + 1), more: _hasMore, before: _beforeOrdinal,
+            );
       if (!mounted) return;
       final newId = (res['threadId'] ?? '').toString();
       if (newId.isEmpty) throw Exception('未返回新分支 ID');
       final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       final branchedThread = CodexThread(
         id: newId,
-        hostId: widget.thread.hostId,
+        hostId: target.hostId,
         title: (res['title'] ?? '[分支] $_title').toString(),
         preview: item.text.trim(),
-        cwd: (res['cwd'] ?? widget.thread.cwd).toString(),
-        projectId: res['projectId']?.toString() ?? widget.thread.projectId,
+        cwd: (res['cwd'] ?? target.project?.path ?? source.cwd).toString(),
+        projectId: res['projectId']?.toString() ?? target.project?.id ?? source.projectId,
         pinned: false,
         status: 'idle',
         updatedAt: nowSec,
@@ -3166,12 +3224,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           ..hideCurrentSnackBar()
           ..showSnackBar(
             SnackBar(
-              content: Text(
-                  '创建分支失败: ${e.toString().replaceFirst("Exception: ", "")}'),
+              content: Text(e.toString().contains('操作不受支持')
+                  ? '目标机器的 Bridge 需要更新才能创建此分支'
+                  : '创建分支失败: ${e.toString().replaceFirst("Exception: ", "")}'),
               backgroundColor: const Color(0xFF2A1417),
             ),
           );
       }
+    } finally {
+      _forking = false;
     }
   }
 

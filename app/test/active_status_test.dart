@@ -41,6 +41,7 @@ class _PausedQueueClient extends _OnlineStubClient {
   static const message = 'A paused follow-up';
   bool running = false;
   bool delivered = false;
+  bool writerBusy = false;
   static const busyMessage = '当前回复仍在执行。回合结束后可继续队列。';
 
   @override
@@ -59,6 +60,7 @@ class _PausedQueueClient extends _OnlineStubClient {
     }
     if (method == 'thread.queueStart') {
       starts.add(params);
+      if (writerBusy) return {'delivery': 'waiting'};
       if (running) throw Exception(busyMessage);
       delivered = true;
       return {'delivery': 'started'};
@@ -80,6 +82,28 @@ class _PausedQueueClient extends _OnlineStubClient {
 }
 
 void main() {
+  for (final cancel in [false, true]) {
+    testWidgets('wait for the original queue item; cancel=$cancel', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      SharedPreferences.setMockInitialValues({});
+      final client = _PausedQueueClient()..writerBusy = true;
+      final thread = CodexThread.fromJson({'id': 'thread', 'hostId': 'h1', 'title': 'Test'});
+      await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: thread)));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('继续队列'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.textContaining('取消自动继续'), findsOneWidget);
+      if (cancel) await tester.tap(find.textContaining('取消自动继续'));
+      client.writerBusy = false;
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(client.starts.length, cancel ? 1 : 2);
+      expect(client.starts.last, {'threadId': 'thread', 'queueId': 'kept'});
+      expect(client.delivered, !cancel);
+      expect(find.text(_PausedQueueClient.message), findsOneWidget);
+    });
+  }
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('CodexThread preserves activeSince across JSON and copyWith', () {

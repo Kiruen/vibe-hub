@@ -16,7 +16,8 @@ import { createT3Store } from './t3_store.mjs';
 import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
-import { steerDesktop } from './desktop_owner.mjs';
+import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
+import { branchProject, branchTitle as makeBranchTitle, importBranch } from './branches.mjs';
 import { buildContextHandoff } from './providers/handoff.mjs';
 import {
   computeHistoryLag,
@@ -727,8 +728,9 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
   }
   const row = getRow(threadId);
   const records = page(threadId, Number.MAX_SAFE_INTEGER);
+  const prefix = threadOverlayMeta.get(threadId)?.prefix;
   const hasOverlay =
-    threadProviderOverlays.has(threadId) || threadOverlayMeta.has(threadId);
+    threadProviderOverlays.has(threadId) || (!prefix && threadOverlayMeta.has(threadId));
   if (!records.items.length && !freshThreads.has(threadId) && !hasOverlay) {
     try {
       await app.ensure();
@@ -759,6 +761,7 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
       records.before = full.before;
     }
   }
+  if (prefix && !records.more) records.items.unshift(...prefix);
   const items = new Map(records.items.map((item) => [item.id, item]));
   for (const entry of liveStatement.all(threadId, ...visibleItemTypes).reverse()) {
     const item = readItem(entry.item_json);
@@ -1475,20 +1478,25 @@ async function handleRequest(method, params, source, clientWs) {
     if (String(threadId).startsWith('t3:')) return { items: [] };
     getRow(threadId);
     await app.ensure();
-    return { items: await listQueuedItems(app, threadId, allowMediaPath), canStart: true };
+    const items = await listQueuedItems(app, threadId, allowMediaPath);
+    const busy = busyOperation.has(threadId) || activeTurns.has(threadId) ||
+      (items.length > 0 && readDesktopOwner(codexHome)?.activeTurns[threadId]);
+    return { items, canStart: !busy, canWait: true };
   }
   if (method === 'thread.queueStart') {
     if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');
     if (getRow(threadId).archived) throw new Error('已归档的会话需要先在桌面恢复');
-    if (busyOperation.has(threadId) || activeTurns.has(threadId)) {
-      throw new Error('当前回复仍在执行。回合结束后可继续队列。');
-    }
+    if (busyOperation.has(threadId) || activeTurns.has(threadId)) return { threadId, delivery: 'waiting' };
     busyOperation.add(threadId);
     const trace = { threadId, queueId: params?.queueId };
     try {
       await app.ensure();
-      const { turn } = await startQueuedItem(app, threadId, params?.queueId);
-      if (turn?.id && turn.status === 'inProgress') activeTurns.set(threadId, turn.id);
+      const result = await startQueuedItem(app, threadId, params?.queueId, async selected =>
+        (await startDesktopQueue(codexHome, selected)) ?? {delivery: 'waiting'});
+      if (result.delivery === 'waiting') return {threadId, delivery: 'waiting'};
+      const { turn } = result;
+      // Desktop turns complete on a different connection, not this app's event stream.
+      if (!result.transport && turn?.id && turn.status === 'inProgress') activeTurns.set(threadId, turn.id);
       diagnostics.record('queue.start', { ...trace, result: 'started' });
       scheduleCatalog();
       return { threadId, delivery: 'started', turnId: turn?.id };
@@ -1502,8 +1510,10 @@ async function handleRequest(method, params, source, clientWs) {
   if (method === 'thread.older') {
     getRow(threadId);
     const appCursor = appCursors.resolve(threadId, params.before);
-    if (appCursor) return fetchAppHistoryPage(threadId, appCursor);
-    return page(threadId, params.before);
+    const older = appCursor ? await fetchAppHistoryPage(threadId, appCursor) : page(threadId, params.before);
+    const prefix = threadOverlayMeta.get(threadId)?.prefix;
+    if (prefix && !older.more) older.items.unshift(...prefix);
+    return older;
   }
   if (method === 'thread.read' || method === 'thread.subscribe') {
     const value = await snapshotThread(threadId, { fresh: method === 'thread.read' && params?.fresh === true });
@@ -1532,7 +1542,27 @@ async function handleRequest(method, params, source, clientWs) {
     await app.call('turn/interrupt', { threadId, turnId });
     return { threadId, interrupted: true };
   }
-  if (method === 'thread.fork') {
+  if (method === 'thread.fork' || method === 'thread.forkToProject' || method === 'thread.importBranch') {
+    refreshProjects();
+    const project = method === 'thread.fork' ? null : branchProject(projectData, params.projectId);
+    const inherited = threadOverlayMeta.get(threadId)?.prefix;
+    const boundary = inherited?.findIndex(item => item.id === params.itemId) ?? -1;
+    if (method === 'thread.importBranch' || boundary >= 0) {
+      const src = method === 'thread.importBranch' ? null : getRow(threadId);
+      const target = project ?? {path: src.cwd, id: resolveProjectId(src)};
+      await app.ensure();
+      const branch = await importBranch(app, target, src ? threadTitle(src) : params.title,
+        src ? inherited.slice(0, boundary + 1) : params.messages);
+      const now = Math.floor(Date.now() / 1000);
+      const {threadId: id, title, prefix} = branch;
+      threadOverlayMeta.set(id, {
+        title, prefix, cwd: target.path, provider: 'codex', createdAt: now, updatedAt: now,
+      });
+      persistOverlaysNow();
+      publishCatalog();
+      emitConversationEvent('thread.created', id, {threadTitle: title, cwd: target.path, isBranch: true});
+      return {threadId: id, title, cwd: target.path, projectId: target.id};
+    }
     const trailingTurns = Math.max(0, Number(params?.trailingTurns || 0));
     const itemId = String(params?.itemId || '').trim();
     const origMeta = latestThreads.get(threadId) || freshThreads.get(threadId);
@@ -1540,11 +1570,12 @@ async function handleRequest(method, params, source, clientWs) {
 
     let forkedId = '';
     try {
-      const forkRes = await app.call('thread/fork', { threadId });
+      const forkRes = await app.call('thread/fork', { threadId, ...(project && {cwd: project.path}) });
       forkedId = forkRes?.thread?.id || '';
     } catch (err) {
       // Fallback: start a clean Codex thread in the same workspace and carry over history via overlay
-      const fallbackCwd = origMeta?.cwd || projectData[0]?.path;
+      if (project && !String(threadId).startsWith('t3:')) throw err;
+      const fallbackCwd = project?.path || origMeta?.cwd || projectData[0]?.path;
       if (!fallbackCwd) throw err;
       const startRes = await app.call('thread/start', { cwd: fallbackCwd, ephemeral: false });
       forkedId = startRes?.thread?.id || '';
@@ -1568,7 +1599,7 @@ async function handleRequest(method, params, source, clientWs) {
       threadOverlayMeta.set(forkedId, {
         title: `[分支] ${(t3?.title || origMeta?.title || 'T3 对话').replace(/^\[分支\]\s*/, '')}`.slice(0, 150),
         preview: cloned.at(-1)?.text?.slice(0, 350) || '',
-        cwd: t3?.cwd || origMeta?.cwd || '',
+        cwd: project?.path || t3?.cwd || origMeta?.cwd || '',
         createdAt: Math.floor(Date.now() / 1000),
         updatedAt: Math.floor(Date.now() / 1000),
         provider: 'antigravity',
@@ -1589,10 +1620,15 @@ async function handleRequest(method, params, source, clientWs) {
     }
 
     const baseTitle = (origMeta?.title || '新会话').replace(/^\[分支\]\s*/, '');
-    const branchTitle = `[分支] ${baseTitle}`.slice(0, 150);
-    const cwd = origMeta?.cwd || projectData[0]?.path || '';
-    const threadMeta = latestThreads.get(threadId);
+    const branchTitle = makeBranchTitle(baseTitle);
+    const cwd = project?.path || origMeta?.cwd || projectData[0]?.path || '';
     const nowSec = Math.floor(Date.now() / 1000);
+    if (inherited) {
+      threadOverlayMeta.set(forkedId, {
+        title: branchTitle, prefix: inherited, cwd, provider: 'codex', createdAt: nowSec, updatedAt: nowSec,
+      });
+      persistOverlaysSoon();
+    }
     freshThreads.set(forkedId, {
       id: forkedId,
       cwd,
@@ -1613,7 +1649,7 @@ async function handleRequest(method, params, source, clientWs) {
       threadId: forkedId,
       title: branchTitle,
       cwd,
-      projectId: origMeta?.projectId || null,
+      projectId: project?.id ?? origMeta?.projectId ?? null,
     };
   }
   if (method === 'thread.rollback') {
@@ -2176,6 +2212,7 @@ async function handleRequest(method, params, source, clientWs) {
     const effectiveCwd = threadMeta?.cwd || prevOvMeta?.cwd || params?.cwd || '';
     const effectiveTitle = prevOvMeta?.title || (parsed.cleanUserText || parsed.rawUserText).slice(0, 150) || '新会话';
     threadOverlayMeta.set(threadId, {
+      ...prevOvMeta,
       title: effectiveTitle,
       preview: (parsed.cleanUserText || parsed.rawUserText).slice(0, 350),
       cwd: effectiveCwd,

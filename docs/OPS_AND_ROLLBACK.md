@@ -79,6 +79,11 @@
 - 桌面运行中的回合由适配器记录在 Codex 数据目录的本机端点文件内，Bridge 优先向当前回合提交补充指令。普通会话仍可发送，端点不可用时沿用原有投递逻辑。
 - 若桌面启动异常，在同一用户下运行 `powershell -ExecutionPolicy Bypass -File scripts/install_desktop_steering.ps1 -Disable` 并重新启动 Codex 应用，恢复原 CLI 路径设置。
 
+## 分支目标与队列续发（2.11.0）
+
+- 目标主机的 Bridge 需一并更新 `index.mjs`、`delivery.mjs`、`desktop_owner.mjs` 和新增的 `branches.mjs`。保留原配置和启动方式，按第 4 节检查空闲状态并备份，再重启原任务。回滚时恢复原模块并重启同一任务，新增模块可留在目录中。无需启用桌面适配器。
+- 跨机分支只传递用户和助手的文字。导入记录通过 `thread/inject_items` 写入目标会话，并存入目标 Bridge 的会话历史显示缓存。手机等待续发仅在当前聊天页处于前台时生效；取消等待不会删除原排队消息。
+
 ## 8. Antigravity 后台任务超时
 
 - Bridge 部署更新 `index.mjs` 与 `providers/antigravity.mjs`，备份原文件后重启原计划任务。回滚时恢复两个文件并重启。

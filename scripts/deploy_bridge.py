@@ -41,6 +41,7 @@ def build_zip() -> bytes:
             "index.mjs",
             "rpc.mjs",
             "delivery.mjs",
+            "branches.mjs",
             "diagnostics.mjs",
             "jarvis_journal.mjs",
             "jarvis_nls.mjs",

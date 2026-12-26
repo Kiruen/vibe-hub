@@ -1776,17 +1776,63 @@ class CodexClient extends ChangeNotifier {
     String threadId, {
     String? itemId,
     int trailingTurns = 0,
+    CodexProject? project,
   }) async {
     return request(
       hostId,
-      'thread.fork',
+      project == null ? 'thread.fork' : 'thread.forkToProject',
       {
         'threadId': threadId,
+        if (project != null) 'projectId': project.id,
         if (itemId != null && itemId.isNotEmpty) 'itemId': itemId,
         'trailingTurns': trailingTurns,
       },
       timeout: const Duration(seconds: 20),
     );
+  }
+
+  Future<Map<String, dynamic>> importBranch({
+    required String sourceId,
+    required String threadId,
+    required String hostId,
+    required CodexProject project,
+    required String title,
+    required List<ChatItem> history,
+    required bool more,
+    required int? before,
+  }) async {
+    final seen = <String>{};
+    final pages = <List<Map<String, String>>>[];
+    var bytes = 0;
+    final cursors = <int>{};
+    while (true) {
+      final messages = <Map<String, String>>[];
+      for (final item in history) {
+        if ((item.kind != 'user' && item.kind != 'assistant') ||
+            item.status == 'queued' || item.text.trim().isEmpty ||
+            !seen.add(item.id)) continue;
+        bytes += utf8.encode(item.text).length;
+        if (bytes > 512 * 1024 || seen.length > 1000) {
+          throw Exception('对话文字过长，请选择更早的回复或留在原机器');
+        }
+        messages.add({'kind': item.kind, 'text': item.text});
+      }
+      pages.add(messages);
+      if (!more) break;
+      if (before == null || !cursors.add(before) || cursors.length > 100) {
+        throw Exception('无法读取完整历史，请重新打开原会话');
+      }
+      final page = await loadOlder(sourceId, threadId, before);
+      history = (page['items'] as List).whereType<Map>()
+          .map((m) => ChatItem.fromJson(Map<String, dynamic>.from(m))).toList();
+      more = page['more'] == true;
+      before = (page['before'] as num?)?.toInt();
+    }
+    return request(hostId, 'thread.importBranch', {
+      'projectId': project.id,
+      'title': title,
+      'messages': pages.reversed.expand((p) => p).toList(),
+    }, timeout: const Duration(seconds: 45));
   }
 
   Future<Map<String, dynamic>> sendChatGptDirect(

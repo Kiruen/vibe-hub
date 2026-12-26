@@ -92,6 +92,24 @@ function gone(error) {
     /no active turn|not (?:loaded|active|found)|thread not found|turn.*(?:mismatch|completed)|expected.*turn/i.test(error.message);
 }
 
+// Only the writer can start its existing submission. Never reconstruct its input
+// or replay a start whose acknowledgement may have been lost.
+export async function startDesktopQueue(home, params, connect = connectDesktopOwner) {
+  const endpoint = readDesktopOwner(home);
+  if (!endpoint) return null;
+  if (endpoint.activeTurns[params.threadId]) return { delivery: 'waiting' };
+  const client = await connect(endpoint);
+  try {
+    const {thread} = await client.call('thread/read', { threadId: params.threadId, includeTurns: false });
+    if (thread?.status?.type === 'active') return { delivery: 'waiting' };
+    if (thread?.status?.type !== 'idle') return null;
+    const {turn} = await client.call('thread/queue/start', params, 10000);
+    return { turn, transport: 'desktop-owner' };
+  } finally {
+    client.close();
+  }
+}
+
 export async function steerDesktop(home, submission, turnHint, connect = connectDesktopOwner) {
   const endpoint = readDesktopOwner(home);
   if (!endpoint) return null;
