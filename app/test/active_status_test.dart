@@ -36,6 +36,44 @@ class _OnlineStubClient extends CodexClient {
   Future<void> unsubscribeThread(String hostId, String threadId) async {}
 }
 
+class _PausedQueueClient extends _OnlineStubClient {
+  final starts = <Map<String, dynamic>>[];
+  static const message = 'A paused follow-up';
+
+  @override
+  Future<Map<String, dynamic>> request(String hostId, String method,
+      Map<String, dynamic> params, {
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    if (method == 'thread.queue') {
+      return {
+        'canStart': true,
+        'items': [
+          if (starts.isEmpty)
+            {'id': 'queue-kept', 'clientId': 'original', 'kind': 'user', 'status': 'queued', 'text': message},
+        ],
+      };
+    }
+    if (method == 'thread.queueStart') {
+      starts.add(params);
+      return {'delivery': 'started'};
+    }
+    return {};
+  }
+
+  @override
+  Future<ThreadSnapshotData> subscribeThread(String hostId, String threadId) async {
+    return ThreadSnapshotData(
+      hostId: hostId, threadId: threadId, title: 'Test', cwd: '',
+      projectId: null, status: 'idle', more: false, before: null,
+      items: [
+        if (starts.isNotEmpty)
+          const ChatItem(id: 'delivered', clientId: 'original', kind: 'user', status: 'completed', text: message),
+      ],
+    );
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -148,6 +186,24 @@ void main() {
     final label = (tester.widget(match) as Text).data!;
     final seconds = int.parse(RegExp(r'(\d+)s').firstMatch(label)!.group(1)!);
     expect(seconds, greaterThanOrEqualTo(120));
+  });
+
+  testWidgets('ChatScreen continues the original queued item and displays only its delivered echo', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _PausedQueueClient();
+    final thread = CodexThread.fromJson({
+      'id': 'existing-thread', 'hostId': 'h1', 'title': 'Test', 'status': 'idle',
+    });
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: thread)));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(find.text('继续队列'), findsOneWidget);
+    await tester.tap(find.text('继续队列'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(client.starts, [{'threadId': 'existing-thread', 'queueId': 'kept'}]);
+    expect(find.text('继续队列'), findsNothing);
+    expect(find.text(_PausedQueueClient.message), findsOneWidget);
   });
 
   testWidgets('HomeScreen displays 草稿 and 笔记 badges on row 2 when drafts or notes exist', (tester) async {
