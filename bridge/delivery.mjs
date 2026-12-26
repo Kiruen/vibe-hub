@@ -46,6 +46,26 @@ export async function listQueuedItems(app, threadId, allowMediaPath) {
   return items;
 }
 
+export async function startQueuedItem(app, threadId, queuedSubmissionId) {
+  if (typeof queuedSubmissionId !== 'string' || !queuedSubmissionId.trim() || queuedSubmissionId.length > 128) {
+    throw new Error('缺少要继续的排队消息');
+  }
+  const params = { threadId, queuedSubmissionId };
+  try {
+    return await app.call('thread/queue/start', params);
+  } catch (error) {
+    if (!(error instanceof RpcError) ||
+        !/resume the thread before starting|thread not (?:found|loaded)/i.test(error.message)) throw error;
+  }
+  try {
+    await app.call('thread/resume', {threadId, excludeTurns: true});
+  } catch (error) {
+    if (writerBusy(error)) throw new Error('桌面 Codex 正占用此会话。请在桌面点击队列的「继续」。');
+    throw error;
+  }
+  return app.call('thread/queue/start', params);
+}
+
 export async function resumeOrQueue(app, params) {
   try {
     await app.call('thread/resume', {threadId: params.threadId, excludeTurns: true});
