@@ -30,6 +30,7 @@ import {
 import { createAntigravityProvider } from './providers/antigravity.mjs';
 import { createT3CliClient } from './providers/t3_cli.mjs';
 import { createBackupManager } from './backup.mjs';
+import { createAutoCompactGuardManager } from './auto_compact_guard.mjs';
 
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
@@ -160,6 +161,7 @@ function extractToken(req) {
 
 const eventBus = createEventBus({ codexHome, hostId, hostName, directPort });
 const backupMgr = createBackupManager({ codexHome, hostId, hostName });
+const autoCompactGuard = createAutoCompactGuardManager({ codexHome });
 
 function emitConversationEvent(type, threadId, extra = {}) {
   try {
@@ -1408,6 +1410,12 @@ async function handleRequest(method, params, source, clientWs) {
       backups: backupMgr.listBackups(),
     };
   }
+  if (method === 'codex.autoCompact.get') {
+    return { hostId, hostName, ...autoCompactGuard.getStatus() };
+  }
+  if (method === 'codex.autoCompact.set') {
+    return { hostId, hostName, ...autoCompactGuard.setEnabled(Boolean(params?.blockAutoCompact)) };
+  }
   if (method === 'backup.create') {
     return backupMgr.createBackup({
       harnesses: Array.isArray(params?.harnesses) ? params.harnesses : null,
@@ -2533,6 +2541,27 @@ const httpServer = createServer((req, res) => {
         busySends: busyOperation.size,
       }),
     );
+    return;
+  }
+  if (url.pathname === '/api/codex/auto-compact' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ hostId, hostName, ...autoCompactGuard.getStatus() }));
+    return;
+  }
+  if (url.pathname === '/api/codex/auto-compact' && req.method === 'POST') {
+    let raw = '';
+    req.on('data', (c) => { raw += c.toString('utf8'); });
+    req.on('end', () => {
+      try {
+        const body = raw ? JSON.parse(raw) : {};
+        const next = autoCompactGuard.setEnabled(Boolean(body.blockAutoCompact));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ hostId, hostName, ...next }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err?.message || String(err) }));
+      }
+    });
     return;
   }
   if (url.pathname === '/api/backups' && req.method === 'GET') {

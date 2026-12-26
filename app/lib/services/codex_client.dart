@@ -1026,6 +1026,7 @@ class CodexClient extends ChangeNotifier {
       'models.list',
       'mention.catalog',
       'backup.list',
+      'codex.autoCompact.get',
       'file.read',
       'chatgpt.list',
       'chatgpt.read',
@@ -1758,6 +1759,21 @@ class CodexClient extends ChangeNotifier {
   Future<Map<String, dynamic>> getEventsConfig(String hostId) async {
     return request(hostId, 'events.config.get', {},
         timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>> getCodexAutoCompactGuard(String hostId) async {
+    return request(hostId, 'codex.autoCompact.get', {},
+        timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>> setCodexAutoCompactGuard(
+      String hostId, bool blockAutoCompact) async {
+    return request(
+      hostId,
+      'codex.autoCompact.set',
+      {'blockAutoCompact': blockAutoCompact},
+      timeout: const Duration(seconds: 10),
+    );
   }
 
   Future<Map<String, dynamic>> setEventsConfig(

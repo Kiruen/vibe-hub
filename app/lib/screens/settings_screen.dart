@@ -21,6 +21,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _tokenCtrl;
   late final Future<PackageInfo> _packageInfo = PackageInfo.fromPlatform();
   bool _obscureToken = true;
+  bool? _blockAutoCompact;
+  bool _autoCompactHookInstalled = false;
+  bool _autoCompactLoading = false;
+  bool _autoCompactSaving = false;
+  String? _autoCompactHostId;
+  String? _autoCompactError;
 
   @override
   void initState() {
@@ -30,6 +36,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     _relayCtrl = TextEditingController(text: widget.client.relayUrl);
     _tokenCtrl = TextEditingController(text: widget.client.token);
+    _loadAutoCompactGuard();
+  }
+
+  Future<void> _loadAutoCompactGuard() async {
+    final hostId = widget.client.defaultHostId ?? '';
+    if (hostId.isEmpty) return;
+    setState(() {
+      _autoCompactLoading = true;
+      _autoCompactError = null;
+      _autoCompactHostId = hostId;
+    });
+    try {
+      final res = await widget.client.getCodexAutoCompactGuard(hostId);
+      if (!mounted || _autoCompactHostId != hostId) return;
+      setState(() {
+        _blockAutoCompact = res['blockAutoCompact'] == true;
+        _autoCompactHookInstalled = res['hookInstalled'] == true;
+        _autoCompactLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || _autoCompactHostId != hostId) return;
+      setState(() {
+        _autoCompactLoading = false;
+        _autoCompactError = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
+  Future<void> _toggleAutoCompactGuard(bool enabled) async {
+    final hostId = widget.client.defaultHostId ?? '';
+    if (hostId.isEmpty || _autoCompactSaving) return;
+    setState(() {
+      _autoCompactSaving = true;
+      _autoCompactError = null;
+    });
+    try {
+      final res = await widget.client.setCodexAutoCompactGuard(hostId, enabled);
+      if (!mounted) return;
+      setState(() {
+        _blockAutoCompact = res['blockAutoCompact'] == true;
+        _autoCompactHookInstalled = res['hookInstalled'] == true;
+        _autoCompactSaving = false;
+      });
+      _toast(
+        enabled
+            ? '已拦截当前主机 Codex 自动压缩（手动 /compact 仍可用）'
+            : '已允许当前主机 Codex 自动压缩',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _autoCompactSaving = false;
+        _autoCompactError = e.toString().replaceFirst('Exception: ', '');
+      });
+      _toast('切换失败: $_autoCompactError');
+    }
   }
 
   @override
@@ -288,6 +350,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           HapticFeedback.selectionClick();
                           c.setDemoMode(v);
                         },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  _sectionTitle('Codex 自动上下文压缩'),
+                  _card(
+                    children: [
+                      SwitchListTile.adaptive(
+                        activeColor: const Color(0xFFA5B4FC),
+                        title: const Text(
+                          '拦截自动压缩（PreCompact）',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: Text(
+                          _autoCompactLoading
+                              ? '正在读取当前主机状态…'
+                              : _autoCompactError != null
+                                  ? '读取失败：$_autoCompactError'
+                                  : _autoCompactHookInstalled
+                                      ? '触发自动压缩时停止当前回合；手动 /compact 仍可用'
+                                      : '开启后自动安装 PreCompact 守卫（首次需在 Codex 中信任钩子）',
+                          style: TextStyle(
+                            color: _autoCompactError != null
+                                ? const Color(0xFFF87171)
+                                : const Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        value: _blockAutoCompact ?? false,
+                        onChanged: (_autoCompactLoading || _autoCompactSaving)
+                            ? null
+                            : (v) {
+                                HapticFeedback.selectionClick();
+                                _toggleAutoCompactGuard(v);
+                              },
                       ),
                     ],
                   ),
