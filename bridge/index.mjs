@@ -17,6 +17,7 @@ import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
 import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
+import { desktopDraftStore, desktopDraftText } from './desktop_drafts.mjs';
 import { branchProject, branchTitle as makeBranchTitle, importBranch } from './branches.mjs';
 import { buildContextHandoff } from './providers/handoff.mjs';
 import {
@@ -328,6 +329,7 @@ let pinnedThreadIds = new Set();
 let pinnedProjectIds = new Set();
 let projectOrder = [];
 let projectStamp = -1;
+let desktopDrafts;
 let announcedProjects = '';
 let relayCatalogReady = false;
 
@@ -384,7 +386,7 @@ function normalize(path) {
 function refreshProjects() {
   try {
     const stamp = statSync(projectFile).mtimeMs;
-    if (projectStamp === stamp) return;
+    if (projectStamp === stamp) return true;
     const settings = JSON.parse(readFileSync(projectFile, 'utf8'));
     const projects = settings['local-projects'] ?? {};
     pinnedThreadIds = new Set(Array.isArray(settings['pinned-thread-ids']) ? settings['pinned-thread-ids'] : []);
@@ -411,9 +413,12 @@ function refreshProjects() {
       .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || a.order - b.order);
 
     projectAssignments = settings['thread-project-assignments'] ?? {};
+    desktopDrafts = desktopDraftStore(settings);
     projectStamp = stamp;
+    return true;
   } catch {
     // Desktop writes settings atomically; keep previous snapshot on transient read error
+    return false;
   }
 }
 
@@ -1490,6 +1495,13 @@ async function handleRequest(method, params, source, clientWs) {
     const busy = busyOperation.has(threadId) || activeTurns.has(threadId) ||
       (items.length > 0 && readDesktopOwner(codexHome)?.activeTurns[threadId]);
     return { items, canStart: !busy, canWait: true };
+  }
+  if (method === 'thread.desktopDraft') {
+    if (typeof threadId !== 'string' || !byId.get(threadId)) {
+      throw new Error('本机没有找到该 Codex 对话');
+    }
+    if (!refreshProjects()) throw new Error('暂时无法读取 Codex 桌面草稿');
+    return { text: desktopDraftText(desktopDrafts, threadId) };
   }
   if (method === 'thread.queueStart') {
     if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');

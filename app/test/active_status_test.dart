@@ -81,7 +81,62 @@ class _PausedQueueClient extends _OnlineStubClient {
   }
 }
 
+class _DesktopDraftClient extends _OnlineStubClient {
+  final draftRequests = <(String, String)>[];
+  String? text = '电脑上还没发出的内容';
+
+  @override
+  Future<Map<String, dynamic>> request(
+    String hostId,
+    String method,
+    Map<String, dynamic> params, {
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    if (method != 'thread.desktopDraft') return {};
+    draftRequests.add((hostId, params['threadId'] as String));
+    return {'text': text};
+  }
+}
+
 void main() {
+  testWidgets('desktop draft opens on demand and preserves the phone draft', (tester) async {
+    const key = 'vibe_draft_h1_thread';
+    const phoneDraft = '手机上还没发出的内容';
+    SharedPreferences.setMockInitialValues({key: phoneDraft});
+    final client = _DesktopDraftClient();
+    final thread = CodexThread.fromJson({
+      'id': 'thread',
+      'hostId': 'h1',
+      'title': 'Test',
+    });
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: thread)));
+    await tester.pumpAndSettle();
+    expect(client.draftRequests, isEmpty);
+
+    Future<void> openDesktopDraft() async {
+      await tester.tap(find.byIcon(Icons.menu_book_rounded));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('查看电脑草稿'));
+      await tester.pumpAndSettle();
+    }
+
+    await openDesktopDraft();
+    expect(client.draftRequests, [('h1', 'thread')]);
+    expect(find.widgetWithText(SelectableText, client.text!), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, phoneDraft);
+
+    client.text = null;
+    await openDesktopDraft();
+    expect(find.text('这条对话暂无电脑草稿。'), findsOneWidget);
+    expect(client.draftRequests, [('h1', 'thread'), ('h1', 'thread')]);
+    await tester.pumpWidget(const SizedBox());
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString(key), phoneDraft);
+    client.dispose();
+  });
+
   for (final cancel in [false, true]) {
     testWidgets('wait for the original queue item; cancel=$cancel', (tester) async {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);

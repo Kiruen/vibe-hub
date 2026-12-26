@@ -36,6 +36,7 @@ class NotebookMenu extends StatelessWidget {
     this.onChanged,
     this.canClip,
     this.onClip,
+    this.readDesktopDraft,
   });
 
   final CodexClient client;
@@ -46,6 +47,7 @@ class NotebookMenu extends StatelessWidget {
   final VoidCallback? onChanged;
   final bool Function()? canClip;
   final ValueChanged<String>? onClip;
+  final Future<String?> Function()? readDesktopDraft;
 
   Future<void> _select(BuildContext context, String action) async {
     switch (action) {
@@ -68,6 +70,14 @@ class NotebookMenu extends StatelessWidget {
       case 'draft_note':
         await addNote(context, scope, readDraft());
         if (context.mounted) onChanged?.call();
+      case 'desktop_draft':
+        final load = readDesktopDraft;
+        if (load != null) {
+          await showDialog<void>(
+            context: context,
+            builder: (_) => _DesktopDraftDialog(load: load),
+          );
+        }
       default:
         onClip?.call(action);
     }
@@ -115,9 +125,60 @@ class NotebookMenu extends StatelessWidget {
           ),
           const PopupMenuItem(value: 'list', child: Text('剪贴板列表')),
         ],
+        if (readDesktopDraft != null)
+          const PopupMenuItem(
+            value: 'desktop_draft',
+            child: Text('查看电脑草稿'),
+          ),
       ];
     },
   );
+}
+
+class _DesktopDraftDialog extends StatefulWidget {
+  const _DesktopDraftDialog({required this.load});
+
+  final Future<String?> Function() load;
+
+  @override
+  State<_DesktopDraftDialog> createState() => _DesktopDraftDialogState();
+}
+
+class _DesktopDraftDialogState extends State<_DesktopDraftDialog> {
+  late final _request = Future<String?>.sync(widget.load);
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<String?>(
+        future: _request,
+        builder: (context, snapshot) {
+          final text = snapshot.data;
+          return AlertDialog(
+            scrollable: true,
+            title: const Text('电脑草稿'),
+            content: switch (snapshot.connectionState) {
+              ConnectionState.done when snapshot.hasError =>
+                const Text('读取失败，请确认主机在线且 Bridge 已更新。'),
+              ConnectionState.done when text != null => SelectableText(text),
+              ConnectionState.done => const Text('这条对话暂无电脑草稿。'),
+              _ => const Text('正在读取…'),
+            },
+            actions: [
+              if (text != null)
+                TextButton(
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: text));
+                    if (context.mounted) _message(context, '已复制电脑草稿');
+                  },
+                  child: const Text('复制'),
+                ),
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('关闭'),
+              ),
+            ],
+          );
+        },
+      );
 }
 
 Future<bool> _edit(

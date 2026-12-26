@@ -173,6 +173,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<String?> _readDesktopDraft() async {
+    final result = await widget.client.request(
+      _activeHostId,
+      'thread.desktopDraft',
+      {'threadId': _threadId},
+      timeout: const Duration(seconds: 6),
+    );
+    return result['text'] as String?;
+  }
+
   DraftClip _currentClip() {
     final text = _inputCtrl.text;
     final quote = _quotedReplyText;
@@ -4716,6 +4726,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     onRestore: (text, thread) async => _restoreNoteToInput(text),
                     canClip: () => !_currentClip().isEmpty,
                     onClip: _clipboardAction,
+                    readDesktopDraft: _threadId.isNotEmpty &&
+                            !_threadId.startsWith('t3:') &&
+                            _chatGptConvId == null &&
+                            !_isChatGptDraft
+                        ? _readDesktopDraft
+                        : null,
                   ),
                 ),
                 Expanded(

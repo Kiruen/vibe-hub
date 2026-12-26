@@ -1073,6 +1073,7 @@ class CodexClient extends ChangeNotifier {
       'thread.read',
       'thread.older',
       'thread.queue',
+      'thread.desktopDraft',
       'providers.list',
       'models.list',
       'mention.catalog',
