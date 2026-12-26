@@ -91,6 +91,16 @@ test('toMobileItem: converts agentMessage with markdown text', () => {
   assert.ok(item.text.includes('## Done'));
 });
 
+test('browser completion is shown as a status while quoted directives stay in assistant text', () => {
+  const title = '检测到桌面控制通道不可用';
+  const marker = `::browser-complete{title=${JSON.stringify(title)}}`;
+  const item = { id: 'browser1', type: 'agentMessage', text: marker };
+  assert.equal(toMobileItem(item).kind, 'system');
+  assert.equal(toMobileItem(item).text, title);
+  const quoted = `\`\`\`\n${marker}\n\`\`\``;
+  assert.equal(toMobileItem({ ...item, text: quoted }).text, quoted);
+});
+
 test('toMobileItem: converts commandExecution tool item', () => {
   const item = toMobileItem({
     id: 'c1',

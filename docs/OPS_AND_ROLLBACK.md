@@ -84,3 +84,10 @@
 - Bridge 部署更新 `index.mjs` 与 `providers/antigravity.mjs`，备份原文件后重启原计划任务。回滚时恢复两个文件并重启。
 - 普通静默超时为 180 秒。运行中的命令或 CLI 明确报告等待后台任务时，静默上限延长到 30 分钟，界面显示等待状态。中断或超时后保留已输出内容，避免重新执行可能已产生副作用的命令。
 - `/health` 新增 `antigravityActiveTurns`，更新前与 `bridgeActiveTurns`、`busySends` 一起确认无在途工作。
+
+## 9. Windows Codex 运行时自动恢复
+
+- Bridge 自动选择同一目录内同时包含 `codex.exe`、`codex-code-mode-host.exe` 和 `codex-command-runner.exe` 的桌面缓存。握手失败时尝试其他候选。显式设置的 `CODEX_BIN` 仍优先使用。
+- 空闲后的下一次请求会检查运行时是否更新。进行中的回合和在途请求会延后切换。消息送达后发生连接中断时，遵循原有送达状态检查流程。
+- 按第 4 节备份并更新 `rpc.mjs` 和 `presentation.mjs`，重启现有 Bridge 计划任务。回滚时复制备份模块回原目录并重启同一个任务。
+- 健康接口可用后，用手机直连协议分别验证实际命令和联网搜索。桌面内置浏览器依赖桌面客户端提供的宿主连接，应单独验证。
