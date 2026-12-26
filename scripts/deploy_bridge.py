@@ -15,7 +15,8 @@ CLIENT = Path.home() / ".codex/skills/shared-lan-ssh/scripts/shared_ssh.py"
 LOCAL_CFG = json.loads((ROOT / ".local-config.json").read_text("utf-8"))
 PROFILE_126 = LOCAL_CFG["bridge126ProfileId"]
 SECRETS_FILE = ROOT / ".secrets.json"
-WS_SRC = Path(r"C:\Projects\Capable\codex-pocket\node_modules\ws")
+BRIDGE_SRC = ROOT / "bridge"
+WS_SRC = BRIDGE_SRC / "node_modules" / "ws"
 
 
 def ssh_ps(cmd: str, timeout: int = 30) -> str:
@@ -37,27 +38,10 @@ def ssh_ps(cmd: str, timeout: int = 30) -> str:
 def build_zip() -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fname in [
-            "index.mjs",
-            "rpc.mjs",
-            "delivery.mjs",
-            "branches.mjs",
-            "diagnostics.mjs",
-            "jarvis_journal.mjs",
-            "jarvis_nls.mjs",
-            "recall.mjs",
-            "semantic_index.mjs",
-            "desktop_owner.mjs",
-            "presentation.mjs",
-            "chatgpt.mjs",
-            "t3_store.mjs",
-            "event_bus.mjs",
-            "history_lag.mjs",
-            "package.json",
-            "providers/handoff.mjs",
-            "providers/antigravity.mjs",
-        ]:
-            zf.write(ROOT / "bridge" / fname, fname)
+        sources = [BRIDGE_SRC / "package.json", *BRIDGE_SRC.glob("*.mjs"),
+                   *(BRIDGE_SRC / "providers").glob("*.mjs")]
+        for source in sources:
+            zf.write(source, source.relative_to(BRIDGE_SRC).as_posix())
         tray_file = ROOT / "tray" / "CodexBridgeTray.ps1"
         if tray_file.exists():
             zf.write(tray_file, "CodexBridgeTray.ps1")
