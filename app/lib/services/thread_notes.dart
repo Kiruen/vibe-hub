@@ -36,8 +36,22 @@ class ThreadNotesStore {
 
   static final shared = ThreadNotesStore();
   static const _prefix = 'vibe_notes_';
+  static const globalKey = '${_prefix}_global';
 
   static String storageKey(String hostId, String threadId) => '$_prefix${hostId}_$threadId';
+
+  Future<Map<String, List<ThreadNote>>> listAll() async {
+    final prefs = await SharedPreferences.getInstance();
+    final out = <String, List<ThreadNote>>{};
+    for (final key in prefs.getKeys()) {
+      if (!key.startsWith(_prefix)) continue;
+      final items = await list(key);
+      if (items.isNotEmpty) {
+        out[key] = items;
+      }
+    }
+    return out;
+  }
 
   Future<List<ThreadNote>> list(String key) async {
     final prefs = await SharedPreferences.getInstance();

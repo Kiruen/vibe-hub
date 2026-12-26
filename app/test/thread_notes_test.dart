@@ -28,5 +28,12 @@ void main() {
     final afterDelete = await store.list(k1);
     expect(afterDelete.length, 1);
     expect(afterDelete.first.text, '第二条笔记');
+
+    await store.add(ThreadNotesStore.globalKey, '全局灵感点子');
+    final all = await store.listAll();
+    expect(all.containsKey(ThreadNotesStore.globalKey), isTrue);
+    expect(all[ThreadNotesStore.globalKey]!.first.text, '全局灵感点子');
+    expect(all.containsKey(k1), isTrue);
+    expect(all.containsKey(k2), isTrue);
   });
 }

@@ -458,6 +458,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       await _openNoteEditor(initialText: _inputCtrl.text.trim());
       return;
     }
+    if (action == 'input_to_note') {
+      await _addThreadNote(_inputCtrl.text);
+      return;
+    }
     final clip = _currentClip();
     try {
       if (action == 'save') {
@@ -4759,6 +4763,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   itemBuilder: (_) => [
                     const PopupMenuItem(value: 'notes', child: Text('对话笔记列表')),
                     const PopupMenuItem(value: 'add_note', child: Text('加笔记')),
+                    PopupMenuItem(
+                      value: 'input_to_note',
+                      enabled: _inputCtrl.text.trim().isNotEmpty,
+                      child: const Text('对话框加入到笔记'),
+                    ),
                     const PopupMenuDivider(),
                     PopupMenuItem(value: 'target', enabled: !_currentClip().isEmpty, child: const Text('投送到其他对话')),
                     PopupMenuItem(value: 'save', enabled: !_currentClip().isEmpty, child: const Text('存入剪贴板')),
