@@ -70,6 +70,22 @@ class _CodexMobileAppState extends State<CodexMobileApp>
         useMaterial3: true,
         splashFactory: InkRipple.splashFactory,
       ),
+      builder: (context, child) {
+        return ListenableBuilder(
+          listenable: _client,
+          builder: (context, _) {
+            final sysScale =
+                View.of(context).platformDispatcher.textScaleFactor;
+            return MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler:
+                    TextScaler.linear(sysScale * _client.uiScale.clamp(0.5, 1.5)),
+              ),
+              child: child ?? const SizedBox.shrink(),
+            );
+          },
+        );
+      },
       home: HomeScreen(client: _client),
     );
   }

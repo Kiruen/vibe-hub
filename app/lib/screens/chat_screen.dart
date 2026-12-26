@@ -2207,7 +2207,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     // Align(topCenter) + shrinkWrap: true + reverse: true:
     // Short threads stack naturally top-down like ChatGPT, while long threads still land at offset 0 (latest) in 0ms!
     final total = timeline.length + (_hasMore ? 1 : 0);
-    return Align(
+    final chatScale = widget.client.chatScale.clamp(0.5, 1.5);
+    final sysScale = View.of(context).platformDispatcher.textScaleFactor;
+    return MediaQuery(
+      data: MediaQuery.of(context).copyWith(
+        textScaler: TextScaler.linear(sysScale * chatScale),
+      ),
+      child: Align(
       alignment: Alignment.topCenter,
       child: ListView.builder(
         controller: _scrollCtrl,
@@ -2271,6 +2277,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             : _buildItem(item));
       },
       ),
+    ),
     );
   }
 

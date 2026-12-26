@@ -1,0 +1,703 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace VibeHubTray
+{
+    static class Program
+    {
+        private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string RunValueName = "VibeHubTray";
+
+        public static string BridgeDir;
+        public static int Port = 17880;
+        public static string NodeExe = @"C:\Program Files\nodejs\node.exe";
+        public static bool Headless = false;
+
+        private static Mutex _mutex;
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            ParseArgs(args);
+
+            if (string.IsNullOrEmpty(BridgeDir))
+            {
+                BridgeDir = ResolveDefaultBridgeDir();
+            }
+            if (!File.Exists(NodeExe))
+            {
+                string fromPath = FindInPath("node.exe");
+                if (!string.IsNullOrEmpty(fromPath)) NodeExe = fromPath;
+            }
+
+            string mutexName = Headless
+                ? string.Format(@"Local\VibeHubWatchdog_{0}", Port)
+                : string.Format(@"Local\VibeHubTray_{0}", Port);
+
+            bool createdNew;
+            _mutex = new Mutex(true, mutexName, out createdNew);
+            if (!createdNew)
+            {
+                return;
+            }
+
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+
+                var supervisor = new BridgeSupervisor(BridgeDir, Port, NodeExe);
+                if (Headless)
+                {
+                    supervisor.StartWatchdog();
+                    var wait = new ManualResetEvent(false);
+                    AppDomain.CurrentDomain.ProcessExit += (s, e) => wait.Set();
+                    wait.WaitOne();
+                    supervisor.Dispose();
+                }
+                else
+                {
+                    using (var ctx = new TrayAppContext(supervisor, BridgeDir, Port))
+                    {
+                        Application.Run(ctx);
+                    }
+                }
+            }
+            finally
+            {
+                try { _mutex.ReleaseMutex(); } catch { }
+                _mutex.Dispose();
+            }
+        }
+
+        private static void ParseArgs(string[] args)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if ((a == "--bridge-dir" || a == "-d") && i + 1 < args.Length)
+                {
+                    BridgeDir = args[++i].Trim('"');
+                }
+                else if ((a == "--port" || a == "-p") && i + 1 < args.Length)
+                {
+                    int p;
+                    if (int.TryParse(args[++i], out p) && p > 0 && p < 65536) Port = p;
+                }
+                else if ((a == "--node" || a == "-n") && i + 1 < args.Length)
+                {
+                    NodeExe = args[++i].Trim('"');
+                }
+                else if (a == "--headless" || a == "--watchdog")
+                {
+                    Headless = true;
+                }
+            }
+        }
+
+        private static string ResolveDefaultBridgeDir()
+        {
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            string[] candidates = new string[]
+            {
+                exeDir,
+                Path.Combine(exeDir, "bridge"),
+                Path.GetFullPath(Path.Combine(exeDir, "..", "bridge")),
+                @"C:\VibeHubBridge",
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VibeHubBridge")
+            };
+            foreach (string c in candidates)
+            {
+                if (File.Exists(Path.Combine(c, "index.mjs"))) return c;
+            }
+            return exeDir;
+        }
+
+        private static string FindInPath(string fileName)
+        {
+            try
+            {
+                string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                foreach (string dir in pathEnv.Split(';'))
+                {
+                    if (string.IsNullOrWhiteSpace(dir)) continue;
+                    string candidate = Path.Combine(dir.Trim(), fileName);
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunRegKey, false))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue(RunValueName);
+                    return val != null && val.ToString().Length > 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void SetAutoStart(bool enabled)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunRegKey, true))
+                {
+                    if (key == null) return;
+                    if (enabled)
+                    {
+                        string exe = Application.ExecutablePath;
+                        string cmd = string.Format("\"{0}\" --bridge-dir \"{1}\" --port {2}", exe, BridgeDir, Port);
+                        key.SetValue(RunValueName, cmd, RegistryValueKind.String);
+                    }
+                    else
+                    {
+                        key.DeleteValue(RunValueName, false);
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
+    sealed class HealthSnapshot
+    {
+        public bool Online;
+        public bool RelayConnected;
+        public string HostName = "";
+        public int Projects;
+        public int Threads;
+        public int UptimeSec;
+    }
+
+    sealed class BridgeSupervisor : IDisposable
+    {
+        private readonly string _bridgeDir;
+        private readonly int _port;
+        private readonly string _nodeExe;
+        private readonly object _lock = new object();
+        private System.Threading.Timer _timer;
+        private Process _child;
+        private int _backoffSec = 3;
+        private DateTime _nextRestartAt = DateTime.MinValue;
+        private bool _disposed;
+
+        public bool UserStopped { get; private set; }
+        public HealthSnapshot LastHealth { get; private set; }
+        public event Action<HealthSnapshot, bool> StatusChanged;
+
+        public BridgeSupervisor(string bridgeDir, int port, string nodeExe)
+        {
+            _bridgeDir = bridgeDir;
+            _port = port;
+            _nodeExe = nodeExe;
+            LastHealth = new HealthSnapshot();
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        }
+
+        public void StartWatchdog()
+        {
+            _timer = new System.Threading.Timer(Tick, null, 0, 8000);
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume)
+            {
+                Log("System resumed from sleep/hibernate; triggering immediate bridge check.");
+                _nextRestartAt = DateTime.MinValue;
+                _backoffSec = 3;
+                if (_timer != null) _timer.Change(1500, 8000);
+            }
+        }
+
+        private void Tick(object state)
+        {
+            if (_disposed) return;
+            HealthSnapshot h = CheckHealth();
+            if (h.Online)
+            {
+                _backoffSec = 3;
+                _nextRestartAt = DateTime.MinValue;
+                LastHealth = h;
+                Notify(h);
+                return;
+            }
+
+            LastHealth = h;
+            Notify(h);
+
+            if (UserStopped) return;
+
+            lock (_lock)
+            {
+                if (_child != null && !_child.HasExited)
+                {
+                    // Warming up; wait for next poll.
+                    return;
+                }
+                if (IsExternalBridgeProcessRunning())
+                {
+                    // Another instance is running / warming up.
+                    return;
+                }
+                if (DateTime.UtcNow < _nextRestartAt)
+                {
+                    return;
+                }
+                StartBridgeProcessLocked();
+                _nextRestartAt = DateTime.UtcNow.AddSeconds(_backoffSec);
+                _backoffSec = Math.Min(_backoffSec * 2, 30);
+            }
+        }
+
+        public void RestartNow()
+        {
+            UserStopped = false;
+            _backoffSec = 3;
+            _nextRestartAt = DateTime.MinValue;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_lock)
+                {
+                    StopOwnedAndMatchingProcessesLocked();
+                    Thread.Sleep(400);
+                    StartBridgeProcessLocked();
+                }
+                Thread.Sleep(1500);
+                HealthSnapshot h = CheckHealth();
+                LastHealth = h;
+                Notify(h);
+            });
+        }
+
+        public void StartNow()
+        {
+            UserStopped = false;
+            _backoffSec = 3;
+            _nextRestartAt = DateTime.MinValue;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_lock)
+                {
+                    if (!CheckHealth().Online && !IsExternalBridgeProcessRunning())
+                    {
+                        StartBridgeProcessLocked();
+                    }
+                }
+                Thread.Sleep(1500);
+                HealthSnapshot h = CheckHealth();
+                LastHealth = h;
+                Notify(h);
+            });
+        }
+
+        public void StopNow()
+        {
+            UserStopped = true;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_lock)
+                {
+                    StopOwnedAndMatchingProcessesLocked();
+                }
+                var h = new HealthSnapshot();
+                LastHealth = h;
+                Notify(h);
+            });
+        }
+
+        private void StartBridgeProcessLocked()
+        {
+            string entry = Path.Combine(_bridgeDir, "index.mjs");
+            if (!File.Exists(entry))
+            {
+                Log("Cannot start bridge: missing " + entry);
+                return;
+            }
+            if (!File.Exists(_nodeExe))
+            {
+                Log("Cannot start bridge: missing node executable " + _nodeExe);
+                return;
+            }
+
+            string envPath = Path.Combine(_bridgeDir, ".env");
+            string args = File.Exists(envPath)
+                ? string.Format("--env-file=\"{0}\" \"{1}\"", envPath, entry)
+                : string.Format("\"{0}\"", entry);
+
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = _nodeExe,
+                    Arguments = args,
+                    WorkingDirectory = _bridgeDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                string logOut = Path.Combine(_bridgeDir, "local-bridge.log");
+                string logErr = Path.Combine(_bridgeDir, "local-bridge.err.log");
+                proc.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) AppendLog(logOut, e.Data); };
+                proc.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) AppendLog(logErr, e.Data); };
+                proc.Exited += (s, e) =>
+                {
+                    int code = -1;
+                    try { code = proc.ExitCode; } catch { }
+                    Log("Bridge process exited with code " + code);
+                };
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                _child = proc;
+                Log("Started bridge PID=" + proc.Id + " dir=" + _bridgeDir);
+            }
+            catch (Exception ex)
+            {
+                Log("Failed to start bridge: " + ex.Message);
+            }
+        }
+
+        private void StopOwnedAndMatchingProcessesLocked()
+        {
+            if (_child != null)
+            {
+                try
+                {
+                    if (!_child.HasExited)
+                    {
+                        KillTree(_child.Id);
+                    }
+                }
+                catch { }
+                try { _child.Dispose(); } catch { }
+                _child = null;
+            }
+            try
+            {
+                // Clean up any detached node.exe pointing at this bridge directory
+                string ps = string.Format(
+                    "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object {{ $_.CommandLine -like '*{0}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }}",
+                    _bridgeDir.Replace("'", "''")
+                );
+                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"" + ps.Replace("\"", "\\\"") + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(5000);
+                }
+            }
+            catch { }
+            Log("Stopped bridge processes for " + _bridgeDir);
+        }
+
+        private static void KillTree(int pid)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("taskkill.exe", string.Format("/T /F /PID {0}", pid))
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(4000);
+                }
+            }
+            catch { }
+        }
+
+        private bool IsExternalBridgeProcessRunning()
+        {
+            try
+            {
+                string ps = string.Format(
+                    "if (Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" -EA SilentlyContinue | Where-Object {{ $_.CommandLine -like '*{0}*' }} | Select-Object -First 1) {{ 'YES' }}",
+                    Path.Combine(_bridgeDir, "index.mjs").Replace("'", "''")
+                );
+                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"" + ps.Replace("\"", "\\\"") + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    string outText = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(4000);
+                    return outText.IndexOf("YES", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        private HealthSnapshot CheckHealth()
+        {
+            var snap = new HealthSnapshot();
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/health", _port));
+                req.Proxy = null;
+                req.Timeout = 3500;
+                req.ReadWriteTimeout = 3500;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var stream = resp.GetResponseStream())
+                using (var sr = new StreamReader(stream, Encoding.UTF8))
+                {
+                    string json = sr.ReadToEnd();
+                    snap.Online = true;
+                    snap.RelayConnected = Regex.IsMatch(json, "\"relayConnected\"\\s*:\\s*true", RegexOptions.IgnoreCase);
+                    snap.HostName = MatchString(json, "hostName");
+                    snap.Projects = MatchInt(json, "projects");
+                    snap.Threads = MatchInt(json, "threads");
+                    snap.UptimeSec = MatchInt(json, "uptimeSec");
+                }
+            }
+            catch { }
+            return snap;
+        }
+
+        private static string MatchString(string json, string key)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
+            return m.Success ? m.Groups[1].Value : "";
+        }
+
+        private static int MatchInt(string json, string key)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(\\d+)");
+            int val;
+            return m.Success && int.TryParse(m.Groups[1].Value, out val) ? val : 0;
+        }
+
+        private void Notify(HealthSnapshot h)
+        {
+            var cb = StatusChanged;
+            if (cb != null) cb(h, UserStopped);
+        }
+
+        private void Log(string msg)
+        {
+            AppendLog(Path.Combine(_bridgeDir, "watchdog.log"), string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}", DateTime.Now, msg));
+        }
+
+        private static readonly object _logLock = new object();
+        private static void AppendLog(string path, string line)
+        {
+            lock (_logLock)
+            {
+                try
+                {
+                    // Rotate if > 5 MB
+                    var fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > 5 * 1024 * 1024)
+                    {
+                        string bak = path + ".old";
+                        if (File.Exists(bak)) File.Delete(bak);
+                        File.Move(path, bak);
+                    }
+                    File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
+                }
+                catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            if (_timer != null) { _timer.Dispose(); _timer = null; }
+        }
+    }
+
+    sealed class TrayAppContext : ApplicationContext
+    {
+        private readonly BridgeSupervisor _supervisor;
+        private readonly string _bridgeDir;
+        private readonly int _port;
+        private readonly NotifyIcon _tray;
+        private readonly Icon _iconOnline;
+        private readonly Icon _iconWarn;
+        private readonly Icon _iconOffline;
+        private readonly ToolStripMenuItem _itemStatus;
+        private readonly ToolStripMenuItem _itemToggle;
+        private readonly ToolStripMenuItem _itemAutoStart;
+        private readonly SynchronizationContext _ui;
+
+        public TrayAppContext(BridgeSupervisor supervisor, string bridgeDir, int port)
+        {
+            _supervisor = supervisor;
+            _bridgeDir = bridgeDir;
+            _port = port;
+            _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+
+            _iconOnline = CreateIcon(Color.FromArgb(52, 211, 153));
+            _iconWarn = CreateIcon(Color.FromArgb(251, 191, 36));
+            _iconOffline = CreateIcon(Color.FromArgb(239, 68, 68));
+
+            var menu = new ContextMenuStrip();
+            _itemStatus = new ToolStripMenuItem("状态：检测中…") { Enabled = false };
+            menu.Items.Add(_itemStatus);
+            menu.Items.Add(new ToolStripSeparator());
+
+            var itemOpen = new ToolStripMenuItem("打开管理面板");
+            itemOpen.Click += (s, e) => OpenPanel();
+            menu.Items.Add(itemOpen);
+
+            var itemRestart = new ToolStripMenuItem("重启 Bridge 服务");
+            itemRestart.Click += (s, e) => _supervisor.RestartNow();
+            menu.Items.Add(itemRestart);
+
+            _itemToggle = new ToolStripMenuItem("停止 Bridge 服务");
+            _itemToggle.Click += (s, e) =>
+            {
+                if (_supervisor.UserStopped) _supervisor.StartNow();
+                else _supervisor.StopNow();
+            };
+            menu.Items.Add(_itemToggle);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            _itemAutoStart = new ToolStripMenuItem("开机自启动")
+            {
+                CheckOnClick = true,
+                Checked = Program.IsAutoStartEnabled()
+            };
+            _itemAutoStart.Click += (s, e) => Program.SetAutoStart(_itemAutoStart.Checked);
+            menu.Items.Add(_itemAutoStart);
+
+            var itemDir = new ToolStripMenuItem("打开日志与目录");
+            itemDir.Click += (s, e) =>
+            {
+                try { Process.Start("explorer.exe", _bridgeDir); } catch { }
+            };
+            menu.Items.Add(itemDir);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            var itemLoginCodex = new ToolStripMenuItem("登录 Codex / ChatGPT…");
+            itemLoginCodex.Click += (s, e) =>
+            {
+                try { Process.Start("powershell.exe", "-NoExit -Command \"codex login\""); } catch { }
+            };
+            menu.Items.Add(itemLoginCodex);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            var itemExitKeep = new ToolStripMenuItem("退出托盘（保持后台运行）");
+            itemExitKeep.Click += (s, e) => ExitTray(false);
+            menu.Items.Add(itemExitKeep);
+
+            var itemExitAll = new ToolStripMenuItem("退出并停止 Bridge");
+            itemExitAll.Click += (s, e) => ExitTray(true);
+            menu.Items.Add(itemExitAll);
+
+            _tray = new NotifyIcon
+            {
+                Icon = _iconOffline,
+                Text = "VibeHub · 检测中…",
+                ContextMenuStrip = menu,
+                Visible = true
+            };
+            _tray.DoubleClick += (s, e) => OpenPanel();
+
+            _supervisor.StatusChanged += OnStatusChanged;
+            _supervisor.StartWatchdog();
+        }
+
+        private void OnStatusChanged(HealthSnapshot h, bool userStopped)
+        {
+            _ui.Post(_ =>
+            {
+                if (h.Online)
+                {
+                    string relay = h.RelayConnected ? "中转在线" : "中转重连中";
+                    string host = string.IsNullOrEmpty(h.HostName) ? "本机" : h.HostName;
+                    _itemStatus.Text = string.Format("{0} · {1}项目/{2}对话 · {3}", host, h.Projects, h.Threads, relay);
+                    _tray.Text = Truncate(string.Format("VibeHub ({0}) · {1}", host, relay), 63);
+                    _tray.Icon = h.RelayConnected ? _iconOnline : _iconWarn;
+                    _itemToggle.Text = "停止 Bridge 服务";
+                }
+                else if (userStopped)
+                {
+                    _itemStatus.Text = "Bridge 已手动停止";
+                    _tray.Text = "VibeHub · 已停止";
+                    _tray.Icon = _iconOffline;
+                    _itemToggle.Text = "启动 Bridge 服务";
+                }
+                else
+                {
+                    _itemStatus.Text = "Bridge 离线（自动恢复中…）";
+                    _tray.Text = "VibeHub · 自动恢复中";
+                    _tray.Icon = _iconWarn;
+                    _itemToggle.Text = "停止 Bridge 服务";
+                }
+            }, null);
+        }
+
+        private void OpenPanel()
+        {
+            try { Process.Start(string.Format("http://127.0.0.1:{0}/", _port)); } catch { }
+        }
+
+        private void ExitTray(bool stopBridge)
+        {
+            if (stopBridge)
+            {
+                _supervisor.StopNow();
+                Thread.Sleep(500);
+            }
+            _tray.Visible = false;
+            _tray.Dispose();
+            _supervisor.Dispose();
+            Application.Exit();
+        }
+
+        private static string Truncate(string s, int max)
+        {
+            return s.Length <= max ? s : s.Substring(0, max);
+        }
+
+        private static Icon CreateIcon(Color dotColor)
+        {
+            using (var bmp = new Bitmap(32, 32))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var bg = new SolidBrush(Color.FromArgb(255, 20, 20, 24)))
+                    g.FillEllipse(bg, 1, 1, 30, 30);
+                using (var ring = new Pen(Color.FromArgb(255, 165, 180, 252), 2.8f))
+                    g.DrawArc(ring, 7, 7, 18, 18, 40, 280);
+                using (var dot = new SolidBrush(dotColor))
+                    g.FillEllipse(dot, 20, 20, 10, 10);
+                return Icon.FromHandle(bmp.GetHicon());
+            }
+        }
+    }
+}

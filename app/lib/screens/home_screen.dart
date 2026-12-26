@@ -1779,11 +1779,10 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     final listScale = widget.client.listScale.clamp(0.5, 1.5);
+    final sysScale = View.of(context).platformDispatcher.textScaleFactor;
     return MediaQuery(
       data: MediaQuery.of(context).copyWith(
-        textScaler: TextScaler.linear(
-          MediaQuery.textScalerOf(context).scale(1.0) * listScale,
-        ),
+        textScaler: TextScaler.linear(sysScale * listScale),
       ),
       child: ListView.builder(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,

@@ -354,144 +354,78 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ),
                   const SizedBox(height: 16),
-                  _sectionTitle('对话列表缩放（自由调节密度）'),
+                  _sectionTitle('独立缩放控制（50%–150% 自由连续调节）'),
                   _card(
                     children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
+                      _scaleControlTile(
+                        title: '界面元素（全局 UI）',
+                        subtitle: '顶栏、按钮、标签、弹窗与设置页文字（与列表/对话互不叠加）',
+                        value: c.uiScale,
+                        onChanged: c.setUiScale,
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      _scaleControlTile(
+                        title: '对话列表（大厅密度）',
+                        subtitle: '调小可一屏查看更多对话条目，同时按比例缩放字体、圆点与行距',
+                        value: c.listScale,
+                        onChanged: c.setListScale,
+                        preview: Container(
+                          width: double.infinity,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8 * c.listScale,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF101014),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: const Color(0xFF232328),
+                              width: 0.7,
+                            ),
+                          ),
+                          child: MediaQuery(
+                            data: MediaQuery.of(context).copyWith(
+                              textScaler: TextScaler.linear(
+                                View.of(context)
+                                        .platformDispatcher
+                                        .textScaleFactor *
+                                    c.listScale,
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Expanded(
-                                  child: Text(
-                                    '当前缩放：${(c.listScale * 100).round()}%',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 14.5,
-                                      fontWeight: FontWeight.w500,
-                                    ),
+                                const Text(
+                                  '预览：彻底修复 vibe-hub 问题',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w500,
                                   ),
                                 ),
-                                if ((c.listScale - 1.0).abs() >= 0.01)
-                                  TextButton(
-                                    onPressed: () {
-                                      HapticFeedback.selectionClick();
-                                      c.setListScale(1.0);
-                                    },
-                                    child: const Text(
-                                      '重置 100%',
-                                      style: TextStyle(
-                                        color: Color(0xFFA5B4FC),
-                                        fontSize: 12.5,
-                                      ),
-                                    ),
+                                SizedBox(height: 3 * c.listScale),
+                                const Text(
+                                  '168  Capable  2026-12-26 18:05:37',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: Color(0xFF71717A),
+                                    fontSize: 12,
                                   ),
+                                ),
                               ],
                             ),
-                            const Text(
-                              '调小可一屏查看更多对话条目，同时按比例缩放字体与行距（50%–150% 自由连续调节）',
-                              style: TextStyle(
-                                color: Color(0xFF71717A),
-                                fontSize: 12,
-                              ),
-                            ),
-                            Slider(
-                              value: c.listScale.clamp(0.5, 1.5),
-                              min: 0.5,
-                              max: 1.5,
-                              divisions: 100,
-                              activeColor: const Color(0xFFA5B4FC),
-                              inactiveColor: const Color(0xFF27272A),
-                              label: '${(c.listScale * 100).round()}%',
-                              onChanged: (v) => c.setListScale(v),
-                            ),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 6,
-                              children: [0.65, 0.75, 0.85, 1.0, 1.15, 1.3]
-                                  .map((preset) {
-                                final selected =
-                                    (c.listScale - preset).abs() < 0.01;
-                                return ChoiceChip(
-                                  label: Text(
-                                    '${(preset * 100).round()}%',
-                                    style: TextStyle(
-                                      color: selected
-                                          ? Colors.white
-                                          : const Color(0xFFA1A1AA),
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                  selected: selected,
-                                  selectedColor: const Color(0xFF312E81),
-                                  backgroundColor: const Color(0xFF1C1C20),
-                                  side: BorderSide(
-                                    color: selected
-                                        ? const Color(0xFFA5B4FC)
-                                        : const Color(0xFF2E2E34),
-                                    width: 0.8,
-                                  ),
-                                  onSelected: (_) {
-                                    HapticFeedback.selectionClick();
-                                    c.setListScale(preset);
-                                  },
-                                );
-                              }).toList(),
-                            ),
-                            const SizedBox(height: 10),
-                            Container(
-                              width: double.infinity,
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8 * c.listScale,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF101014),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: const Color(0xFF232328),
-                                  width: 0.7,
-                                ),
-                              ),
-                              child: MediaQuery(
-                                data: MediaQuery.of(context).copyWith(
-                                  textScaler: TextScaler.linear(
-                                    MediaQuery.textScalerOf(context)
-                                            .scale(1.0) *
-                                        c.listScale,
-                                  ),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text(
-                                      '预览：彻底修复 vibe-hub 问题',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 16,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                    SizedBox(height: 3 * c.listScale),
-                                    const Text(
-                                      '168  Capable  2026-12-26 18:05:37',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: Color(0xFF71717A),
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      _scaleControlTile(
+                        title: '对话内容（消息与代码）',
+                        subtitle: '独立调节聊天区内消息气泡、Markdown 与代码块文字大小',
+                        value: c.chatScale,
+                        onChanged: c.setChatScale,
                       ),
                     ],
                   ),
@@ -1210,6 +1144,96 @@ class _SettingsScreenState extends State<SettingsScreen> {
         border: Border.all(color: const Color(0xFF232328), width: 0.8),
       ),
       child: Column(children: children),
+    );
+  }
+
+  Widget _scaleControlTile({
+    required String title,
+    required String subtitle,
+    required double value,
+    required ValueChanged<double> onChanged,
+    Widget? preview,
+  }) {
+    final pct = (value * 100).round();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '$title：$pct%',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              if ((value - 1.0).abs() >= 0.01)
+                TextButton(
+                  onPressed: () {
+                    HapticFeedback.selectionClick();
+                    onChanged(1.0);
+                  },
+                  child: const Text(
+                    '重置 100%',
+                    style: TextStyle(color: Color(0xFFA5B4FC), fontSize: 12),
+                  ),
+                ),
+            ],
+          ),
+          Text(
+            subtitle,
+            style: const TextStyle(color: Color(0xFF71717A), fontSize: 12),
+          ),
+          Slider(
+            value: value.clamp(0.5, 1.5),
+            min: 0.5,
+            max: 1.5,
+            divisions: 100,
+            activeColor: const Color(0xFFA5B4FC),
+            inactiveColor: const Color(0xFF27272A),
+            label: '$pct%',
+            onChanged: onChanged,
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [0.65, 0.75, 0.85, 1.0, 1.15, 1.3].map((preset) {
+              final selected = (value - preset).abs() < 0.01;
+              return ChoiceChip(
+                label: Text(
+                  '${(preset * 100).round()}%',
+                  style: TextStyle(
+                    color: selected ? Colors.white : const Color(0xFFA1A1AA),
+                    fontSize: 11.5,
+                  ),
+                ),
+                selected: selected,
+                selectedColor: const Color(0xFF312E81),
+                backgroundColor: const Color(0xFF1C1C20),
+                side: BorderSide(
+                  color: selected
+                      ? const Color(0xFFA5B4FC)
+                      : const Color(0xFF2E2E34),
+                  width: 0.8,
+                ),
+                onSelected: (_) {
+                  HapticFeedback.selectionClick();
+                  onChanged(preset);
+                },
+              );
+            }).toList(),
+          ),
+          if (preview != null) ...[
+            const SizedBox(height: 10),
+            preview,
+          ],
+        ],
+      ),
     );
   }
 
