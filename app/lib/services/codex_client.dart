@@ -80,6 +80,7 @@ class CodexClient extends ChangeNotifier {
   static const _kMetaCache = 'codex_meta_cache_v1';
   static const _kUnreadBaseline = 'codex_unread_baseline_v1';
   static const _kExactTime = 'codex_exact_time_v1';
+  static const _kListScale = 'codex_list_scale_v1';
   static const _kModelUsage = 'codex_model_usage_v1';
   static const _kMentionUsage = 'codex_mention_usage_v1';
   static const _kMaxRelayFileMb = 'codex_max_relay_file_mb_v1';
@@ -93,6 +94,7 @@ class CodexClient extends ChangeNotifier {
   bool initialized = false;
   bool demoMode = const bool.fromEnvironment('CODEX_DEMO', defaultValue: false);
   bool exactTime = false;
+  double listScale = 1.0;
   int maxRelayFileMb = 10;
 
   final Map<String, CodexHost> hosts = {};
@@ -171,6 +173,15 @@ class CodexClient extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kExactTime, enabled);
+  }
+
+  Future<void> setListScale(double scale) async {
+    final clamped = (scale.clamp(0.5, 1.5) * 100).round() / 100.0;
+    if ((listScale - clamped).abs() < 0.001) return;
+    listScale = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_kListScale, clamped);
   }
 
   Future<void> setMaxRelayFileMb(int mb) async {
@@ -487,6 +498,7 @@ class CodexClient extends ChangeNotifier {
         'relayUrl': relayUrl,
         'mode': mode.name,
         'exactTime': exactTime,
+        'listScale': listScale,
         'maxRelayFileMb': maxRelayFileMb,
       },
       'meta': buildMetaPayload(),
@@ -513,6 +525,9 @@ class CodexClient extends ChangeNotifier {
       if (settings['exactTime'] is bool) {
         exactTime = settings['exactTime'] as bool;
       }
+      if (settings['listScale'] is num) {
+        listScale = (settings['listScale'] as num).toDouble().clamp(0.5, 1.5);
+      }
       if (settings['maxRelayFileMb'] is num) {
         maxRelayFileMb = (settings['maxRelayFileMb'] as num).toInt().clamp(1, 50);
       }
@@ -521,6 +536,7 @@ class CodexClient extends ChangeNotifier {
       await prefs.setString(_kRelayUrl, relayUrl);
       await prefs.setString(_kMode, mode.name);
       await prefs.setBool(_kExactTime, exactTime);
+      await prefs.setDouble(_kListScale, listScale);
       await prefs.setInt(_kMaxRelayFileMb, maxRelayFileMb);
     }
     final meta = data['meta'];
@@ -684,6 +700,7 @@ class CodexClient extends ChangeNotifier {
     }
     mode = ConnectionMode.fromString(prefs.getString(_kMode));
     exactTime = prefs.getBool(_kExactTime) ?? false;
+    listScale = (prefs.getDouble(_kListScale) ?? 1.0).clamp(0.5, 1.5);
     maxRelayFileMb = (prefs.getInt(_kMaxRelayFileMb) ?? 10).clamp(1, 50);
     final usageRaw = prefs.getString(_kModelUsage);
     if (usageRaw != null && usageRaw.isNotEmpty) {

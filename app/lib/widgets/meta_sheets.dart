@@ -1,7 +1,18 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
+
+String _prettyDisplayPath(String raw) {
+  if (raw.startsWith(r'\\?\UNC\')) {
+    return r'\\' + raw.substring(8);
+  }
+  if (raw.startsWith(r'\\?\')) {
+    return raw.substring(4);
+  }
+  return raw;
+}
 
 const List<String> kPresetTags = ['重要', '待跟进', '生产', '排障', '灵感', '归档'];
 
@@ -47,12 +58,40 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
     super.dispose();
   }
 
+  void _persistFlagsAndTags() {
+    final cur = widget.client.getThreadMeta(widget.thread.hostId, widget.thread.id);
+    widget.client.updateThreadMeta(
+      widget.thread.hostId,
+      widget.thread.id,
+      cur.copyWith(
+        tags: List<String>.from(_tags),
+        pinned: _pinned,
+        hidden: _hidden,
+      ),
+    );
+  }
+
   void _addTag(String raw) {
-    final t = raw.trim().replaceFirst(RegExp(r'^#+'), '');
-    if (t.isEmpty || _tags.contains(t)) return;
-    HapticFeedback.selectionClick();
-    setState(() => _tags.add(t));
+    final parts = raw
+        .split(RegExp(r'[,，;；]'))
+        .map((s) => s.trim().replaceFirst(RegExp(r'^#+'), ''))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return;
+    var changed = false;
+    setState(() {
+      for (final t in parts) {
+        if (!_tags.contains(t)) {
+          _tags.add(t);
+          changed = true;
+        }
+      }
+    });
     _tagCtrl.clear();
+    if (changed) {
+      HapticFeedback.selectionClick();
+      _persistFlagsAndTags();
+    }
   }
 
   void _save() {
@@ -84,14 +123,15 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
     final hostColor = c.hostColor(t.hostId);
     final hostLabel = c.hostShortLabel(t.hostId);
     final proj = c.findProjectForHost(t.hostId, t.projectId);
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final mq = MediaQuery.of(context);
+    final bottomInset = math.max(mq.viewInsets.bottom, mq.viewPadding.bottom);
 
     return Container(
       decoration: const BoxDecoration(
         color: Color(0xFF141417),
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      padding: EdgeInsets.fromLTRB(20, 12, 20, 18 + bottomInset),
+      padding: EdgeInsets.fromLTRB(20, 12, 20, 20 + bottomInset),
       child: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -154,7 +194,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                     const SizedBox(width: 5),
                     Expanded(
                       child: Text(
-                        t.cwd,
+                        _prettyDisplayPath(t.cwd),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -179,7 +219,10 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                   icon: _pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
                   label: _pinned ? '已置顶' : '置顶',
                   active: _pinned,
-                  onTap: () => setState(() => _pinned = !_pinned),
+                  onTap: () {
+                    setState(() => _pinned = !_pinned);
+                    _persistFlagsAndTags();
+                  },
                 ),
                 _actionChip(
                   icon: isUnread
@@ -199,7 +242,10 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                       : Icons.visibility_off_outlined,
                   label: _hidden ? '取消隐藏' : '本地隐藏',
                   active: _hidden,
-                  onTap: () => setState(() => _hidden = !_hidden),
+                  onTap: () {
+                    setState(() => _hidden = !_hidden);
+                    _persistFlagsAndTags();
+                  },
                 ),
                 _actionChip(
                   icon: Icons.copy_rounded,
@@ -239,6 +285,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                           _tags.add(tag);
                         }
                       });
+                      _persistFlagsAndTags();
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -270,7 +317,11 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                 ..._tags
                     .where((tag) => !kPresetTags.contains(tag))
                     .map((tag) => GestureDetector(
-                          onTap: () => setState(() => _tags.remove(tag)),
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() => _tags.remove(tag));
+                            _persistFlagsAndTags();
+                          },
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 10, vertical: 5),
@@ -327,7 +378,14 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                 ),
               ],
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
+            const Center(
+              child: Text(
+                '置顶、已读、隐藏与标签已即改即存',
+                style: TextStyle(color: Color(0xFF71717A), fontSize: 11),
+              ),
+            ),
+            const SizedBox(height: 8),
             SizedBox(
               width: double.infinity,
               child: ElevatedButton(
@@ -339,7 +397,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14)),
                 ),
-                child: const Text('保存标记',
+                child: const Text('保存别名与备注',
                     style: TextStyle(fontWeight: FontWeight.w600)),
               ),
             ),
@@ -386,6 +444,16 @@ class _ProjectActionSheetState extends State<ProjectActionSheet> {
     super.dispose();
   }
 
+  void _persistPinned() {
+    final cur = widget.client
+        .getProjectMeta(widget.projectRef.hostId, widget.projectRef.project.id);
+    widget.client.updateProjectMeta(
+      widget.projectRef.hostId,
+      widget.projectRef.project.id,
+      cur.copyWith(pinned: _pinned),
+    );
+  }
+
   void _save() {
     HapticFeedback.mediumImpact();
     final cur = widget.client
@@ -412,14 +480,15 @@ class _ProjectActionSheetState extends State<ProjectActionSheet> {
     final ref = widget.projectRef;
     final hostColor = c.hostColor(ref.hostId);
     final hostLabel = c.hostShortLabel(ref.hostId);
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final mq = MediaQuery.of(context);
+    final bottomInset = math.max(mq.viewInsets.bottom, mq.viewPadding.bottom);
 
     return Container(
       decoration: const BoxDecoration(
         color: Color(0xFF141417),
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      padding: EdgeInsets.fromLTRB(20, 12, 20, 18 + bottomInset),
+      padding: EdgeInsets.fromLTRB(20, 12, 20, 20 + bottomInset),
       child: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -471,7 +540,7 @@ class _ProjectActionSheetState extends State<ProjectActionSheet> {
             ),
             const SizedBox(height: 4),
             Text(
-              ref.project.path,
+              _prettyDisplayPath(ref.project.path),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(color: Color(0xFF71717A), fontSize: 12),
@@ -486,7 +555,10 @@ class _ProjectActionSheetState extends State<ProjectActionSheet> {
                       _pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
                   label: _pinned ? '已置顶项目' : '置顶项目',
                   active: _pinned,
-                  onTap: () => setState(() => _pinned = !_pinned),
+                  onTap: () {
+                    setState(() => _pinned = !_pinned);
+                    _persistPinned();
+                  },
                 ),
                 _actionChip(
                   icon: Icons.done_all_rounded,

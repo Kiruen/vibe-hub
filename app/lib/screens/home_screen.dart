@@ -1317,7 +1317,9 @@ class _HomeScreenState extends State<HomeScreen> {
         _selectedProjectKey == null &&
         _selectedTag == null &&
         !_onlyUnread &&
-        !_onlyActive;
+        !_onlyActive &&
+        !_onlyChatGpt &&
+        !_showHidden;
 
     HostProjectRef? activeProjRef;
     if (_selectedProjectKey != null) {
@@ -1340,6 +1342,8 @@ class _HomeScreenState extends State<HomeScreen> {
               _selectedTag = null;
               _onlyUnread = false;
               _onlyActive = false;
+              _onlyChatGpt = false;
+              _showHidden = false;
             }),
             child: const Text('全部'),
           ),
@@ -1774,15 +1778,23 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
-    return ListView.builder(
+    final listScale = widget.client.listScale.clamp(0.5, 1.5);
+    return MediaQuery(
+      data: MediaQuery.of(context).copyWith(
+        textScaler: TextScaler.linear(
+          MediaQuery.textScalerOf(context).scale(1.0) * listScale,
+        ),
+      ),
+      child: ListView.builder(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       physics: const BouncingScrollPhysics(
           parent: AlwaysScrollableScrollPhysics()),
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 98),
+      padding: EdgeInsets.fromLTRB(16, 8 * listScale, 16, 98),
       itemCount: sections.length,
       itemBuilder: (context, idx) {
         final section = sections[idx];
         final collapsed = _collapsedSections.contains(section.key);
+        final totalInSection = section.threads.length;
         final unreadInSection = section.threads
             .where((t) => widget.client.isThreadUnread(t))
             .length;
@@ -1810,7 +1822,12 @@ class _HomeScreenState extends State<HomeScreen> {
                   ? () => _openProjectActions(section.projectRef!)
                   : null,
               child: Padding(
-                padding: EdgeInsets.fromLTRB(2, idx == 0 ? 10 : 20, 2, 6),
+                padding: EdgeInsets.fromLTRB(
+                  2,
+                  (idx == 0 ? 10 : 18) * listScale,
+                  2,
+                  6 * listScale,
+                ),
                 child: Row(
                   children: [
                     Expanded(
@@ -1835,6 +1852,23 @@ class _HomeScreenState extends State<HomeScreen> {
                               widget.client.hostColor(section.hostId!),
                             ),
                           ],
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF232329),
+                              borderRadius: BorderRadius.circular(99),
+                            ),
+                            child: Text(
+                              '$totalInSection',
+                              style: const TextStyle(
+                                color: Color(0xFFA1A1AA),
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
                           if (unreadInSection > 0) ...[
                             const SizedBox(width: 6),
                             Container(
@@ -1845,10 +1879,10 @@ class _HomeScreenState extends State<HomeScreen> {
                                 borderRadius: BorderRadius.circular(99),
                               ),
                               child: Text(
-                                '$unreadInSection',
+                                '未读 $unreadInSection',
                                 style: const TextStyle(
                                   color: Color(0xFFC7D2FE),
-                                  fontSize: 10.5,
+                                  fontSize: 10,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
@@ -1909,11 +1943,13 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         );
       },
+    ),
     );
   }
 
   Widget _buildThreadRow(CodexThread thread) {
     final c = widget.client;
+    final listScale = c.listScale.clamp(0.5, 1.5);
     final meta = c.getThreadMeta(thread.hostId, thread.id);
     final isUnread = c.isThreadUnread(thread);
     final isPinned = meta.pinned ?? thread.pinned;
@@ -1936,16 +1972,16 @@ class _HomeScreenState extends State<HomeScreen> {
       onTap: () => _openThread(thread),
       onLongPress: () => _openThreadActions(thread),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 10),
+        padding: EdgeInsets.symmetric(horizontal: 2, vertical: 10 * listScale),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // Unread dot slot
             Padding(
-              padding: const EdgeInsets.only(top: 8, right: 8),
+              padding: EdgeInsets.only(top: 8 * listScale, right: 8 * listScale),
               child: Container(
-                width: 6.5,
-                height: 6.5,
+                width: 6.5 * listScale,
+                height: 6.5 * listScale,
                 decoration: BoxDecoration(
                   color: isUnread
                       ? const Color(0xFF818CF8)
@@ -2023,7 +2059,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 4),
+                  SizedBox(height: 4 * listScale),
                   Row(
                     children: [
                       if (_draftThreadKeys.contains('${thread.hostId}_${thread.id}')) ...[

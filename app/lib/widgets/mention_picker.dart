@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/codex_client.dart';
@@ -472,7 +473,8 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
   Widget build(BuildContext context) {
     final items = _buildItems();
     final subTabs = _secondaryTabs();
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final mq = MediaQuery.of(context);
+    final bottomInset = math.max(mq.viewInsets.bottom, mq.viewPadding.bottom);
 
     return Container(
       height: MediaQuery.of(context).size.height * 0.78 + bottomInset,
