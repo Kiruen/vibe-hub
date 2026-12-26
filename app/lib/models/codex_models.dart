@@ -105,6 +105,10 @@ class CodexThread {
   }
 
   CodexThread copyWith({
+    String? id,
+    String? hostId,
+    String? cwd,
+    String? projectId,
     String? title,
     String? status,
     int? activeSince,
@@ -113,12 +117,12 @@ class CodexThread {
     bool? pinned,
   }) {
     return CodexThread(
-      id: id,
-      hostId: hostId,
+      id: id ?? this.id,
+      hostId: hostId ?? this.hostId,
       title: title ?? this.title,
       preview: preview,
-      cwd: cwd,
-      projectId: projectId,
+      cwd: cwd ?? this.cwd,
+      projectId: projectId ?? this.projectId,
       pinned: pinned ?? this.pinned,
       status: status ?? this.status,
       activeSince: clearActiveSince ? null : (activeSince ?? this.activeSince),

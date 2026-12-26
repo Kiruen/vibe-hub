@@ -46,6 +46,17 @@ class AttachmentDrafts {
     return result;
   });
 
+  Future<void> move(String from, String to) => _serial(() async {
+    final prefs = await SharedPreferences.getInstance();
+    final rows = prefs.getStringList('attachments:$from');
+    if (rows == null || rows.isEmpty || from == to) return;
+    if (prefs.getStringList('attachments:$to')?.isNotEmpty == true ||
+        !await prefs.setStringList('attachments:$to', rows)) {
+      throw FileSystemException('无法写入目标项目');
+    }
+    await prefs.remove('attachments:$from');
+  });
+
   Future<void> save(String key, List<PendingAttachment> items) {
     final snapshot = List.of(items);
     return _serial(() async {

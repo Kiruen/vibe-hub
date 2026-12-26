@@ -38,6 +38,48 @@ class _Client extends CodexClient {
 }
 
 void main() {
+  testWidgets('draft keeps text and sends to the selected host and directory', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(390, 820));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final client = _Client();
+    for (final host in ['local', 'remote']) {
+      client.hosts[host] = CodexHost(
+        id: host, name: host, online: true, threads: {},
+        projects: [CodexProject(id: 'p', name: 'Project $host', path: '/$host')],
+      );
+    }
+    final draft = CodexThread.fromJson({
+      'id': '', 'hostId': 'local', 'title': '新对话', 'projectId': 'p', 'cwd': '/local',
+    });
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: draft)));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'keep this draft');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Project local'));
+    await tester.pumpAndSettle();
+    expect(find.text('原机器 · 原项目（默认）'), findsNothing);
+    await tester.tap(find.text('remote'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Project remote'));
+    await tester.pumpAndSettle();
+    expect(find.text('remote'), findsOneWidget);
+    expect(find.text('Project remote'), findsOneWidget);
+    expect(find.text('keep this draft'), findsOneWidget);
+    await tester.tap(find.textContaining('ChatGPT').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Codex').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Project remote'), findsOneWidget);
+    expect(find.text('keep this draft'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+    await tester.pump(const Duration(milliseconds: 400));
+    final (host, _, params) = client.calls.singleWhere((c) => c.$2 == 'thread.start');
+    expect(host, 'remote');
+    expect(params['cwd'], '/remote');
+    expect(find.byIcon(Icons.unfold_more_rounded), findsNothing);
+  });
+
   for (final destination in ['default', 'local', 'remote', 'cancel']) {
     testWidgets('branch from assistant reply: $destination', (tester) async {
       SharedPreferences.setMockInitialValues({});

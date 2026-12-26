@@ -40,6 +40,17 @@ void main() {
       expect(await open().load('b:chat'), isEmpty);
     },
   );
+  test('moving a draft keeps its files and never replaces another draft', () async {
+    final store = open();
+    await store.save('source', [a, c]);
+    await store.save('occupied', [b]);
+    await expectLater(store.move('source', 'occupied'), throwsA(isA<FileSystemException>()));
+    await store.move('source', 'target');
+    expect(await open().load('source'), isEmpty);
+    expect((await open().load('occupied')).single.bytes, b.bytes);
+    expect((await open().load('target')).map((item) => item.bytes), [a.bytes, c.bytes]);
+    expect(root.listSync(), hasLength(3));
+  });
   test('rapid remove and clear delete obsolete files', () async {
     final store = open();
     await Future.wait([

@@ -9,8 +9,9 @@ Future<BranchTarget?> showBranchTargetSheet(
   BuildContext context,
   CodexClient client,
   String sourceId,
-  CodexThread thread,
-) {
+  CodexThread thread, {
+  bool forDraft = false,
+}) {
   const muted = Color(0xFFA1A1AA);
   const accent = Color(0xFF93C5FD);
   return showModalBottomSheet<BranchTarget>(
@@ -39,6 +40,7 @@ Future<BranchTarget?> showBranchTargetSheet(
                   child: Text('选择机器和项目', style: TextStyle(
                     color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600)),
                 ),
+                if (!forDraft) ...[
                 ListTile(
                   enabled: online,
                   leading: const Icon(Icons.call_split_rounded, color: accent),
@@ -50,16 +52,19 @@ Future<BranchTarget?> showBranchTargetSheet(
                   onTap: () => Navigator.pop(ctx, (hostId: sourceId, project: null)),
                 ),
                 const Divider(color: Color(0xFF343438)),
+                ],
                 for (final host in client.hostList)
                   Builder(builder: (_) {
                     final projects = host.projects.where((p) => p.path.isNotEmpty &&
-                        (host.id != sourceId || p.id != current?.id)).toList();
+                        (forDraft || host.id != sourceId || p.id != current?.id)).toList();
                     final label = client.hostShortLabel(host.id);
                     final enabled = host.online && projects.isNotEmpty;
                     final hint = !host.online ? '离线' : projects.isEmpty
                         ? '无其他项目' : '${projects.length} 个项目';
                     return ExpansionTile(
                       key: PageStorageKey(host.id),
+                      initiallyExpanded: forDraft && host.id == sourceId && enabled &&
+                          (client.hosts.length == 1 || projects.length <= 4),
                       enabled: enabled,
                       leading: Icon(Icons.desktop_windows_outlined,
                           color: enabled ? client.hostColor(host.id) : muted, size: 21),
@@ -77,6 +82,9 @@ Future<BranchTarget?> showBranchTargetSheet(
                             contentPadding: const EdgeInsets.only(left: 40, right: 16),
                             leading: const Icon(Icons.folder_outlined, size: 19, color: muted),
                             title: Text(project.name, style: const TextStyle(color: Colors.white)),
+                            trailing: forDraft && host.id == sourceId && project.id == current?.id
+                                ? const Icon(Icons.check_rounded, color: accent)
+                                : null,
                             subtitle: Text(project.path, maxLines: 2, overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(fontSize: 12, color: muted)),
                             onTap: () => Navigator.pop(ctx, (hostId: host.id, project: project)),
@@ -84,7 +92,7 @@ Future<BranchTarget?> showBranchTargetSheet(
                       ],
                     );
                   }),
-                const Padding(
+                if (!forDraft) const Padding(
                   padding: EdgeInsets.fromLTRB(16, 8, 16, 16),
                   child: Text('跨机器仅复制到此回复为止的对话文字，不传输文件。',
                       style: TextStyle(color: muted, fontSize: 12)),

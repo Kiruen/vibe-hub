@@ -136,7 +136,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String? _highlightedItemId;
 
   String get _draftStorageKey => ChatScreen.draftKey(
-    _activeHostId, _threadId, widget.thread.cwd, chatGpt: _isChatGptDraft,
+    _activeHostId, _threadId, _isChatGptDraft ? widget.thread.cwd : _codexThread.cwd,
+    chatGpt: _isChatGptDraft,
   );
 
   Future<void> _restoreDraft() async {
@@ -389,6 +390,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   late String _threadId;
   late String _activeHostId;
+  late CodexThread _codexThread;
   late bool _isChatGptDraft;
   String? _chatGptConvId;
   String? _chatGptParentMsgId;
@@ -399,6 +401,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _threadId = widget.thread.id;
+    _codexThread = widget.thread;
     _isChatGptDraft = widget.initialChatGptMode;
     _activeHostId = _isChatGptDraft
         ? (widget.client.preferredChatGptHostId(
@@ -882,8 +885,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _applyResyncSnapshot(ThreadSnapshotData(
         hostId: hostId,
         threadId: (t['id'] ?? _threadId).toString(),
-        cwd: (t['cwd'] ?? widget.thread.cwd).toString(),
-        projectId: t['projectId']?.toString() ?? widget.thread.projectId,
+        cwd: (t['cwd'] ?? _codexThread.cwd).toString(),
+        projectId: t['projectId']?.toString() ?? _codexThread.projectId,
         title: (t['title'] ?? _title).toString(),
         status: (t['status'] ?? _status).toString(),
         provider: t['provider']?.toString(),
@@ -1167,9 +1170,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       backgroundColor: Colors.transparent,
       builder: (_) => MentionPickerSheet(
         client: widget.client,
-        currentHostId: widget.thread.hostId,
-        currentCwd: widget.thread.cwd,
-        currentThreadId: widget.thread.id,
+        currentHostId: _activeHostId,
+        currentCwd: _codexThread.cwd,
+        currentThreadId: _threadId,
         onSelect: (item) {
           final insert = '@${item.title} ';
           final text = _inputCtrl.text;
@@ -1286,7 +1289,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               )
             : await widget.client.startThread(
                 _activeHostId,
-                widget.thread.cwd,
+                _codexThread.cwd,
                 finalText,
                 attachments: atts,
                 messageId: messageId,
@@ -1300,6 +1303,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         if (newId.isEmpty) throw Exception('未收到新会话 ID，请检查连接');
         if (newId.isNotEmpty) {
           _threadId = newId;
+          if (!_isChatGptDraft) {
+            _codexThread = _codexThread.copyWith(id: newId);
+          }
           try {
             final snap = await widget.client.subscribeThread(targetHost, newId);
             if (mounted) _applyResyncSnapshot(snap);
@@ -1564,7 +1570,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     setState(() => _changingCommandApproval = true);
     try {
-      await widget.client.request(widget.thread.hostId,
+      await widget.client.request(_activeHostId,
           'thread.setCommandAutoApproval', {'threadId': _threadId, 'enabled': enabled});
       if (mounted) setState(() => _autoApproveCommands = enabled);
     } catch (e) {
@@ -1598,9 +1604,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final project = widget.client.findProject(widget.thread.projectId);
+    final project = widget.client.hosts[_activeHostId]?.projects.where((p) =>
+        _codexThread.projectId == null ? p.path == _codexThread.cwd : p.id == _codexThread.projectId).firstOrNull;
     final subtitle = project?.name ??
-        widget.thread.cwd
+        _codexThread.cwd
             .split(RegExp(r'[\\/]'))
             .where((s) => s.isNotEmpty)
             .lastOrNull ??
@@ -1718,7 +1725,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final recent = c.allThreads
         .where((t) =>
             !t.isArchived &&
-            t.id != widget.thread.id &&
+            t.id != _threadId &&
             !c.getThreadMeta(t.hostId, t.id).hidden)
         .toList();
     // Put active threads first, then most recent
@@ -1820,6 +1827,56 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _chooseDraftTarget() async {
+    if (!_isDraft || _isChatGptDraft || _sending || _restoringDraft) return;
+    _unfocus();
+    final client = widget.client;
+    final target = await showBranchTargetSheet(
+      context, client, _activeHostId, _codexThread, forDraft: true,
+    );
+    final project = target?.project;
+    if (!mounted || target == null || project == null) return;
+    final next = _codexThread.copyWith(
+      hostId: target.hostId, cwd: project.path, projectId: project.id,
+    );
+    final oldKey = _draftStorageKey;
+    final nextKey = ChatScreen.draftKey(next.hostId, '', next.cwd);
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted || !_isDraft || _isChatGptDraft || _sending || _restoringDraft ||
+        oldKey != _draftStorageKey) return;
+    void select() {
+      if (_activeHostId != next.hostId) {
+        _selectedProvider = 'codex';
+        _selectedModel = null;
+        _selectedEffort = null;
+      }
+      _activeHostId = next.hostId;
+      _codexThread = next;
+      _error = null;
+    }
+
+    if (oldKey == nextKey) {
+      setState(select);
+    } else if (prefs.containsKey(nextKey) ||
+        (prefs.getStringList('attachments:$nextKey')?.isNotEmpty ?? false)) {
+      _switchDraft(select);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已恢复目标项目的草稿，原草稿仍保留在原项目')),
+      );
+    } else {
+      // Move the current composer only when the destination has no saved draft.
+      setState(select);
+      _flushDraft();
+      unawaited(_writeTextDraft(oldKey, ''));
+      if (_pendingAttachments.isNotEmpty && Platform.isAndroid) {
+        unawaited(AttachmentDrafts.shared.move(oldKey, nextKey).catchError((Object e) {
+          if (mounted) setState(() => _error = '移动附件草稿失败: $e');
+        }));
+      }
+    }
+    unawaited(client.recordProjectUsage(next.hostId, next.projectId));
+  }
+
   Widget _buildTopBar(String subtitle) {
     final c = widget.client;
     final hostId = _activeHostId;
@@ -1827,7 +1884,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final hostLabel = c.hostShortLabel(hostId);
     final hostTransport = c.transportForHost(hostId);
     final hostRtt = c.rttForHost(hostId);
-    final tMeta = c.getThreadMeta(hostId, widget.thread.id);
+    final tMeta = c.getThreadMeta(hostId, _threadId);
     final displayTitle = tMeta.alias ?? _title;
 
     return Padding(
@@ -1861,7 +1918,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   isScrollControlled: true,
                   backgroundColor: Colors.transparent,
                   builder: (_) =>
-                      ThreadActionSheet(client: c, thread: widget.thread),
+                      ThreadActionSheet(client: c, thread: c.hosts[hostId]?.threads[_threadId] ?? _codexThread),
                 );
               },
               child: Column(
@@ -1889,14 +1946,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   if (_isDraft)
                     Padding(
                       padding: const EdgeInsets.only(top: 4),
-                      child: Row(
+                      child: Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        runSpacing: 4,
                         children: [
                           GestureDetector(
                             onTap: () {
                               HapticFeedback.selectionClick();
                               _switchDraft(() {
                                 _isChatGptDraft = false;
-                                _activeHostId = widget.thread.hostId;
+                                _activeHostId = _codexThread.hostId;
                                 _selectedModel = null;
                                 _selectedEffort = null;
                               });
@@ -1989,37 +2048,41 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           ],
                         ],
                       ),
-                    )
-                  else ...[
-                    const SizedBox(height: 2),
-                    Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: hostColor.withValues(alpha: 0.15),
-                          borderRadius: BorderRadius.circular(5),
+                    ),
+                  if (!_isChatGptDraft || !_isDraft)
+                    InkWell(
+                      onTap: _isDraft && !_sending && !_restoringDraft ? _chooseDraftTarget : null,
+                      child: Padding(
+                        padding: EdgeInsets.only(top: _isDraft ? 6 : 2, bottom: _isDraft ? 6 : 0),
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: hostColor.withValues(alpha: 0.15),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: Text(hostLabel, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(color: hostColor, fontSize: 11, fontWeight: FontWeight.w600)),
+                              ),
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              flex: 3,
+                              child: Text(
+                                subtitle.isEmpty && _isDraft ? '选择项目' : subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12),
+                              ),
+                            ),
+                            if (_isDraft)
+                              const Icon(Icons.unfold_more_rounded, size: 16, color: Color(0xFFA1A1AA)),
+                          ],
                         ),
-                        child: Text(hostLabel, style: TextStyle(color: hostColor,
-                          fontSize: 11, fontWeight: FontWeight.w600)),
                       ),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          subtitle.isNotEmpty
-                              ? subtitle
-                              : '',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xFF8E8E93),
-                            fontSize: 12,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  ],
+                    ),
                 ],
               ),
             ),
@@ -2915,7 +2978,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (_threadId.isEmpty || _forking) return;
     final sourceId = _activeHostId;
     final threadId = _threadId;
-    final source = widget.client.hosts[sourceId]?.threads[threadId] ?? widget.thread;
+    final source = widget.client.hosts[sourceId]?.threads[threadId] ?? _codexThread;
     final target = await showBranchTargetSheet(context, widget.client, sourceId, source);
     if (!mounted || target == null || _forking ||
         _threadId != threadId || _activeHostId != sourceId) return;
@@ -3193,7 +3256,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         minChildSize: 0.4,
         maxChildSize: 0.94,
         builder: (ctx, scrollController) => FutureBuilder<Map<String, dynamic>>(
-          future: widget.client.readTextFile(widget.thread.hostId, link),
+          future: widget.client.readTextFile(_activeHostId, link),
           builder: (ctx, snap) {
             final title = snap.data?['name']?.toString() ?? label;
             return Column(
@@ -3584,7 +3647,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         separatorBuilder: (_, __) => const SizedBox(width: 6),
         itemBuilder: (_, idx) {
           final m = _pendingMentions[idx];
-          final isCross = m.kind == 'thread' && m.hostId != widget.thread.hostId;
+          final isCross = m.kind == 'thread' && m.hostId != _activeHostId;
           final badgeColor = m.kind == 'thread'
               ? widget.client.hostColor(m.hostId)
               : const Color(0xFFA5B4FC);
