@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 
@@ -12,72 +12,170 @@ export class RpcError extends Error {
   }
 }
 
+const RUNTIME_CHECK_INTERVAL = 30_000;
+const RUNTIME_IDLE_TIME = 5_000;
+
+function runtimeFile(path) {
+  try {
+    const file = statSync(path, { throwIfNoEntry: false });
+    if (file?.isFile() && file.size > 0) return file;
+  } catch {
+    // A desktop update can rename or remove a cache directory while we scan it.
+  }
+  return null;
+}
+
+function windowsRuntime(binary) {
+  const files = [binary, ...['codex-code-mode-host.exe', 'codex-command-runner.exe']
+    .map(name => join(dirname(binary), name))].map(runtimeFile);
+  if (files.some(file => !file)) return null;
+  return {
+    binary,
+    updatedAt: files[0].mtimeMs,
+    key: JSON.stringify([binary, ...files.map(file => [file.mtimeMs, file.size, file.ino])]),
+  };
+}
+
+export function resolveCodexRuntimes(env = process.env, platform = process.platform) {
+  const runtimes = [];
+  if (env.CODEX_BIN) {
+    const binary = resolve(env.CODEX_BIN);
+    const file = runtimeFile(binary);
+    if (file) runtimes.push({ binary, key: JSON.stringify([binary, file.mtimeMs, file.size, file.ino]) });
+  }
+  if (platform === 'win32' && env.LOCALAPPDATA) {
+    const binRoot = join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
+    let directories = [];
+    try { directories = readdirSync(binRoot); } catch {}
+    const cached = [binRoot, ...directories.map(name => join(binRoot, name))]
+      .map(directory => windowsRuntime(join(directory, 'codex.exe')))
+      .filter(Boolean)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    runtimes.push(...cached);
+  }
+  runtimes.push({ binary: 'codex', key: 'codex' });
+  const seen = new Set();
+  return runtimes.filter(({ binary }) => {
+    if (seen.has(binary)) return false;
+    seen.add(binary);
+    return true;
+  });
+}
+
 export function resolveCodexBinary() {
-  if (process.env.CODEX_BIN && existsSync(process.env.CODEX_BIN)) {
-    return process.env.CODEX_BIN;
-  }
-  const localAppData = process.env.LOCALAPPDATA;
-  if (localAppData) {
-    const binRoot = join(localAppData, 'OpenAI', 'Codex', 'bin');
-    if (existsSync(binRoot)) {
-      try {
-        const candidates = readdirSync(binRoot)
-          .map((dir) => join(binRoot, dir, 'codex.exe'))
-          .filter((p) => existsSync(p))
-          .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-        if (candidates.length > 0) return candidates[0];
-      } catch {}
-    }
-  }
-  return 'codex';
+  return resolveCodexRuntimes()[0].binary;
 }
 
 export class AppServer extends EventEmitter {
-  constructor(home) {
+  constructor(home, resolveRuntimes = resolveCodexRuntimes) {
     super();
     this.home = home;
-    this.binary = resolveCodexBinary();
+    this.resolveRuntimes = resolveRuntimes;
     this.serial = 0;
     this.pending = new Map();
+    this.activeTurns = new Set();
     this.ready = null;
     this.child = null;
+    this.transport = null;
+    this.lastActivity = 0;
+    this.nextRuntimeCheck = 0;
+    this.preferredRuntime = null;
   }
 
   ensure() {
-    this.ready ??= this.connect().catch((error) => {
-      this.ready = null;
-      throw error;
-    });
+    const now = Date.now();
+    if (this.transport === 'stdio' && now >= this.nextRuntimeCheck &&
+        now - this.lastActivity >= RUNTIME_IDLE_TIME && !this.pending.size && !this.activeTurns.size) {
+      this.nextRuntimeCheck = now + RUNTIME_CHECK_INTERVAL;
+      const runtimes = this.resolveRuntimes();
+      if (this.preferredRuntime !== runtimes[0].key) {
+        this.ready = this.replaceRuntime(runtimes);
+      }
+    }
+    this.ready ??= this.start();
     return this.ready;
   }
 
-  async connect() {
-    const override = process.env.CODEX_APP_SERVER_SOCKET;
-    const sock = override || join(this.home, 'app-server-control', 'app-server-control.sock');
-    if (override || existsSync(sock)) {
-      try {
-        await this.open(['app-server', 'proxy', '--sock', sock], 2_500);
-        console.log('[rpc] connected to local codex socket:', sock);
-        return;
-      } catch (error) {
-        if (override) throw error;
-      }
-    }
-    await this.open(
-      ['-c', 'thread_unload_delay_secs=2', 'app-server', '--listen', 'stdio://', '--disable', 'remote_control'],
-      20_000,
-    );
-    console.log('[rpc] connected to codex stdio:', this.binary);
+  start(runtimes) {
+    return this.connect(runtimes).catch((error) => {
+      this.ready = null;
+      throw error;
+    });
   }
 
-  async open(args, timeout) {
+  async replaceRuntime(runtimes) {
+    const previous = this.child;
+    this.transport = null;
+    // Serialize callers behind the replacement handshake. Closing a stdio server
+    // at idle also releases its writers before the new server resumes a thread.
+    try {
+      const exited = await new Promise(resolveExit => {
+        const onExit = () => {
+          clearTimeout(timer);
+          resolveExit(true);
+        };
+        const timer = setTimeout(() => {
+          previous.off('exit', onExit);
+          resolveExit(false);
+        }, 5000);
+        previous.once('exit', onExit);
+        previous.kill();
+      });
+      if (!exited && this.child === previous) {
+        this.transport = 'stdio';
+        console.warn('[rpc] deferred runtime update while the old Codex process is still running');
+        return;
+      }
+      await this.connect(runtimes);
+    } catch (error) {
+      this.ready = null;
+      throw error;
+    }
+  }
+
+  async connect(runtimes = this.resolveRuntimes()) {
+    const override = process.env.CODEX_APP_SERVER_SOCKET;
+    const sock = override || join(this.home, 'app-server-control', 'app-server-control.sock');
+    let lastError;
+    if (override || existsSync(sock)) {
+      for (const { binary } of runtimes) {
+        try {
+          await this.open(binary, ['app-server', 'proxy', '--sock', sock], 2_500);
+          this.transport = 'socket';
+          console.log('[rpc] connected to local codex socket:', sock);
+          return;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (override) throw lastError;
+    }
+    for (const [index, { binary }] of runtimes.entries()) {
+      try {
+        await this.open(binary,
+          ['-c', 'thread_unload_delay_secs=2', 'app-server', '--listen', 'stdio://', '--disable', 'remote_control'],
+          index < runtimes.length - 1 ? 7_500 : 20_000);
+        this.transport = 'stdio';
+        this.preferredRuntime = runtimes[0].key;
+        this.nextRuntimeCheck = Date.now() + RUNTIME_CHECK_INTERVAL;
+        console.log('[rpc] connected to codex stdio:', binary);
+        return;
+      } catch (error) {
+        lastError = error;
+        console.warn('[rpc] Codex startup failed:', error.message);
+      }
+    }
+    throw lastError;
+  }
+
+  async open(binary, args, timeout) {
     const env = { ...process.env, CODEX_HOME: this.home };
     for (const key of Object.keys(env)) {
       if (/^(?:RELAY_URL|BRIDGE_TOKEN|ACCESS_TOKEN|DIRECT_TOKEN|BRIDGE_ID|BRIDGE_NAME)$/i.test(key)) {
         delete env[key];
       }
     }
-    const child = spawn(this.binary, args, {
+    const child = spawn(binary, args, {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       env,
@@ -96,7 +194,9 @@ export class AppServer extends EventEmitter {
     const reset = () => {
       if (this.child !== child) return;
       this.child = null;
-      if (initialized) this.ready = null;
+      if (initialized && this.transport) this.ready = null;
+      this.transport = null;
+      this.activeTurns.clear();
       for (const { reject, timer } of this.pending.values()) {
         clearTimeout(timer);
         reject(Object.assign(new Error('本机 Codex 进程已断开，请核对送达状态'), { uncertain: true }));
@@ -119,7 +219,7 @@ export class AppServer extends EventEmitter {
       initialized = true;
     } catch (error) {
       child.kill();
-      throw new Error(`无法启动本机 Codex (${this.binary})`, { cause: error });
+      throw new Error(`无法启动本机 Codex (${binary})`, { cause: error });
     }
   }
 
@@ -129,6 +229,9 @@ export class AppServer extends EventEmitter {
   }
 
   call(method, params, timeout = 25_000) {
+    if (/^(turn\/|thread\/(?:start|resume|fork|unsubscribe)$)/.test(method)) {
+      this.lastActivity = Date.now();
+    }
     return new Promise((resolve, reject) => {
       const id = ++this.serial;
       const timer = setTimeout(() => {
@@ -175,6 +278,15 @@ export class AppServer extends EventEmitter {
       return;
     }
     if (record.method) {
+      const turnId = record.params?.turn?.id;
+      if (turnId && record.method === 'turn/started') {
+        this.activeTurns.add(turnId);
+        this.lastActivity = Date.now();
+      }
+      if (turnId && record.method === 'turn/completed') {
+        this.activeTurns.delete(turnId);
+        this.lastActivity = Date.now();
+      }
       this.emit('notification', record.method, record.params ?? {});
       return;
     }

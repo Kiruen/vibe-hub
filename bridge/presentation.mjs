@@ -202,10 +202,20 @@ export function toMobileItem(item, hint, onMediaPath) {
       text = textParts.join('\n');
       break;
     }
-    case 'agentMessage':
+    case 'agentMessage': {
       kind = 'assistant';
       text = item.text || '';
+      const browserCompletion = /^::browser-complete\{title=(".+")\}$/.exec(text.trim());
+      if (browserCompletion) {
+        try {
+          text = JSON.parse(browserCompletion[1]);
+          kind = 'system';
+        } catch {
+          // Preserve malformed or quoted directive examples as assistant text.
+        }
+      }
       break;
+    }
     case 'plan':
       kind = 'plan';
       title = '执行计划';
