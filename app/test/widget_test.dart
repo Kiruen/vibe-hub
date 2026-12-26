@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:vibe_hub/main.dart';
 import 'package:vibe_hub/screens/settings_screen.dart';
 import 'package:vibe_hub/services/codex_client.dart';
@@ -9,6 +10,13 @@ void main() {
   testWidgets(
     'Settings tabs allow direct access and preserve connection edits',
     (tester) async {
+      PackageInfo.setMockInitialValues(
+        appName: 'VibeHub',
+        packageName: 'com.capable.vibe_hub',
+        version: '9.8.7',
+        buildNumber: '432',
+        buildSignature: '',
+      );
       final client = CodexClient();
       addTearDown(client.dispose);
       await tester.pumpWidget(
@@ -29,6 +37,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text(tab.$2), findsOneWidget);
       }
+      expect(find.text('VibeHub v9.8.7 (432)'), findsOneWidget);
       await tester.tap(find.text('连接'));
       await tester.pumpAndSettle();
       expect(

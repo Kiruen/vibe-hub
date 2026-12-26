@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../widgets/host_backup_card.dart';
@@ -18,6 +19,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _directUrlsCtrl;
   late final TextEditingController _relayCtrl;
   late final TextEditingController _tokenCtrl;
+  late final Future<PackageInfo> _packageInfo = PackageInfo.fromPlatform();
   bool _obscureToken = true;
 
   @override
@@ -549,17 +551,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ),
                       const Divider(color: Color(0xFF232328), height: 1),
-                      const ListTile(
-                        title: Text(
+                      ListTile(
+                        title: const Text(
                           '版本',
                           style: TextStyle(color: Colors.white, fontSize: 14.5),
                         ),
-                        trailing: Text(
-                          'VibeHub v2.4.4',
-                          style: TextStyle(
-                            color: Color(0xFF8E8E93),
-                            fontSize: 12.5,
-                          ),
+                        trailing: FutureBuilder<PackageInfo>(
+                          future: _packageInfo,
+                          builder: (context, snapshot) {
+                            final info = snapshot.data;
+                            var label = '读取中…';
+                            if (info != null && info.version.isNotEmpty) {
+                              final build = info.buildNumber;
+                              label = 'VibeHub v${info.version}';
+                              if (build.isNotEmpty) label += ' ($build)';
+                            } else if (snapshot.connectionState == ConnectionState.done) {
+                              label = '暂不可用';
+                            }
+                            return Text(
+                              label,
+                              style: const TextStyle(
+                                color: Color(0xFF8E8E93),
+                                fontSize: 12.5,
+                              ),
+                            );
+                          },
                         ),
                       ),
                     ],
