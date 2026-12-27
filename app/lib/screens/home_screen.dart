@@ -1217,117 +1217,132 @@ class _HomeScreenState extends State<HomeScreen> {
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
-      child: Row(
-        children: [
-          GestureDetector(
-            onTap: () {
-              HapticFeedback.lightImpact();
-              _scaffoldKey.currentState?.openDrawer();
-            },
-            child: Container(
-              width: 44,
-              height: 44,
-              decoration: const BoxDecoration(
-                color: Color(0xFF1C1C1E),
-                shape: BoxShape.circle,
+      child: SizedBox(
+        height: 44,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Align(
+              alignment: Alignment.centerLeft,
+              child: GestureDetector(
+                onTap: () {
+                  HapticFeedback.lightImpact();
+                  _scaffoldKey.currentState?.openDrawer();
+                },
+                child: Container(
+                  width: 44,
+                  height: 44,
+                  decoration: const BoxDecoration(
+                    color: Color(0xFF1C1C1E),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          width: 18,
+                          height: 2,
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        Container(
+                          width: 12,
+                          height: 2,
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-              child: Center(
+            ),
+            GestureDetector(
+              onTap: _openConnectionSheet,
+              behavior: HitTestBehavior.opaque,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Container(
-                      width: 18,
-                      height: 2,
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
+                    const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        SizedBox(width: 4),
+                        Text(
+                          'VibeHub',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 18.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.3,
+                            height: 1.05,
+                          ),
+                        ),
+                        SizedBox(width: 2),
+                        Icon(Icons.keyboard_arrow_down_rounded,
+                            color: Color(0xFFA1A1AA), size: 17),
+                      ],
                     ),
-                    const SizedBox(height: 5),
-                    Container(
-                      width: 12,
-                      height: 2,
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(2),
+                    if (_appVersion.isNotEmpty) ...[
+                      const SizedBox(height: 2.5),
+                      Text(
+                        _appVersion,
+                        style: const TextStyle(
+                          color: Color(0xFF8B8B94),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: 0.35,
+                          height: 1.0,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),
             ),
-          ),
-          const Spacer(),
-          GestureDetector(
-            onTap: _openConnectionSheet,
-            behavior: HitTestBehavior.opaque,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            Align(
+              alignment: Alignment.centerRight,
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Text(
-                    'VibeHub',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 19,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: -0.2,
+                  IconButton(
+                    tooltip: 'Jarvis',
+                    onPressed: _openJarvis,
+                    icon: const Icon(Icons.graphic_eq_rounded,
+                        color: Color(0xFF65DCBA)),
+                  ),
+                  GestureDetector(
+                    onTap: () {
+                      HapticFeedback.lightImpact();
+                      setState(() => _searchMode = true);
+                    },
+                    child: Container(
+                      width: 44,
+                      height: 44,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFF1C1C1E),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.search_rounded,
+                          color: Colors.white, size: 22),
                     ),
                   ),
-                  if (_appVersion.isNotEmpty) ...[
-                    const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 5, vertical: 1.5),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF1C1C22),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(
-                            color: const Color(0xFF2E2E36), width: 0.75),
-                      ),
-                      child: Text(
-                        _appVersion,
-                        style: const TextStyle(
-                          color: Color(0xFFA1A1AA),
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w500,
-                          height: 1.1,
-                        ),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(width: 3),
-                  const Icon(Icons.keyboard_arrow_down_rounded,
-                      color: Color(0xFFA1A1AA), size: 18),
                 ],
               ),
             ),
-          ),
-          const Spacer(),
-          IconButton(
-            tooltip: 'Jarvis',
-            onPressed: _openJarvis,
-            icon: const Icon(Icons.graphic_eq_rounded, color: Color(0xFF65DCBA)),
-          ),
-          GestureDetector(
-            onTap: () {
-              HapticFeedback.lightImpact();
-              setState(() => _searchMode = true);
-            },
-            child: Container(
-              width: 44,
-              height: 44,
-              decoration: const BoxDecoration(
-                color: Color(0xFF1C1C1E),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(Icons.search_rounded,
-                  color: Colors.white, size: 22),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
