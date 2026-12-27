@@ -1,9 +1,16 @@
+import 'dart:typed_data';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/thread_notes.dart';
+import 'attachment_widgets.dart';
+import 'rich_markdown.dart';
+
+final _noteAttachmentMarker = RegExp(r'\[\[附件:(\d+)\]\]');
 
 void _message(BuildContext context, String text) {
   if (!context.mounted) return;
@@ -37,6 +44,8 @@ class NotebookMenu extends StatelessWidget {
     this.canClip,
     this.onClip,
     this.readDesktopDraft,
+    this.onJump,
+    this.projectScope,
   });
 
   final CodexClient client;
@@ -48,11 +57,13 @@ class NotebookMenu extends StatelessWidget {
   final bool Function()? canClip;
   final ValueChanged<String>? onClip;
   final Future<String?> Function()? readDesktopDraft;
+  final ValueChanged<CodexThread>? onJump;
+  final NoteScope? projectScope;
 
   Future<void> _select(BuildContext context, String action) async {
     switch (action) {
       case 'list_notes':
-        final selection = await showModalBottomSheet<(String, CodexThread?)>(
+        final selection = await showModalBottomSheet<(String, CodexThread?, bool)>(
           context: context,
           useSafeArea: true,
           isScrollControlled: true,
@@ -61,12 +72,22 @@ class NotebookMenu extends StatelessWidget {
           builder: (_) => _NotebookSheet(menu: this),
         );
         if (!context.mounted || selection == null) return;
-        await onRestore(selection.$1, selection.$2);
+        if (selection.$3) {
+          final thread = selection.$2;
+          if (thread != null) onJump?.call(thread);
+        } else {
+          await onRestore(selection.$1, selection.$2);
+        }
       case 'new_note':
-        if (await _edit(context, scope, initial: readDraft()) &&
-            context.mounted) {
+        if (await _edit(context, scope) && context.mounted) {
           onChanged?.call();
         }
+      case 'machine_note':
+        final host = scope.hostId;
+        if (host != null && await _edit(context, NoteScope.machine(host)) && context.mounted) onChanged?.call();
+      case 'project_note':
+        final project = projectScope;
+        if (project != null && await _edit(context, project) && context.mounted) onChanged?.call();
       case 'draft_note':
         await addNote(context, scope, readDraft());
         if (context.mounted) onChanged?.call();
@@ -106,6 +127,10 @@ class NotebookMenu extends StatelessWidget {
           value: 'new_note',
           child: Text(scope.isGlobal ? '加全局笔记' : '加笔记'),
         ),
+        if (projectScope != null)
+          const PopupMenuItem(value: 'project_note', child: Text('加项目笔记')),
+        if (scope.hostId != null)
+          const PopupMenuItem(value: 'machine_note', child: Text('加机器笔记')),
         PopupMenuItem(
           value: 'draft_note',
           enabled: readDraft().trim().isNotEmpty,
@@ -181,85 +206,235 @@ class _DesktopDraftDialogState extends State<_DesktopDraftDialog> {
       );
 }
 
-Future<bool> _edit(
-  BuildContext context,
-  NoteScope scope, {
-  ThreadNote? note,
-  String initial = '',
-}) async {
-  var text = note?.text ?? initial;
-  var saving = false;
-  String? error;
-  return await showDialog<bool>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, update) => PopScope(
-            canPop: !saving,
-            child: AlertDialog(
-              scrollable: true,
-              backgroundColor: const Color(0xff1c1c1f),
-              title: Text(
-                note != null
-                    ? '编辑笔记'
-                    : scope.isGlobal
-                    ? '加全局笔记'
-                    : '加笔记',
-              ),
-              content: SizedBox(
-                width: double.maxFinite,
-                child: TextFormField(
-                  initialValue: text,
-                  autofocus: true,
-                  minLines: 3,
-                  maxLines: 8,
-                  readOnly: saving,
-                  decoration: InputDecoration(
-                    hintText: scope.isGlobal ? '全局笔记' : '对话笔记',
-                    errorText: error,
-                    border: const OutlineInputBorder(),
-                  ),
-                  onChanged: (value) => update(() {
-                    text = value;
-                    error = null;
-                  }),
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: saving ? null : () => Navigator.pop(ctx),
-                  child: const Text('取消'),
-                ),
-                FilledButton(
-                  onPressed: saving || text.trim().isEmpty
-                      ? null
-                      : () async {
-                          if (saving) return;
-                          update(() => saving = true);
-                          try {
-                            final store = ThreadNotesStore.shared;
-                            if (note == null) {
-                              await store.add(scope.key, text);
-                            } else {
-                              await store.update(scope.key, note.id, text);
-                            }
-                            if (ctx.mounted) Navigator.pop(ctx, true);
-                          } catch (_) {
-                            if (ctx.mounted)
-                              update(() {
-                                saving = false;
-                                error = '保存失败，请重试';
-                              });
-                          }
-                        },
-                  child: const Text('保存'),
-                ),
-              ],
+Future<bool> _edit(BuildContext context, NoteScope scope, {ThreadNote? note}) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (_) => _NoteEditor(scope: scope, note: note),
+    ) ?? false;
+
+class _NoteEditor extends StatefulWidget {
+  const _NoteEditor({required this.scope, this.note});
+
+  final NoteScope scope;
+  final ThreadNote? note;
+
+  @override
+  State<_NoteEditor> createState() => _NoteEditorState();
+}
+
+class _NoteEditorState extends State<_NoteEditor> {
+  final store = ThreadNotesStore.shared;
+  late final _text = TextEditingController(text: widget.note?.text ?? '');
+  final _files = <PendingAttachment>[];
+  bool _loading = false;
+  bool _saving = false;
+  bool _preview = false;
+  bool _mediaChanged = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final note = widget.note;
+    if (note != null && note.attachmentCount > 0) {
+      _loading = true;
+      _restore(note);
+    }
+  }
+
+  Future<void> _restore(ThreadNote note) async {
+    try {
+      final files = await store.attachments(note);
+      if (!mounted) return;
+      setState(() {
+        _files.addAll(files);
+        if (files.length != note.attachmentCount) _error = '部分附件无法读取';
+      });
+    } catch (_) {
+      if (mounted) setState(() => _error = '附件无法读取');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  void _insert(String left, [String? right, String placeholder = '文字']) {
+    final current = _text.text;
+    final selection = _text.selection;
+    final from = selection.isValid ? selection.start : current.length;
+    final to = selection.isValid ? selection.end : current.length;
+    final selected = from == to ? placeholder : current.substring(from, to);
+    final value = right == null ? left : '$left$selected$right';
+    setState(() => _text.value = TextEditingValue(
+      text: current.replaceRange(from, to, value),
+      selection: right == null
+          ? TextSelection.collapsed(offset: from + value.length)
+          : TextSelection(baseOffset: from + left.length, extentOffset: from + left.length + selected.length),
+    ));
+  }
+
+  Future<void> _pickFiles(bool images) async {
+    try {
+      final picked = await FilePicker.platform.pickFiles(
+        type: images ? FileType.image : FileType.any,
+        withData: true,
+        allowMultiple: true,
+      );
+      if (!mounted || picked == null) return;
+      final files = picked.files.where((file) =>
+        file.bytes?.isNotEmpty == true && file.size <= 15 * 1024 * 1024).toList();
+      if (files.length != picked.count || _files.length + files.length > 10) {
+        setState(() => _error = '每条笔记最多 10 个附件，单个附件不超过 15 MB');
+        return;
+      }
+      _mediaChanged = true;
+      for (final file in files) {
+        _files.add(PendingAttachment(kind: images ? 'image' : 'file', name: file.name,
+          mime: images ? 'image/${file.extension ?? 'jpeg'}' : 'application/octet-stream',
+          bytes: file.bytes!));
+        _insert('\n[[附件:${_files.length}]]\n');
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法打开附件选择器');
+    }
+  }
+
+  void _remove(int index) {
+    _mediaChanged = true;
+    setState(() {
+      _files.removeAt(index);
+      _text.text = _text.text.replaceAllMapped(_noteAttachmentMarker, (m) {
+        final n = int.parse(m[1]!);
+        if (n == index + 1) return '';
+        return n > index + 1 ? '[[附件:${n - 1}]]' : m[0]!;
+      });
+    });
+  }
+
+  void _open(PendingAttachment file) async {
+    final bytes = file.bytes is Uint8List ? file.bytes as Uint8List : Uint8List.fromList(file.bytes);
+    if (file.isImage) {
+      openImageLightbox(context, bytes: bytes, title: file.name);
+      return;
+    }
+    try {
+      await FilePicker.platform.saveFile(fileName: file.name, bytes: bytes);
+    } catch (_) {
+      if (mounted) _message(context, '无法保存附件');
+    }
+  }
+
+  Widget _chip(int index, {bool edit = false}) {
+    final file = _files[index];
+    return InputChip(
+      avatar: Icon(file.isImage ? Icons.image_outlined : Icons.attach_file, size: 16),
+      label: Text(file.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+      onPressed: () => _open(file),
+      onDeleted: edit ? () => _remove(index) : null,
+    );
+  }
+
+  List<Widget> _formatted() {
+    final children = <Widget>[];
+    final seen = <int>{};
+    var offset = 0;
+    for (final match in _noteAttachmentMarker.allMatches(_text.text)) {
+      final index = int.parse(match[1]!) - 1;
+      if (index < 0 || index >= _files.length) continue;
+      if (match.start > offset) {
+        children.add(RichMarkdownView(data: _text.text.substring(offset, match.start)));
+      }
+      final file = _files[index];
+      if (file.isImage) {
+        children.add(GestureDetector(
+          onTap: () => _open(file),
+          child: Image.memory(Uint8List.fromList(file.bytes), height: 130, fit: BoxFit.contain),
+        ));
+      } else {
+        children.add(_chip(index));
+      }
+      seen.add(index);
+      offset = match.end;
+    }
+    if (offset < _text.text.length) children.add(RichMarkdownView(data: _text.text.substring(offset)));
+    for (var i = 0; i < _files.length; i++) {
+      if (!seen.contains(i)) children.add(_chip(i));
+    }
+    return children;
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() { _saving = true; _error = null; });
+    try {
+      final note = widget.note;
+      if (note == null) {
+        await store.add(widget.scope.key, _text.text, attachments: _files);
+      } else {
+        await store.update(widget.scope.key, note.id, _text.text, attachments: _mediaChanged ? _files : null);
+      }
+      if (mounted) Navigator.pop(context, true);
+    } catch (_) {
+      if (mounted) setState(() { _saving = false; _error = '保存失败，请重试'; });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scope = widget.scope;
+    return AlertDialog(
+      scrollable: true,
+      title: Text(widget.note != null ? '编辑笔记' : scope.isGlobal ? '加全局笔记'
+        : scope.threadId != null ? '加笔记' : scope.projectId != null ? '加项目笔记' : '加机器笔记'),
+      content: SizedBox(width: 440, child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Wrap(children: [
+            IconButton(tooltip: '粗体', icon: const Icon(Icons.format_bold), onPressed: _saving || _preview ? null : () => _insert('**', '**')),
+            IconButton(tooltip: '斜体', icon: const Icon(Icons.format_italic), onPressed: _saving || _preview ? null : () => _insert('*', '*')),
+            PopupMenuButton<String>(
+              tooltip: '插入表情',
+              enabled: !_saving && !_preview,
+              icon: const Icon(Icons.emoji_emotions_outlined),
+              onSelected: _insert,
+              itemBuilder: (_) => [for (final emoji in const ['🙂', '👍', '✅', '⭐', '📌', '💡', '❤️']) PopupMenuItem(value: emoji, child: Text(emoji))],
             ),
-          ),
-        ),
-      ) ??
-      false;
+            IconButton(tooltip: '插入图片', icon: const Icon(Icons.image_outlined), onPressed: _saving || _loading || _preview ? null : () => _pickFiles(true)),
+            IconButton(tooltip: '插入文件', icon: const Icon(Icons.attach_file), onPressed: _saving || _loading || _preview ? null : () => _pickFiles(false)),
+            IconButton(tooltip: _preview ? '返回编辑' : '预览笔记',
+              icon: Icon(_preview ? Icons.edit_outlined : Icons.visibility_outlined),
+              onPressed: _saving ? null : () => setState(() => _preview = !_preview)),
+          ]),
+          if (_loading) const LinearProgressIndicator(),
+          if (_preview)
+            ..._formatted()
+          else ...[
+            TextField(
+              controller: _text,
+              minLines: 3,
+              maxLines: 8,
+              readOnly: _saving,
+              decoration: const InputDecoration(hintText: '输入笔记', border: OutlineInputBorder()),
+              onChanged: (_) => setState(() {}),
+            ),
+            Wrap(spacing: 6, children: [for (var i = 0; i < _files.length; i++) _chip(i, edit: !_saving)]),
+          ],
+          if (_error != null) Text(_error!, style: const TextStyle(color: Colors.redAccent)),
+        ],
+      )),
+      actions: [
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(onPressed: _saving || _loading || (_text.text.trim().isEmpty && _files.isEmpty) ? null : _save,
+          child: const Text('保存')),
+      ],
+    );
+  }
 }
 
 class _NotebookSheet extends StatefulWidget {
@@ -294,7 +469,7 @@ class _NotebookSheetState extends State<_NotebookSheet> {
       if (!mounted) return;
       _threads.clear();
       _machines.clear();
-      if (scope.isGlobal) {
+      {
         for (final thread in menu.client.allThreads) {
           final key = ThreadNotesStore.storageKey(thread.hostId, thread.id);
           if (rows.containsKey(key)) _threads[key] = thread;
@@ -334,7 +509,6 @@ class _NotebookSheetState extends State<_NotebookSheet> {
       context,
       group,
       note: note,
-      initial: note == null ? menu.readDraft() : '',
     );
     if (mounted && saved) await _load(changed: true);
   }
@@ -354,6 +528,12 @@ class _NotebookSheetState extends State<_NotebookSheet> {
                 leading: const Icon(Icons.restore_rounded),
                 title: Text(thread != null ? '恢复到该对话输入框' : '恢复到输入框'),
                 onTap: () => Navigator.pop(ctx, 'restore'),
+              ),
+            if (thread != null && menu.onJump != null)
+              ListTile(
+                leading: const Icon(Icons.open_in_new_rounded),
+                title: const Text('打开对应会话'),
+                onTap: () => Navigator.pop(ctx, 'jump'),
               ),
             ListTile(
               leading: const Icon(Icons.edit_outlined),
@@ -380,9 +560,11 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     if (!mounted) return;
     switch (action) {
       case 'restore':
-        Navigator.pop(context, (note.text, thread));
+        Navigator.pop(context, (note.text.replaceAll(_noteAttachmentMarker, '').trim(), thread, false));
+      case 'jump':
+        Navigator.pop(context, ('', thread, true));
       case 'copy':
-        await Clipboard.setData(ClipboardData(text: note.text));
+        await Clipboard.setData(ClipboardData(text: note.text.replaceAll(_noteAttachmentMarker, '').trim()));
         if (mounted) _message(context, '已复制笔记');
       case 'edit':
         await _editNote(group, note);
@@ -421,7 +603,9 @@ class _NotebookSheetState extends State<_NotebookSheet> {
   Widget _row(NoteScope group, ThreadNote note) => ListTile(
     key: ValueKey(note.id),
     title: Text(
-      note.text,
+      note.text.replaceAll(_noteAttachmentMarker, '').trim().isEmpty
+          ? '${note.attachmentCount} 个附件'
+          : note.text.replaceAll(_noteAttachmentMarker, '📎'),
       maxLines: 5,
       overflow: TextOverflow.ellipsis,
       style: const TextStyle(fontSize: 14, height: 1.45),
@@ -435,27 +619,71 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     ),
   );
 
+  Widget _threadGroup(NoteScope group) {
+    final thread = _threads[group.key];
+    return ExpansionTile(
+      key: PageStorageKey(group.key),
+      tilePadding: const EdgeInsets.only(left: 30, right: 16),
+      title: Text(thread?.title ?? group.threadId ?? group.key,
+        maxLines: 2, overflow: TextOverflow.ellipsis),
+      subtitle: Text('${buckets![group]!.length} 条笔记'),
+      children: [
+        if (thread != null && menu.onJump != null)
+          ListTile(
+            leading: const Icon(Icons.open_in_new_rounded),
+            title: const Text('打开对应会话'),
+            onTap: () => Navigator.pop(context, ('', thread, true)),
+          ),
+        for (final note in buckets![group]!) _row(group, note),
+      ],
+    );
+  }
+
   Widget _machine(String? host) {
     final groups = _machines[host]!;
-    final known = host != null && menu.client.hosts.containsKey(host);
+    final machine = host == null ? null : NoteScope.machine(host);
+    final projects = <String, List<NoteScope>>{};
+    final projectNames = {
+      for (final project in menu.client.hosts[host]?.projects ?? const <CodexProject>[])
+        project.id: project.name,
+    };
+    final unmatched = <NoteScope>[];
+    for (final group in groups) {
+      if (group == machine) continue;
+      final project = group.projectId ?? _threads[group.key]?.projectId;
+      if (host == null || project == null || project.isEmpty) {
+        unmatched.add(group);
+      } else {
+        (projects[project] ??= []).add(group);
+      }
+    }
     return ExpansionTile(
       key: PageStorageKey(('machine', host)),
       leading: const Icon(Icons.computer_outlined),
-      title: Text(known ? menu.client.hostShortLabel(host) : host ?? '未知机器'),
-      subtitle: Text('${groups.length} 个对话'),
+      title: Text(host != null && menu.client.hosts.containsKey(host)
+        ? menu.client.hostShortLabel(host) : host ?? '未知机器'),
       children: [
-        for (final group in groups)
+        if (machine != null) ...[
+          ListTile(leading: const Icon(Icons.add), title: const Text('加机器笔记'),
+            onTap: () => _editNote(machine, null)),
+          for (final note in buckets![machine] ?? const <ThreadNote>[]) _row(machine, note),
+        ],
+        for (final entry in projects.entries)
           ExpansionTile(
-            key: PageStorageKey(group.key),
-            tilePadding: const EdgeInsets.only(left: 30, right: 16),
-            title: Text(
-              _threads[group.key]?.title ?? group.threadId ?? group.key,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-            subtitle: Text('${buckets![group]!.length} 条笔记'),
-            children: [for (final note in buckets![group]!) _row(group, note)],
+            key: PageStorageKey(('project', host, entry.key)),
+            title: Text(projectNames[entry.key] ?? entry.key),
+            leading: const Icon(Icons.folder_outlined),
+            children: [
+              ListTile(leading: const Icon(Icons.add), title: const Text('加项目笔记'),
+                onTap: () => _editNote(NoteScope.project(host!, entry.key), null)),
+              for (final group in entry.value)
+                if (group.threadId != null)
+                  _threadGroup(group)
+                else
+                  for (final note in buckets![group]!) _row(group, note),
+            ],
           ),
+        for (final group in unmatched) _threadGroup(group),
       ],
     );
   }

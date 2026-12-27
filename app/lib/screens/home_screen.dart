@@ -2259,6 +2259,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   scope: const NoteScope.global(),
                   readDraft: _notebookDraft,
                   onRestore: _restoreNotebookDraft,
+                  onJump: _openThread,
                   onChanged: _refreshDraftKeys,
                 ),
               ),

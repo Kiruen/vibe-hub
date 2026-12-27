@@ -14,8 +14,15 @@ class AttachmentDrafts {
   final _ids = Expando<String>();
   Future<void> _tail = Future.value();
 
-  Future<String> _root() async =>
-      root ?? (await mediaChannel.invokeMethod<String>('draftDir'))!;
+  Future<String> _root() async {
+    if (root != null) return root!;
+    if (Platform.isAndroid) return (await mediaChannel.invokeMethod<String>('draftDir'))!;
+    final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path;
+    final base = Platform.isWindows ? (Platform.environment['LOCALAPPDATA'] ?? home)
+        : Platform.isMacOS ? '$home/Library/Application Support'
+        : (Platform.environment['XDG_DATA_HOME'] ?? '$home/.local/share');
+    return (await Directory('$base/VibeHub/attachments').create(recursive: true)).path;
+  }
   Future<T> _serial<T>(Future<T> Function() op) {
     final next = _tail.then((_) => op());
     _tail = next.then<void>((_) {}, onError: (Object _) {});

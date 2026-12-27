@@ -1,10 +1,36 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vibe_hub/models/codex_models.dart';
+import 'package:vibe_hub/services/attachment_drafts.dart';
 import 'package:vibe_hub/services/thread_notes.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('project notes persist formatted text and attachments separately from machine notes', () async {
+    SharedPreferences.setMockInitialValues({});
+    final root = await Directory.systemTemp.createTemp('vibehub-note-test-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = ThreadNotesStore(media: AttachmentDrafts(root: root.path));
+    final project = NoteScope.project('host_168', 'project:example');
+    final machine = NoteScope.machine('host_168');
+    expect(NoteScope.fromKey(project.key, []), project);
+    expect(NoteScope.fromKey(machine.key, []), machine);
+    final note = (await store.add(project.key, '**重点** 🙂\n[[附件:1]]', attachments: [
+      PendingAttachment(kind: 'file', name: 'sample.txt', mime: 'text/plain', bytes: [1, 2, 3]),
+    ]))!;
+    expect(await store.list(machine.key), isEmpty);
+    final saved = (await store.list(project.key)).single;
+    expect(saved.text, note.text);
+    expect(saved.attachmentCount, 1);
+    expect((await store.attachments(saved)).single.bytes, [1, 2, 3]);
+    await store.update(project.key, note.id, 'edited');
+    expect((await store.attachments((await store.list(project.key)).single)).single.name, 'sample.txt');
+    await store.remove(project.key, note.id);
+    expect(await store.attachments(note), isEmpty);
+  });
 
   test(
     'scope round trips legacy global, underscored host and offline keys',

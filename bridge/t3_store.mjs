@@ -468,6 +468,32 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
+  function projectForDirectory(cwd) {
+    if (!ensureDb() || !cwd) return null;
+    const pathKey = path => String(path).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const target = pathKey(cwd);
+    const rows = db.prepare(`
+      SELECT project_id, workspace_root, default_model_selection_json
+      FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL
+    `).all().sort((a, b) => b.workspace_root.length - a.workspace_root.length);
+    const project = rows.find(row => {
+      const root = pathKey(row.workspace_root);
+      return root && (target === root || target.startsWith(root + '/'));
+    });
+    if (!project) return null;
+    const last = db.prepare(`
+      SELECT json_extract(payload_json, '$.modelSelection') AS selection
+      FROM orchestration_v2_projection_threads
+      WHERE project_id = ? AND deleted_at IS NULL AND archived_at IS NULL
+        AND json_type(payload_json, '$.modelSelection') = 'object'
+      ORDER BY updated_at DESC LIMIT 1
+    `).get(project.project_id);
+    return {
+      id: project.project_id,
+      modelSelection: JSON.parse(project.default_model_selection_json || last?.selection || 'null'),
+    };
+  }
+
   function close() {
     try { db?.close(); } catch {}
     db = null;
@@ -476,5 +502,5 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     cachedThreads.clear();
   }
 
-  return { listThreads, readThread, getHtmlAttachmentPath, getDbVersion, close };
+  return { listThreads, readThread, projectForDirectory, getHtmlAttachmentPath, getDbVersion, close };
 }

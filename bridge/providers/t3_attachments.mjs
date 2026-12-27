@@ -31,7 +31,7 @@ function rpc(socket, tag, payload) {
   });
 }
 
-export async function sendT3Attachments(cli, { threadId, messageId, text, attachments }) {
+export async function sendT3Attachments(cli, { threadId, messageId, text, attachments, newThread }) {
   const getJson = async args => JSON.parse((await cli.run(args, { timeout: 5000 })).stdout);
   const { url } = await getJson(['mcp', 'url', '--json']);
   const origin = new URL(url);
@@ -72,6 +72,15 @@ export async function sendT3Attachments(cli, { threadId, messageId, text, attach
       return { id: attachmentId, ...meta };
     }));
     try {
+      if (newThread) {
+        await rpc(socket, 'orchestration.dispatchCommand', {
+          type: 'thread.create', commandId: `create-${messageId}`, threadId,
+          projectId: newThread.id, title: newThread.title,
+          modelSelection: newThread.modelSelection, runtimeMode: 'full-access',
+          interactionMode: 'default', branch: null, worktreePath: null,
+          createdBy: 'user', creationSource: 'mobile',
+        });
+      }
       return await rpc(socket, 'orchestration.dispatchCommand', {
         type: 'message.dispatch', commandId: messageId, messageId, threadId, text,
         attachments: refs, dispatchMode: { type: 'queue_after_active' },

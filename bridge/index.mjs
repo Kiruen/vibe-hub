@@ -2069,7 +2069,8 @@ async function handleRequest(method, params, source, clientWs) {
   }
 
   const isT3Thread = String(threadId || '').startsWith('t3:');
-  if (method === 'thread.send' && isT3Thread) {
+  const startT3 = method === 'thread.start' && params?.provider === 't3';
+  if ((method === 'thread.send' && isT3Thread) || startT3) {
     const rawUserText = String(params?.text || '').trim();
     const uploads = validateUploads(params?.attachments).map(att => ({
       kind: att.kind, name: String(att.name || 'attachment'),
@@ -2084,24 +2085,30 @@ async function handleRequest(method, params, source, clientWs) {
     if (!rawUserText && !uploads.length) {
       throw new Error('消息不能为空');
     }
-    const t3Before = t3Store.readThread(threadId);
-    if (!t3Before) throw new Error('本机没有找到该 T3 会话');
+    const project = startT3 ? t3Store.projectForDirectory(params.cwd) : null;
+    if (startT3 && !project) throw new Error('请选一个已在 T3 中打开的项目');
+    if (startT3 && !project.modelSelection) throw new Error('请先在 T3 项目中配置默认模型');
+    const t3Before = startT3 ? null : t3Store.readThread(threadId);
+    if (!startT3 && !t3Before) throw new Error('本机没有找到该 T3 会话');
     const wasActive = t3Before?.status === 'active';
     const messageId = params.messageId || randomUUID();
-    const transport = uploads.length ? 't3-attachments' : 't3-cli';
+    const native = startT3 || uploads.length > 0;
+    const transport = native ? 't3-native' : 't3-cli';
     return once(recentMessages, messageId, { method, params }, async () => {
-      const result = uploads.length
+      if (startT3) threadId = `t3:${randomUUID()}`;
+      const result = native
         ? { data: await sendT3Attachments(t3Cli, {
             threadId: threadId.slice(3), messageId, text: rawUserText, attachments: uploads,
+            newThread: project && { ...project, title: rawUserText.slice(0, 80) || uploads[0].name },
           }) }
         : await t3Cli.sendMessage(threadId, rawUserText);
       const delivery = wasActive ? 'queued' : 'started';
-      const resolvedProvider = t3Before?.provider || 'antigravity';
+      const resolvedProvider = t3Before?.provider || project?.modelSelection?.instanceId || 'antigravity';
       const prevOvMeta = threadOverlayMeta.get(threadId);
       threadOverlayMeta.set(threadId, {
         title: prevOvMeta?.title || t3Before?.title || rawUserText.slice(0, 150) || 'T3 对话',
         preview: (rawUserText || '已发送附件').slice(0, 350),
-        cwd: t3Before?.cwd || prevOvMeta?.cwd || '',
+        cwd: t3Before?.cwd || prevOvMeta?.cwd || params.cwd || '',
         createdAt: prevOvMeta?.createdAt || Math.floor(Date.now() / 1000),
         updatedAt: Math.floor(Date.now() / 1000),
         provider: resolvedProvider,

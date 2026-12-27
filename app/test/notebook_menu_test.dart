@@ -50,6 +50,15 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('new global note starts blank even with a nonempty composer', (tester) async {
+    await open(tester, global);
+    await tap(tester, '加全局笔记');
+    expect(tester.widget<TextField>(find.byType(TextField).last).controller!.text, isEmpty);
+    await tap(tester, '取消');
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, '待发送的草稿');
+    expect(await store.list(global.key), isEmpty);
+  });
+
   testWidgets(
     'home notebook reads the real project draft without consuming attachments',
     (tester) async {

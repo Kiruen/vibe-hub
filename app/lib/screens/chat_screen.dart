@@ -1313,6 +1313,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         if (newId.isEmpty) throw Exception('未收到新会话 ID，请检查连接');
         if (newId.isNotEmpty) {
           _threadId = newId;
+          if (newId.startsWith('t3:')) {
+            _selectedProvider = (res['provider'] as String?) ?? 'antigravity';
+          }
           if (!_isChatGptDraft) {
             _codexThread = _codexThread.copyWith(id: newId);
           }
@@ -1861,7 +1864,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         oldKey != _draftStorageKey) return;
     void select() {
       if (_activeHostId != next.hostId) {
-        _selectedProvider = 'codex';
         _selectedModel = null;
         _selectedEffort = null;
       }
@@ -1890,6 +1892,39 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
     }
     unawaited(client.recordProjectUsage(next.hostId, next.projectId));
+  }
+
+  Widget _draftBackendChip(String id, String label, Color activeColor) {
+    final selected = _isChatGptDraft ? id == 'chatgpt' : id == _selectedProvider;
+    return Padding(
+      padding: const EdgeInsets.only(right: 5),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: selected || _sending || _restoringDraft ? null : () {
+          HapticFeedback.selectionClick();
+          _switchDraft(() {
+            _isChatGptDraft = id == 'chatgpt';
+            _activeHostId = _isChatGptDraft
+                ? widget.client.preferredChatGptHostId(currentHostId: _activeHostId) ?? _activeHostId
+                : _codexThread.hostId;
+            _selectedProvider = _isChatGptDraft ? 'codex' : id;
+            _selectedModel = null;
+            _selectedEffort = null;
+          });
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            color: selected ? activeColor : const Color(0xFF1C1C1F),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Text(label, style: TextStyle(
+            color: selected ? Colors.white : const Color(0xFF8E8E93),
+            fontSize: 11.5, fontWeight: FontWeight.w600,
+          )),
+        ),
+      ),
+    );
   }
 
   Widget _buildTopBar(String subtitle) {
@@ -1965,72 +2000,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         runSpacing: 4,
                         children: [
-                          GestureDetector(
-                            onTap: () {
-                              HapticFeedback.selectionClick();
-                              _switchDraft(() {
-                                _isChatGptDraft = false;
-                                _activeHostId = _codexThread.hostId;
-                                _selectedModel = null;
-                                _selectedEffort = null;
-                              });
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: !_isChatGptDraft
-                                    ? const Color(0xFF2563EB)
-                                    : const Color(0xFF1C1C1F),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Text(
-                                '💻 Codex',
-                                style: TextStyle(
-                                  color: !_isChatGptDraft
-                                      ? Colors.white
-                                      : const Color(0xFF8E8E93),
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          GestureDetector(
-                            onTap: () {
-                              HapticFeedback.selectionClick();
-                              _switchDraft(() {
-                                _isChatGptDraft = true;
-                                _activeHostId = widget.client
-                                        .preferredChatGptHostId(
-                                            currentHostId: _activeHostId) ??
-                                    _activeHostId;
-                                _selectedModel = null;
-                                _selectedEffort = null;
-                              });
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: _isChatGptDraft
-                                    ? const Color(0xFF10B981)
-                                    : const Color(0xFF1C1C1F),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Text(
-                                '💬 ChatGPT',
-                                style: TextStyle(
-                                  color: _isChatGptDraft
-                                      ? Colors.white
-                                      : const Color(0xFF8E8E93),
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ),
+                          for (final backend in const [
+                            ('codex', 'Codex', Color(0xFF2563EB)),
+                            ('chatgpt', 'ChatGPT', Color(0xFF10B981)),
+                            ('antigravity', 'Antigravity', Color(0xFF2563EB)),
+                            ('t3', 'T3', Color(0xFF7C3AED)),
+                          ])
+                            _draftBackendChip(backend.$1, backend.$2, backend.$3),
                           if (_isChatGptDraft) ...[
                             const SizedBox(width: 6),
                             Builder(builder: (_) {
@@ -3841,6 +3817,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _openModelEffortSheet() {
+    if (_isDraft && _selectedProvider == 't3') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('新 T3 对话使用 T3 项目的默认模型')),
+      );
+      return;
+    }
     _unfocus();
     HapticFeedback.lightImpact();
     List<Map<String, dynamic>> providers =
@@ -4421,6 +4403,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         };
 
     String selectedModelPillText() {
+      if (_isDraft && _selectedProvider == 't3') return 'T3 · 项目模型';
       final parts = <String>[];
       final isExplicitModel = _selectedModel != null;
       if (_selectedProvider == 'antigravity') {
@@ -4735,6 +4718,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   child: NotebookMenu(
                     client: widget.client,
                     scope: _noteScope,
+                    projectScope: _codexThread.projectId == null ? null :
+                        NoteScope.project(_activeHostId, _codexThread.projectId!),
+                    onJump: (target) {
+                      if (target.id == _threadId && target.hostId == _activeHostId) return;
+                      Navigator.of(context).push(MaterialPageRoute<void>(
+                        builder: (_) => ChatScreen(client: widget.client, thread: target),
+                      ));
+                    },
                     enabled: !_sending && !_restoringDraft,
                     readDraft: () => _inputCtrl.text,
                     onRestore: (text, thread) async => _restoreNoteToInput(text),
