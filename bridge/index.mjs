@@ -34,6 +34,7 @@ import { createAntigravityProvider } from './providers/antigravity.mjs';
 import { createT3CliClient } from './providers/t3_cli.mjs';
 import { createBackupManager } from './backup.mjs';
 import { createAutoCompactGuardManager } from './auto_compact_guard.mjs';
+import { createRulesEngine } from './rules_engine.mjs';
 
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
@@ -166,6 +167,39 @@ const eventBus = createEventBus({ codexHome, hostId, hostName, directPort });
 const backupMgr = createBackupManager({ codexHome, hostId, hostName });
 const autoCompactGuard = createAutoCompactGuardManager({ codexHome });
 
+let rulesEngine = null;
+
+function broadcastRulesChanged(info) {
+  const packet = { type: 'rules.updated', hostId, hostName, ...info };
+  for (const ws of directClients) {
+    try { sendWs(ws, packet); } catch {}
+  }
+}
+
+function getThreadRuleInfo(threadId) {
+  if (!threadId) return null;
+  const meta = latestThreads.get(threadId) || threadOverlayMeta.get(threadId) || freshThreads.get(threadId);
+  const last = latestTurn.get(threadId);
+  const isActive = activeTurns.has(threadId) || antigravity.isRunning(threadId);
+  const owner = (() => { try { return readDesktopOwner(codexHome); } catch { return null; } })();
+  const writerLocked = Boolean(owner?.activeTurns?.[threadId]);
+  const overlays = threadProviderOverlays.get(threadId) || [];
+  const updatedSec = Number(meta?.updatedAt || meta?.updated_at || 0);
+  return {
+    id: threadId,
+    title: meta?.title || '未命名会话',
+    cwd: meta?.cwd || '',
+    provider: threadLastProvider.get(threadId) || (String(threadId).startsWith('t3:') ? 't3' : 'codex'),
+    isActive,
+    writerLocked,
+    activeTurnStartedAtMs: last?.started_at ? toSeconds(last.started_at) * 1000 : null,
+    lastActivityAtMs: updatedSec ? toSeconds(updatedSec) * 1000 : 0,
+    lastOutputAtMs: updatedSec ? toSeconds(updatedSec) * 1000 : 0,
+    turnCount: overlays.length,
+    queueLength: (pendingAgyQueue.get(threadId) || []).length,
+  };
+}
+
 function emitConversationEvent(type, threadId, extra = {}) {
   try {
     const meta = latestThreads.get(threadId) || threadOverlayMeta.get(threadId) || freshThreads.get(threadId);
@@ -177,7 +211,7 @@ function emitConversationEvent(type, threadId, extra = {}) {
       .filter((x) => x && (x.kind === 'user' || x.kind === 'assistant') && x.text)
       .slice(-4)
       .map((x) => ({ role: x.kind, text: String(x.text).slice(0, 1200) }));
-    eventBus.emit(type, {
+    const payload = {
       threadId: threadId || '',
       threadTitle: extra.threadTitle || meta?.title || '未命名会话',
       projectId: projectId || proj?.id || null,
@@ -186,9 +220,72 @@ function emitConversationEvent(type, threadId, extra = {}) {
       provider: extra.provider || threadLastProvider.get(threadId) || (String(threadId || '').startsWith('t3:') ? 't3' : 'codex'),
       ...(recentItems.length ? { recentContext: recentItems } : {}),
       ...extra,
-    });
+    };
+    eventBus.emit(type, payload);
+    if (rulesEngine && !String(type).startsWith('rule.')) {
+      rulesEngine.onEvent({ type, ts: Date.now(), ...payload }).catch(() => {});
+    }
   } catch {}
 }
+
+rulesEngine = createRulesEngine({
+  codexHome,
+  hostId,
+  hostName,
+  eventBus,
+  chatgpt,
+  antigravity,
+  jarvisJournal,
+  backupMgr,
+  autoCompactGuard,
+  getThreadInfo: getThreadRuleInfo,
+  sendMessage: ({ threadId, text, attachments, provider, model, reasoningEffort }) =>
+    handleRequest('thread.send', {
+      threadId,
+      text,
+      attachments: attachments || [],
+      provider,
+      model,
+      reasoningEffort,
+    }, 'rules-engine', null),
+  startNewThread: ({ cwd, text, attachments, provider, model, reasoningEffort, autoApproveCommands }) =>
+    handleRequest('thread.start', {
+      cwd,
+      text,
+      attachments: attachments || [],
+      provider,
+      model,
+      reasoningEffort,
+      autoApproveCommands,
+    }, 'rules-engine', null),
+  queueAdd: async ({ threadId, text, attachments }) => {
+    await app.ensure();
+    const saved = saveUploadedAttachments(attachments || []);
+    return app.call('thread/queue/add', {
+      threadId,
+      clientUserMessageId: randomUUID(),
+      input: userInput({ text }, saved),
+    });
+  },
+  queueStart: async ({ threadId, queueId }) => {
+    await app.ensure();
+    const list = await listQueuedItems(app, threadId, allowMediaPath);
+    const id = queueId || list[0]?.id?.replace(/^queue-/, '');
+    if (!id) throw new Error('队列为空');
+    return startQueuedItem(app, threadId, id);
+  },
+  interruptThread: (tid) => handleRequest('thread.interrupt', { threadId: tid }, 'rules-engine', null),
+  branchThread: async ({ threadId, title, text }) => {
+    const res = await handleRequest('thread.fork', { threadId, title }, 'rules-engine', null);
+    if (text && res?.threadId) {
+      await handleRequest('thread.send', { threadId: res.threadId, text }, 'rules-engine', null);
+    }
+    return res;
+  },
+  releaseWriter: (tid) => handleRequest('thread.releaseWriter', { threadId: tid }, 'rules-engine', null),
+  setThreadProvider: (tid, provider) => threadLastProvider.set(tid, provider),
+  onRulesChanged: broadcastRulesChanged,
+});
 
 // SQLite read-only connections to Codex Desktop databases
 const state = new DatabaseSync(join(codexHome, 'state_5.sqlite'), { readOnly: true, timeout: 1500 });
@@ -1067,6 +1164,11 @@ app.on('clientRequest', (record, reply) => {
   emitThreadEvent(threadId, {
     kind: 'prompt',
     prompt: { id: promptId, method: record.method, params: record.params || {} },
+  });
+  emitConversationEvent('prompt.waiting', threadId, {
+    promptId,
+    method: record.method,
+    summary: record.method === 'item/tool/requestUserInput' ? '等待回答交互式问题' : '等待命令/文件修改审批',
   });
 });
 
@@ -1967,6 +2069,73 @@ async function handleRequest(method, params, source, clientWs) {
     const since = Number(params?.since || 0);
     const limit = Number(params?.limit || 50);
     return { events: eventBus.listRecent(since, limit) };
+  }
+  if (method === 'rules.meta') {
+    return rulesEngine.getMeta();
+  }
+  if (method === 'rules.list') {
+    return {
+      hostId,
+      hostName,
+      rules: rulesEngine.listRules({
+        scope: params?.scope ? String(params.scope) : '',
+        threadId: params?.threadId ? String(params.threadId) : '',
+        enabledOnly: params?.enabledOnly === true,
+      }),
+      config: rulesEngine.getConfig(),
+    };
+  }
+  if (method === 'rules.get') {
+    const r = rulesEngine.getRule(String(params?.id || ''));
+    if (!r) throw new Error('规则不存在');
+    return r;
+  }
+  if (method === 'rules.create') {
+    return rulesEngine.createRule({ ...(params || {}), origin: params?.origin || (source === 'relay' ? 'mobile-relay' : 'client') });
+  }
+  if (method === 'rules.update') {
+    return rulesEngine.updateRule(String(params?.id || ''), params?.patch || params || {});
+  }
+  if (method === 'rules.delete') {
+    return rulesEngine.deleteRule(String(params?.id || ''));
+  }
+  if (method === 'rules.toggle') {
+    return rulesEngine.toggleRule(String(params?.id || ''), params?.enabled);
+  }
+  if (method === 'rules.clone') {
+    return rulesEngine.cloneRule(String(params?.id || ''));
+  }
+  if (method === 'rules.run') {
+    return rulesEngine.runNow(String(params?.id || ''), {
+      dryRun: params?.dryRun === true,
+      event: params?.event && typeof params.event === 'object' ? params.event : {},
+    });
+  }
+  if (method === 'rules.logs') {
+    return {
+      logs: rulesEngine.listLogs({
+        ruleId: params?.ruleId ? String(params.ruleId) : '',
+        limit: Number(params?.limit || 50),
+      }),
+    };
+  }
+  if (method === 'rules.logs.clear') {
+    return rulesEngine.clearLogs();
+  }
+  if (method === 'rules.config.get') {
+    return rulesEngine.getConfig();
+  }
+  if (method === 'rules.config.set') {
+    return rulesEngine.saveConfig(params || {});
+  }
+  if (method === 'rules.quotaPreset') {
+    return rulesEngine.getQuotaPreset(params?.force !== false);
+  }
+  if (method === 'rules.llmTest') {
+    return rulesEngine.testLlm(params?.prompt);
+  }
+  if (method === 'rules.capclipTest') {
+    return rulesEngine.testCapclip(params || {});
   }
   if (method === 'quota.get') {
     const force = params?.force === true;
@@ -2878,6 +3047,43 @@ refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
     eventBus.addSseClient(res);
     return;
   }
+  if (url.pathname === '/api/rules' && req.method === 'GET') {
+    const remote = req.socket?.remoteAddress || '';
+    const isLocal = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    if (!isLocal && !safeEqual(extractToken(req), accessToken)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: true, meta: rulesEngine.getMeta(), rules: rulesEngine.listRules() }));
+    return;
+  }
+  const ruleTriggerMatch = url.pathname.match(/^\/api\/rules\/([^/]+)\/trigger$/);
+  if (ruleTriggerMatch && req.method === 'POST') {
+    if (!safeEqual(extractToken(req), accessToken)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    let raw = '';
+    req.on('data', (c) => { raw += c.toString('utf8'); if (raw.length > 200_000) req.destroy(); });
+    req.on('end', () => {
+      let body = {};
+      try { body = raw.trim() ? JSON.parse(raw) : {}; } catch {}
+      rulesEngine.triggerWebhook(decodeURIComponent(ruleTriggerMatch[1]), body).then(
+        (result) => {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result));
+        },
+        (err) => {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        },
+      );
+    });
+    return;
+  }
   if (url.pathname === '/t3-html') {
     const token = extractToken(req);
     if (!safeEqual(token, accessToken)) {
@@ -3088,6 +3294,7 @@ try {
 app.ensure().catch((err) => console.error('[rpc] initial connect deferred:', err.message));
 antigravity.listModels().catch(() => {});
 connectRelay();
+rulesEngine.start();
 
 const listTimer = setInterval(() => {
   try {
@@ -3132,6 +3339,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     clearInterval(listTimer);
     clearInterval(relayHeartbeat);
     clearInterval(cleanTimer);
+    rulesEngine.stop();
     relaySocket?.close();
     wss.close();
     httpServer.close();

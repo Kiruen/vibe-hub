@@ -9,6 +9,7 @@ import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
+import '../widgets/automation_rules_sheet.dart';
 import '../widgets/codex_spinner.dart';
 import '../widgets/connection_sheet.dart';
 import '../widgets/meta_sheets.dart';
@@ -2261,6 +2262,33 @@ class _HomeScreenState extends State<HomeScreen> {
                   onRestore: _restoreNotebookDraft,
                   onJump: _openThread,
                   onChanged: _refreshDraftKeys,
+                ),
+              ),
+              GestureDetector(
+                onTap: () {
+                  final ref = _draftTarget;
+                  final hostId = ref?.hostId ?? widget.client.defaultHostId;
+                  if (hostId == null) {
+                    _openConnectionSheet();
+                    return;
+                  }
+                  showAutomationRulesSheet(
+                    context: context,
+                    client: widget.client,
+                    hostId: hostId,
+                    scope: 'global',
+                    cwd: ref?.project.path ?? '',
+                    initialDraftText: _quickAskCtrl.text,
+                  );
+                },
+                child: const SizedBox(
+                  width: 30,
+                  height: 38,
+                  child: Icon(
+                    Icons.schedule_send_rounded,
+                    color: Color(0xFF65DCBA),
+                    size: 18,
+                  ),
                 ),
               ),
               Expanded(

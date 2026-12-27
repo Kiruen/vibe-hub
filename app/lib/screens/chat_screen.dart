@@ -13,6 +13,7 @@ import '../services/attachment_drafts.dart';
 import '../services/draft_clipboard.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
+import '../widgets/automation_rules_sheet.dart';
 import '../widgets/recent_photos.dart';
 import '../widgets/attachment_widgets.dart';
 import '../widgets/branch_target_sheet.dart';
@@ -4738,6 +4739,33 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         : null,
                   ),
                 ),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: GestureDetector(
+                    onTap: _sending || _restoringDraft
+                        ? null
+                        : () => showAutomationRulesSheet(
+                              context: context,
+                              client: widget.client,
+                              hostId: _activeHostId,
+                              scope: _threadId.isEmpty ? 'global' : 'thread',
+                              threadId: _threadId,
+                              threadTitle: _codexThread.title,
+                              cwd: _codexThread.cwd,
+                              initialDraftText: _inputCtrl.text,
+                              initialAttachments: _pendingAttachments,
+                            ),
+                    child: const SizedBox(
+                      width: 28,
+                      height: 36,
+                      child: Icon(
+                        Icons.schedule_send_rounded,
+                        size: 18,
+                        color: Color(0xFF65DCBA),
+                      ),
+                    ),
+                  ),
+                ),
                 Expanded(
                   child: TextField(
                     controller: _inputCtrl,
@@ -4805,6 +4833,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     padding: const EdgeInsets.only(bottom: 4),
                     child: GestureDetector(
                       onTap: !_sending && !_restoringDraft ? () => _send() : null,
+                      onLongPress: !_sending && !_restoringDraft
+                          ? () {
+                              HapticFeedback.mediumImpact();
+                              showAutomationRulesSheet(
+                                context: context,
+                                client: widget.client,
+                                hostId: _activeHostId,
+                                scope: _threadId.isEmpty ? 'global' : 'thread',
+                                threadId: _threadId,
+                                threadTitle: _codexThread.title,
+                                cwd: _codexThread.cwd,
+                                initialDraftText: _inputCtrl.text,
+                                initialAttachments: _pendingAttachments,
+                              );
+                            }
+                          : null,
                       child: Container(
                         width: 36,
                         height: 36,

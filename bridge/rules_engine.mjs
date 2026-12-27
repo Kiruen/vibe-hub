@@ -1,0 +1,1426 @@
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { basename, dirname, join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { validateUploads } from './delivery.mjs';
+import { ACTION_MAP, getCatalogMeta, TRIGGER_MAP } from './rules_catalog.mjs';
+import {
+  callJarvisLlm,
+  compileSafeRegex,
+  interpolateTemplate,
+  isInTimeWindow,
+  matchesCron,
+  parseJsonObject,
+  readJarvisModelConfig,
+  resolveQuotaPreset,
+  sendCapclipNotify,
+} from './rules_integrations.mjs';
+
+const RULES_FILE = 'automation-rules.json';
+const CONFIG_FILE = 'automation-rules-config.json';
+const LOGS_FILE = 'automation-rule-logs.jsonl';
+const MAX_CHAIN_DEPTH = 3;
+const MAX_RULES = 200;
+const MAX_LOGS_RETURN = 200;
+
+const DEFAULT_CONFIG = {
+  paused: false,
+  capclipWsUrl: '',
+  capclipGroupId: '',
+  capclipClientId: 'vibe-hub-bridge',
+  capclipUserId: '',
+  llmBase: '',
+  llmModel: '',
+  llmApiKey: '',
+  pollIntervalMs: 10_000,
+  quotaPollIntervalMs: 60_000,
+};
+
+function sanitizeFileName(name, fallback = 'file.bin') {
+  const clean = basename(String(name || fallback)).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  return (clean || fallback).slice(0, 120);
+}
+
+function normalizeRuleTrigger(raw) {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('缺少触发条件 trigger');
+  }
+  const type = String(raw.type || '').trim();
+  if (!TRIGGER_MAP.has(type)) {
+    throw new Error(`不支持的触发条件类型: ${type}`);
+  }
+  const cfg = raw.config && typeof raw.config === 'object' ? { ...raw.config } : {};
+  return { type, config: cfg };
+}
+
+function normalizeAction(raw) {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('动作格式无效');
+  }
+  const type = String(raw.type || '').trim();
+  if (!ACTION_MAP.has(type)) {
+    throw new Error(`不支持的动作类型: ${type}`);
+  }
+  return {
+    id: raw.id ? String(raw.id) : `act-${randomUUID().slice(0, 8)}`,
+    type,
+    config: raw.config && typeof raw.config === 'object' ? { ...raw.config } : {},
+    continueOnError: raw.continueOnError === true,
+  };
+}
+
+function safePublicConfig(cfg) {
+  return {
+    ...cfg,
+    llmApiKey: cfg.llmApiKey ? '***' : '',
+    hasLlmApiKey: Boolean(cfg.llmApiKey),
+  };
+}
+
+export function createRulesEngine({
+  codexHome,
+  hostId = 'local',
+  hostName = 'local',
+  eventBus = null,
+  chatgpt = null,
+  antigravity = null,
+  jarvisJournal = null,
+  backupMgr = null,
+  autoCompactGuard = null,
+  getThreadInfo = () => null,
+  sendMessage = async () => { throw new Error('sendMessage 未接线'); },
+  startNewThread = async () => { throw new Error('startNewThread 未接线'); },
+  queueAdd = async () => { throw new Error('queueAdd 未接线'); },
+  queueStart = async () => { throw new Error('queueStart 未接线'); },
+  interruptThread = async () => { throw new Error('interruptThread 未接线'); },
+  branchThread = async () => { throw new Error('branchThread 未接线'); },
+  releaseWriter = async () => { throw new Error('releaseWriter 未接线'); },
+  setThreadProvider = () => {},
+  onRulesChanged = () => {},
+  fetchImpl = fetch,
+  capclipSender = sendCapclipNotify,
+  llmCaller = callJarvisLlm,
+  nowFn = () => Date.now(),
+  enableSystemCommands = true,
+} = {}) {
+  const rulesPath = join(codexHome, RULES_FILE);
+  const configPath = join(codexHome, CONFIG_FILE);
+  const logsPath = join(codexHome, LOGS_FILE);
+  const attachmentsRoot = join(codexHome, 'rule-attachments');
+  const outputsRoot = join(codexHome, 'rule-outputs');
+
+  let config = loadConfig();
+  let rules = loadRules();
+  let lastQuota = null;
+  let lastQuotaAt = 0;
+  let ticking = false;
+
+  // Per-rule runtime tracking (ephemeral unless persisted inside rule.runtime)
+  const lastEventCache = new Map(); // threadId -> { text, ts, itemCount, status, error, type }
+
+  function loadConfig() {
+    try {
+      if (!existsSync(configPath)) return { ...DEFAULT_CONFIG };
+      const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+      return { ...DEFAULT_CONFIG, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+    } catch {
+      return { ...DEFAULT_CONFIG };
+    }
+  }
+
+  function saveConfigFile() {
+    try {
+      mkdirSync(dirname(configPath), { recursive: true });
+      writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+    } catch {}
+  }
+
+  function loadRules() {
+    try {
+      if (!existsSync(rulesPath)) return [];
+      const parsed = JSON.parse(readFileSync(rulesPath, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveRulesFile() {
+    try {
+      mkdirSync(dirname(rulesPath), { recursive: true });
+      writeFileSync(rulesPath, JSON.stringify(rules, null, 2), 'utf8');
+    } catch {}
+  }
+
+  function notifyChanged(reason = 'update', ruleId = null) {
+    try {
+      onRulesChanged({ reason, ruleId, count: rules.length, ts: nowFn() });
+    } catch {}
+  }
+
+  function appendLog(entry) {
+    const record = {
+      id: `rlog-${randomUUID().slice(0, 8)}`,
+      ts: nowFn(),
+      isoTime: new Date(nowFn()).toISOString(),
+      hostId,
+      hostName,
+      ...entry,
+    };
+    try {
+      mkdirSync(dirname(logsPath), { recursive: true });
+      appendFileSync(logsPath, `${JSON.stringify(record)}\n`, 'utf8');
+    } catch {}
+    return record;
+  }
+
+  function listLogs({ ruleId = '', limit = 50 } = {}) {
+    if (!existsSync(logsPath)) return [];
+    const max = Math.max(1, Math.min(MAX_LOGS_RETURN, Number(limit) || 50));
+    try {
+      const lines = readFileSync(logsPath, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+      const out = [];
+      for (let i = lines.length - 1; i >= 0 && out.length < max; i--) {
+        try {
+          const item = JSON.parse(lines[i]);
+          if (ruleId && item.ruleId !== ruleId) continue;
+          out.push(item);
+        } catch {}
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  function clearLogs() {
+    try {
+      if (existsSync(logsPath)) rmSync(logsPath, { force: true });
+    } catch {}
+    return { ok: true };
+  }
+
+  function saveRuleAttachments(ruleId, uploads = []) {
+    if (!Array.isArray(uploads) || !uploads.length) return [];
+    validateUploads(uploads);
+    const dir = join(attachmentsRoot, ruleId);
+    mkdirSync(dir, { recursive: true });
+    const saved = [];
+    for (let i = 0; i < uploads.length; i++) {
+      const f = uploads[i];
+      const safeName = sanitizeFileName(f.name || `attachment-${i + 1}`);
+      const storedName = `${i + 1}-${randomUUID().slice(0, 6)}-${safeName}`;
+      const fullPath = join(dir, storedName);
+      const buf = Buffer.from(f.dataBase64, 'base64');
+      writeFileSync(fullPath, buf);
+      saved.push({
+        name: safeName,
+        mime: String(f.mime || 'application/octet-stream'),
+        kind: f.kind === 'image' ? 'image' : 'file',
+        size: buf.length,
+        storedName,
+      });
+    }
+    return saved;
+  }
+
+  function readRuleAttachmentsAsUploads(rule) {
+    const list = Array.isArray(rule?.attachments) ? rule.attachments : [];
+    const dir = join(attachmentsRoot, rule.id);
+    const out = [];
+    for (const att of list) {
+      if (!att?.storedName) continue;
+      const fullPath = resolve(dir, basename(att.storedName));
+      if (!fullPath.startsWith(resolve(dir)) || !existsSync(fullPath)) continue;
+      try {
+        const buf = readFileSync(fullPath);
+        out.push({
+          name: att.name || att.storedName,
+          mime: att.mime || 'application/octet-stream',
+          kind: att.kind === 'image' ? 'image' : 'file',
+          dataBase64: buf.toString('base64'),
+        });
+      } catch {}
+    }
+    return out;
+  }
+
+  function deleteRuleAttachmentsDir(ruleId) {
+    const dir = resolve(attachmentsRoot, basename(String(ruleId || '')));
+    if (!dir.startsWith(resolve(attachmentsRoot))) return;
+    try {
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+
+  function publicRule(rule) {
+    const { runtime, ...rest } = rule;
+    return {
+      ...rest,
+      runtime: runtime ? { ...runtime } : {},
+      attachmentCount: Array.isArray(rule.attachments) ? rule.attachments.length : 0,
+    };
+  }
+
+  function getConfig() {
+    const jarvis = readJarvisModelConfig(codexHome);
+    return {
+      ...safePublicConfig(config),
+      jarvisConfigured: Boolean(jarvis),
+      jarvisBase: jarvis?.base || '',
+      jarvisModel: jarvis?.model || '',
+    };
+  }
+
+  function saveConfig(patch = {}) {
+    if (typeof patch.paused === 'boolean') config.paused = patch.paused;
+    if (typeof patch.capclipWsUrl === 'string') config.capclipWsUrl = patch.capclipWsUrl.trim();
+    if (typeof patch.capclipGroupId === 'string') config.capclipGroupId = patch.capclipGroupId.trim();
+    if (typeof patch.capclipClientId === 'string') config.capclipClientId = patch.capclipClientId.trim() || 'vibe-hub-bridge';
+    if (typeof patch.capclipUserId === 'string') config.capclipUserId = patch.capclipUserId.trim();
+    if (typeof patch.llmBase === 'string') config.llmBase = patch.llmBase.trim();
+    if (typeof patch.llmModel === 'string') config.llmModel = patch.llmModel.trim();
+    if (typeof patch.llmApiKey === 'string' && patch.llmApiKey !== '***') {
+      config.llmApiKey = patch.llmApiKey.trim();
+    }
+    if (Number.isFinite(Number(patch.pollIntervalMs))) {
+      config.pollIntervalMs = Math.max(1000, Math.min(300_000, Math.floor(Number(patch.pollIntervalMs))));
+    }
+    saveConfigFile();
+    notifyChanged('config');
+    return getConfig();
+  }
+
+  function getMeta() {
+    const jarvis = readJarvisModelConfig(codexHome);
+    return {
+      hostId,
+      hostName,
+      ...getCatalogMeta(),
+      config: getConfig(),
+      llmAvailable: Boolean((config.llmBase && config.llmModel) || jarvis),
+      capclipConfigured: Boolean(config.capclipWsUrl && config.capclipGroupId),
+      ruleCount: rules.length,
+      enabledCount: rules.filter((r) => r.enabled).length,
+    };
+  }
+
+  function listRules({ scope = '', threadId = '', enabledOnly = false } = {}) {
+    let out = rules;
+    if (scope === 'global' || scope === 'thread') {
+      out = out.filter((r) => r.scope === scope);
+    }
+    if (threadId) {
+      out = out.filter((r) => r.threadId === threadId);
+    }
+    if (enabledOnly) {
+      out = out.filter((r) => r.enabled);
+    }
+    return out.map(publicRule);
+  }
+
+  function getRule(id) {
+    const r = rules.find((x) => x.id === id);
+    return r ? publicRule(r) : null;
+  }
+
+  function createRule(input = {}) {
+    if (rules.length >= MAX_RULES) {
+      throw new Error(`规则数量已达上限（${MAX_RULES}）`);
+    }
+    const now = nowFn();
+    const id = `rule-${randomUUID().slice(0, 8)}`;
+    const scope = input.scope === 'thread' ? 'thread' : 'global';
+    const threadId = scope === 'thread' ? String(input.threadId || '').trim() : String(input.threadId || '').trim();
+    if (scope === 'thread' && !threadId) {
+      throw new Error('对话级规则必须指定 threadId');
+    }
+    const trigger = normalizeRuleTrigger(input.trigger);
+    const extraTriggers = Array.isArray(input.conditions)
+      ? input.conditions.map(normalizeRuleTrigger)
+      : [];
+    const actionsRaw = Array.isArray(input.actions) && input.actions.length ? input.actions : null;
+    if (!actionsRaw) {
+      throw new Error('至少需要配置一个执行动作 actions');
+    }
+    const actions = actionsRaw.map(normalizeAction);
+
+    // Handle time.delay relative to creation time immediately
+    if (trigger.type === 'time.delay') {
+      const secs = Math.max(1, Number(trigger.config.delaySeconds || 60));
+      trigger.config.delaySeconds = secs;
+      if (!trigger.config.targetAtMs) {
+        trigger.config.targetAtMs = now + secs * 1000;
+      }
+    }
+
+    const attachments = Array.isArray(input.attachments) && input.attachments.length
+      ? saveRuleAttachments(id, input.attachments)
+      : [];
+
+    const rule = {
+      id,
+      name: String(input.name || '未命名规则').trim().slice(0, 80) || '未命名规则',
+      description: String(input.description || '').trim().slice(0, 300),
+      scope,
+      threadId,
+      cwd: String(input.cwd || '').trim(),
+      enabled: input.enabled !== false,
+      oneShot: input.oneShot === true,
+      dryRun: input.dryRun === true,
+      origin: String(input.origin || 'desktop'),
+      conditionMode: input.conditionMode === 'any' ? 'any' : 'all',
+      trigger,
+      conditions: extraTriggers,
+      actions,
+      draftText: typeof input.draftText === 'string' ? input.draftText : '',
+      attachments,
+      cooldownSeconds: Math.max(0, Math.floor(Number(input.cooldownSeconds || 0))),
+      maxRuns: Math.max(0, Math.floor(Number(input.maxRuns || 0))),
+      expiresAtMs: input.expiresAtMs ? Number(input.expiresAtMs) : null,
+      quietHours: input.quietHours && input.quietHours.enabled
+        ? { enabled: true, start: String(input.quietHours.start || '23:00'), end: String(input.quietHours.end || '07:00') }
+        : { enabled: false, start: '23:00', end: '07:00' },
+      createdAtMs: now,
+      updatedAtMs: now,
+      lastTriggeredAtMs: null,
+      lastStatus: 'idle',
+      lastError: '',
+      runCount: 0,
+      runtime: {
+        createdAtMs: now,
+        quotaLimitedSeen: false,
+        lastCronMinute: '',
+        lastIntervalAtMs: now,
+        idleFired: false,
+        queueSawItems: false,
+        lastResetPrimaryMs: null,
+        lastResetSecondaryMs: null,
+      },
+    };
+
+    rules.unshift(rule);
+    saveRulesFile();
+    eventBus?.emit?.('rule.created', { ruleId: rule.id, ruleName: rule.name, scope: rule.scope, threadId: rule.threadId });
+    notifyChanged('create', rule.id);
+    return publicRule(rule);
+  }
+
+  function updateRule(id, patch = {}) {
+    const idx = rules.findIndex((x) => x.id === id);
+    if (idx < 0) throw new Error('规则不存在');
+    const prev = rules[idx];
+    const now = nowFn();
+    const next = { ...prev };
+
+    if (typeof patch.name === 'string') next.name = patch.name.trim().slice(0, 80) || prev.name;
+    if (typeof patch.description === 'string') next.description = patch.description.trim().slice(0, 300);
+    if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
+    if (typeof patch.oneShot === 'boolean') next.oneShot = patch.oneShot;
+    if (typeof patch.dryRun === 'boolean') next.dryRun = patch.dryRun;
+    if (typeof patch.draftText === 'string') next.draftText = patch.draftText;
+    if (typeof patch.cwd === 'string') next.cwd = patch.cwd.trim();
+    if (patch.conditionMode === 'any' || patch.conditionMode === 'all') next.conditionMode = patch.conditionMode;
+    if (patch.trigger) {
+      next.trigger = normalizeRuleTrigger(patch.trigger);
+      if (next.trigger.type === 'time.delay' && !next.trigger.config.targetAtMs) {
+        const secs = Math.max(1, Number(next.trigger.config.delaySeconds || 60));
+        next.trigger.config.targetAtMs = now + secs * 1000;
+      }
+    }
+    if (Array.isArray(patch.conditions)) next.conditions = patch.conditions.map(normalizeRuleTrigger);
+    if (Array.isArray(patch.actions) && patch.actions.length) next.actions = patch.actions.map(normalizeAction);
+    if (patch.cooldownSeconds !== undefined) next.cooldownSeconds = Math.max(0, Math.floor(Number(patch.cooldownSeconds || 0)));
+    if (patch.maxRuns !== undefined) next.maxRuns = Math.max(0, Math.floor(Number(patch.maxRuns || 0)));
+    if (patch.expiresAtMs !== undefined) next.expiresAtMs = patch.expiresAtMs ? Number(patch.expiresAtMs) : null;
+    if (patch.quietHours && typeof patch.quietHours === 'object') {
+      next.quietHours = {
+        enabled: patch.quietHours.enabled === true,
+        start: String(patch.quietHours.start || '23:00'),
+        end: String(patch.quietHours.end || '07:00'),
+      };
+    }
+    if (Array.isArray(patch.attachments)) {
+      deleteRuleAttachmentsDir(id);
+      next.attachments = patch.attachments.length ? saveRuleAttachments(id, patch.attachments) : [];
+    }
+    next.updatedAtMs = now;
+    rules[idx] = next;
+    saveRulesFile();
+    notifyChanged('update', id);
+    return publicRule(next);
+  }
+
+  function deleteRule(id) {
+    const idx = rules.findIndex((x) => x.id === id);
+    if (idx < 0) return { deleted: 0, id };
+    rules.splice(idx, 1);
+    deleteRuleAttachmentsDir(id);
+    saveRulesFile();
+    notifyChanged('delete', id);
+    return { deleted: 1, id };
+  }
+
+  function toggleRule(id, enabled) {
+    return updateRule(id, { enabled: Boolean(enabled) });
+  }
+
+  function cloneRule(id) {
+    const prev = rules.find((x) => x.id === id);
+    if (!prev) throw new Error('规则不存在');
+    const copy = createRule({
+      ...prev,
+      name: `${prev.name} (副本)`,
+      enabled: false,
+      attachments: [],
+    });
+    return copy;
+  }
+
+  function effectiveLlmOverride() {
+    if (config.llmBase && config.llmModel) {
+      return { base: config.llmBase, model: config.llmModel, apiKey: config.llmApiKey };
+    }
+    return null;
+  }
+
+  function buildTemplateContext(rule, event = {}, extras = {}) {
+    const now = nowFn();
+    const info = rule.threadId ? getThreadInfo(rule.threadId) : null;
+    const quota = lastQuota?.codex || {};
+    const primaryResetMs = typeof quota.primaryResetAt === 'number'
+      ? (quota.primaryResetAt < 1e12 ? quota.primaryResetAt * 1000 : quota.primaryResetAt)
+      : null;
+    const secondaryResetMs = typeof quota.secondaryResetAt === 'number'
+      ? (quota.secondaryResetAt < 1e12 ? quota.secondaryResetAt * 1000 : quota.secondaryResetAt)
+      : null;
+    const text = String(event.text || event.summary || event.error || '');
+    return {
+      now: { ms: now, iso: new Date(now).toISOString() },
+      host: { id: hostId, name: hostName },
+      rule: { id: rule.id, name: rule.name, scope: rule.scope, runCount: rule.runCount },
+      thread: {
+        id: event.threadId || rule.threadId || '',
+        title: event.threadTitle || info?.title || '',
+        cwd: event.cwd || rule.cwd || info?.cwd || '',
+        provider: event.provider || info?.provider || '',
+      },
+      event: {
+        type: event.type || 'manual',
+        text,
+        summary: String(event.summary || text).slice(0, 600),
+        error: String(event.error || ''),
+        source: String(event.source || ''),
+        durationSeconds: event.durationSeconds ?? '',
+      },
+      quota: {
+        allowed: quota.allowed,
+        limitReached: quota.limitReached,
+        primaryUsedPct: quota.primaryUsedPct ?? '',
+        secondaryUsedPct: quota.secondaryUsedPct ?? '',
+        primaryResetIso: primaryResetMs ? new Date(primaryResetMs).toISOString() : '',
+        secondaryResetIso: secondaryResetMs ? new Date(secondaryResetMs).toISOString() : '',
+      },
+      match: extras.match || {},
+      llm: extras.llm || {},
+      extracted: extras.extracted || {},
+    };
+  }
+
+  async function evaluateSingleCondition(rule, cond, { event = null, now = nowFn(), quota = null, mode = 'poll' }) {
+    const type = cond.type;
+    const cfg = cond.config || {};
+    const def = TRIGGER_MAP.get(type);
+    if (!def) return { matched: false };
+
+    const rt = rule.runtime || (rule.runtime = {});
+    const isThreadScoped = rule.scope === 'thread' && Boolean(rule.threadId);
+    const info = rule.threadId ? getThreadInfo(rule.threadId) : null;
+
+    if (event && isThreadScoped && event.threadId && event.threadId !== rule.threadId) {
+      return { matched: false };
+    }
+
+    // --- Event-mode triggers ---
+    if (mode === 'event') {
+      if (!event) return { matched: false };
+      if (def.mode !== 'event') return { matched: false };
+      if (def.eventTypes && !def.eventTypes.includes('*') && !def.eventTypes.includes(event.type)) {
+        return { matched: false };
+      }
+
+      const text = String(event.text || event.summary || event.error || '');
+
+      switch (type) {
+        case 'reply.regex':
+        case 'user.message_regex': {
+          const rx = compileSafeRegex(cfg.pattern, cfg.flags || 'i');
+          if (!rx) return { matched: false };
+          const m = text.match(rx);
+          const hit = Boolean(m);
+          const matched = cfg.negate ? !hit : hit;
+          if (!matched) return { matched: false };
+          const matchObj = {};
+          if (m) {
+            m.forEach((v, i) => { matchObj[String(i)] = v ?? ''; });
+            if (m.groups) Object.assign(matchObj, m.groups);
+          }
+          return { matched: true, extras: { match: matchObj } };
+        }
+        case 'reply.contains': {
+          const kws = Array.isArray(cfg.keywords)
+            ? cfg.keywords.map((s) => String(s).trim()).filter(Boolean)
+            : String(cfg.keywords || '').split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
+          if (!kws.length) return { matched: false };
+          const hay = cfg.caseSensitive ? text : text.toLowerCase();
+          const check = (kw) => hay.includes(cfg.caseSensitive ? kw : kw.toLowerCase());
+          const hit = cfg.matchMode === 'all' ? kws.every(check) : kws.some(check);
+          return { matched: cfg.negate ? !hit : hit };
+        }
+        case 'reply.length_over': {
+          const threshold = Number(cfg.chars || 0);
+          const op = cfg.operator || '>=';
+          const ok = op === '<=' ? text.length <= threshold : op === '>' ? text.length > threshold : op === '<' ? text.length < threshold : text.length >= threshold;
+          return { matched: ok, extras: { match: { length: text.length } } };
+        }
+        case 'reply.code_block': {
+          const lang = String(cfg.language || '').trim();
+          const rx = lang
+            ? compileSafeRegex(`\`\`\`${lang.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+            : /```/;
+          return { matched: rx ? rx.test(text) : false };
+        }
+        case 'reply.mentions_error': {
+          const rx = compileSafeRegex(cfg.pattern || '(报错|错误|失败|异常|回滚|Exception|Traceback|ERROR|FAILED)', 'i');
+          const m = rx ? text.match(rx) : null;
+          return m ? { matched: true, extras: { match: { 0: m[0] } } } : { matched: false };
+        }
+        case 'reply.asks_confirmation': {
+          const rx = compileSafeRegex(cfg.pattern || '(是否继续|请确认|要不要|确认执行|confirm|proceed\\?|should I)', 'i');
+          const m = rx ? text.match(rx) : null;
+          return m ? { matched: true, extras: { match: { 0: m[0] } } } : { matched: false };
+        }
+        case 'turn.completed': {
+          const minSec = Number(cfg.minDurationSeconds || 0);
+          if (minSec > 0 && Number(event.durationSeconds || 0) < minSec) return { matched: false };
+          if (cfg.onlyProvider && event.provider && event.provider !== cfg.onlyProvider) return { matched: false };
+          return { matched: true };
+        }
+        case 'turn.failed': {
+          if (cfg.errorPattern) {
+            const rx = compileSafeRegex(cfg.errorPattern, 'i');
+            if (rx && !rx.test(`${event.error || ''} ${text}`)) return { matched: false };
+          }
+          return { matched: true };
+        }
+        case 'turn.count_reached': {
+          const count = Number(info?.turnCount ?? event.turnCount ?? 0);
+          return { matched: count >= Number(cfg.count || 1) };
+        }
+        case 'thread.created': {
+          if (cfg.projectPattern) {
+            const rx = compileSafeRegex(cfg.projectPattern, 'i');
+            if (rx && !rx.test(`${event.cwd || ''} ${event.projectName || ''}`)) return { matched: false };
+          }
+          return { matched: true };
+        }
+        case 'prompt.waiting': {
+          return { matched: true };
+        }
+        case 'file.changed': {
+          if (cfg.pathPattern) {
+            const rx = compileSafeRegex(cfg.pathPattern, 'i');
+            const paths = Array.isArray(event.files) ? event.files.join('\n') : String(event.filePath || event.summary || '');
+            if (rx && !rx.test(paths)) return { matched: false };
+          }
+          return { matched: true };
+        }
+        case 'event.bus_match': {
+          if (cfg.eventType && cfg.eventType !== '*' && event.type !== cfg.eventType) return { matched: false };
+          if (cfg.pattern) {
+            const rx = compileSafeRegex(cfg.pattern, 'i');
+            if (rx && !rx.test(JSON.stringify(event))) return { matched: false };
+          }
+          return { matched: true };
+        }
+        case 'llm.judge_reply':
+        case 'llm.judge_context':
+        case 'llm.classify_intent':
+        case 'llm.score_threshold': {
+          const contextSnippet = type === 'llm.judge_context' && Array.isArray(event.recentContext)
+            ? event.recentContext.slice(-(Number(cfg.maxContextTurns) || 4))
+                .map((m) => `[${m.role}] ${m.text}`).join('\n---\n')
+            : text;
+          if (!contextSnippet.trim()) return { matched: false };
+          let llmPrompt = '';
+          if (type === 'llm.classify_intent') {
+            const cats = Array.isArray(cfg.categories) && cfg.categories.length
+              ? cfg.categories
+              : ['done', 'blocked', 'needs_review', 'error'];
+            llmPrompt = `Classify the assistant reply into ONE of [${cats.join(', ')}]. Return strict JSON {"category":"...","confidence":0.0,"reason":"..."}.\n\nContent:\n${contextSnippet.slice(0, 6000)}`;
+          } else if (type === 'llm.score_threshold') {
+            llmPrompt = `Score the following content from 0 to 10 according to criteria: "${cfg.criteria || 'quality'}". Return strict JSON {"score":0,"reason":"..."}.\n\nContent:\n${contextSnippet.slice(0, 6000)}`;
+          } else {
+            llmPrompt = `Evaluate whether the content satisfies this condition: "${cfg.prompt || ''}". Return strict JSON {"matched":true|false,"confidence":0.0,"reason":"..."}.\n\nContent:\n${contextSnippet.slice(0, 6000)}`;
+          }
+          const resp = await llmCaller({
+            codexHome,
+            overrideConfig: effectiveLlmOverride(),
+            prompt: llmPrompt,
+            fetchImpl,
+          });
+          const parsed = parseJsonObject(resp.content) || {};
+          if (type === 'llm.classify_intent') {
+            const targets = Array.isArray(cfg.targetCategories) ? cfg.targetCategories : [];
+            const cat = String(parsed.category || '');
+            return {
+              matched: targets.includes(cat),
+              extras: { llm: { category: cat, confidence: parsed.confidence ?? 1, reason: parsed.reason || '', raw: resp.content } },
+            };
+          }
+          if (type === 'llm.score_threshold') {
+            const score = Number(parsed.score);
+            const thr = Number(cfg.threshold ?? 7);
+            const op = cfg.operator || '>=';
+            const ok = Number.isFinite(score) && (op === '<=' ? score <= thr : op === '>' ? score > thr : op === '<' ? score < thr : score >= thr);
+            return {
+              matched: ok,
+              extras: { llm: { score: Number.isFinite(score) ? score : null, reason: parsed.reason || '', raw: resp.content } },
+            };
+          }
+          const conf = parsed.confidence === undefined ? 1 : Number(parsed.confidence);
+          const minConf = Number(cfg.minConfidence ?? 0.5);
+          return {
+            matched: parsed.matched === true && conf >= minConf,
+            extras: { llm: { matched: parsed.matched === true, confidence: conf, reason: parsed.reason || '', raw: resp.content } },
+          };
+        }
+        default:
+          return { matched: false };
+      }
+    }
+
+    // --- Poll-mode triggers ---
+    if (mode === 'poll') {
+      if (def.mode !== 'poll') return { matched: false };
+      const q = quota?.codex || {};
+      const toMs = (raw) => (typeof raw === 'number' && raw > 0 ? (raw < 1e12 ? raw * 1000 : raw) : null);
+
+      switch (type) {
+        case 'time.at': {
+          const targetMs = Number(cfg.runAt || 0) + Number(cfg.bufferSeconds || 0) * 1000;
+          return { matched: targetMs > 0 && now >= targetMs };
+        }
+        case 'time.delay': {
+          const targetMs = Number(cfg.targetAtMs || (rule.createdAtMs + Number(cfg.delaySeconds || 60) * 1000));
+          return { matched: now >= targetMs };
+        }
+        case 'time.cron': {
+          const minuteKey = `${Math.floor(now / 60_000)}`;
+          if (rt.lastCronMinute === minuteKey) return { matched: false };
+          let hit = false;
+          if (cfg.cron && String(cfg.cron).trim()) {
+            hit = matchesCron(cfg.cron, now);
+          } else if (cfg.time) {
+            const d = new Date(now);
+            const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+            const days = Array.isArray(cfg.weekdays) && cfg.weekdays.length ? cfg.weekdays : [0, 1, 2, 3, 4, 5, 6];
+            hit = hhmm === String(cfg.time).trim() && days.includes(d.getDay());
+          }
+          if (hit) {
+            rt.lastCronMinute = minuteKey;
+            return { matched: true };
+          }
+          return { matched: false };
+        }
+        case 'time.interval': {
+          const intervalMs = Math.max(60_000, Number(cfg.intervalMinutes || 60) * 60_000);
+          const lastAt = Number(rt.lastIntervalAtMs || rule.createdAtMs || 0);
+          if (now - lastAt >= intervalMs) {
+            rt.lastIntervalAtMs = now;
+            return { matched: true };
+          }
+          return { matched: false };
+        }
+        case 'time.window_start': {
+          const inside = isInTimeWindow(now, cfg.start || '09:00', cfg.end || '22:00');
+          if (inside && !rt.wasInWindow) {
+            rt.wasInWindow = true;
+            return { matched: true };
+          }
+          rt.wasInWindow = inside;
+          return { matched: false };
+        }
+        case 'time.idle_for': {
+          if (!info || info.isActive) {
+            rt.idleFired = false;
+            return { matched: false };
+          }
+          const lastAt = Number(info.lastActivityAtMs || 0);
+          const thresholdMs = Math.max(10_000, Number(cfg.idleMinutes || 30) * 60_000);
+          if (lastAt > 0 && now - lastAt >= thresholdMs && !rt.idleFired) {
+            rt.idleFired = true;
+            return { matched: true };
+          }
+          return { matched: false };
+        }
+        case 'time.turn_duration_over': {
+          if (!info || !info.isActive || !info.activeTurnStartedAtMs) return { matched: false };
+          const elapsedSec = (now - info.activeTurnStartedAtMs) / 1000;
+          return { matched: elapsedSec >= Number(cfg.seconds || 300), extras: { match: { elapsedSeconds: Math.round(elapsedSec) } } };
+        }
+        case 'quota.primary_reset': {
+          const resetMs = toMs(q.primaryResetAt);
+          if (!resetMs) return { matched: false };
+          const bufferMs = Number(cfg.bufferSeconds || 0) * 1000;
+          if (q.limitReached) rt.quotaLimitedSeen = true;
+          if (cfg.requirePreviouslyLimited && !rt.quotaLimitedSeen) return { matched: false };
+          if (rt.lastResetPrimaryMs === null) {
+            rt.lastResetPrimaryMs = resetMs;
+            return { matched: false };
+          }
+          const targetMs = rt.lastResetPrimaryMs;
+          if (now >= targetMs + bufferMs && rt.firedForResetPrimaryMs !== targetMs) {
+            rt.firedForResetPrimaryMs = targetMs;
+            rt.lastResetPrimaryMs = resetMs > targetMs ? resetMs : targetMs;
+            rt.quotaLimitedSeen = false;
+            return { matched: true };
+          }
+          if (resetMs > targetMs && rt.firedForResetPrimaryMs !== targetMs && now >= targetMs + bufferMs) {
+            rt.firedForResetPrimaryMs = targetMs;
+            rt.lastResetPrimaryMs = resetMs;
+            rt.quotaLimitedSeen = false;
+            return { matched: true };
+          }
+          if (resetMs > targetMs && rt.firedForResetPrimaryMs === targetMs) {
+            rt.lastResetPrimaryMs = resetMs;
+          }
+          return { matched: false };
+        }
+        case 'quota.secondary_reset': {
+          const resetMs = toMs(q.secondaryResetAt);
+          if (!resetMs) return { matched: false };
+          const bufferMs = Number(cfg.bufferSeconds || 0) * 1000;
+          if (q.limitReached) rt.quotaLimitedSeen = true;
+          if (cfg.requirePreviouslyLimited && !rt.quotaLimitedSeen) return { matched: false };
+          if (rt.lastResetSecondaryMs === null) {
+            rt.lastResetSecondaryMs = resetMs;
+            return { matched: false };
+          }
+          const targetMs = rt.lastResetSecondaryMs;
+          if (now >= targetMs + bufferMs && rt.firedForResetSecondaryMs !== targetMs) {
+            rt.firedForResetSecondaryMs = targetMs;
+            rt.lastResetSecondaryMs = resetMs > targetMs ? resetMs : targetMs;
+            rt.quotaLimitedSeen = false;
+            return { matched: true };
+          }
+          if (resetMs > targetMs && rt.firedForResetSecondaryMs === targetMs) {
+            rt.lastResetSecondaryMs = resetMs;
+          }
+          return { matched: false };
+        }
+        case 'quota.available': {
+          const isAvail = q.loggedIn === true && q.allowed !== false && q.limitReached !== true;
+          if (q.limitReached === true || q.allowed === false) rt.quotaLimitedSeen = true;
+          if (cfg.requireTransition && !rt.quotaLimitedSeen) return { matched: false };
+          if (isAvail) {
+            rt.quotaLimitedSeen = false;
+            return { matched: true };
+          }
+          return { matched: false };
+        }
+        case 'quota.used_above': {
+          const pct = cfg.window === 'secondary' ? q.secondaryUsedPct : q.primaryUsedPct;
+          return { matched: typeof pct === 'number' && pct >= Number(cfg.percent ?? 85) };
+        }
+        case 'quota.used_below': {
+          const pct = cfg.window === 'secondary' ? q.secondaryUsedPct : q.primaryUsedPct;
+          return { matched: typeof pct === 'number' && pct <= Number(cfg.percent ?? 20) };
+        }
+        case 'quota.antigravity_ready': {
+          const agy = quota?.antigravity || {};
+          return { matched: agy.available === true && agy.loggedIn === true };
+        }
+        case 'reply.stream_idle': {
+          if (!info || !info.isActive || !info.lastOutputAtMs) return { matched: false };
+          const idleSec = (now - info.lastOutputAtMs) / 1000;
+          return { matched: idleSec >= Number(cfg.seconds || 120) };
+        }
+        case 'thread.idle_and_unlocked': {
+          if (!info || info.isActive || info.writerLocked) return { matched: false };
+          const idleSec = info.lastActivityAtMs ? (now - info.lastActivityAtMs) / 1000 : 0;
+          return { matched: idleSec >= Number(cfg.minIdleSeconds ?? 0) };
+        }
+        case 'queue.drained': {
+          if (!info) return { matched: false };
+          const qLen = Number(info.queueLength || 0);
+          if (qLen > 0) {
+            rt.queueSawItems = true;
+            return { matched: false };
+          }
+          if (rt.queueSawItems && qLen === 0 && !info.isActive) {
+            rt.queueSawItems = false;
+            return { matched: true };
+          }
+          return { matched: false };
+        }
+        default:
+          return { matched: false };
+      }
+    }
+
+    return { matched: false };
+  }
+
+  function showDesktopToast(title, body) {
+    if (!enableSystemCommands || process.platform !== 'win32') return { skipped: true, reason: 'non-windows' };
+    const safeTitle = String(title || 'VibeHub').replace(/'/g, "''").slice(0, 120);
+    const safeBody = String(body || '').replace(/'/g, "''").slice(0, 300);
+    const ps = `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode('${safeTitle}')) > $null; $x.Item(1).AppendChild($t.CreateTextNode('${safeBody}')) > $null; $n = [Windows.UI.Notifications.ToastNotification]::new($t); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('VibeHub').Show($n)`;
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    child.unref?.();
+    return { ok: true };
+  }
+
+  function playSystemSound(repeats = 1) {
+    if (!enableSystemCommands || process.platform !== 'win32') return { skipped: true, reason: 'non-windows' };
+    const count = Math.max(1, Math.min(5, Math.floor(Number(repeats) || 1)));
+    const ps = `1..${count} | ForEach-Object { [System.Media.SystemSounds]::Asterisk.Play(); Start-Sleep -Milliseconds 350 }`;
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    child.unref?.();
+    return { ok: true, repeats: count };
+  }
+
+  async function executeSingleAction(rule, action, ctx, { depth = 0, dryRun = false } = {}) {
+    const cfg = action.config || {};
+    const targetThreadId = interpolateTemplate(cfg.threadId || '', ctx) || rule.threadId || ctx.thread.id || '';
+    const render = (v) => interpolateTemplate(String(v ?? ''), ctx);
+    const atts = cfg.useRuleAttachments !== false ? readRuleAttachmentsAsUploads(rule) : [];
+
+    if (dryRun) {
+      return {
+        type: action.type,
+        ok: true,
+        dryRun: true,
+        preview: {
+          threadId: targetThreadId,
+          text: render(cfg.text || rule.draftText || cfg.title || ''),
+          attachmentCount: atts.length,
+        },
+      };
+    }
+
+    switch (action.type) {
+      case 'chat.send': {
+        const text = render(cfg.text || '');
+        if (!targetThreadId) throw new Error('chat.send 缺少目标 threadId');
+        const res = await sendMessage({
+          threadId: targetThreadId,
+          text,
+          attachments: atts,
+          provider: cfg.provider || undefined,
+          model: cfg.model || undefined,
+          reasoningEffort: cfg.reasoningEffort || undefined,
+        });
+        return { ok: true, result: res };
+      }
+      case 'chat.send_draft': {
+        const text = render(rule.draftText || cfg.text || '');
+        if (!targetThreadId) throw new Error('chat.send_draft 缺少目标 threadId');
+        const res = await sendMessage({
+          threadId: targetThreadId,
+          text,
+          attachments: atts,
+        });
+        return { ok: true, result: res };
+      }
+      case 'chat.new_thread': {
+        const text = render(cfg.text || rule.draftText || '');
+        const cwd = render(cfg.cwd || rule.cwd || '');
+        const res = await startNewThread({
+          cwd: cwd || undefined,
+          text,
+          attachments: atts,
+          provider: cfg.provider || 'codex',
+          model: cfg.model || undefined,
+          reasoningEffort: cfg.reasoningEffort || undefined,
+          autoApproveCommands: cfg.autoApproveCommands === true,
+        });
+        return { ok: true, result: res };
+      }
+      case 'chat.queue_add': {
+        if (!targetThreadId) throw new Error('chat.queue_add 缺少目标 threadId');
+        const res = await queueAdd({ threadId: targetThreadId, text: render(cfg.text || rule.draftText || ''), attachments: atts });
+        return { ok: true, result: res };
+      }
+      case 'chat.queue_start': {
+        if (!targetThreadId) throw new Error('chat.queue_start 缺少目标 threadId');
+        const res = await queueStart({ threadId: targetThreadId, queueId: cfg.queueId || undefined });
+        return { ok: true, result: res };
+      }
+      case 'chat.interrupt': {
+        if (!targetThreadId) throw new Error('chat.interrupt 缺少目标 threadId');
+        const res = await interruptThread(targetThreadId);
+        return { ok: true, result: res };
+      }
+      case 'chat.branch': {
+        if (!targetThreadId) throw new Error('chat.branch 缺少目标 threadId');
+        const res = await branchThread({
+          threadId: targetThreadId,
+          title: render(cfg.title || ''),
+          text: render(cfg.text || ''),
+        });
+        return { ok: true, result: res };
+      }
+      case 'notify.capclip': {
+        const res = await capclipSender({
+          wsUrl: cfg.wsUrl || config.capclipWsUrl,
+          groupId: cfg.groupId || config.capclipGroupId,
+          clientId: config.capclipClientId || 'vibe-hub-bridge',
+          userId: cfg.userId || config.capclipUserId || '',
+          source: render(cfg.source || 'vibe-hub'),
+          title: render(cfg.title || `VibeHub · ${rule.name}`),
+          text: render(cfg.text || ctx.event.summary),
+          category: render(cfg.category || 'automation'),
+          score: cfg.score,
+          url: render(cfg.url || ''),
+          caprecord: cfg.caprecord === true,
+        });
+        return { ok: true, result: res };
+      }
+      case 'notify.vibehub_event': {
+        const evt = eventBus?.emit?.(render(cfg.eventType || 'rule.notify'), {
+          ruleId: rule.id,
+          ruleName: rule.name,
+          threadId: targetThreadId,
+          title: render(cfg.title || rule.name),
+          summary: render(cfg.summary || ctx.event.summary),
+        }, { force: true });
+        return { ok: true, result: { eventId: evt?.id || null } };
+      }
+      case 'notify.desktop_toast': {
+        return showDesktopToast(render(cfg.title || rule.name), render(cfg.body || ctx.event.summary));
+      }
+      case 'notify.sound': {
+        return playSystemSound(cfg.repeats || 1);
+      }
+      case 'notify.webhook': {
+        const url = render(cfg.url || '');
+        if (!url) throw new Error('notify.webhook 缺少 url');
+        const method = String(cfg.method || 'POST').toUpperCase();
+        const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+        if (cfg.secret) headers.Authorization = `Bearer ${cfg.secret}`;
+        const body = cfg.bodyTemplate
+          ? render(cfg.bodyTemplate)
+          : JSON.stringify({ ruleId: rule.id, ruleName: rule.name, hostId, hostName, event: ctx.event, thread: ctx.thread, match: ctx.match, llm: ctx.llm, ts: nowFn() });
+        const resp = await fetchImpl(url, { method, headers, body, signal: AbortSignal.timeout(10_000) });
+        if (!resp.ok) throw new Error(`Webhook HTTP ${resp.status}`);
+        return { ok: true, status: resp.status };
+      }
+      case 'llm.summarize_and_notify': {
+        const prompt = `${cfg.prompt || '请用 2 句话中文总结以下内容：'}\n\n${ctx.event.text || ctx.event.summary}`;
+        const llmRes = await llmCaller({ codexHome, overrideConfig: effectiveLlmOverride(), prompt, fetchImpl });
+        const title = render(cfg.title || `进展总结 · ${rule.name}`);
+        if (cfg.channel === 'eventbus') {
+          eventBus?.emit?.('rule.summary', { ruleId: rule.id, threadId: targetThreadId, title, summary: llmRes.content }, { force: true });
+        } else {
+          await capclipSender({
+            wsUrl: config.capclipWsUrl,
+            groupId: config.capclipGroupId,
+            clientId: config.capclipClientId || 'vibe-hub-bridge',
+            userId: config.capclipUserId || '',
+            source: 'vibe-hub',
+            title,
+            text: llmRes.content,
+            category: 'llm-summary',
+            score: 7,
+          });
+        }
+        return { ok: true, summary: llmRes.content };
+      }
+      case 'llm.draft_followup': {
+        const prompt = `${cfg.instruction || '根据以下回复生成下一步简短执行指令，仅输出指令正文。'}\n\n${ctx.event.text || ctx.event.summary}`;
+        const llmRes = await llmCaller({ codexHome, overrideConfig: effectiveLlmOverride(), prompt, fetchImpl });
+        if (cfg.autoSend && targetThreadId) {
+          await sendMessage({ threadId: targetThreadId, text: llmRes.content });
+        } else {
+          jarvisJournal?.append?.([{ role: 'assistant', text: `[规则建议 · ${rule.name}] ${llmRes.content}`, ts: nowFn() }]);
+        }
+        return { ok: true, followup: llmRes.content, sent: Boolean(cfg.autoSend && targetThreadId) };
+      }
+      case 'llm.extract_json': {
+        const prompt = `Extract JSON matching ${cfg.schemaHint || '{}'} from the text below. Reply with JSON only.\n\n${ctx.event.text || ctx.event.summary}`;
+        const llmRes = await llmCaller({ codexHome, overrideConfig: effectiveLlmOverride(), prompt, fetchImpl });
+        const obj = parseJsonObject(llmRes.content) || {};
+        ctx.extracted = { ...(ctx.extracted || {}), ...obj };
+        return { ok: true, extracted: obj };
+      }
+      case 'thread.release_writer': {
+        if (!targetThreadId) throw new Error('thread.release_writer 缺少 threadId');
+        return { ok: true, result: await releaseWriter(targetThreadId) };
+      }
+      case 'thread.compact_guard': {
+        if (!autoCompactGuard?.setEnabled) throw new Error('autoCompactGuard 未启用');
+        return { ok: true, result: autoCompactGuard.setEnabled(cfg.blockAutoCompact !== false) };
+      }
+      case 'thread.set_note': {
+        const text = render(cfg.text || `[${rule.name}] ${ctx.event.summary}`);
+        jarvisJournal?.append?.([{ role: 'system', text, threadId: targetThreadId, ts: nowFn() }]);
+        return { ok: true, text };
+      }
+      case 'meta.set_tag': {
+        eventBus?.emit?.('rule.tag', {
+          ruleId: rule.id,
+          threadId: targetThreadId,
+          tag: render(cfg.tag || '待跟进'),
+          op: cfg.op === 'remove' ? 'remove' : 'add',
+        }, { force: true });
+        return { ok: true, tag: render(cfg.tag || '待跟进') };
+      }
+      case 'provider.handoff': {
+        const toProvider = cfg.toProvider === 'antigravity' ? 'antigravity' : 'codex';
+        if (targetThreadId) setThreadProvider(targetThreadId, toProvider);
+        eventBus?.emit?.('rule.handoff', { ruleId: rule.id, threadId: targetThreadId, toProvider }, { force: true });
+        if (cfg.text && targetThreadId) {
+          await sendMessage({ threadId: targetThreadId, text: render(cfg.text), provider: toProvider });
+        }
+        return { ok: true, toProvider };
+      }
+      case 'rule.enable': {
+        const rid = render(cfg.ruleId || '');
+        if (!rid) throw new Error('rule.enable 缺少 ruleId');
+        return { ok: true, rule: toggleRule(rid, true) };
+      }
+      case 'rule.disable': {
+        const rid = render(cfg.ruleId || '') || rule.id;
+        return { ok: true, rule: toggleRule(rid, false) };
+      }
+      case 'rule.trigger': {
+        const rid = render(cfg.ruleId || '');
+        if (!rid) throw new Error('rule.trigger 缺少 ruleId');
+        if (depth >= MAX_CHAIN_DEPTH) throw new Error(`规则链式调用超过最大深度 (${MAX_CHAIN_DEPTH})`);
+        const res = await executeRule(rid, { reason: `chain:${rule.id}`, event: { type: 'rule.chain', summary: ctx.event.summary }, depth: depth + 1 });
+        if (!res.ok) {
+          throw new Error(res.log?.error || `链式规则执行失败: ${rid}`);
+        }
+        return { ok: true, chainedRuleId: rid };
+      }
+      case 'file.append_log': {
+        const safeName = sanitizeFileName(render(cfg.fileName || 'automation.log'), 'automation.log');
+        const fullPath = resolve(outputsRoot, safeName);
+        if (!fullPath.startsWith(resolve(outputsRoot))) throw new Error('非法输出文件路径');
+        mkdirSync(outputsRoot, { recursive: true });
+        const line = render(cfg.line || '{{now.iso}} | {{rule.name}} | {{event.summary}}');
+        appendFileSync(fullPath, `${line}\n`, 'utf8');
+        return { ok: true, file: safeName };
+      }
+      case 'backup.create': {
+        if (!backupMgr?.createBackup) throw new Error('backupMgr 未启用');
+        const res = backupMgr.createBackup({ note: render(cfg.note || `自动规则备份 · ${rule.name}`) });
+        return { ok: true, backupId: res?.id || null };
+      }
+      case 'system.webhook_relay': {
+        const targetUrl = render(cfg.targetUrl || '');
+        if (!targetUrl) throw new Error('system.webhook_relay 缺少 targetUrl');
+        const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+        if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+        const body = cfg.payloadTemplate
+          ? render(cfg.payloadTemplate)
+          : JSON.stringify({ fromHostId: hostId, fromRuleId: rule.id, event: ctx.event, ts: nowFn() });
+        const resp = await fetchImpl(targetUrl, { method: 'POST', headers, body, signal: AbortSignal.timeout(10_000) });
+        if (!resp.ok) throw new Error(`Relay HTTP ${resp.status}`);
+        return { ok: true, status: resp.status };
+      }
+      default:
+        throw new Error(`未知动作类型: ${action.type}`);
+    }
+  }
+
+  async function executeRule(ruleId, { reason = 'trigger', event = {}, extras = {}, dryRun = null, depth = 0 } = {}) {
+    const rule = rules.find((r) => r.id === ruleId);
+    if (!rule) throw new Error('规则不存在');
+    const now = nowFn();
+    const effectiveDryRun = dryRun !== null ? Boolean(dryRun) : Boolean(rule.dryRun);
+    const ctx = buildTemplateContext(rule, event, extras);
+    const results = [];
+    let allOk = true;
+    let firstErr = '';
+
+    for (const action of rule.actions) {
+      try {
+        const res = await executeSingleAction(rule, action, ctx, { depth, dryRun: effectiveDryRun });
+        results.push({ actionId: action.id, type: action.type, ok: true, ...res });
+      } catch (err) {
+        allOk = false;
+        const msg = String(err?.message || err);
+        if (!firstErr) firstErr = msg;
+        results.push({ actionId: action.id, type: action.type, ok: false, error: msg });
+        if (!action.continueOnError) break;
+      }
+    }
+
+    if (!effectiveDryRun) {
+      rule.lastTriggeredAtMs = now;
+      rule.updatedAtMs = now;
+      rule.runCount = (rule.runCount || 0) + 1;
+      rule.lastStatus = allOk ? 'ok' : 'error';
+      rule.lastError = firstErr;
+      if (rule.oneShot || (rule.maxRuns > 0 && rule.runCount >= rule.maxRuns)) {
+        rule.enabled = false;
+      }
+      saveRulesFile();
+    }
+
+    const logEntry = appendLog({
+      ruleId: rule.id,
+      ruleName: rule.name,
+      scope: rule.scope,
+      threadId: rule.threadId || event.threadId || '',
+      reason,
+      dryRun: effectiveDryRun,
+      ok: allOk,
+      error: firstErr,
+      actions: results,
+    });
+
+    eventBus?.emit?.(allOk ? 'rule.triggered' : 'rule.action_failed', {
+      ruleId: rule.id,
+      ruleName: rule.name,
+      threadId: rule.threadId || event.threadId || '',
+      reason,
+      ok: allOk,
+      error: firstErr,
+      summary: `${rule.name}: ${allOk ? '执行成功' : `执行失败 (${firstErr})`}`,
+    }, { force: false });
+
+    notifyChanged('triggered', rule.id);
+    return { ok: allOk, log: logEntry, results, rule: publicRule(rule) };
+  }
+
+  function canRuleFireNow(rule, now) {
+    if (!rule.enabled) return false;
+    if (rule.expiresAtMs && now >= rule.expiresAtMs) {
+      rule.enabled = false;
+      rule.lastStatus = 'expired';
+      saveRulesFile();
+      return false;
+    }
+    if (rule.maxRuns > 0 && (rule.runCount || 0) >= rule.maxRuns) return false;
+    if (rule.cooldownSeconds > 0 && rule.lastTriggeredAtMs) {
+      if (now - rule.lastTriggeredAtMs < rule.cooldownSeconds * 1000) return false;
+    }
+    if (rule.quietHours?.enabled && isInTimeWindow(now, rule.quietHours.start, rule.quietHours.end)) {
+      return false;
+    }
+    return true;
+  }
+
+  async function evaluateRuleWithContext(rule, ctxArgs) {
+    const conds = [rule.trigger, ...(Array.isArray(rule.conditions) ? rule.conditions : [])];
+    const mode = rule.conditionMode === 'any' ? 'any' : 'all';
+    const mergedExtras = { match: {}, llm: {} };
+    let matchedCount = 0;
+
+    for (const cond of conds) {
+      try {
+        const res = await evaluateSingleCondition(rule, cond, ctxArgs);
+        if (res.matched) {
+          matchedCount++;
+          if (res.extras?.match) Object.assign(mergedExtras.match, res.extras.match);
+          if (res.extras?.llm) Object.assign(mergedExtras.llm, res.extras.llm);
+          if (mode === 'any') return { matched: true, extras: mergedExtras };
+        } else if (mode === 'all') {
+          return { matched: false };
+        }
+      } catch (err) {
+        rule.lastError = String(err?.message || err);
+        appendLog({
+          ruleId: rule.id,
+          ruleName: rule.name,
+          reason: 'condition_error',
+          ok: false,
+          error: rule.lastError,
+        });
+        if (mode === 'all') return { matched: false };
+      }
+    }
+    return { matched: mode === 'all' ? matchedCount === conds.length : matchedCount > 0, extras: mergedExtras };
+  }
+
+  async function onEvent(event) {
+    if (!event || config.paused) return [];
+    const type = String(event.type || '');
+    // Prevent feedback loop from rule engine's own emitted events
+    if (type.startsWith('rule.')) return [];
+    const now = nowFn();
+    if (event.threadId) {
+      lastEventCache.set(event.threadId, { ...event, ts: now });
+    }
+    const fired = [];
+    for (const rule of [...rules]) {
+      if (!canRuleFireNow(rule, now)) continue;
+      const allConds = [rule.trigger, ...(rule.conditions || [])];
+      if (!allConds.some((c) => TRIGGER_MAP.get(c.type)?.mode === 'event')) continue;
+      const evResult = await evaluateRuleWithContext(rule, { event, now, quota: lastQuota, mode: 'event' });
+      if (evResult.matched) {
+        fired.push(await executeRule(rule.id, { reason: `event:${type}`, event, extras: evResult.extras }));
+      }
+    }
+    return fired;
+  }
+
+  async function refreshQuotaIfNeeded(now, force = false) {
+    const needsQuota = rules.some((r) =>
+      r.enabled && [r.trigger, ...(r.conditions || [])].some((c) => c.type.startsWith('quota.')),
+    );
+    if (!force && !needsQuota) return lastQuota;
+    if (!force && lastQuota && now - lastQuotaAt < config.quotaPollIntervalMs) return lastQuota;
+    try {
+      const [codex, agy] = await Promise.all([
+        chatgpt?.getQuota ? chatgpt.getQuota(force).catch(() => null) : null,
+        antigravity?.getUsage ? antigravity.getUsage(force).catch(() => null) : null,
+      ]);
+      lastQuota = { codex: codex || {}, antigravity: agy || {} };
+      lastQuotaAt = now;
+    } catch {}
+    return lastQuota;
+  }
+
+  async function tick(overrideNow = null) {
+    if (ticking || config.paused) return [];
+    ticking = true;
+    const fired = [];
+    try {
+      const now = overrideNow ?? nowFn();
+      const quota = await refreshQuotaIfNeeded(now);
+      for (const rule of [...rules]) {
+        if (!canRuleFireNow(rule, now)) continue;
+        const allConds = [rule.trigger, ...(rule.conditions || [])];
+        if (!allConds.some((c) => TRIGGER_MAP.get(c.type)?.mode === 'poll')) continue;
+        const evResult = await evaluateRuleWithContext(rule, { event: null, now, quota, mode: 'poll' });
+        if (evResult.matched) {
+          fired.push(await executeRule(rule.id, {
+            reason: `poll:${rule.trigger.type}`,
+            event: { type: rule.trigger.type, summary: `定时/状态条件触发（${rule.trigger.type}）` },
+            extras: evResult.extras,
+          }));
+        }
+      }
+    } finally {
+      ticking = false;
+    }
+    return fired;
+  }
+
+  async function triggerWebhook(ruleId, payload = {}) {
+    const rule = rules.find((r) => r.id === ruleId);
+    if (!rule) throw new Error('规则不存在');
+    if (rule.trigger.type !== 'webhook.received') {
+      throw new Error('该规则未配置为 webhook.received 触发器');
+    }
+    if (!canRuleFireNow(rule, nowFn())) {
+      return { ok: false, skipped: true, reason: '规则当前未启用或处于冷却/免打扰窗口' };
+    }
+    const expectedSource = rule.trigger.config?.expectedSource;
+    if (expectedSource && payload?.source !== expectedSource) {
+      return { ok: false, skipped: true, reason: 'Webhook source 不匹配' };
+    }
+    return executeRule(ruleId, {
+      reason: 'webhook',
+      event: {
+        type: 'webhook.received',
+        source: String(payload?.source || ''),
+        text: String(payload?.text || payload?.message || ''),
+        summary: String(payload?.summary || payload?.text || payload?.message || '收到外部 Webhook 信号'),
+        ...payload,
+      },
+    });
+  }
+
+  async function getQuotaPreset(force = true) {
+    const res = await resolveQuotaPreset({ chatgpt, antigravity, force, now: nowFn() });
+    lastQuota = { codex: res.codex, antigravity: res.antigravity };
+    lastQuotaAt = res.fetchedAtMs;
+    return res;
+  }
+
+  async function testLlm(prompt = '请回复 {"ok":true,"message":"连接正常"}') {
+    const res = await llmCaller({
+      codexHome,
+      overrideConfig: effectiveLlmOverride(),
+      prompt,
+      maxTokens: 120,
+      fetchImpl,
+    });
+    return { ok: true, model: res.model, content: res.content, usage: res.usage };
+  }
+
+  async function testCapclip(params = {}) {
+    return capclipSender({
+      wsUrl: params.wsUrl || config.capclipWsUrl,
+      groupId: params.groupId || config.capclipGroupId,
+      clientId: config.capclipClientId || 'vibe-hub-bridge',
+      userId: params.userId || config.capclipUserId || '',
+      source: params.source || 'vibe-hub',
+      title: params.title || '🔔 VibeHub 规则引擎测试通知',
+      text: params.text || '这是一条来自 VibeHub 自动化规则引擎的 Capclip 内部通知测试消息。',
+      category: 'test',
+      score: 8,
+      caprecord: Boolean(params.caprecord),
+    });
+  }
+
+  let timer = null;
+  function start() {
+    if (timer) return;
+    timer = setInterval(() => {
+      tick().catch(() => {});
+    }, config.pollIntervalMs || 10_000);
+    timer.unref?.();
+  }
+
+  function stop() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    getMeta,
+    getConfig,
+    saveConfig,
+    listRules,
+    getRule,
+    createRule,
+    updateRule,
+    deleteRule,
+    toggleRule,
+    cloneRule,
+    listLogs,
+    clearLogs,
+    runNow: (id, opts = {}) => executeRule(id, { reason: 'manual', ...opts }),
+    triggerWebhook,
+    onEvent,
+    tick,
+    getQuotaPreset,
+    testLlm,
+    testCapclip,
+    start,
+    stop,
+    getLastQuota: () => lastQuota,
+  };
+}

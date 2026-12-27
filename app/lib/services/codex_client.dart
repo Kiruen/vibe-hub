@@ -2316,6 +2316,131 @@ class CodexClient extends ChangeNotifier {
     );
   }
 
+  // ---- Automation Rule Engine / Delayed Messages (delegated to PC Bridge) ----
+
+  Future<Map<String, dynamic>> fetchRulesMeta(String hostId) async {
+    return request(hostId, 'rules.meta', const {},
+        timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>> fetchRules(
+    String hostId, {
+    String? scope,
+    String? threadId,
+  }) async {
+    return request(
+      hostId,
+      'rules.list',
+      {
+        if (scope != null && scope.isNotEmpty) 'scope': scope,
+        if (threadId != null && threadId.isNotEmpty) 'threadId': threadId,
+      },
+      timeout: const Duration(seconds: 10),
+    );
+  }
+
+  Future<Map<String, dynamic>> createRule(
+    String hostId,
+    Map<String, dynamic> payload,
+  ) async {
+    return request(hostId, 'rules.create', payload,
+        timeout: const Duration(seconds: 25));
+  }
+
+  Future<Map<String, dynamic>> updateRule(
+    String hostId,
+    String ruleId,
+    Map<String, dynamic> patch,
+  ) async {
+    return request(hostId, 'rules.update', {'id': ruleId, 'patch': patch},
+        timeout: const Duration(seconds: 20));
+  }
+
+  Future<Map<String, dynamic>> toggleRule(
+    String hostId,
+    String ruleId,
+    bool enabled,
+  ) async {
+    return request(hostId, 'rules.toggle', {'id': ruleId, 'enabled': enabled},
+        timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>> deleteRule(String hostId, String ruleId) async {
+    return request(hostId, 'rules.delete', {'id': ruleId},
+        timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>> cloneRule(String hostId, String ruleId) async {
+    return request(hostId, 'rules.clone', {'id': ruleId},
+        timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>> runRuleNow(
+    String hostId,
+    String ruleId, {
+    bool dryRun = false,
+  }) async {
+    return request(
+      hostId,
+      'rules.run',
+      {'id': ruleId, 'dryRun': dryRun},
+      timeout: const Duration(seconds: 35),
+    );
+  }
+
+  Future<Map<String, dynamic>> fetchRuleLogs(
+    String hostId, {
+    String? ruleId,
+    int limit = 40,
+  }) async {
+    return request(
+      hostId,
+      'rules.logs',
+      {
+        if (ruleId != null && ruleId.isNotEmpty) 'ruleId': ruleId,
+        'limit': limit,
+      },
+      timeout: const Duration(seconds: 10),
+    );
+  }
+
+  Future<Map<String, dynamic>> saveRulesConfig(
+    String hostId,
+    Map<String, dynamic> patch,
+  ) async {
+    return request(hostId, 'rules.config.set', patch,
+        timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>> fetchQuotaResetPreset(
+    String hostId, {
+    bool force = true,
+  }) async {
+    return request(hostId, 'rules.quotaPreset', {'force': force},
+        timeout: const Duration(seconds: 15));
+  }
+
+  Future<Map<String, dynamic>> testRulesLlm(String hostId) async {
+    return request(hostId, 'rules.llmTest', const {},
+        timeout: const Duration(seconds: 30));
+  }
+
+  Future<Map<String, dynamic>> testRulesCapclip(
+    String hostId, {
+    String? wsUrl,
+    String? groupId,
+  }) async {
+    return request(
+      hostId,
+      'rules.capclipTest',
+      {
+        if (wsUrl != null && wsUrl.isNotEmpty) 'wsUrl': wsUrl,
+        if (groupId != null && groupId.isNotEmpty) 'groupId': groupId,
+      },
+      timeout: const Duration(seconds: 15),
+    );
+  }
+
   @override
   void dispose() {
     _disposed = true;
