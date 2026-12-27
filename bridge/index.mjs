@@ -2129,7 +2129,7 @@ async function handleRequest(method, params, source, clientWs) {
     return rulesEngine.saveConfig(params || {});
   }
   if (method === 'rules.quotaPreset') {
-    return rulesEngine.getQuotaPreset(params?.force !== false);
+    return rulesEngine.getQuotaPreset(params?.force !== false, params?.quotaSources || null);
   }
   if (method === 'rules.llmTest') {
     return rulesEngine.testLlm(params?.prompt);
@@ -2139,11 +2139,8 @@ async function handleRequest(method, params, source, clientWs) {
   }
   if (method === 'quota.get') {
     const force = params?.force === true;
-    const [codexQuota, agyUsage] = await Promise.all([
-      chatgpt.getQuota(force),
-      antigravity.getUsage(force),
-    ]);
-    return { codex: codexQuota, antigravity: agyUsage };
+    const res = await rulesEngine.getQuotaPreset(force);
+    return { codex: res.codex, antigravity: res.antigravity, options: res.options };
   }
   if (method === 'providers.list') {
     const force = params?.force === true;

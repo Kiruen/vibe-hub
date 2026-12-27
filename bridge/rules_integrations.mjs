@@ -121,26 +121,381 @@ export function parseJsonObject(text) {
   return null;
 }
 
+const FORBIDDEN_PATH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
- * Builds a normalized quota reset preset snapshot from Codex + Antigravity usage APIs.
- * Converts Unix seconds reset timestamps into both epoch ms and ISO strings so the UI
- * can one-click populate `time.at` and let the user keep editing.
+ * Safely reads a dot-separated path (supporting numeric array indices) from an object.
  */
-export async function resolveQuotaPreset({ chatgpt, antigravity, force = true, now = Date.now() }) {
-  const [codex, agy] = await Promise.all([
-    chatgpt?.getQuota ? chatgpt.getQuota(force).catch((e) => ({ error: e.message })) : null,
-    antigravity?.getUsage ? antigravity.getUsage(force).catch((e) => ({ error: e.message })) : null,
-  ]);
+export function getByPath(obj, dotPath) {
+  const pathStr = String(dotPath || '').trim();
+  if (!pathStr || obj == null || typeof obj !== 'object') return undefined;
+  let cur = obj;
+  for (const part of pathStr.split('.')) {
+    if (!part || FORBIDDEN_PATH_KEYS.has(part)) return undefined;
+    if (cur == null || typeof cur !== 'object') return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+/**
+ * Parses a Unix timestamp (seconds or ms) or ISO-8601 date string to Unix seconds.
+ */
+export function parseTimestampToUnixSeconds(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n > 0) {
+        return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+      }
+    }
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms) && ms > 0) return Math.floor(ms / 1000);
+  }
+  return null;
+}
+
+/**
+ * Computes the next midnight (00:00:00) Unix seconds in the timezone offset of an ISO string (e.g. +08:00),
+ * or falls back to local system midnight.
+ */
+export function computeNextMidnightUnixSeconds(nowMs = Date.now(), tzRefIso = '') {
+  const m = String(tzRefIso || '').match(/([+-])(\d{2}):(\d{2})$/);
+  if (m) {
+    const sign = m[1] === '-' ? -1 : 1;
+    const offsetMs = sign * (Number(m[2]) * 60 + Number(m[3])) * 60_000;
+    const shifted = new Date(nowMs + offsetMs);
+    const nextMidnightShifted = Date.UTC(
+      shifted.getUTCFullYear(),
+      shifted.getUTCMonth(),
+      shifted.getUTCDate() + 1,
+      0, 0, 0, 0,
+    );
+    return Math.floor((nextMidnightShifted - offsetMs) / 1000);
+  }
+  const d = new Date(nowMs);
+  const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
+  return Math.floor(next.getTime() / 1000);
+}
+
+/**
+ * Reads Codex auth.json and config.toml (without logging or exposing secrets).
+ */
+export function readCodexRelayConfig(codexHome) {
+  let hasOAuthToken = false;
+  let apiKey = '';
+  let baseUrl = '';
+  let providerName = '';
+  if (!codexHome) return { hasOAuthToken, apiKey, baseUrl, providerName };
+
+  try {
+    const authPath = join(codexHome, 'auth.json');
+    if (existsSync(authPath)) {
+      const auth = JSON.parse(readFileSync(authPath, 'utf8'));
+      const oauth = String(auth?.tokens?.access_token || auth?.access_token || '').trim();
+      if (oauth) hasOAuthToken = true;
+      const key = String(auth?.OPENAI_API_KEY || auth?.api_key || auth?.apiKey || '').trim();
+      if (key) apiKey = key;
+    }
+  } catch {}
+
+  try {
+    const tomlPath = join(codexHome, 'config.toml');
+    if (existsSync(tomlPath)) {
+      const lines = readFileSync(tomlPath, 'utf8').split(/\r?\n/);
+      let section = '';
+      const providers = {};
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const secMatch = line.match(/^\[([^\]]+)\]$/);
+        if (secMatch) {
+          section = secMatch[1].trim();
+          continue;
+        }
+        const kv = line.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
+        if (!kv) continue;
+        const key = kv[1];
+        let val = kv[2].trim();
+        const quoted = val.match(/^(['"])(.*)\1$/);
+        if (quoted) val = quoted[2];
+        if (!section && key === 'model_provider') {
+          providerName = val;
+        } else if (section.startsWith('model_providers.')) {
+          const pName = section.slice('model_providers.'.length).replace(/^['"]|['"]$/g, '');
+          providers[pName] ||= {};
+          providers[pName][key] = val;
+        }
+      }
+      const chosen = providers[providerName] || Object.values(providers)[0] || {};
+      if (chosen.base_url) baseUrl = String(chosen.base_url).trim();
+      if (!apiKey && chosen.experimental_bearer_token) {
+        apiKey = String(chosen.experimental_bearer_token).trim();
+      }
+    }
+  } catch {}
+
+  return { hasOAuthToken, apiKey, baseUrl, providerName };
+}
+
+function deriveSub2ApiUsageUrl(rawUrl) {
+  const s = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (/\/v1\/usage$/i.test(s)) return s;
+  if (/\/usage$/i.test(s)) return s;
+  if (/\/v1$/i.test(s)) return `${s}/usage`;
+  return `${s}/v1/usage`;
+}
+
+function roundPct(used, limit) {
+  if (typeof used !== 'number' || typeof limit !== 'number' || !Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) {
+    return null;
+  }
+  return Math.max(0, Math.min(100, Math.round((used / limit) * 1000) / 10));
+}
+
+/**
+ * Fetches quota from a Sub2API relay `/v1/usage` endpoint.
+ */
+export async function fetchSub2ApiQuota({
+  codexHome,
+  sourceConfig = {},
+  fetchImpl = fetch,
+  now = Date.now(),
+  timeoutMs = 8000,
+} = {}) {
+  const relay = readCodexRelayConfig(codexHome);
+  const endpoint = deriveSub2ApiUsageUrl(sourceConfig?.url || relay.baseUrl);
+  if (!endpoint) {
+    return { loggedIn: false, source: 'sub2api', error: '未配置 Sub2API 地址（url 或 config.toml base_url）' };
+  }
+  const key = String(sourceConfig?.apiKey || '').trim() || (sourceConfig?.useCodexAuth === false ? '' : relay.apiKey);
+  if (!key) {
+    return { loggedIn: false, source: 'sub2api', endpoint, error: '未找到 Sub2API API Key（请配置 apiKey 或 auth.json）' };
+  }
+  const authHeader = String(sourceConfig?.authHeader || 'Authorization').trim() || 'Authorization';
+  const authPrefix = sourceConfig?.authPrefix != null ? String(sourceConfig.authPrefix) : 'Bearer ';
+  const headers = { Accept: 'application/json' };
+  headers[authHeader] = `${authPrefix}${key}`;
+
+  try {
+    const resp = await fetchImpl(endpoint, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) {
+      return { loggedIn: true, source: 'sub2api', endpoint, error: `HTTP ${resp.status}` };
+    }
+    const d = await resp.json();
+    const sub = d?.subscription && typeof d.subscription === 'object' ? d.subscription : {};
+    const dailyLimit = typeof sub.daily_limit_usd === 'number' ? sub.daily_limit_usd : null;
+    const dailyUsage = typeof sub.daily_usage_usd === 'number'
+      ? sub.daily_usage_usd
+      : (typeof d?.usage?.today?.actual_cost === 'number' ? d.usage.today.actual_cost : null);
+    const weeklyLimit = typeof sub.weekly_limit_usd === 'number' ? sub.weekly_limit_usd : null;
+    const weeklyUsage = typeof sub.weekly_usage_usd === 'number' ? sub.weekly_usage_usd : null;
+    const monthlyLimit = typeof sub.monthly_limit_usd === 'number' ? sub.monthly_limit_usd : null;
+    const monthlyUsage = typeof sub.monthly_usage_usd === 'number' ? sub.monthly_usage_usd : null;
+    const expiresAt = sub.expires_at ? String(sub.expires_at) : '';
+    const expiresAtSec = parseTimestampToUnixSeconds(expiresAt);
+    const expired = expiresAtSec !== null && expiresAtSec * 1000 <= now;
+
+    const tzRef = String(sub.weekly_window_start || expiresAt || '');
+    const dailyStartSec = parseTimestampToUnixSeconds(sub.daily_window_start);
+    const primaryResetAt = dailyLimit !== null && dailyLimit > 0
+      ? (dailyStartSec !== null ? dailyStartSec + 86400 : computeNextMidnightUnixSeconds(now, tzRef))
+      : null;
+
+    const weeklyStartSec = parseTimestampToUnixSeconds(sub.weekly_window_start);
+    const secondaryResetAt = weeklyLimit !== null && weeklyLimit > 0
+      ? (weeklyStartSec !== null ? weeklyStartSec + 7 * 86400 : null)
+      : null;
+
+    const dailyExhausted = dailyLimit !== null && dailyLimit > 0 && dailyUsage !== null && dailyUsage >= dailyLimit;
+    const weeklyExhausted = weeklyLimit !== null && weeklyLimit > 0 && weeklyUsage !== null && weeklyUsage >= weeklyLimit;
+    const monthlyExhausted = monthlyLimit !== null && monthlyLimit > 0 && monthlyUsage !== null && monthlyUsage >= monthlyLimit;
+    const remaining = typeof d?.remaining === 'number' ? d.remaining : null;
+    const remainingExhausted = remaining !== null && remaining <= 0;
+    const allowed = d?.isValid !== false && !expired && !dailyExhausted && !weeklyExhausted && !monthlyExhausted && !remainingExhausted;
+
+    return {
+      loggedIn: true,
+      source: 'sub2api',
+      endpoint,
+      planType: String(d?.planName || ''),
+      allowed,
+      limitReached: !allowed,
+      primaryLabel: '每日',
+      primaryUsedPct: roundPct(dailyUsage, dailyLimit),
+      primaryResetAt,
+      primaryUsed: dailyUsage,
+      primaryLimit: dailyLimit,
+      secondaryLabel: '每周',
+      secondaryUsedPct: roundPct(weeklyUsage, weeklyLimit),
+      secondaryResetAt,
+      secondaryUsed: weeklyUsage,
+      secondaryLimit: weeklyLimit,
+      monthlyUsed: monthlyUsage,
+      monthlyLimit,
+      remaining,
+      unit: String(d?.unit || 'USD'),
+      expiresAt,
+      isValid: d?.isValid !== false,
+    };
+  } catch (err) {
+    return { loggedIn: true, source: 'sub2api', endpoint, error: String(err?.message || err) };
+  }
+}
+
+/**
+ * Fetches quota from an arbitrary HTTP JSON endpoint using configurable dot-path selectors.
+ */
+export async function fetchCustomHttpQuota({
+  codexHome,
+  sourceConfig = {},
+  fetchImpl = fetch,
+  timeoutMs = 8000,
+} = {}) {
+  const endpoint = String(sourceConfig?.url || '').trim();
+  if (!endpoint) {
+    return { loggedIn: false, source: 'custom_http', error: '未配置自定义额度查询地址（url）' };
+  }
+  const relay = readCodexRelayConfig(codexHome);
+  const key = String(sourceConfig?.apiKey || '').trim() || (sourceConfig?.useCodexAuth === true ? relay.apiKey : '');
+  const headers = { Accept: 'application/json' };
+  if (key) {
+    const authHeader = String(sourceConfig?.authHeader || 'Authorization').trim() || 'Authorization';
+    const authPrefix = sourceConfig?.authPrefix != null ? String(sourceConfig.authPrefix) : 'Bearer ';
+    headers[authHeader] = `${authPrefix}${key}`;
+  }
+  try {
+    const resp = await fetchImpl(endpoint, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) {
+      return { loggedIn: true, source: 'custom_http', endpoint, error: `HTTP ${resp.status}` };
+    }
+    const d = await resp.json();
+    const numAt = (p) => {
+      const v = p ? getByPath(d, p) : undefined;
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
+    };
+    const dailyUsed = numAt(sourceConfig.dailyUsagePath);
+    const dailyLimit = numAt(sourceConfig.dailyLimitPath);
+    const weeklyUsed = numAt(sourceConfig.weeklyUsagePath);
+    const weeklyLimit = numAt(sourceConfig.weeklyLimitPath);
+    const pPctRaw = numAt(sourceConfig.primaryUsedPctPath);
+    const sPctRaw = numAt(sourceConfig.secondaryUsedPctPath);
+    const primaryUsedPct = pPctRaw !== null ? pPctRaw : roundPct(dailyUsed, dailyLimit);
+    const secondaryUsedPct = sPctRaw !== null ? sPctRaw : roundPct(weeklyUsed, weeklyLimit);
+    const primaryResetAt = parseTimestampToUnixSeconds(sourceConfig.primaryResetAtPath ? getByPath(d, sourceConfig.primaryResetAtPath) : null);
+    const secondaryResetAt = parseTimestampToUnixSeconds(sourceConfig.secondaryResetAtPath ? getByPath(d, sourceConfig.secondaryResetAtPath) : null);
+    const allowedRaw = sourceConfig.allowedPath ? getByPath(d, sourceConfig.allowedPath) : undefined;
+    const allowed = typeof allowedRaw === 'boolean'
+      ? allowedRaw
+      : !((primaryUsedPct !== null && primaryUsedPct >= 100) || (secondaryUsedPct !== null && secondaryUsedPct >= 100));
+    const planRaw = sourceConfig.planNamePath ? getByPath(d, sourceConfig.planNamePath) : undefined;
+
+    return {
+      loggedIn: true,
+      source: 'custom_http',
+      endpoint,
+      planType: planRaw != null ? String(planRaw) : '',
+      allowed,
+      limitReached: !allowed,
+      primaryUsedPct,
+      primaryResetAt,
+      primaryUsed: dailyUsed,
+      primaryLimit: dailyLimit,
+      secondaryUsedPct,
+      secondaryResetAt,
+      secondaryUsed: weeklyUsed,
+      secondaryLimit: weeklyLimit,
+    };
+  } catch (err) {
+    return { loggedIn: true, source: 'custom_http', endpoint, error: String(err?.message || err) };
+  }
+}
+
+/**
+ * Builds a normalized quota reset preset snapshot from configured per-harness quota sources
+ * (official ChatGPT OAuth, Sub2API `/v1/usage`, custom HTTP JSON, Antigravity CLI, or disabled).
+ */
+export async function resolveQuotaPreset({
+  codexHome = '',
+  quotaSources = null,
+  chatgpt,
+  antigravity,
+  force = true,
+  now = Date.now(),
+  fetchImpl = fetch,
+}) {
+  const codexSrc = quotaSources?.codex && typeof quotaSources.codex === 'object' ? quotaSources.codex : {};
+  const agySrc = quotaSources?.antigravity && typeof quotaSources.antigravity === 'object' ? quotaSources.antigravity : {};
+
+  async function resolveCodex() {
+    const mode = String(codexSrc.mode || 'auto').toLowerCase();
+    if (mode === 'disabled') {
+      return { loggedIn: false, source: 'disabled' };
+    }
+    if (mode === 'sub2api') {
+      return fetchSub2ApiQuota({ codexHome, sourceConfig: codexSrc, fetchImpl, now });
+    }
+    if (mode === 'custom_http') {
+      return fetchCustomHttpQuota({ codexHome, sourceConfig: codexSrc, fetchImpl });
+    }
+    if (mode === 'chatgpt') {
+      const q = chatgpt?.getQuota ? await chatgpt.getQuota(force).catch((e) => ({ error: e.message })) : { loggedIn: false };
+      return { source: 'chatgpt', ...(q || { loggedIn: false }) };
+    }
+    // mode === 'auto'
+    const relay = readCodexRelayConfig(codexHome);
+    const isCustomRelay = Boolean(
+      !relay.hasOAuthToken &&
+      relay.baseUrl &&
+      !/api\.openai\.com|chatgpt\.com/i.test(relay.baseUrl) &&
+      relay.apiKey,
+    );
+    if (isCustomRelay) {
+      return fetchSub2ApiQuota({ codexHome, sourceConfig: codexSrc, fetchImpl, now });
+    }
+    const q = chatgpt?.getQuota ? await chatgpt.getQuota(force).catch((e) => ({ error: e.message })) : { loggedIn: false };
+    return { source: 'chatgpt', ...(q || { loggedIn: false }) };
+  }
+
+  async function resolveAgy() {
+    const mode = String(agySrc.mode || 'auto').toLowerCase();
+    if (mode === 'disabled') {
+      return { available: false, loggedIn: false, source: 'disabled', lines: [] };
+    }
+    if (mode === 'custom_http') {
+      const q = await fetchCustomHttpQuota({ codexHome, sourceConfig: agySrc, fetchImpl });
+      return { available: !q.error, lines: [], ...q };
+    }
+    const u = antigravity?.getUsage ? await antigravity.getUsage(force).catch((e) => ({ error: e.message })) : null;
+    return { source: 'cli', ...(u || { available: false, loggedIn: false, lines: [] }) };
+  }
+
+  const [codex, agy] = await Promise.all([resolveCodex(), resolveAgy()]);
   const toResetMs = (raw) => {
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null;
     return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
   };
   const primaryResetAtMs = toResetMs(codex?.primaryResetAt);
   const secondaryResetAtMs = toResetMs(codex?.secondaryResetAt);
-  const makeOption = (id, label, resetAtMs, bufferSeconds, usedPct) => {
+  const makeOption = (id, label, resetAtMs, bufferSeconds, usedPct, used, limit, unit) => {
     if (!resetAtMs) return null;
     const suggestedAtMs = resetAtMs + bufferSeconds * 1000;
-    return {
+    const opt = {
       id,
       label,
       resetAtMs,
@@ -151,10 +506,16 @@ export async function resolveQuotaPreset({ chatgpt, antigravity, force = true, n
       bufferSeconds,
       usedPct: typeof usedPct === 'number' ? usedPct : null,
     };
+    if (typeof used === 'number') opt.used = used;
+    if (typeof limit === 'number') opt.limit = limit;
+    if (unit) opt.unit = unit;
+    return opt;
   };
+  const pLabel = codex?.primaryLabel ? `下次${codex.primaryLabel}额度恢复` : '下次小时/5h 额度恢复';
+  const sLabel = codex?.secondaryLabel ? `下次${codex.secondaryLabel}额度恢复` : '下次周额度恢复';
   const options = [
-    makeOption('primary', '下次小时/5h 额度恢复', primaryResetAtMs, 30, codex?.primaryUsedPct),
-    makeOption('secondary', '下次周额度恢复', secondaryResetAtMs, 60, codex?.secondaryUsedPct),
+    makeOption('primary', pLabel, primaryResetAtMs, 30, codex?.primaryUsedPct, codex?.primaryUsed, codex?.primaryLimit, codex?.unit),
+    makeOption('secondary', sLabel, secondaryResetAtMs, 60, codex?.secondaryUsedPct, codex?.secondaryUsed, codex?.secondaryLimit, codex?.unit),
   ].filter(Boolean);
 
   return {

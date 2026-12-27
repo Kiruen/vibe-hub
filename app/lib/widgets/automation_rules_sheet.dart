@@ -94,6 +94,13 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
   final TextEditingController _capclipGroupCtrl = TextEditingController();
   final TextEditingController _llmBaseCtrl = TextEditingController();
   final TextEditingController _llmModelCtrl = TextEditingController();
+  final TextEditingController _codexQuotaUrlCtrl = TextEditingController();
+  final TextEditingController _codexQuotaKeyCtrl = TextEditingController();
+  final TextEditingController _agyQuotaUrlCtrl = TextEditingController();
+  final TextEditingController _agyQuotaKeyCtrl = TextEditingController();
+  String _codexQuotaMode = 'auto';
+  String _agyQuotaMode = 'auto';
+  String _quotaTestSummary = '';
 
   String _selectedTriggerType = 'time.at';
   String _selectedActionType = 'chat.send_draft';
@@ -134,6 +141,10 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
     _capclipGroupCtrl.dispose();
     _llmBaseCtrl.dispose();
     _llmModelCtrl.dispose();
+    _codexQuotaUrlCtrl.dispose();
+    _codexQuotaKeyCtrl.dispose();
+    _agyQuotaUrlCtrl.dispose();
+    _agyQuotaKeyCtrl.dispose();
     super.dispose();
   }
 
@@ -167,6 +178,28 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
       _capclipGroupCtrl.text = (cfg['capclipGroupId'] ?? '').toString();
       _llmBaseCtrl.text = (cfg['llmBase'] ?? cfg['jarvisBase'] ?? '').toString();
       _llmModelCtrl.text = (cfg['llmModel'] ?? cfg['jarvisModel'] ?? '').toString();
+      final qs = cfg['quotaSources'] is Map
+          ? Map<String, dynamic>.from(cfg['quotaSources'] as Map)
+          : const <String, dynamic>{};
+      final codexQs = qs['codex'] is Map
+          ? Map<String, dynamic>.from(qs['codex'] as Map)
+          : const <String, dynamic>{};
+      final agyQs = qs['antigravity'] is Map
+          ? Map<String, dynamic>.from(qs['antigravity'] as Map)
+          : const <String, dynamic>{};
+      _codexQuotaMode = (codexQs['mode'] ?? 'auto').toString();
+      if (!['auto', 'chatgpt', 'sub2api', 'custom_http', 'disabled']
+          .contains(_codexQuotaMode)) {
+        _codexQuotaMode = 'auto';
+      }
+      _codexQuotaUrlCtrl.text = (codexQs['url'] ?? '').toString();
+      _codexQuotaKeyCtrl.text = (codexQs['apiKey'] ?? '').toString();
+      _agyQuotaMode = (agyQs['mode'] ?? 'auto').toString();
+      if (!['auto', 'cli', 'custom_http', 'disabled'].contains(_agyQuotaMode)) {
+        _agyQuotaMode = 'auto';
+      }
+      _agyQuotaUrlCtrl.text = (agyQs['url'] ?? '').toString();
+      _agyQuotaKeyCtrl.text = (agyQs['apiKey'] ?? '').toString();
       if (!mounted) return;
       setState(() {
         _meta = meta;
@@ -1039,6 +1072,104 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
         const SizedBox(height: 8),
         _fieldLabel('LLM Model'),
         _darkInput(_llmModelCtrl, hint: '留空默认复用 Jarvis 模型'),
+        const SizedBox(height: 14),
+        const Divider(color: Color(0xFF27272C)),
+        const SizedBox(height: 6),
+        _fieldLabel('Codex 额度检查方式'),
+        _darkDropdown<String>(
+          value: _codexQuotaMode,
+          items: const [
+            DropdownMenuItem(
+              value: 'auto',
+              child: Text('自动（OAuth 优先，否则中转站 /v1/usage）',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+            DropdownMenuItem(
+              value: 'chatgpt',
+              child: Text('ChatGPT 官方 OAuth（wham/usage）',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+            DropdownMenuItem(
+              value: 'sub2api',
+              child: Text('Sub2API 中转站（/v1/usage）',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+            DropdownMenuItem(
+              value: 'custom_http',
+              child: Text('自定义 HTTP JSON 接口',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+            DropdownMenuItem(
+              value: 'disabled',
+              child: Text('禁用 Codex 额度检查',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+          ],
+          onChanged: (v) {
+            if (v != null) setState(() => _codexQuotaMode = v);
+          },
+        ),
+        if (_codexQuotaMode == 'sub2api' || _codexQuotaMode == 'custom_http') ...[
+          const SizedBox(height: 8),
+          _fieldLabel('Codex 额度 URL（留空自动推导 config.toml base_url + /usage）'),
+          _darkInput(_codexQuotaUrlCtrl, hint: 'https://relay.example.com/v1/usage'),
+          const SizedBox(height: 8),
+          _fieldLabel('Codex 额度 API Key（留空自动读取 auth.json）'),
+          _darkInput(_codexQuotaKeyCtrl, hint: '留空自动读取，或输入新 Key'),
+        ],
+        const SizedBox(height: 12),
+        _fieldLabel('Antigravity 额度检查方式'),
+        _darkDropdown<String>(
+          value: _agyQuotaMode,
+          items: const [
+            DropdownMenuItem(
+              value: 'auto',
+              child: Text('自动（本机 CLI）',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+            DropdownMenuItem(
+              value: 'cli',
+              child: Text('本机 CLI',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+            DropdownMenuItem(
+              value: 'custom_http',
+              child: Text('自定义 HTTP JSON 接口',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+            DropdownMenuItem(
+              value: 'disabled',
+              child: Text('禁用 Antigravity 额度检查',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ),
+          ],
+          onChanged: (v) {
+            if (v != null) setState(() => _agyQuotaMode = v);
+          },
+        ),
+        if (_agyQuotaMode == 'custom_http') ...[
+          const SizedBox(height: 8),
+          _fieldLabel('Antigravity 额度 URL'),
+          _darkInput(_agyQuotaUrlCtrl, hint: 'https://example.com/usage'),
+          const SizedBox(height: 8),
+          _fieldLabel('Antigravity API Key'),
+          _darkInput(_agyQuotaKeyCtrl, hint: '可选'),
+        ],
+        if (_quotaTestSummary.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF172026),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFF28424F)),
+            ),
+            child: Text(
+              _quotaTestSummary,
+              style: const TextStyle(color: Color(0xFFBAE6FD), fontSize: 12),
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
         Wrap(
           spacing: 8,
@@ -1051,11 +1182,79 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
                   'capclipGroupId': _capclipGroupCtrl.text.trim(),
                   'llmBase': _llmBaseCtrl.text.trim(),
                   'llmModel': _llmModelCtrl.text.trim(),
+                  'quotaSources': {
+                    'codex': {
+                      'mode': _codexQuotaMode,
+                      'url': _codexQuotaUrlCtrl.text.trim(),
+                      'apiKey': _codexQuotaKeyCtrl.text.trim(),
+                    },
+                    'antigravity': {
+                      'mode': _agyQuotaMode,
+                      'url': _agyQuotaUrlCtrl.text.trim(),
+                      'apiKey': _agyQuotaKeyCtrl.text.trim(),
+                    },
+                  },
                 });
                 _toast('已保存配置');
                 await _loadAll();
               },
               child: const Text('保存配置'),
+            ),
+            OutlinedButton(
+              onPressed: () async {
+                try {
+                  final res = await widget.client.fetchQuotaResetPreset(
+                    _hostId,
+                    force: true,
+                    quotaSources: {
+                      'codex': {
+                        'mode': _codexQuotaMode,
+                        'url': _codexQuotaUrlCtrl.text.trim(),
+                        'apiKey': _codexQuotaKeyCtrl.text.trim(),
+                      },
+                      'antigravity': {
+                        'mode': _agyQuotaMode,
+                        'url': _agyQuotaUrlCtrl.text.trim(),
+                        'apiKey': _agyQuotaKeyCtrl.text.trim(),
+                      },
+                    },
+                  );
+                  final codex = res['codex'] is Map
+                      ? Map<String, dynamic>.from(res['codex'] as Map)
+                      : const <String, dynamic>{};
+                  final parts = <String>[];
+                  final src = (codex['source'] ?? _codexQuotaMode).toString();
+                  if (codex['error'] != null) {
+                    parts.add('codex[$src] 失败: ${codex['error']}');
+                  } else if (codex['loggedIn'] == true) {
+                    final plan = (codex['planType'] ?? '').toString();
+                    final pPct = codex['primaryUsedPct'];
+                    final sPct = codex['secondaryUsedPct'];
+                    final rem = codex['remaining'];
+                    final unit = (codex['unit'] ?? '').toString();
+                    parts.add(
+                      'codex[$src]${plan.isNotEmpty ? ' ($plan)' : ''}: '
+                      '${codex['primaryLabel'] ?? '5h'} ${pPct ?? '-'}% / '
+                      '${codex['secondaryLabel'] ?? '周'} ${sPct ?? '-'}%'
+                      '${rem is num ? ' · 剩余 ${unit == 'USD' ? '\$' : ''}${rem.toStringAsFixed(2)}' : ''}',
+                    );
+                  } else {
+                    parts.add('codex[$src]: 未登录或已禁用');
+                  }
+                  final opts = (res['options'] as List?) ?? const [];
+                  if (opts.isNotEmpty) {
+                    parts.add('已获取到 ${opts.length} 个恢复时间预设');
+                  }
+                  if (!mounted) return;
+                  setState(() => _quotaTestSummary = parts.join('\n'));
+                  _toast('额度检查测试完成');
+                } catch (e) {
+                  if (!mounted) return;
+                  setState(() => _quotaTestSummary = '额度检查失败: $e');
+                  _toast('额度检查失败: $e');
+                }
+              },
+              child: const Text('测试额度检查'),
             ),
             OutlinedButton(
               onPressed: () async {

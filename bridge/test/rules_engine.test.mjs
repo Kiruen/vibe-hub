@@ -8,11 +8,15 @@ import { ACTION_MAP, getCatalogMeta, RULE_RECIPES, TRIGGER_MAP } from '../rules_
 import {
   callJarvisLlm,
   compileSafeRegex,
+  computeNextMidnightUnixSeconds,
+  fetchCustomHttpQuota,
+  fetchSub2ApiQuota,
   interpolateTemplate,
   isInTimeWindow,
   matchesCron,
   normalizeCapclipWsUrl,
   parseJsonObject,
+  readCodexRelayConfig,
   resolveQuotaPreset,
   sendCapclipNotify,
 } from '../rules_integrations.mjs';
@@ -497,6 +501,206 @@ test('time.idle_for, queue.drained, turn.failed, prompt.waiting, file.changed, t
     for (const expected of ['failed', 'prompt', 'sql', 'created']) {
       assert.equal(h.calls.events.some((e) => e.summary === expected), true, `missing event ${expected}`);
     }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('readCodexRelayConfig parses auth.json OPENAI_API_KEY and config.toml base_url', () => {
+  const dir = makeTempDir();
+  try {
+    writeFileSync(join(dir, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test-123456' }));
+    writeFileSync(
+      join(dir, 'config.toml'),
+      [
+        'model_provider = "OpenAI"',
+        '[model_providers.OpenAI]',
+        'base_url = "https://relay.example.org/v1"',
+        'experimental_bearer_token = "sk-fallback"',
+      ].join('\n'),
+    );
+    const cfg = readCodexRelayConfig(dir);
+    assert.equal(cfg.hasOAuthToken, false);
+    assert.equal(cfg.apiKey, 'sk-test-123456');
+    assert.equal(cfg.baseUrl, 'https://relay.example.org/v1');
+    assert.equal(cfg.providerName, 'OpenAI');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fetchSub2ApiQuota and auto resolveQuotaPreset parse daily/weekly USD usage and reset times', async () => {
+  const dir = makeTempDir();
+  try {
+    writeFileSync(join(dir, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-sub2api-mock' }));
+    writeFileSync(
+      join(dir, 'config.toml'),
+      'model_provider = "OpenAI"\n[model_providers.OpenAI]\nbase_url = "https://relay.example.org/v1"\n',
+    );
+    const nowMs = Date.parse('2026-12-28T00:31:00+08:00');
+    let seenUrl = '';
+    let seenAuth = '';
+    const mockFetch = async (url, init) => {
+      seenUrl = String(url);
+      seenAuth = init?.headers?.Authorization || '';
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          isValid: true,
+          planName: 'demo-plan',
+          remaining: 0.79,
+          unit: 'USD',
+          subscription: {
+            daily_limit_usd: 300,
+            daily_usage_usd: 2.12449,
+            weekly_limit_usd: 300,
+            weekly_usage_usd: 299.20767,
+            weekly_window_start: '2026-12-27T16:49:31+08:00',
+            monthly_limit_usd: null,
+            expires_at: '2027-01-23T11:44:39+08:00',
+          },
+        }),
+      };
+    };
+
+    const res = await resolveQuotaPreset({
+      codexHome: dir,
+      quotaSources: { codex: { mode: 'auto' } },
+      fetchImpl: mockFetch,
+      now: nowMs,
+    });
+    assert.equal(seenUrl, 'https://relay.example.org/v1/usage');
+    assert.equal(seenAuth, 'Bearer sk-sub2api-mock');
+    assert.equal(res.codex.source, 'sub2api');
+    assert.equal(res.codex.planType, 'demo-plan');
+    assert.equal(res.codex.allowed, true);
+    assert.equal(res.codex.limitReached, false);
+    assert.equal(res.codex.primaryUsedPct, 0.7);
+    assert.equal(res.codex.secondaryUsedPct, 99.7);
+    assert.equal(
+      res.codex.primaryResetAt,
+      computeNextMidnightUnixSeconds(nowMs, '2026-12-27T16:49:31+08:00'),
+    );
+    assert.equal(
+      res.codex.secondaryResetAt,
+      Math.floor(Date.parse('2027-01-03T16:49:31+08:00') / 1000),
+    );
+    assert.equal(res.options.length, 2);
+    assert.equal(res.options[0].label, '下次每日额度恢复');
+    assert.equal(res.options[1].label, '下次每周额度恢复');
+    assert.equal(res.options[0].unit, 'USD');
+
+    // Direct exhaustion check
+    const exhausted = await fetchSub2ApiQuota({
+      codexHome: dir,
+      sourceConfig: { mode: 'sub2api', url: 'https://relay.example.org/v1/usage' },
+      now: nowMs,
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          isValid: true,
+          remaining: 0,
+          subscription: {
+            daily_limit_usd: 300,
+            daily_usage_usd: 10,
+            weekly_limit_usd: 300,
+            weekly_usage_usd: 300,
+            weekly_window_start: '2026-12-27T16:49:31+08:00',
+          },
+        }),
+      }),
+    });
+    assert.equal(exhausted.allowed, false);
+    assert.equal(exhausted.limitReached, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fetchCustomHttpQuota maps dot paths and saveConfig masks per-harness quota apiKey', async () => {
+  const custom = await fetchCustomHttpQuota({
+    sourceConfig: {
+      mode: 'custom_http',
+      url: 'https://custom.example.org/quota',
+      apiKey: 'secret-token',
+      authHeader: 'X-Api-Key',
+      authPrefix: '',
+      dailyUsagePath: 'data.daily.used',
+      dailyLimitPath: 'data.daily.limit',
+      primaryResetAtPath: 'data.daily.resetIso',
+      allowedPath: 'data.ok',
+      planNamePath: 'data.tier',
+    },
+    fetchImpl: async (_url, init) => {
+      assert.equal(init.headers['X-Api-Key'], 'secret-token');
+      return {
+        ok: true,
+        json: async () => ({
+          data: {
+            ok: true,
+            tier: 'pro',
+            daily: { used: 40, limit: 100, resetIso: '2026-12-29T00:00:00Z' },
+          },
+        }),
+      };
+    },
+  });
+  assert.equal(custom.source, 'custom_http');
+  assert.equal(custom.planType, 'pro');
+  assert.equal(custom.primaryUsedPct, 40);
+  assert.equal(custom.allowed, true);
+  assert.equal(custom.primaryResetAt, Math.floor(Date.parse('2026-12-29T00:00:00Z') / 1000));
+
+  const h = makeHarness({
+    engineOptions: {
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          isValid: true,
+          planName: 'relay-test',
+          remaining: 10,
+          subscription: {
+            daily_limit_usd: 100,
+            daily_usage_usd: 85,
+            weekly_limit_usd: 500,
+            weekly_usage_usd: 100,
+            weekly_window_start: '2026-12-27T16:49:31+08:00',
+          },
+        }),
+      }),
+    },
+  });
+  try {
+    const saved = h.engine.saveConfig({
+      quotaSources: {
+        codex: { mode: 'sub2api', url: 'https://relay.example.org/v1/usage', apiKey: 'sk-keep-me', authPrefix: 'Bearer ' },
+      },
+    });
+    assert.equal(saved.quotaSources.codex.apiKey, '***');
+    assert.equal(saved.quotaSources.codex.hasApiKey, true);
+    assert.equal(saved.quotaSources.codex.authPrefix, 'Bearer ');
+
+    // Sending '***' must preserve original key rather than overwriting it
+    const saved2 = h.engine.saveConfig({
+      quotaSources: {
+        codex: { mode: 'sub2api', url: 'https://relay.example.org/v1/usage', apiKey: '***' },
+      },
+    });
+    assert.equal(saved2.quotaSources.codex.hasApiKey, true);
+    const rawCfg = JSON.parse(readFileSync(join(h.dir, 'automation-rules-config.json'), 'utf8'));
+    assert.equal(rawCfg.quotaSources.codex.apiKey, 'sk-keep-me');
+
+    // Polling quota rule triggers against Sub2API quota
+    h.engine.createRule({
+      name: 'daily high',
+      scope: 'global',
+      oneShot: true,
+      trigger: { type: 'quota.used_above', config: { window: 'primary', percent: 80 } },
+      actions: [{ type: 'notify.vibehub_event', config: { summary: 'sub2api-high' } }],
+    });
+    await h.engine.tick();
+    assert.equal(h.calls.events.some((e) => e.summary === 'sub2api-high'), true);
   } finally {
     h.cleanup();
   }

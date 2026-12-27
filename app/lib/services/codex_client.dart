@@ -2415,9 +2415,17 @@ class CodexClient extends ChangeNotifier {
   Future<Map<String, dynamic>> fetchQuotaResetPreset(
     String hostId, {
     bool force = true,
+    Map<String, dynamic>? quotaSources,
   }) async {
-    return request(hostId, 'rules.quotaPreset', {'force': force},
-        timeout: const Duration(seconds: 15));
+    return request(
+      hostId,
+      'rules.quotaPreset',
+      {
+        'force': force,
+        if (quotaSources != null) 'quotaSources': quotaSources,
+      },
+      timeout: const Duration(seconds: 15),
+    );
   }
 
   Future<Map<String, dynamic>> testRulesLlm(String hostId) async {

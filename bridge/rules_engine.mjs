@@ -30,6 +30,15 @@ const MAX_CHAIN_DEPTH = 3;
 const MAX_RULES = 200;
 const MAX_LOGS_RETURN = 200;
 
+const DEFAULT_QUOTA_SOURCE = {
+  mode: 'auto',
+  url: '',
+  apiKey: '',
+  authHeader: 'Authorization',
+  authPrefix: 'Bearer ',
+  useCodexAuth: true,
+};
+
 const DEFAULT_CONFIG = {
   paused: false,
   capclipWsUrl: '',
@@ -39,6 +48,10 @@ const DEFAULT_CONFIG = {
   llmBase: '',
   llmModel: '',
   llmApiKey: '',
+  quotaSources: {
+    codex: { ...DEFAULT_QUOTA_SOURCE },
+    antigravity: { ...DEFAULT_QUOTA_SOURCE },
+  },
   pollIntervalMs: 10_000,
   quotaPollIntervalMs: 60_000,
 };
@@ -76,11 +89,28 @@ function normalizeAction(raw) {
   };
 }
 
+function safePublicQuotaSources(qs) {
+  const src = qs && typeof qs === 'object' ? qs : {};
+  const out = {};
+  for (const harness of new Set(['codex', 'antigravity', ...Object.keys(src)])) {
+    const item = src[harness] && typeof src[harness] === 'object' ? src[harness] : {};
+    const key = typeof item.apiKey === 'string' ? item.apiKey : '';
+    out[harness] = {
+      ...DEFAULT_QUOTA_SOURCE,
+      ...item,
+      apiKey: key ? '***' : '',
+      hasApiKey: Boolean(key),
+    };
+  }
+  return out;
+}
+
 function safePublicConfig(cfg) {
   return {
     ...cfg,
     llmApiKey: cfg.llmApiKey ? '***' : '',
     hasLlmApiKey: Boolean(cfg.llmApiKey),
+    quotaSources: safePublicQuotaSources(cfg.quotaSources),
   };
 }
 
@@ -127,9 +157,31 @@ export function createRulesEngine({
 
   function loadConfig() {
     try {
-      if (!existsSync(configPath)) return { ...DEFAULT_CONFIG };
+    if (!existsSync(configPath)) {
+        return {
+          ...DEFAULT_CONFIG,
+          quotaSources: {
+            codex: { ...DEFAULT_QUOTA_SOURCE },
+            antigravity: { ...DEFAULT_QUOTA_SOURCE },
+          },
+        };
+      }
       const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
-      return { ...DEFAULT_CONFIG, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+      const rawQs = parsed?.quotaSources && typeof parsed.quotaSources === 'object' ? parsed.quotaSources : {};
+      const mergedQs = {
+        codex: { ...DEFAULT_QUOTA_SOURCE, ...(rawQs.codex || {}) },
+        antigravity: { ...DEFAULT_QUOTA_SOURCE, ...(rawQs.antigravity || {}) },
+      };
+      for (const [k, v] of Object.entries(rawQs)) {
+        if (k !== 'codex' && k !== 'antigravity' && v && typeof v === 'object') {
+          mergedQs[k] = { ...DEFAULT_QUOTA_SOURCE, ...v };
+        }
+      }
+      return {
+        ...DEFAULT_CONFIG,
+        ...(parsed && typeof parsed === 'object' ? parsed : {}),
+        quotaSources: mergedQs,
+      };
     } catch {
       return { ...DEFAULT_CONFIG };
     }
@@ -292,6 +344,35 @@ export function createRulesEngine({
     }
     if (Number.isFinite(Number(patch.pollIntervalMs))) {
       config.pollIntervalMs = Math.max(1000, Math.min(300_000, Math.floor(Number(patch.pollIntervalMs))));
+    }
+    if (patch.quotaSources && typeof patch.quotaSources === 'object') {
+      const nextQs = config.quotaSources && typeof config.quotaSources === 'object'
+        ? { ...config.quotaSources }
+        : {
+            codex: { ...DEFAULT_QUOTA_SOURCE },
+            antigravity: { ...DEFAULT_QUOTA_SOURCE },
+          };
+      for (const [harness, raw] of Object.entries(patch.quotaSources)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const prev = nextQs[harness] && typeof nextQs[harness] === 'object'
+          ? { ...DEFAULT_QUOTA_SOURCE, ...nextQs[harness] }
+          : { ...DEFAULT_QUOTA_SOURCE };
+        const merged = { ...prev };
+        for (const [k, v] of Object.entries(raw)) {
+          if (k === 'hasApiKey') continue;
+          if (k === 'apiKey') {
+            if (typeof v === 'string' && v !== '***') merged.apiKey = v.trim();
+          } else if (k === 'authPrefix' && typeof v === 'string') {
+            merged[k] = v;
+          } else if (typeof v === 'string') {
+            merged[k] = v.trim();
+          } else if (typeof v === 'boolean' || typeof v === 'number') {
+            merged[k] = v;
+          }
+        }
+        nextQs[harness] = merged;
+      }
+      config.quotaSources = nextQs;
     }
     saveConfigFile();
     notifyChanged('config');
@@ -1289,11 +1370,16 @@ export function createRulesEngine({
     if (!force && !needsQuota) return lastQuota;
     if (!force && lastQuota && now - lastQuotaAt < config.quotaPollIntervalMs) return lastQuota;
     try {
-      const [codex, agy] = await Promise.all([
-        chatgpt?.getQuota ? chatgpt.getQuota(force).catch(() => null) : null,
-        antigravity?.getUsage ? antigravity.getUsage(force).catch(() => null) : null,
-      ]);
-      lastQuota = { codex: codex || {}, antigravity: agy || {} };
+      const res = await resolveQuotaPreset({
+        codexHome,
+        quotaSources: config.quotaSources,
+        chatgpt,
+        antigravity,
+        force,
+        now,
+        fetchImpl,
+      });
+      lastQuota = { codex: res.codex || {}, antigravity: res.antigravity || {} };
       lastQuotaAt = now;
     } catch {}
     return lastQuota;
@@ -1350,10 +1436,22 @@ export function createRulesEngine({
     });
   }
 
-  async function getQuotaPreset(force = true) {
-    const res = await resolveQuotaPreset({ chatgpt, antigravity, force, now: nowFn() });
-    lastQuota = { codex: res.codex, antigravity: res.antigravity };
-    lastQuotaAt = res.fetchedAtMs;
+  async function getQuotaPreset(force = true, overrideQuotaSources = null) {
+    const res = await resolveQuotaPreset({
+      codexHome,
+      quotaSources: overrideQuotaSources && typeof overrideQuotaSources === 'object'
+        ? overrideQuotaSources
+        : config.quotaSources,
+      chatgpt,
+      antigravity,
+      force,
+      now: nowFn(),
+      fetchImpl,
+    });
+    if (!overrideQuotaSources) {
+      lastQuota = { codex: res.codex, antigravity: res.antigravity };
+      lastQuotaAt = res.fetchedAtMs;
+    }
     return res;
   }
 
