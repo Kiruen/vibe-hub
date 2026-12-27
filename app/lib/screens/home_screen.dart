@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../jarvis/screen.dart';
 import '../jarvis/session.dart';
 import 'package:flutter/services.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
@@ -59,6 +60,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Set<String> _draftThreadKeys = const {};
   Set<String> _noteThreadKeys = const {};
   SharedPreferences? _draftPrefs;
+  String _appVersion = '';
 
   @override
   void initState() {
@@ -67,6 +69,15 @@ class _HomeScreenState extends State<HomeScreen> {
     _quickAskCtrl.addListener(_onQuickDraftChanged);
     _restoreQuickDraft();
     _refreshDraftKeys();
+    _loadAppVersion();
+  }
+
+  Future<void> _loadAppVersion() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      if (!mounted || info.version.isEmpty) return;
+      setState(() => _appVersion = 'v${info.version}');
+    } catch (_) {}
   }
 
   Future<void> _refreshDraftKeys() async {
@@ -1265,7 +1276,29 @@ class _HomeScreenState extends State<HomeScreen> {
                       letterSpacing: -0.2,
                     ),
                   ),
-                  const SizedBox(width: 4),
+                  if (_appVersion.isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 5, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1C1C22),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                            color: const Color(0xFF2E2E36), width: 0.75),
+                      ),
+                      child: Text(
+                        _appVersion,
+                        style: const TextStyle(
+                          color: Color(0xFFA1A1AA),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          height: 1.1,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 3),
                   const Icon(Icons.keyboard_arrow_down_rounded,
                       color: Color(0xFFA1A1AA), size: 18),
                 ],
