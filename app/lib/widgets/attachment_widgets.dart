@@ -77,18 +77,8 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
   }
 
   void _openLightbox(Uint8List bytes) {
-    HapticFeedback.lightImpact();
-    Navigator.of(context).push(
-      PageRouteBuilder(
-        opaque: false,
-        barrierColor: Colors.black87,
-        pageBuilder: (_, __, ___) => _ImageLightbox(
-          bytes: bytes,
-          title: widget.attachment.name,
-          remotePath: widget.attachment.path ?? widget.attachment.url,
-        ),
-      ),
-    );
+    openImageLightbox(context, bytes: bytes, title: widget.attachment.name,
+        remotePath: widget.attachment.path ?? widget.attachment.url);
   }
 
   void _openThumbMenu() {
@@ -366,6 +356,17 @@ void _showImageContextMenu({
       ),
     ),
   );
+}
+
+void openImageLightbox(BuildContext context,
+    {required Uint8List bytes, required String title, String? remotePath}) {
+  HapticFeedback.lightImpact();
+  Navigator.of(context).push(PageRouteBuilder(
+    opaque: false,
+    barrierColor: Colors.black87,
+    pageBuilder: (_, __, ___) =>
+        _ImageLightbox(bytes: bytes, title: title, remotePath: remotePath),
+  ));
 }
 
 class _ImageLightbox extends StatelessWidget {

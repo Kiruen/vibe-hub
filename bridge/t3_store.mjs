@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 function guessAttachmentMime(filePath) {
@@ -304,8 +304,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           const aid = String(att?.id || att?.attachmentId || '').trim();
           const mime = String(att?.mimeType || att?.mime_type || 'image/png').toLowerCase();
           const name = String(att?.name || 'image.png').trim();
-          if (!aid) continue;
-          const ext = mime.includes('jpeg') || mime.includes('jpg')
+          if (!/^[A-Za-z0-9_.-]+$/.test(aid)) continue;
+          const ext = att?.type === 'file' ? extname(name).toLowerCase() : mime.includes('jpeg') || mime.includes('jpg')
             ? '.jpg'
             : (mime.includes('webp') ? '.webp' : (mime.includes('gif') ? '.gif' : '.png'));
           let filePath = join(t3UserDataDir, 'attachments', `${aid}${ext}`);
@@ -344,6 +344,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           sortKey: String(m.created_at || ''),
           item: {
             id: String(m.message_id || `t3m-${timeline.length}`),
+            ...(String(m.message_id).startsWith('m-local-') ? { clientId: m.message_id } : {}),
             kind: role,
             text: text.length > 16000 ? `${text.slice(0, 16000)}\n…（内容已截短）` : text,
             annotations,

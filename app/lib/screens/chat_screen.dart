@@ -1349,6 +1349,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               _items.removeWhere((e) => e.id == localId);
             }
             if (receipt['delivery'] == 'queued') {
+              if (_threadId.startsWith('t3:')) {
+                // T3's history owns its queue and will supply the real bubble.
+                _items.removeWhere((e) => e.id == localId);
+                return;
+              }
               _queueRevision++;
               final index = _items.indexWhere((e) => e.id == localId);
               if (index >= 0) {
@@ -3583,17 +3588,26 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             clipBehavior: Clip.none,
             children: [
               if (att.isImage)
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: Image.memory(
-                    _thumbBytes[att] ??= att.bytes is Uint8List
-                        ? att.bytes as Uint8List : Uint8List.fromList(att.bytes),
-                    cacheWidth: 192,
-                    gaplessPlayback: true,
-                    errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined),
-                    width: 64,
-                    height: 64,
-                    fit: BoxFit.cover,
+                GestureDetector(
+                  onTap: () => openImageLightbox(
+                    context,
+                    bytes: _thumbBytes[att] ??= Uint8List.fromList(att.bytes),
+                    title: att.name,
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Image.memory(
+                      _thumbBytes[att] ??= att.bytes is Uint8List
+                          ? att.bytes as Uint8List
+                          : Uint8List.fromList(att.bytes),
+                      cacheWidth: 192,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, __, ___) =>
+                          const Icon(Icons.broken_image_outlined),
+                      width: 64,
+                      height: 64,
+                      fit: BoxFit.cover,
+                    ),
                   ),
                 )
               else
@@ -4727,7 +4741,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     canClip: () => !_currentClip().isEmpty,
                     onClip: _clipboardAction,
                     readDesktopDraft: _threadId.isNotEmpty &&
-                            !_threadId.startsWith('t3:') &&
                             _chatGptConvId == null &&
                             !_isChatGptDraft
                         ? _readDesktopDraft

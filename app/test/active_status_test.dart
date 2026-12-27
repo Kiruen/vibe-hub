@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,6 +8,7 @@ import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/screens/chat_screen.dart';
 import 'package:vibe_hub/screens/home_screen.dart';
 import 'package:vibe_hub/services/codex_client.dart';
+import 'package:vibe_hub/services/draft_clipboard.dart';
 
 class _OnlineStubClient extends CodexClient {
   @override
@@ -98,7 +101,53 @@ class _DesktopDraftClient extends _OnlineStubClient {
   }
 }
 
+class _T3QueuedAttachmentClient extends _OnlineStubClient {
+  int sentAttachments = 0;
+
+  @override
+  Future<Map<String, dynamic>> sendMessage(
+    String hostId,
+    String threadId,
+    String text, {
+    List<PendingAttachment> attachments = const [],
+    String? provider,
+    String? model,
+    String? effort,
+    String? messageId,
+  }) async {
+    sentAttachments = attachments.length;
+    return {'delivery': 'queued'};
+  }
+}
+
 void main() {
+  testWidgets('composer shows a zoomable draft image and does not shadow the T3 queue', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _T3QueuedAttachmentClient();
+    final thread = CodexThread.fromJson({'id': 't3:thread', 'hostId': 'h1', 'title': 'Test'});
+    final attachment = PendingAttachment(
+      kind: 'image', name: 'draft.png', mime: 'image/png',
+      bytes: base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN7cAAAAASUVORK5CYII='),
+    );
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(
+      client: client, thread: thread, initialClip: DraftClip(text: 'caption', attachments: [attachment]),
+    )));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(Image));
+    await tester.pumpAndSettle();
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    expect(find.text('draft.png'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+    await tester.pumpAndSettle();
+    expect(client.sentAttachments, 1);
+    expect(find.text('已排队'), findsNothing);
+    expect(find.byType(Image), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    client.dispose();
+  });
+
   testWidgets('desktop draft opens on demand and preserves the phone draft', (tester) async {
     const key = 'vibe_draft_h1_thread';
     const phoneDraft = '手机上还没发出的内容';

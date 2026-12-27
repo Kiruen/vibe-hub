@@ -16,7 +16,7 @@ LOCAL_CFG = json.loads((ROOT / ".local-config.json").read_text("utf-8"))
 PROFILE_126 = LOCAL_CFG["bridge126ProfileId"]
 SECRETS_FILE = ROOT / ".secrets.json"
 BRIDGE_SRC = ROOT / "bridge"
-WS_SRC = BRIDGE_SRC / "node_modules" / "ws"
+MODULES_SRC = BRIDGE_SRC / "node_modules"
 
 
 def ssh_ps(cmd: str, timeout: int = 30) -> str:
@@ -38,18 +38,23 @@ def ssh_ps(cmd: str, timeout: int = 30) -> str:
 def build_zip() -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        sources = [BRIDGE_SRC / "package.json", *BRIDGE_SRC.glob("*.mjs"),
+        sources = [BRIDGE_SRC / "package.json", BRIDGE_SRC / "package-lock.json", *BRIDGE_SRC.glob("*.mjs"),
                    *(BRIDGE_SRC / "providers").glob("*.mjs")]
         for source in sources:
             zf.write(source, source.relative_to(BRIDGE_SRC).as_posix())
         tray_file = ROOT / "tray" / "CodexBridgeTray.ps1"
         if tray_file.exists():
             zf.write(tray_file, "CodexBridgeTray.ps1")
-        assert WS_SRC.exists(), f"Missing ws package at {WS_SRC}"
-        for p in WS_SRC.rglob("*"):
-            if p.is_file():
-                rel = Path("node_modules/ws") / p.relative_to(WS_SRC)
-                zf.write(p, rel.as_posix())
+        lock = json.loads((BRIDGE_SRC / "package-lock.json").read_text("utf-8"))
+        for rel in lock["packages"]:
+            if not rel.startswith("node_modules/"):
+                continue
+            dep = BRIDGE_SRC / rel
+            if not dep.is_dir():
+                raise RuntimeError(f"Run npm ci in {BRIDGE_SRC}: missing {rel}")
+            for p in dep.rglob("*"):
+                if p.is_file():
+                    zf.write(p, p.relative_to(BRIDGE_SRC).as_posix())
     return buf.getvalue()
 
 

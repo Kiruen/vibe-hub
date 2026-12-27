@@ -18,6 +18,8 @@ import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
 import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
 import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from './desktop_drafts.mjs';
+import { readT3DesktopDraft } from './t3_drafts.mjs';
+import { sendT3Attachments } from './providers/t3_attachments.mjs';
 import { branchProject, branchTitle as makeBranchTitle, importBranch } from './branches.mjs';
 import { buildContextHandoff } from './providers/handoff.mjs';
 import {
@@ -1498,6 +1500,10 @@ async function handleRequest(method, params, source, clientWs) {
     return { items, canStart: !busy, canWait: true };
   }
   if (method === 'thread.desktopDraft') {
+    if (typeof threadId === 'string' && threadId.startsWith('t3:')) {
+      if (!t3Store.readThread(threadId)) throw new Error('本机没有找到该 T3 对话');
+      return { text: await readT3DesktopDraft(threadId.slice(3)) };
+    }
     if (typeof threadId !== 'string' || !byId.get(threadId)) {
       throw new Error('本机没有找到该 Codex 对话');
     }
@@ -2065,60 +2071,64 @@ async function handleRequest(method, params, source, clientWs) {
   const isT3Thread = String(threadId || '').startsWith('t3:');
   if (method === 'thread.send' && isT3Thread) {
     const rawUserText = String(params?.text || '').trim();
-    const savedAttachments = saveUploadedAttachments(params?.attachments);
-    if (!rawUserText && !savedAttachments.length && !params?.localImagePaths?.length) {
+    const uploads = validateUploads(params?.attachments).map(att => ({
+      kind: att.kind, name: String(att.name || 'attachment'),
+      mime: att.mime || guessMime(att.name || ''), bytes: Buffer.from(att.dataBase64, 'base64'),
+    }));
+    for (const path of Array.isArray(params?.localImagePaths) ? params.localImagePaths : []) {
+      if (typeof path !== 'string' || !existsSync(path)) continue;
+      if (statSync(path).size > 15 * 1024 * 1024) throw new Error('附件超过 15MB');
+      uploads.push({ kind: 'image', name: basename(path), mime: guessMime(path), bytes: readFileSync(path) });
+    }
+    if (uploads.length > 10) throw new Error('最多发送 10 个附件');
+    if (!rawUserText && !uploads.length) {
       throw new Error('消息不能为空');
     }
-    let messageText = rawUserText;
-    const attachmentPaths = [
-      ...savedAttachments.map((att) => att.path),
-      ...(Array.isArray(params?.localImagePaths)
-        ? params.localImagePaths.filter((p) => typeof p === 'string' && p && existsSync(p))
-        : []),
-    ];
-    if (attachmentPaths.length) {
-      const attLines = attachmentPaths.map((p) => `- ${p}`).join('\n');
-      messageText = messageText
-        ? `${messageText}\n\n[Attachments]\n${attLines}`
-        : `请查看以下附件：\n${attLines}`;
-    }
-
     const t3Before = t3Store.readThread(threadId);
+    if (!t3Before) throw new Error('本机没有找到该 T3 会话');
     const wasActive = t3Before?.status === 'active';
-    const result = await t3Cli.sendMessage(threadId, messageText);
-    const delivery = wasActive ? 'queued' : 'started';
-    const resolvedProvider = t3Before?.provider || 'antigravity';
-    const prevOvMeta = threadOverlayMeta.get(threadId);
-    threadOverlayMeta.set(threadId, {
-      title: prevOvMeta?.title || t3Before?.title || rawUserText.slice(0, 150) || 'T3 对话',
-      preview: (rawUserText || '已发送附件').slice(0, 350),
-      cwd: t3Before?.cwd || prevOvMeta?.cwd || '',
-      createdAt: prevOvMeta?.createdAt || Math.floor(Date.now() / 1000),
-      updatedAt: Math.floor(Date.now() / 1000),
-      provider: resolvedProvider,
-      model: t3Before?.model || prevOvMeta?.model || '',
-      reasoningEffort: t3Before?.reasoningEffort || prevOvMeta?.reasoningEffort || '',
+    const messageId = params.messageId || randomUUID();
+    const transport = uploads.length ? 't3-attachments' : 't3-cli';
+    return once(recentMessages, messageId, { method, params }, async () => {
+      const result = uploads.length
+        ? { data: await sendT3Attachments(t3Cli, {
+            threadId: threadId.slice(3), messageId, text: rawUserText, attachments: uploads,
+          }) }
+        : await t3Cli.sendMessage(threadId, rawUserText);
+      const delivery = wasActive ? 'queued' : 'started';
+      const resolvedProvider = t3Before?.provider || 'antigravity';
+      const prevOvMeta = threadOverlayMeta.get(threadId);
+      threadOverlayMeta.set(threadId, {
+        title: prevOvMeta?.title || t3Before?.title || rawUserText.slice(0, 150) || 'T3 对话',
+        preview: (rawUserText || '已发送附件').slice(0, 350),
+        cwd: t3Before?.cwd || prevOvMeta?.cwd || '',
+        createdAt: prevOvMeta?.createdAt || Math.floor(Date.now() / 1000),
+        updatedAt: Math.floor(Date.now() / 1000),
+        provider: resolvedProvider,
+        model: t3Before?.model || prevOvMeta?.model || '',
+        reasoningEffort: t3Before?.reasoningEffort || prevOvMeta?.reasoningEffort || '',
+      });
+      persistOverlaysSoon();
+      scheduleCatalog();
+      emitConversationEvent('user.message', threadId, {
+        role: 'user',
+        provider: resolvedProvider,
+        transport,
+        text: rawUserText,
+        summary: rawUserText.slice(0, 200),
+      });
+      if (result?.data && typeof result.data === 'object') {
+        diagnostics.record('t3.send', { threadId, delivery, status: result.data.status || 'accepted' });
+      }
+      return {
+        threadId,
+        provider: resolvedProvider,
+        delivery,
+        transport,
+        accepted: true,
+        queued: wasActive,
+      };
     });
-    persistOverlaysSoon();
-    scheduleCatalog();
-    emitConversationEvent('user.message', threadId, {
-      role: 'user',
-      provider: resolvedProvider,
-      transport: 't3-cli',
-      text: messageText,
-      summary: messageText.slice(0, 200),
-    });
-    if (result?.data && typeof result.data === 'object') {
-      diagnostics.record('t3.send', { threadId, delivery, status: result.data.status || 'accepted' });
-    }
-    return {
-      threadId,
-      provider: resolvedProvider,
-      delivery,
-      transport: 't3-cli',
-      accepted: true,
-      queued: wasActive,
-    };
   }
   const targetProvider = String(params?.provider || 'codex').trim().toLowerCase();
   if ((method === 'thread.send' || method === 'thread.start') && targetProvider === 'antigravity') {

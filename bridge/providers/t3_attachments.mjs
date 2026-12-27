@@ -1,0 +1,89 @@
+import { WebSocket } from 'ws';
+import { randomUUID } from 'node:crypto';
+
+const transportError = () => new Error('T3 附件连接中断');
+
+function rpc(socket, tag, payload) {
+  const id = randomUUID();
+  return new Promise((resolve, reject) => {
+    const finish = (error, result) => {
+      clearTimeout(timer);
+      socket.off('message', receive);
+      socket.off('close', lost);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const lost = () => finish(transportError());
+    const receive = data => {
+      let reply;
+      try { reply = JSON.parse(data.toString()); }
+      catch { lost(); return; }
+      if (reply._tag !== 'Exit' || reply.requestId !== id) return;
+      if (reply.exit?._tag === 'Success') finish(null, reply.exit.value);
+      else finish(new Error(tag === 'orchestration.dispatchCommand'
+        ? 'T3 拒绝了带附件的消息' : 'T3 拒绝了附件上传请求'));
+    };
+    const timer = setTimeout(lost, 12_000);
+    socket.on('message', receive);
+    socket.once('close', lost);
+    socket.send(JSON.stringify({ _tag: 'Request', id, tag, payload, headers: [] }),
+      error => { if (error) lost(); });
+  });
+}
+
+export async function sendT3Attachments(cli, { threadId, messageId, text, attachments }) {
+  const getJson = async args => JSON.parse((await cli.run(args, { timeout: 5000 })).stdout);
+  const { url } = await getJson(['mcp', 'url', '--json']);
+  const origin = new URL(url);
+  if (!['http:', 'https:'].includes(origin.protocol) ||
+      !['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)) {
+    throw new Error('T3 附件发送需要本机服务地址');
+  }
+  const session = await getJson(['auth', 'session', 'issue',
+    '--scope', 'orchestration:read', '--scope', 'orchestration:operate',
+    '--ttl', '5m', '--label', 'VibeHub attachments', '--json']);
+  let socket;
+  try {
+    const response = await fetch(new URL('/api/auth/websocket-ticket/rpc', origin), {
+      method: 'POST', headers: { Authorization: `Bearer ${session.token}` },
+      redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error('T3 拒绝了附件会话认证');
+    const { ticket } = await response.json();
+    const wsUrl = new URL('/ws', origin);
+    wsUrl.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
+    wsUrl.searchParams.set('wsTicket', ticket);
+    wsUrl.searchParams.set('orchestrationProtocol', '2');
+    socket = new WebSocket(wsUrl, { handshakeTimeout: 5000 });
+    await new Promise((resolve, reject) => {
+      socket.once('open', resolve);
+      socket.on('error', () => reject(transportError()));
+    });
+    // Each upload is independent. Dispatch only after every upload has succeeded.
+    const refs = await Promise.all(attachments.map(async ({ kind, name, mime, bytes }) => {
+      const meta = { type: kind === 'image' ? 'image' : 'file',
+        name: name.trim().slice(0, 255) || 'attachment', mimeType: mime, sizeBytes: bytes.length };
+      const { attachmentId, relativeUrl } = await rpc(socket, 'attachments.createUploadUrl', meta);
+      const upload = new URL(relativeUrl, origin);
+      if (upload.origin !== origin.origin) throw new Error('T3 返回了非本机附件地址');
+      const result = await fetch(upload, { method: 'POST', body: bytes,
+        redirect: 'error', signal: AbortSignal.timeout(12000) });
+      if (!result.ok) throw new Error(`T3 附件上传失败（${result.status}）`);
+      return { id: attachmentId, ...meta };
+    }));
+    try {
+      return await rpc(socket, 'orchestration.dispatchCommand', {
+        type: 'message.dispatch', commandId: messageId, messageId, threadId, text,
+        attachments: refs, dispatchMode: { type: 'queue_after_active' },
+        createdBy: 'user', creationSource: 'mobile',
+      });
+    } catch (error) {
+      if (error.message === 'T3 附件连接中断') error.uncertain = true;
+      throw error;
+    }
+  } finally {
+    socket?.close();
+    // A short TTL still bounds the session if the revoke command cannot run.
+    void cli.run(['auth', 'session', 'revoke', session.sessionId], { timeout: 5000 }).catch(() => {});
+  }
+}

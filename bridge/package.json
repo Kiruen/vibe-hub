@@ -10,6 +10,7 @@
     "start": "node --env-file-if-exists=.env index.mjs"
   },
   "dependencies": {
+    "classic-level": "3.0.0",
     "ws": "8.21.0"
   }
 }
