@@ -4655,134 +4655,33 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           child: Container(
             decoration: BoxDecoration(
               color: const Color(0xFF1C1C1E),
-              borderRadius: BorderRadius.circular(28),
+              borderRadius: BorderRadius.circular(24),
               border: Border.all(color: const Color(0xFF2F2F33), width: 0.9),
             ),
-            padding: const EdgeInsets.fromLTRB(6, 4, 8, 4),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
+            padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: GestureDetector(
-                    onTap: _sending || _restoringDraft ? null : _openAttachmentMenu,
-                    child: Container(
-                      width: 32,
-                      height: 36,
-                      decoration: const BoxDecoration(shape: BoxShape.circle),
-                      child: const Icon(Icons.add_rounded,
-                          color: Colors.white, size: 22),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: GestureDetector(
-                    onTap: _sending || _restoringDraft ? null : () => _openMentionPicker(),
-                    child: Container(
-                      width: 28,
-                      height: 36,
-                      alignment: Alignment.center,
-                      child: const Text(
-                        '@',
-                        style: TextStyle(
-                          color: Color(0xFFA5B4FC),
-                          fontSize: 17,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: GestureDetector(
-                    onTap: _sending ? null : _openModelEffortSheet,
-                    child: Container(
-                      width: 30,
-                      height: 36,
-                      alignment: Alignment.center,
-                      child: Icon(
-                        Icons.tune_rounded,
-                        size: 18,
-                        color: hasCustomModel
-                            ? const Color(0xFF34D399)
-                            : const Color(0xFF8E8E93),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 2),
-                SizedBox(
-                  width: 30,
-                  height: 40,
-                  child: NotebookMenu(
-                    client: widget.client,
-                    scope: _noteScope,
-                    projectScope: _codexThread.projectId == null ? null :
-                        NoteScope.project(_activeHostId, _codexThread.projectId!),
-                    onJump: (target) {
-                      if (target.id == _threadId && target.hostId == _activeHostId) return;
-                      Navigator.of(context).push(MaterialPageRoute<void>(
-                        builder: (_) => ChatScreen(client: widget.client, thread: target),
-                      ));
-                    },
-                    enabled: !_sending && !_restoringDraft,
-                    readDraft: () => _inputCtrl.text,
-                    onRestore: (text, thread) async => _restoreNoteToInput(text),
-                    canClip: () => !_currentClip().isEmpty,
-                    onClip: _clipboardAction,
-                    readDesktopDraft: _threadId.isNotEmpty &&
-                            _chatGptConvId == null &&
-                            !_isChatGptDraft
-                        ? _readDesktopDraft
-                        : null,
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: GestureDetector(
-                    onTap: _sending || _restoringDraft
-                        ? null
-                        : () => showAutomationRulesSheet(
-                              context: context,
-                              client: widget.client,
-                              hostId: _activeHostId,
-                              scope: _threadId.isEmpty ? 'global' : 'thread',
-                              threadId: _threadId,
-                              threadTitle: _codexThread.title,
-                              cwd: _codexThread.cwd,
-                              initialDraftText: _inputCtrl.text,
-                              initialAttachments: _pendingAttachments,
-                            ),
-                    child: const SizedBox(
-                      width: 28,
-                      height: 36,
-                      child: Icon(
-                        Icons.schedule_send_rounded,
-                        size: 18,
-                        color: Color(0xFF65DCBA),
-                      ),
-                    ),
-                  ),
-                ),
-                Expanded(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: TextField(
                     controller: _inputCtrl,
                     readOnly: _sending || _restoringDraft,
                     focusNode: _focusNode,
                     minLines: 1,
-                    maxLines: 5,
+                    maxLines: 6,
                     textInputAction: TextInputAction.newline,
                     style: const TextStyle(color: Colors.white, fontSize: 15.5),
                     decoration: InputDecoration(
+                      isDense: true,
                       hintText: _status == 'active' ? '补充指令' : '回复 Codex',
                       hintStyle: const TextStyle(
                         color: Color(0xFF8E8E93),
                         fontSize: 15,
                       ),
                       border: InputBorder.none,
-                      contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                      contentPadding: const EdgeInsets.fromLTRB(0, 10, 0, 8),
                     ),
                     onChanged: (v) {
                       setState(() {});
@@ -4792,51 +4691,90 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     },
                   ),
                 ),
-                const SizedBox(width: 6),
-                if (_status == 'active' && !canSend)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
-                    child: GestureDetector(
-                      onTap: _interrupt,
-                      child: Container(
-                        width: 36,
-                        height: 36,
-                        decoration: const BoxDecoration(
-                          color: Colors.white,
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(Icons.stop_rounded,
-                            color: Colors.black, size: 20),
-                      ),
-                    ),
-                  )
-                else if (!canSend)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
-                    child: GestureDetector(
-                      onTap: _startVoiceInput,
-                      onLongPress: _startVoiceInput,
-                      child: Container(
-                        width: 36,
-                        height: 36,
-                        decoration: const BoxDecoration(
-                          color: Color(0xFF2B2B30),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(Icons.mic_none_rounded,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    GestureDetector(
+                      onTap: _sending || _restoringDraft
+                          ? null
+                          : _openAttachmentMenu,
+                      child: const SizedBox(
+                        width: 30,
+                        height: 32,
+                        child: Icon(Icons.add_rounded,
                             color: Colors.white, size: 20),
                       ),
                     ),
-                  )
-                else
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
-                    child: GestureDetector(
-                      onTap: !_sending && !_restoringDraft ? () => _send() : null,
-                      onLongPress: !_sending && !_restoringDraft
-                          ? () {
-                              HapticFeedback.mediumImpact();
-                              showAutomationRulesSheet(
+                    GestureDetector(
+                      onTap: _sending || _restoringDraft
+                          ? null
+                          : () => _openMentionPicker(),
+                      child: const SizedBox(
+                        width: 28,
+                        height: 32,
+                        child: Center(
+                          child: Text(
+                            '@',
+                            style: TextStyle(
+                              color: Color(0xFFA5B4FC),
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: _sending ? null : _openModelEffortSheet,
+                      child: SizedBox(
+                        width: 28,
+                        height: 32,
+                        child: Icon(
+                          Icons.tune_rounded,
+                          size: 16.5,
+                          color: hasCustomModel
+                              ? const Color(0xFF34D399)
+                              : const Color(0xFF8E8E93),
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 28,
+                      height: 32,
+                      child: NotebookMenu(
+                        client: widget.client,
+                        scope: _noteScope,
+                        projectScope: _codexThread.projectId == null
+                            ? null
+                            : NoteScope.project(
+                                _activeHostId, _codexThread.projectId!),
+                        onJump: (target) {
+                          if (target.id == _threadId &&
+                              target.hostId == _activeHostId) {
+                            return;
+                          }
+                          Navigator.of(context).push(MaterialPageRoute<void>(
+                            builder: (_) =>
+                                ChatScreen(client: widget.client, thread: target),
+                          ));
+                        },
+                        enabled: !_sending && !_restoringDraft,
+                        readDraft: () => _inputCtrl.text,
+                        onRestore: (text, thread) async =>
+                            _restoreNoteToInput(text),
+                        canClip: () => !_currentClip().isEmpty,
+                        onClip: _clipboardAction,
+                        readDesktopDraft: _threadId.isNotEmpty &&
+                                _chatGptConvId == null &&
+                                !_isChatGptDraft
+                            ? _readDesktopDraft
+                            : null,
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: _sending || _restoringDraft
+                          ? null
+                          : () => showAutomationRulesSheet(
                                 context: context,
                                 client: widget.client,
                                 hostId: _activeHostId,
@@ -4846,32 +4784,92 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 cwd: _codexThread.cwd,
                                 initialDraftText: _inputCtrl.text,
                                 initialAttachments: _pendingAttachments,
-                              );
-                            }
-                          : null,
-                      child: Container(
-                        width: 36,
-                        height: 36,
-                        decoration: const BoxDecoration(
-                          color: Colors.white,
-                          shape: BoxShape.circle,
-                        ),
-                        child: _sending
-                            ? const Padding(
-                                padding: EdgeInsets.all(9),
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.black,
-                                ),
-                              )
-                            : const Icon(
-                                Icons.arrow_upward_rounded,
-                                color: Colors.black,
-                                size: 20,
                               ),
+                      child: const SizedBox(
+                        width: 28,
+                        height: 32,
+                        child: Icon(
+                          Icons.schedule_send_rounded,
+                          size: 16.5,
+                          color: Color(0xFF65DCBA),
+                        ),
                       ),
                     ),
-                  ),
+                    const Spacer(),
+                    if (_status == 'active' && !canSend)
+                      GestureDetector(
+                        onTap: _interrupt,
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: const BoxDecoration(
+                            color: Colors.white,
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(Icons.stop_rounded,
+                              color: Colors.black, size: 19),
+                        ),
+                      )
+                    else if (!canSend)
+                      GestureDetector(
+                        onTap: _startVoiceInput,
+                        onLongPress: _startVoiceInput,
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: const BoxDecoration(
+                            color: Color(0xFF2B2B30),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(Icons.mic_none_rounded,
+                              color: Colors.white, size: 19),
+                        ),
+                      )
+                    else
+                      GestureDetector(
+                        onTap: !_sending && !_restoringDraft
+                            ? () => _send()
+                            : null,
+                        onLongPress: !_sending && !_restoringDraft
+                            ? () {
+                                HapticFeedback.mediumImpact();
+                                showAutomationRulesSheet(
+                                  context: context,
+                                  client: widget.client,
+                                  hostId: _activeHostId,
+                                  scope: _threadId.isEmpty ? 'global' : 'thread',
+                                  threadId: _threadId,
+                                  threadTitle: _codexThread.title,
+                                  cwd: _codexThread.cwd,
+                                  initialDraftText: _inputCtrl.text,
+                                  initialAttachments: _pendingAttachments,
+                                );
+                              }
+                            : null,
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: const BoxDecoration(
+                            color: Colors.white,
+                            shape: BoxShape.circle,
+                          ),
+                          child: _sending
+                              ? const Padding(
+                                  padding: EdgeInsets.all(8),
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.black,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.arrow_upward_rounded,
+                                  color: Colors.black,
+                                  size: 19,
+                                ),
+                        ),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),

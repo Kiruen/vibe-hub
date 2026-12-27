@@ -825,47 +825,114 @@ class _JarvisState extends State<JarvisScreen> {
                       ),
                     ),
                   ),
-                  Row(
-                    children: [
-                      if (compact && session.speaking)
-                        IconButton(
-                          tooltip: '打断播报',
-                          onPressed: session.interruptSpeech,
-                          icon: const Icon(Icons.stop_circle_outlined),
-                        )
-                      else
-                        IconButton.filledTonal(
-                          tooltip: active ? '停止待命' : '开始待命',
-                          onPressed: !ready
-                              ? null
-                              : () => active ? stop() : start(),
-                          icon: Icon(active ? Icons.pause : Icons.mic),
-                        ),
-                      Expanded(
-                        child: TextField(
-                          controller: input,
-                          minLines: 1,
-                          maxLines: compact ? 1 : 3,
-                          textInputAction: TextInputAction.send,
-                          decoration: const InputDecoration(
-                            hintText: '询问进度或下达指令',
-                            border: InputBorder.none,
+                  if (compact)
+                    Row(
+                      children: [
+                        if (session.speaking)
+                          IconButton(
+                            tooltip: '打断播报',
+                            onPressed: session.interruptSpeech,
+                            icon: const Icon(Icons.stop_circle_outlined),
+                          )
+                        else
+                          IconButton.filledTonal(
+                            tooltip: active ? '停止待命' : '开始待命',
+                            onPressed: !ready
+                                ? null
+                                : () => active ? stop() : start(),
+                            icon: Icon(active ? Icons.pause : Icons.mic),
                           ),
-                          onSubmitted: (_) => submit(),
+                        Expanded(
+                          child: TextField(
+                            controller: input,
+                            minLines: 1,
+                            maxLines: 1,
+                            textInputAction: TextInputAction.send,
+                            decoration: const InputDecoration(
+                              hintText: '询问进度或下达指令',
+                              border: InputBorder.none,
+                            ),
+                            onSubmitted: (_) => submit(),
+                          ),
                         ),
-                      ),
-                      ValueListenableBuilder<TextEditingValue>(
-                        valueListenable: input,
-                        builder: (_, value, _) => IconButton(
-                          tooltip: '提交',
-                          onPressed: !ready || busy || value.text.trim().isEmpty
-                              ? null
-                              : submit,
-                          icon: const Icon(Icons.arrow_upward),
+                        ValueListenableBuilder<TextEditingValue>(
+                          valueListenable: input,
+                          builder: (_, value, _) => IconButton(
+                            tooltip: '提交',
+                            onPressed: !ready || busy || value.text.trim().isEmpty
+                                ? null
+                                : submit,
+                            icon: const Icon(Icons.arrow_upward),
+                          ),
                         ),
+                      ],
+                    )
+                  else
+                    Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1C1C1E),
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(
+                            color: const Color(0xFF2F2F33), width: 0.9),
                       ),
-                    ],
-                  ),
+                      padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            child: TextField(
+                              controller: input,
+                              minLines: 1,
+                              maxLines: 5,
+                              textInputAction: TextInputAction.send,
+                              decoration: const InputDecoration(
+                                isDense: true,
+                                hintText: '询问进度或下达指令',
+                                border: InputBorder.none,
+                                contentPadding:
+                                    EdgeInsets.fromLTRB(0, 10, 0, 8),
+                              ),
+                              onSubmitted: (_) => submit(),
+                            ),
+                          ),
+                          Row(
+                            children: [
+                              IconButton(
+                                tooltip: active ? '停止待命' : '开始待命',
+                                visualDensity: VisualDensity.compact,
+                                constraints: const BoxConstraints(
+                                    minWidth: 32, minHeight: 32),
+                                padding: EdgeInsets.zero,
+                                iconSize: 19,
+                                onPressed: !ready
+                                    ? null
+                                    : () => active ? stop() : start(),
+                                icon: Icon(active ? Icons.pause : Icons.mic),
+                              ),
+                              const Spacer(),
+                              ValueListenableBuilder<TextEditingValue>(
+                                valueListenable: input,
+                                builder: (_, value, _) => IconButton.filled(
+                                  tooltip: '提交',
+                                  constraints: const BoxConstraints(
+                                      minWidth: 34, minHeight: 34),
+                                  padding: EdgeInsets.zero,
+                                  iconSize: 18,
+                                  onPressed: !ready ||
+                                          busy ||
+                                          value.text.trim().isEmpty
+                                      ? null
+                                      : submit,
+                                  icon: const Icon(Icons.arrow_upward),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
                 ],
               );
             },

@@ -109,10 +109,16 @@ class NotebookMenu extends StatelessWidget {
     enabled: enabled,
     tooltip: onClip == null ? '全部笔记本' : '笔记本与剪贴板',
     padding: EdgeInsets.zero,
+    iconSize: 16.5,
+    style: const ButtonStyle(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      minimumSize: WidgetStatePropertyAll(Size.zero),
+      padding: WidgetStatePropertyAll(EdgeInsets.zero),
+    ),
     constraints: const BoxConstraints(minWidth: 168),
     icon: const Icon(
       Icons.menu_book_rounded,
-      size: 18,
+      size: 16.5,
       color: Color(0xffa1a1aa),
     ),
     onSelected: (action) => _select(context, action),

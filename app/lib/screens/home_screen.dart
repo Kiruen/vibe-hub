@@ -2222,7 +2222,7 @@ class _HomeScreenState extends State<HomeScreen> {
         Container(
           decoration: BoxDecoration(
             color: const Color(0xEB1C1C1E),
-            borderRadius: BorderRadius.circular(28),
+            borderRadius: BorderRadius.circular(24),
             border: Border.all(color: const Color(0xFF323236), width: 0.9),
             boxShadow: const [
               BoxShadow(
@@ -2232,129 +2232,135 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ],
           ),
-          padding: const EdgeInsets.fromLTRB(6, 4, 8, 4),
-          child: Row(
+          padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               GestureDetector(
-                onTap: () => _openDraftChat(initialAction: 'attach'),
-                child: const SizedBox(
-                  width: 34,
-                  height: 38,
-                  child: Icon(Icons.add_rounded, color: Colors.white, size: 22),
-                ),
-              ),
-              GestureDetector(
-                onTap: () => _openDraftChat(initialAction: 'mention'),
-                child: const SizedBox(
-                  width: 32,
-                  height: 38,
-                  child: Icon(Icons.alternate_email_rounded,
-                      color: Color(0xFFD4D4D8), size: 19),
-                ),
-              ),
-              SizedBox(
-                width: 32,
-                height: 38,
-                child: NotebookMenu(
-                  client: widget.client,
-                  scope: const NoteScope.global(),
-                  readDraft: _notebookDraft,
-                  onRestore: _restoreNotebookDraft,
-                  onJump: _openThread,
-                  onChanged: _refreshDraftKeys,
-                ),
-              ),
-              GestureDetector(
-                onTap: () {
-                  final ref = _draftTarget;
-                  final hostId = ref?.hostId ?? widget.client.defaultHostId;
-                  if (hostId == null) {
-                    _openConnectionSheet();
-                    return;
-                  }
-                  showAutomationRulesSheet(
-                    context: context,
-                    client: widget.client,
-                    hostId: hostId,
-                    scope: 'global',
-                    cwd: ref?.project.path ?? '',
-                    initialDraftText: _quickAskCtrl.text,
-                  );
-                },
-                child: const SizedBox(
-                  width: 30,
-                  height: 38,
-                  child: Icon(
-                    Icons.schedule_send_rounded,
-                    color: Color(0xFF65DCBA),
-                    size: 18,
-                  ),
-                ),
-              ),
-              Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => _openDraftChat(initialAction: 'focus'),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 6, vertical: 10),
-                    child: Text(
-                      hint,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Color(0xFFA1A1AA),
-                        fontSize: 15,
-                      ),
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _openDraftChat(initialAction: 'focus'),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 10, 8, 8),
+                  child: Text(
+                    hint,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFFA1A1AA),
+                      fontSize: 15,
                     ),
                   ),
                 ),
               ),
-              GestureDetector(
-                onTap: _pickProjectForNewThread,
-                child: SizedBox(
-                  width: 32,
-                  height: 38,
-                  child: Icon(
-                    Icons.folder_outlined,
-                    color: selectedRef != null
-                        ? const Color(0xFF60A5FA)
-                        : const Color(0xFFA1A1AA),
-                    size: 18,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  GestureDetector(
+                    onTap: () => _openDraftChat(initialAction: 'attach'),
+                    child: const SizedBox(
+                      width: 30,
+                      height: 32,
+                      child: Icon(Icons.add_rounded,
+                          color: Colors.white, size: 20),
+                    ),
                   ),
-                ),
-              ),
-              GestureDetector(
-                onTap: () => _openDraftChat(initialAction: 'model'),
-                child: const SizedBox(
-                  width: 32,
-                  height: 38,
-                  child: Icon(Icons.tune_rounded,
-                      color: Color(0xFFA1A1AA), size: 18),
-                ),
-              ),
-              GestureDetector(
-                onTap: () => _openDraftChat(initialAction: 'voice'),
-                child: const SizedBox(
-                  width: 32,
-                  height: 38,
-                  child: Icon(Icons.mic_none_rounded,
-                      color: Color(0xFFA1A1AA), size: 19),
-                ),
-              ),
-              GestureDetector(
-                onTap: _openConnectionSheet,
-                child: SizedBox(
-                  width: 32,
-                  height: 38,
-                  child: Icon(
-                    widget.client.transport == ActiveTransport.direct
-                        ? Icons.bolt_rounded
-                        : Icons.cloud_outlined,
-                    color: _transportDotColor(),
-                    size: 19,
+                  GestureDetector(
+                    onTap: () => _openDraftChat(initialAction: 'mention'),
+                    child: const SizedBox(
+                      width: 28,
+                      height: 32,
+                      child: Icon(Icons.alternate_email_rounded,
+                          color: Color(0xFFD4D4D8), size: 17),
+                    ),
                   ),
-                ),
+                  SizedBox(
+                    width: 28,
+                    height: 32,
+                    child: NotebookMenu(
+                      client: widget.client,
+                      scope: const NoteScope.global(),
+                      readDraft: _notebookDraft,
+                      onRestore: _restoreNotebookDraft,
+                      onJump: _openThread,
+                      onChanged: _refreshDraftKeys,
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () {
+                      final ref = _draftTarget;
+                      final hostId = ref?.hostId ?? widget.client.defaultHostId;
+                      if (hostId == null) {
+                        _openConnectionSheet();
+                        return;
+                      }
+                      showAutomationRulesSheet(
+                        context: context,
+                        client: widget.client,
+                        hostId: hostId,
+                        scope: 'global',
+                        cwd: ref?.project.path ?? '',
+                        initialDraftText: _quickAskCtrl.text,
+                      );
+                    },
+                    child: const SizedBox(
+                      width: 28,
+                      height: 32,
+                      child: Icon(
+                        Icons.schedule_send_rounded,
+                        color: Color(0xFF65DCBA),
+                        size: 16.5,
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  GestureDetector(
+                    onTap: _pickProjectForNewThread,
+                    child: SizedBox(
+                      width: 30,
+                      height: 32,
+                      child: Icon(
+                        Icons.folder_outlined,
+                        color: selectedRef != null
+                            ? const Color(0xFF60A5FA)
+                            : const Color(0xFFA1A1AA),
+                        size: 17,
+                      ),
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () => _openDraftChat(initialAction: 'model'),
+                    child: const SizedBox(
+                      width: 30,
+                      height: 32,
+                      child: Icon(Icons.tune_rounded,
+                          color: Color(0xFFA1A1AA), size: 17),
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () => _openDraftChat(initialAction: 'voice'),
+                    child: const SizedBox(
+                      width: 30,
+                      height: 32,
+                      child: Icon(Icons.mic_none_rounded,
+                          color: Color(0xFFA1A1AA), size: 18),
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: _openConnectionSheet,
+                    child: SizedBox(
+                      width: 30,
+                      height: 32,
+                      child: Icon(
+                        widget.client.transport == ActiveTransport.direct
+                            ? Icons.bolt_rounded
+                            : Icons.cloud_outlined,
+                        color: _transportDotColor(),
+                        size: 18,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
