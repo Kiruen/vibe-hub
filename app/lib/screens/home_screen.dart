@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
+import '../services/floating_ball_service.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
 import '../widgets/automation_rules_sheet.dart';
@@ -66,6 +67,21 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     JarvisSession.of(widget.client).openScreen = _openJarvis;
+    final fb = FloatingBallService.of(widget.client);
+    fb.onOpenJarvis = _openJarvis;
+    fb.onOpenThread = (hostId, threadId) {
+      final target = widget.client.allThreads
+          .where((t) => t.hostId == hostId && t.id == threadId)
+          .firstOrNull;
+      if (target != null && mounted) {
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(client: widget.client, thread: target),
+          ),
+        );
+      }
+    };
+    fb.attach();
     _quickAskCtrl.addListener(_onQuickDraftChanged);
     _restoreQuickDraft();
     _refreshDraftKeys();

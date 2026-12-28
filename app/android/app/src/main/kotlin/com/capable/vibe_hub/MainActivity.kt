@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.MediaStore
 import android.net.Uri
+import android.provider.Settings
 import android.graphics.Bitmap
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
@@ -18,8 +19,10 @@ import java.util.Locale
 
 class MainActivity : FlutterActivity() {
     private var voice: JarvisVoice? = null
+    private var floatingBallChannel: MethodChannel? = null
     private val VOICE_CHANNEL = "com.capable.vibe_hub/voice"
     private val APP_CHANNEL = "com.capable.vibe_hub/app"
+    private val FLOATING_BALL_CHANNEL = "vibe/floating_ball"
     private val REQ_VOICE = 10912
     private var pendingVoiceResult: MethodChannel.Result? = null
     private var permissionResult: MethodChannel.Result? = null
@@ -90,6 +93,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        FloatingBallService.onEvent = null
+        floatingBallChannel = null
         voice?.close()
         mediaWorker.shutdown()
         super.onDestroy()
@@ -98,6 +103,7 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         voice?.foreground(true)
+        floatingBallChannel?.invokeMethod("onPermissionChanged", Settings.canDrawOverlays(this))
     }
 
     override fun onPause() {
@@ -108,11 +114,124 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra("jarvis_open", false)) voice?.open()
+        val openHostId = intent.getStringExtra("open_host_id")
+        val openThreadId = intent.getStringExtra("open_thread_id")
+        if (!openHostId.isNullOrEmpty() && !openThreadId.isNullOrEmpty()) {
+            floatingBallChannel?.invokeMethod(
+                "onOpenThread",
+                mapOf("hostId" to openHostId, "threadId" to openThreadId),
+            )
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         voice = JarvisVoice(this, flutterEngine.dartExecutor.binaryMessenger)
+        val fbChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FLOATING_BALL_CHANNEL)
+        floatingBallChannel = fbChannel
+        FloatingBallService.onEvent = { event, args ->
+            runOnUiThread {
+                if (event == "onJarvisHoldStart" || event == "onJarvisHoldRelease" ||
+                    event == "onJarvisHoldCancel" || event == "onOpenJarvis" ||
+                    event == "onOpenThread"
+                ) {
+                    fbChannel.invokeMethod(event, args)
+                }
+            }
+        }
+        fbChannel.setMethodCallHandler { call, result ->
+            val prefs = getSharedPreferences("vibe_floating_ball", MODE_PRIVATE)
+            when (call.method) {
+                "isAllowed" -> result.success(Settings.canDrawOverlays(this))
+                "requestPermission" -> {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName"),
+                        ),
+                    )
+                    result.success(null)
+                }
+                "isEnabled" -> result.success(
+                    prefs.getBoolean("enabled", false) && Settings.canDrawOverlays(this),
+                )
+                "setEnabled" -> {
+                    val enable = call.arguments == true
+                    if (enable && !Settings.canDrawOverlays(this)) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    prefs.edit().putBoolean("enabled", enable).apply()
+                    val svc = Intent(this, FloatingBallService::class.java)
+                    if (enable) {
+                        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+                    } else {
+                        stopService(svc)
+                    }
+                    result.success(enable)
+                }
+                "updateSnapshot" -> {
+                    val data = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                    FloatingBallService.lastSnapshot = data
+                    FloatingBallService.instance?.updateSnapshot(data)
+                    result.success(null)
+                }
+                "setJarvisState" -> {
+                    val data = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                    FloatingBallService.lastJarvisState = data
+                    FloatingBallService.instance?.setJarvisState(data)
+                    result.success(null)
+                }
+                "togglePanel" -> {
+                    FloatingBallService.instance?.let {
+                        val i = Intent(this, FloatingBallService::class.java)
+                            .setAction(FloatingBallService.ACTION_TOGGLE_PANEL)
+                        startService(i)
+                    }
+                    result.success(null)
+                }
+                "getSettings" -> {
+                    result.success(
+                        mapOf(
+                            "jarvisHoldEnabled" to prefs.getBoolean("jarvisHoldEnabled", true),
+                            "holdActivationMs" to prefs.getInt("holdActivationMs", 520).coerceIn(350, 900),
+                            "hapticEnabled" to prefs.getBoolean("hapticEnabled", true),
+                            "edgeSnapEnabled" to prefs.getBoolean("edgeSnapEnabled", true),
+                            "ballSizeDp" to prefs.getInt("ballSizeDp", 60).coerceIn(48, 76),
+                            "ballOpacity" to prefs.getFloat("ballOpacity", 0.92f).coerceIn(0.45f, 1.0f).toDouble(),
+                            "jarvisWindowEnabled" to prefs.getBoolean("jarvisWindowEnabled", true),
+                            "jarvisWindowPinned" to prefs.getBoolean("jarvisWindowPinned", false),
+                        ),
+                    )
+                }
+                "updateSettings" -> {
+                    val map = call.arguments as? Map<*, *>
+                    if (map != null) {
+                        val ed = prefs.edit()
+                        (map["jarvisHoldEnabled"] as? Boolean)?.let { ed.putBoolean("jarvisHoldEnabled", it) }
+                        (map["holdActivationMs"] as? Number)?.let { ed.putInt("holdActivationMs", it.toInt().coerceIn(350, 900)) }
+                        (map["hapticEnabled"] as? Boolean)?.let { ed.putBoolean("hapticEnabled", it) }
+                        (map["edgeSnapEnabled"] as? Boolean)?.let { ed.putBoolean("edgeSnapEnabled", it) }
+                        (map["ballSizeDp"] as? Number)?.let { ed.putInt("ballSizeDp", it.toInt().coerceIn(48, 76)) }
+                        (map["ballOpacity"] as? Number)?.let { ed.putFloat("ballOpacity", it.toFloat().coerceIn(0.45f, 1.0f)) }
+                        (map["jarvisWindowEnabled"] as? Boolean)?.let { ed.putBoolean("jarvisWindowEnabled", it) }
+                        (map["jarvisWindowPinned"] as? Boolean)?.let { ed.putBoolean("jarvisWindowPinned", it) }
+                        ed.apply()
+                        FloatingBallService.instance?.applySettings()
+                    }
+                    result.success(null)
+                }
+                "resetPosition" -> {
+                    prefs.edit()
+                        .remove("onRight").remove("yRatio").remove("xRatio")
+                        .remove("jarvisWinX").remove("jarvisWinY")
+                        .apply()
+                    FloatingBallService.instance?.resetPosition()
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (call.method == "draftDir") {

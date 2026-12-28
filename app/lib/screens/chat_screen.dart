@@ -3546,6 +3546,117 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildRunningTaskStrip() {
+    if (_status != 'active') return const SizedBox.shrink();
+    ChatItem? runningTool;
+    bool hasStreamingReasoning = false;
+    bool hasStreamingAssistant = false;
+    for (int i = _items.length - 1; i >= 0; i--) {
+      final it = _items[i];
+      if (!it.isStreaming) continue;
+      if (it.kind == 'tool' && runningTool == null) {
+        runningTool = it;
+        break;
+      }
+      if (it.kind == 'reasoning') hasStreamingReasoning = true;
+      if (it.kind == 'assistant') hasStreamingAssistant = true;
+    }
+
+    final label = runningTool != null
+        ? ((runningTool.title?.trim().isNotEmpty == true)
+            ? runningTool.title!.trim()
+            : (runningTool.text.trim().isNotEmpty
+                ? runningTool.text.trim()
+                : '正在执行工具任务…'))
+        : hasStreamingReasoning
+            ? '正在思考中…'
+            : hasStreamingAssistant
+                ? '正在生成回复…'
+                : '正在运行任务…';
+    final detailSnippet = runningTool?.detail?.trim().replaceAll(RegExp(r'\s+'), ' ') ?? '';
+    final elapsedSec = _activeSince != null
+        ? DateTime.now().difference(_activeSince!).inSeconds.clamp(0, 864000)
+        : null;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
+      child: GestureDetector(
+        onTap: () {
+          if (runningTool != null) {
+            _openToolDetailSheet(runningTool, label);
+          } else {
+            unawaited(_silentResync());
+          }
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            color: const Color(0xFF141720),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: const Color(0xFF2DD4BF).withValues(alpha: 0.32),
+              width: 0.8,
+            ),
+          ),
+          child: Row(
+            children: [
+              const CodexArcSpinner(size: 12, strokeWidth: 1.6),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Color(0xFFE4E4E7),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    if (detailSnippet.isNotEmpty)
+                      Text(
+                        detailSnippet,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFF8E8E93),
+                          fontSize: 10.5,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (elapsedSec != null) ...[
+                const SizedBox(width: 8),
+                Text(
+                  '${elapsedSec}s',
+                  style: const TextStyle(
+                    color: Color(0xFF2DD4BF),
+                    fontSize: 11,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+              const SizedBox(width: 4),
+              Icon(
+                runningTool != null
+                    ? Icons.open_in_full_rounded
+                    : Icons.refresh_rounded,
+                size: 13,
+                color: const Color(0xFF71717A),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildPendingMentionsBar() {
     if (_pendingMentions.isEmpty) return const SizedBox.shrink();
     return Container(
@@ -4550,6 +4661,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ],
           ),
         ),
+        _buildRunningTaskStrip(),
         _buildPendingMentionsBar(),
         _buildPendingAttachmentsBar(),
         Padding(

@@ -1,0 +1,162 @@
+package com.capable.vibe_hub
+
+import android.app.*
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.provider.Settings
+
+/** Foreground service keeping VibeHub's floating ball alive across apps. */
+class FloatingBallService : Service() {
+    companion object {
+        private const val CHANNEL_ID = "vibehub_floating_ball"
+        private const val NOTIF_ID = 532
+        const val ACTION_TOGGLE_PANEL = "toggle_panel"
+        const val ACTION_STOP = "stop"
+
+        var instance: FloatingBallService? = null
+        var onEvent: ((String, Map<String, Any?>?) -> Unit)? = null
+        var lastSnapshot: Map<*, *> = emptyMap<Any, Any>()
+        var lastJarvisState: Map<*, *> = emptyMap<Any, Any>()
+    }
+
+    private var overlay: VibeFloatingBallOverlay? = null
+    private var jarvisOverlay: JarvisCaptionOverlay? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        overlay = VibeFloatingBallOverlay(this) { event, args ->
+            when (event) {
+                "onOpenApp" -> launchMain()
+                "onOpenJarvis" -> launchMain(openJarvis = true)
+                "onOpenThread" -> launchMain(
+                    hostId = args?.get("hostId")?.toString(),
+                    threadId = args?.get("threadId")?.toString(),
+                )
+            }
+            onEvent?.invoke(event, args)
+        }
+        jarvisOverlay = JarvisCaptionOverlay(this) {
+            launchMain(openJarvis = true)
+            onEvent?.invoke("onOpenJarvis", null)
+        }
+        startForegroundNotification()
+        overlay?.show()
+        jarvisOverlay?.show()
+        if (lastSnapshot.isNotEmpty()) overlay?.updateSnapshot(lastSnapshot)
+        if (lastJarvisState.isNotEmpty()) {
+            overlay?.setJarvisState(lastJarvisState)
+            jarvisOverlay?.updateState(lastJarvisState)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                getSharedPreferences("vibe_floating_ball", MODE_PRIVATE)
+                    .edit().putBoolean("enabled", false).apply()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PANEL -> {
+                overlay?.togglePanel()
+            }
+            else -> {
+                if (Settings.canDrawOverlays(this)) overlay?.show()
+                else stopSelf()
+            }
+        }
+        return START_STICKY
+    }
+
+    fun updateSnapshot(snapshot: Map<*, *>) {
+        lastSnapshot = snapshot
+        overlay?.updateSnapshot(snapshot)
+    }
+
+    fun setJarvisState(state: Map<*, *>) {
+        lastJarvisState = state
+        overlay?.setJarvisState(state)
+        jarvisOverlay?.updateState(state)
+    }
+
+    fun applySettings() {
+        overlay?.applySettings()
+        jarvisOverlay?.applySettings()
+    }
+
+    fun resetPosition() {
+        overlay?.resetPosition()
+        jarvisOverlay?.resetPosition()
+    }
+
+    override fun onDestroy() {
+        jarvisOverlay?.hide()
+        jarvisOverlay = null
+        overlay?.hide()
+        overlay = null
+        instance = null
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun launchMain(openJarvis: Boolean = false, hostId: String? = null, threadId: String? = null) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            if (openJarvis) putExtra("jarvis_open", true)
+            if (!hostId.isNullOrEmpty() && !threadId.isNullOrEmpty()) {
+                putExtra("open_host_id", hostId)
+                putExtra("open_thread_id", threadId)
+            }
+        }
+        runCatching { startActivity(intent) }
+    }
+
+    private fun startForegroundNotification() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "VibeHub 悬浮球",
+                    NotificationManager.IMPORTANCE_MIN,
+                ).apply { setShowBadge(false) },
+            )
+        }
+        val openApp = PendingIntent.getActivity(
+            this, 10,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val togglePi = PendingIntent.getService(
+            this, 11,
+            Intent(this, FloatingBallService::class.java).setAction(ACTION_TOGGLE_PANEL),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopPi = PendingIntent.getService(
+            this, 12,
+            Intent(this, FloatingBallService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL_ID)
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+        val notif = b.setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentTitle("VibeHub 悬浮球运行中")
+            .setContentText("点击展开仪表盘，长按悬浮球对 Jarvis 说话")
+            .setOngoing(true)
+            .setContentIntent(openApp)
+            .addAction(android.R.drawable.ic_menu_view, "面板", togglePi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "关闭", stopPi)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+}

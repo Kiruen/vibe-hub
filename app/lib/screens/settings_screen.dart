@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
+import '../services/floating_ball_service.dart';
 import '../widgets/host_backup_card.dart';
 import 'events_settings_screen.dart';
 
@@ -349,6 +350,274 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onChanged: (v) {
                           HapticFeedback.selectionClick();
                           c.setDemoMode(v);
+                        },
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      ListenableBuilder(
+                        listenable: FloatingBallService.of(c),
+                        builder: (ctx, _) {
+                          final fb = FloatingBallService.of(c);
+                          return Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SwitchListTile.adaptive(
+                                activeColor: const Color(0xFF2DD4BF),
+                                title: const Text(
+                                  '桌面悬浮球与一级仪表盘',
+                                  style: TextStyle(
+                                      color: Colors.white, fontSize: 14.5),
+                                ),
+                                subtitle: Text(
+                                  fb.allowed
+                                      ? '点击展开主机/对话仪表；长按静止对 Jarvis 说话，松开发送，上滑取消'
+                                      : '需授予「显示在其他应用上层」权限后启用',
+                                  style: const TextStyle(
+                                    color: Color(0xFF71717A),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                                value: fb.enabled,
+                                onChanged: (v) async {
+                                  HapticFeedback.selectionClick();
+                                  final ok = await fb.setEnabled(v);
+                                  if (!ok && v && ctx.mounted) {
+                                    ScaffoldMessenger.of(ctx).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('请在系统设置中允许 VibeHub 显示悬浮窗，返回后再次开启'),
+                                        backgroundColor: Color(0xFF262628),
+                                      ),
+                                    );
+                                  }
+                                },
+                              ),
+                              if (!fb.allowed)
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                                  child: Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: OutlinedButton.icon(
+                                      onPressed: () => fb.requestPermission(),
+                                      style: OutlinedButton.styleFrom(
+                                        foregroundColor: const Color(0xFF2DD4BF),
+                                        side: const BorderSide(color: Color(0xFF2DD4BF)),
+                                      ),
+                                      icon: const Icon(Icons.layers_rounded, size: 16),
+                                      label: const Text('去授权悬浮窗权限'),
+                                    ),
+                                  ),
+                                ),
+                              if (fb.allowed) ...[
+                                const Divider(color: Color(0xFF232328), height: 1),
+                                SwitchListTile.adaptive(
+                                  activeColor: const Color(0xFF2DD4BF),
+                                  dense: true,
+                                  title: const Text(
+                                    '长按悬浮球对 Jarvis 说话',
+                                    style: TextStyle(color: Colors.white, fontSize: 13.5),
+                                  ),
+                                  subtitle: const Text(
+                                    '静止按住触发外圈进度后说话，松开发送，上滑取消',
+                                    style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                                  ),
+                                  value: fb.jarvisHoldEnabled,
+                                  onChanged: (v) {
+                                    HapticFeedback.selectionClick();
+                                    fb.updateSettings(jarvisHoldEnabled: v);
+                                  },
+                                ),
+                                if (fb.jarvisHoldEnabled)
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            const Text(
+                                              '长按触发时长',
+                                              style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 12.5),
+                                            ),
+                                            const Spacer(),
+                                            Text(
+                                              '${fb.holdActivationMs} ms',
+                                              style: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
+                                            ),
+                                          ],
+                                        ),
+                                        Slider(
+                                          value: fb.holdActivationMs.toDouble(),
+                                          min: 350,
+                                          max: 900,
+                                          divisions: 11,
+                                          activeColor: const Color(0xFF2DD4BF),
+                                          inactiveColor: const Color(0xFF2A2A32),
+                                          onChanged: (v) => fb.updateSettings(
+                                            holdActivationMs: v.round(),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                SwitchListTile.adaptive(
+                                  activeColor: const Color(0xFF2DD4BF),
+                                  dense: true,
+                                  title: const Text(
+                                    '震动反馈',
+                                    style: TextStyle(color: Colors.white, fontSize: 13.5),
+                                  ),
+                                  subtitle: const Text(
+                                    '长按外圈出现与触发/取消说话时轻震提醒',
+                                    style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                                  ),
+                                  value: fb.hapticEnabled,
+                                  onChanged: (v) {
+                                    HapticFeedback.selectionClick();
+                                    fb.updateSettings(hapticEnabled: v);
+                                  },
+                                ),
+                                SwitchListTile.adaptive(
+                                  activeColor: const Color(0xFF2DD4BF),
+                                  dense: true,
+                                  title: const Text(
+                                    '拖动后自动贴边',
+                                    style: TextStyle(color: Colors.white, fontSize: 13.5),
+                                  ),
+                                  subtitle: const Text(
+                                    '关闭后悬浮球会停留在松手位置',
+                                    style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                                  ),
+                                  value: fb.edgeSnapEnabled,
+                                  onChanged: (v) {
+                                    HapticFeedback.selectionClick();
+                                    fb.updateSettings(edgeSnapEnabled: v);
+                                  },
+                                ),
+                                const Divider(color: Color(0xFF232328), height: 1),
+                                SwitchListTile.adaptive(
+                                  activeColor: const Color(0xFF2DD4BF),
+                                  dense: true,
+                                  title: const Text(
+                                    'Jarvis 字幕悬浮窗',
+                                    style: TextStyle(color: Colors.white, fontSize: 13.5),
+                                  ),
+                                  subtitle: const Text(
+                                    '显示实时听写、回复与状态，支持自由拖动（可拖出屏幕边界）',
+                                    style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                                  ),
+                                  value: fb.jarvisWindowEnabled,
+                                  onChanged: (v) {
+                                    HapticFeedback.selectionClick();
+                                    fb.updateSettings(jarvisWindowEnabled: v);
+                                  },
+                                ),
+                                if (fb.jarvisWindowEnabled)
+                                  SwitchListTile.adaptive(
+                                    activeColor: const Color(0xFF2DD4BF),
+                                    dense: true,
+                                    title: const Text(
+                                      '常驻显示 Jarvis 字幕窗',
+                                      style: TextStyle(color: Colors.white, fontSize: 13.5),
+                                    ),
+                                    subtitle: const Text(
+                                      '开启后待命时也保留小窗；关闭则仅在说话/回复时弹出',
+                                      style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                                    ),
+                                    value: fb.jarvisWindowPinned,
+                                    onChanged: (v) {
+                                      HapticFeedback.selectionClick();
+                                      fb.updateSettings(jarvisWindowPinned: v);
+                                    },
+                                  ),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 2),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          const Text(
+                                            '悬浮球大小',
+                                            style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 12.5),
+                                          ),
+                                          const Spacer(),
+                                          Text(
+                                            '${fb.ballSizeDp} dp',
+                                            style: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
+                                          ),
+                                        ],
+                                      ),
+                                      Slider(
+                                        value: fb.ballSizeDp.toDouble(),
+                                        min: 48,
+                                        max: 76,
+                                        divisions: 14,
+                                        activeColor: const Color(0xFF2DD4BF),
+                                        inactiveColor: const Color(0xFF2A2A32),
+                                        onChanged: (v) => fb.updateSettings(
+                                          ballSizeDp: v.round(),
+                                        ),
+                                      ),
+                                      Row(
+                                        children: [
+                                          const Text(
+                                            '悬浮球透明度',
+                                            style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 12.5),
+                                          ),
+                                          const Spacer(),
+                                          Text(
+                                            '${(fb.ballOpacity * 100).round()}%',
+                                            style: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
+                                          ),
+                                        ],
+                                      ),
+                                      Slider(
+                                        value: fb.ballOpacity,
+                                        min: 0.45,
+                                        max: 1.0,
+                                        divisions: 11,
+                                        activeColor: const Color(0xFF2DD4BF),
+                                        inactiveColor: const Color(0xFF2A2A32),
+                                        onChanged: (v) => fb.updateSettings(
+                                          ballOpacity: double.parse(v.toStringAsFixed(2)),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                                  child: Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      if (fb.enabled)
+                                        OutlinedButton.icon(
+                                          onPressed: () => fb.togglePanel(),
+                                          style: OutlinedButton.styleFrom(
+                                            foregroundColor: const Color(0xFF2DD4BF),
+                                            side: const BorderSide(color: Color(0xFF3F3F46)),
+                                          ),
+                                          icon: const Icon(Icons.dashboard_outlined, size: 16),
+                                          label: const Text('展开一级面板'),
+                                        ),
+                                      OutlinedButton.icon(
+                                        onPressed: () {
+                                          HapticFeedback.selectionClick();
+                                          fb.resetPosition();
+                                        },
+                                        style: OutlinedButton.styleFrom(
+                                          foregroundColor: const Color(0xFFD4D4D8),
+                                          side: const BorderSide(color: Color(0xFF3F3F46)),
+                                        ),
+                                        icon: const Icon(Icons.restart_alt_rounded, size: 16),
+                                        label: const Text('重置位置'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ],
+                          );
                         },
                       ),
                     ],

@@ -1,0 +1,887 @@
+package com.capable.vibe_hub
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.*
+import android.graphics.drawable.GradientDrawable
+import android.os.*
+import android.provider.Settings
+import android.text.TextUtils
+import android.view.*
+import android.view.animation.DecelerateInterpolator
+import android.widget.*
+import kotlin.math.abs
+import kotlin.math.hypot
+
+/**
+ * Capclip-style floating ball + outer hold-progress ring + Level-1 dashboard panel.
+ *
+ * - Compact ball shows live concise telemetry (active turns / online hosts / RTT or unread).
+ * - Tap toggles the Level-1 panel (gauges + host chips + top conversations + Jarvis status).
+ * - Drag moves smoothly with magnetic edge snap (persisted across restarts).
+ * - Stationary hold (520ms, outer ring fills from 180ms) activates Jarvis push-to-talk:
+ *   release sends, slide up cancels, never conflicts with drag or tap.
+ */
+class VibeFloatingBallOverlay(
+    private val context: Context,
+    private val onEvent: (String, Map<String, Any?>?) -> Unit,
+) {
+    private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val handler = Handler(Looper.getMainLooper())
+    private val prefs = context.getSharedPreferences("vibe_floating_ball", Context.MODE_PRIVATE)
+    private val density = context.resources.displayMetrics.density
+    private val touchSlop = (ViewConfiguration.get(context).scaledTouchSlop * 1.15f).coerceAtLeast(dp(10).toFloat())
+    private val cancelSlidePx = dp(56).toFloat()
+
+    private val gesture = FloatingBallPressGesture(tapWindowMs = 180L, holdActivationMs = 520L)
+
+    // Windows
+    private var ballView: FrameLayout? = null
+    private var ballLine1: TextView? = null
+    private var ballLine2: TextView? = null
+    private var ballBg: GradientDrawable? = null
+
+    private var ringView: ProgressRingView? = null
+    private var panelView: LinearLayout? = null
+
+    private var snapAnimator: ValueAnimator? = null
+    private var holdCancelledBySlide = false
+    private var panelExpanded = false
+    private var jarvisRecording = false
+    private var jarvisStateLabel = ""
+    private var downAtMs = 0L
+
+    private var lastSnapshot: Map<*, *> = emptyMap<Any, Any>()
+
+    // Dynamic settings (loaded from SharedPreferences and live-updatable)
+    private var jarvisHoldEnabled = true
+    private var holdActivationMs = 520L
+    private var hapticEnabled = true
+    private var edgeSnapEnabled = true
+    private var ballSizeDp = 60
+    private var ballOpacity = 0.92f
+
+    private var ballSize = dp(60)
+    private val panelWidth = dp(312)
+    private var ringSize = dp(74)
+    private val edgeMargin = dp(8)
+
+    private val ballParams = WindowManager.LayoutParams(
+        ballSize,
+        ballSize,
+        overlayType(),
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+        PixelFormat.TRANSLUCENT,
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        x = edgeMargin
+        y = dp(240)
+    }
+
+    private val ringParams = WindowManager.LayoutParams(
+        ringSize,
+        ringSize,
+        overlayType(),
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        PixelFormat.TRANSLUCENT,
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+    }
+
+    private val panelParams = WindowManager.LayoutParams(
+        panelWidth,
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        overlayType(),
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+        PixelFormat.TRANSLUCENT,
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+    }
+
+    private val ringShowRunnable = Runnable {
+        if (gesture.onRingTick(SystemClock.uptimeMillis())) {
+            showRing(0f, holding = false, cancelling = false)
+            handler.post(ringFrameRunnable)
+            performHaptic(weak = true)
+        }
+    }
+
+    private val ringFrameRunnable = object : Runnable {
+        override fun run() {
+            if (gesture.state != FloatingBallPressGesture.State.RING_VISIBLE) return
+            val p = gesture.ringProgress(SystemClock.uptimeMillis())
+            ringView?.update(progress = p, active = false, cancelling = false)
+            handler.postDelayed(this, 16L)
+        }
+    }
+
+    private val holdActivateRunnable = Runnable {
+        if (gesture.onHoldTick(SystemClock.uptimeMillis())) {
+            jarvisRecording = true
+            holdCancelledBySlide = false
+            collapsePanel()
+            ringView?.update(progress = 1f, active = true, cancelling = false)
+            performHaptic(weak = false)
+            renderBall()
+            onEvent("onJarvisHoldStart", null)
+        }
+    }
+
+    fun show() {
+        if (!Settings.canDrawOverlays(context)) {
+            hide()
+            return
+        }
+        if (ballView != null) {
+            renderBall()
+            return
+        }
+        restorePosition()
+        loadSettings()
+        buildBall()
+        renderBall()
+    }
+
+    fun applySettings() {
+        loadSettings()
+        val oldSize = ballSize
+        ballSize = dp(ballSizeDp)
+        ringSize = dp(ballSizeDp + 14)
+        ballParams.width = ballSize
+        ballParams.height = ballSize
+        ringParams.width = ringSize
+        ringParams.height = ringSize
+        ballView?.let { v ->
+            v.alpha = ballOpacity
+            if (oldSize != ballSize) {
+                val (sw, sh) = screenSize()
+                ballParams.x = ballParams.x.coerceIn(0, (sw - ballSize).coerceAtLeast(0))
+                ballParams.y = ballParams.y.coerceIn(dp(28), (sh - ballSize - dp(28)).coerceAtLeast(dp(28)))
+            }
+            runCatching { wm.updateViewLayout(v, ballParams) }
+        }
+        renderBall()
+        if (panelExpanded) renderPanelContent()
+    }
+
+    fun resetPosition() {
+        prefs.edit().remove("onRight").remove("yRatio").remove("xRatio").apply()
+        restorePosition()
+        ballView?.let { runCatching { wm.updateViewLayout(it, ballParams) } }
+        if (panelExpanded) positionPanel()
+    }
+
+    private fun loadSettings() {
+        jarvisHoldEnabled = prefs.getBoolean("jarvisHoldEnabled", true)
+        holdActivationMs = prefs.getInt("holdActivationMs", 520).coerceIn(350, 900).toLong()
+        gesture.holdActivationMs = holdActivationMs
+        hapticEnabled = prefs.getBoolean("hapticEnabled", true)
+        edgeSnapEnabled = prefs.getBoolean("edgeSnapEnabled", true)
+        ballSizeDp = prefs.getInt("ballSizeDp", 60).coerceIn(48, 76)
+        ballOpacity = prefs.getFloat("ballOpacity", 0.92f).coerceIn(0.45f, 1.0f)
+        ballSize = dp(ballSizeDp)
+        ringSize = dp(ballSizeDp + 14)
+        ballParams.width = ballSize
+        ballParams.height = ballSize
+        ringParams.width = ringSize
+        ringParams.height = ringSize
+    }
+
+    fun hide() {
+        cancelTimers()
+        gesture.reset()
+        snapAnimator?.cancel()
+        collapsePanel()
+        dismissRing()
+        ballView?.let { runCatching { wm.removeViewImmediate(it) } }
+        ballView = null
+        ballLine1 = null
+        ballLine2 = null
+        ballBg = null
+    }
+
+    fun togglePanel() {
+        if (ballView == null) return
+        if (panelExpanded) collapsePanel() else expandPanel()
+    }
+
+    fun updateSnapshot(snapshot: Map<*, *>) {
+        lastSnapshot = snapshot
+        if (ballView == null) return
+        renderBall()
+        if (panelExpanded) renderPanelContent()
+    }
+
+    fun setJarvisState(state: Map<*, *>) {
+        val label = state["status"]?.toString().orEmpty()
+        val listening = state["listening"] == true
+        jarvisStateLabel = label
+        if (!listening && jarvisRecording && gesture.state != FloatingBallPressGesture.State.HOLD_ACTIVE) {
+            jarvisRecording = false
+            dismissRing()
+        }
+        renderBall()
+        if (panelExpanded) renderPanelContent()
+    }
+
+    private fun buildBall() {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.argb(232, 17, 19, 24))
+            setStroke(dp(2), Color.rgb(52, 211, 153))
+        }
+        ballBg = bg
+
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        val line1 = TextView(context).apply {
+            textSize = 11.5f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+        }
+        val line2 = TextView(context).apply {
+            textSize = 9.5f
+            setTextColor(Color.rgb(161, 161, 170))
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+            setPadding(0, dp(1), 0, 0)
+        }
+        col.addView(line1, LinearLayout.LayoutParams(-1, -2))
+        col.addView(line2, LinearLayout.LayoutParams(-1, -2))
+
+        val container = FrameLayout(context).apply {
+            background = bg
+            alpha = ballOpacity
+            elevation = dp(10).toFloat()
+            addView(col, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        }
+
+        ballLine1 = line1
+        ballLine2 = line2
+        attachBallTouch(container)
+
+        runCatching {
+            wm.addView(container, ballParams)
+            ballView = container
+        }
+    }
+
+    private fun attachBallTouch(view: View) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startWinX = 0
+        var startWinY = 0
+
+        view.setOnTouchListener { _, e ->
+            val now = SystemClock.uptimeMillis()
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    downAtMs = now
+                    downRawX = e.rawX
+                    downRawY = e.rawY
+                    startWinX = ballParams.x
+                    startWinY = ballParams.y
+                    holdCancelledBySlide = false
+                    gesture.onDown(now)
+                    if (jarvisHoldEnabled) {
+                        handler.postDelayed(ringShowRunnable, gesture.tapWindowMs)
+                        handler.postDelayed(holdActivateRunnable, gesture.holdActivationMs)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downRawX
+                    val dy = e.rawY - downRawY
+                    if (gesture.state == FloatingBallPressGesture.State.HOLD_ACTIVE) {
+                        val shouldCancel = dy < -cancelSlidePx
+                        if (shouldCancel != holdCancelledBySlide) {
+                            holdCancelledBySlide = shouldCancel
+                            ringView?.update(progress = 1f, active = true, cancelling = shouldCancel)
+                            performHaptic(weak = true)
+                            renderBall()
+                        }
+                        return@setOnTouchListener true
+                    }
+                    if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                        if (gesture.onMovePastSlop()) {
+                            cancelTimers()
+                            dismissRing()
+                            collapsePanel()
+                        }
+                    }
+                    if (gesture.state == FloatingBallPressGesture.State.DRAGGING) {
+                        val (sw, sh) = screenSize()
+                        ballParams.x = (startWinX + dx).toInt().coerceIn(0, (sw - ballSize).coerceAtLeast(0))
+                        ballParams.y = (startWinY + dy).toInt().coerceIn(dp(28), (sh - ballSize - dp(28)).coerceAtLeast(dp(28)))
+                        runCatching { wm.updateViewLayout(view, ballParams) }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    cancelTimers()
+                    val isCancelEvent = e.actionMasked == MotionEvent.ACTION_CANCEL
+                    val action = if (isCancelEvent) {
+                        val wasHold = gesture.state == FloatingBallPressGesture.State.HOLD_ACTIVE
+                        gesture.reset()
+                        if (wasHold) FloatingBallPressGesture.ReleaseAction.HOLD_CANCEL
+                        else FloatingBallPressGesture.ReleaseAction.NONE
+                    } else {
+                        gesture.onUp(now, cancelledBySlide = holdCancelledBySlide)
+                    }
+                    when (action) {
+                        FloatingBallPressGesture.ReleaseAction.TAP -> {
+                            dismissRing()
+                            togglePanel()
+                        }
+                        FloatingBallPressGesture.ReleaseAction.DRAG_END -> {
+                            dismissRing()
+                            if (edgeSnapEnabled) {
+                                snapToEdge()
+                            } else {
+                                saveFreePosition(ballParams.x, ballParams.y)
+                            }
+                        }
+                        FloatingBallPressGesture.ReleaseAction.HOLD_COMMIT -> {
+                            jarvisRecording = false
+                            holdCancelledBySlide = false
+                            dismissRing()
+                            performHaptic(weak = true)
+                            renderBall()
+                            onEvent("onJarvisHoldRelease", null)
+                        }
+                        FloatingBallPressGesture.ReleaseAction.HOLD_CANCEL -> {
+                            jarvisRecording = false
+                            holdCancelledBySlide = false
+                            dismissRing()
+                            renderBall()
+                            onEvent("onJarvisHoldCancel", null)
+                        }
+                        FloatingBallPressGesture.ReleaseAction.NONE -> {
+                            dismissRing()
+                            renderBall()
+                        }
+                    }
+                    true
+                }
+
+                else -> true
+            }
+        }
+    }
+
+    private fun renderBall() {
+        val l1 = ballLine1 ?: return
+        val l2 = ballLine2 ?: return
+        val bg = ballBg ?: return
+
+        if (jarvisRecording) {
+            if (holdCancelledBySlide) {
+                bg.setColor(Color.argb(242, 62, 18, 26))
+                bg.setStroke(dp(2), Color.rgb(251, 113, 133))
+                l1.text = "↑取消"
+                l1.setTextColor(Color.rgb(253, 164, 175))
+                l2.text = "松开"
+                l2.setTextColor(Color.rgb(251, 113, 133))
+            } else {
+                bg.setColor(Color.argb(242, 10, 42, 46))
+                bg.setStroke(dp(2), Color.rgb(45, 212, 191))
+                l1.text = "🎙"
+                l1.setTextColor(Color.WHITE)
+                l2.text = "说话中"
+                l2.setTextColor(Color.rgb(94, 234, 212))
+            }
+            return
+        }
+
+        val online = (lastSnapshot["onlineHosts"] as? Number)?.toInt() ?: 0
+        val total = (lastSnapshot["totalHosts"] as? Number)?.toInt() ?: 0
+        val active = (lastSnapshot["activeCount"] as? Number)?.toInt() ?: 0
+        val unread = (lastSnapshot["unreadCount"] as? Number)?.toInt() ?: 0
+        val bestRtt = (lastSnapshot["bestRttMs"] as? Number)?.toInt()
+
+        val strokeColor = when {
+            active > 0 -> Color.rgb(251, 191, 36)       // Amber: running turns
+            online == 0 && total > 0 -> Color.rgb(251, 113, 133) // Rose: all offline
+            online > 0 -> Color.rgb(52, 211, 153)       // Emerald: healthy
+            else -> Color.rgb(129, 140, 248)            // Indigo: initializing
+        }
+        bg.setColor(Color.argb(232, 17, 19, 24))
+        bg.setStroke(dp(2), strokeColor)
+
+        l1.setTextColor(Color.WHITE)
+        l1.text = when {
+            active > 0 -> "▶ $active"
+            total > 0 -> "$online/$total"
+            else -> "VH"
+        }
+
+        if (unread > 0) {
+            l2.text = "未读$unread"
+            l2.setTextColor(Color.rgb(165, 180, 252))
+        } else if (bestRtt != null && bestRtt >= 0) {
+            l2.text = "${bestRtt}ms"
+            l2.setTextColor(Color.rgb(110, 231, 183))
+        } else if (online == 0 && total > 0) {
+            l2.text = "离线"
+            l2.setTextColor(Color.rgb(253, 164, 175))
+        } else {
+            l2.text = "待命"
+            l2.setTextColor(Color.rgb(161, 161, 170))
+        }
+    }
+
+    // ────────────────────────── Progress Ring ──────────────────────────
+
+    private fun showRing(progress: Float, holding: Boolean, cancelling: Boolean) {
+        val ball = ballView ?: return
+        dismissRing()
+        val view = ProgressRingView(context).apply {
+            update(progress, holding, cancelling)
+        }
+        ringParams.x = ballParams.x + ballSize / 2 - ringSize / 2
+        ringParams.y = ballParams.y + ballSize / 2 - ringSize / 2
+        runCatching {
+            wm.addView(view, ringParams)
+            ringView = view
+        }
+    }
+
+    private fun dismissRing() {
+        val old = ringView ?: return
+        ringView = null
+        runCatching { wm.removeViewImmediate(old) }
+    }
+
+    // ────────────────────────── Level-1 Panel ──────────────────────────
+
+    private fun expandPanel() {
+        if (panelExpanded) return
+        panelExpanded = true
+        val panel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(244, 16, 17, 22))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), Color.rgb(48, 50, 60))
+            }
+            elevation = dp(16).toFloat()
+        }
+        panelView = panel
+        renderPanelContent()
+        positionPanel()
+        runCatching { wm.addView(panel, panelParams) }
+    }
+
+    private fun collapsePanel() {
+        panelExpanded = false
+        val old = panelView ?: return
+        panelView = null
+        runCatching { wm.removeViewImmediate(old) }
+    }
+
+    private fun positionPanel() {
+        val (sw, sh) = screenSize()
+        val estimatedH = dp(310)
+        // Prefer placing horizontally next to the ball's side
+        panelParams.x = ((sw - panelWidth) / 2).coerceAtLeast(dp(12))
+        val belowY = ballParams.y + ballSize + dp(10)
+        val aboveY = ballParams.y - estimatedH - dp(10)
+        panelParams.y = when {
+            belowY + estimatedH <= sh - dp(24) -> belowY
+            aboveY >= dp(36) -> aboveY
+            else -> dp(72)
+        }
+        panelView?.let { runCatching { wm.updateViewLayout(it, panelParams) } }
+    }
+
+    private fun renderPanelContent() {
+        val panel = panelView ?: return
+        panel.removeAllViews()
+
+        val online = (lastSnapshot["onlineHosts"] as? Number)?.toInt() ?: 0
+        val total = (lastSnapshot["totalHosts"] as? Number)?.toInt() ?: 0
+        val active = (lastSnapshot["activeCount"] as? Number)?.toInt() ?: 0
+        val unread = (lastSnapshot["unreadCount"] as? Number)?.toInt() ?: 0
+        val bestRtt = (lastSnapshot["bestRttMs"] as? Number)?.toInt()
+        val jarvisStatus = lastSnapshot["jarvisStatus"]?.toString().orEmpty().ifEmpty { jarvisStateLabel }
+        val jarvisReply = lastSnapshot["jarvisReply"]?.toString().orEmpty()
+
+        // Header
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(context).apply {
+            text = "VibeHub 仪表"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        header.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(pillButton("打开", Color.rgb(165, 180, 252)) {
+            collapsePanel()
+            onEvent("onOpenApp", null)
+        })
+        header.addView(pillButton("关闭", Color.rgb(161, 161, 170)) {
+            collapsePanel()
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = dp(6)
+        })
+        panel.addView(header)
+
+        // Gauges Row
+        val gauges = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        gauges.addView(gaugeCard("在线主机", "$online/$total",
+            if (online > 0) Color.rgb(52, 211, 153) else Color.rgb(251, 113, 133)),
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
+        gauges.addView(gaugeCard("运行中", "$active",
+            if (active > 0) Color.rgb(251, 191, 36) else Color.rgb(161, 161, 170)),
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
+        gauges.addView(gaugeCard("未读", "$unread",
+            if (unread > 0) Color.rgb(129, 140, 248) else Color.rgb(161, 161, 170)),
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
+        gauges.addView(gaugeCard("延迟", bestRtt?.let { "${it}ms" } ?: "--",
+            if (bestRtt != null && bestRtt < 80) Color.rgb(52, 211, 153) else Color.rgb(251, 191, 36)),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        panel.addView(gauges)
+
+        // Host chips
+        val hosts = (lastSnapshot["hosts"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
+        if (hosts.isNotEmpty()) {
+            val hostRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, 0, 0, dp(8))
+            }
+            for (h in hosts.take(4)) {
+                val hName = h["label"]?.toString().orEmpty()
+                val hOnline = h["online"] == true
+                val hRtt = (h["rttMs"] as? Number)?.toInt()
+                val hMode = h["mode"]?.toString().orEmpty()
+                val chip = TextView(context).apply {
+                    text = if (hOnline) "$hName · ${hMode.ifEmpty { "在线" }}${hRtt?.let { " ${it}ms" } ?: ""}" else "$hName · 离线"
+                    textSize = 10.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(if (hOnline) Color.rgb(209, 250, 229) else Color.rgb(254, 205, 211))
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    background = GradientDrawable().apply {
+                        setColor(if (hOnline) Color.argb(46, 52, 211, 153) else Color.argb(46, 251, 113, 133))
+                        cornerRadius = dp(8).toFloat()
+                    }
+                }
+                hostRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+            }
+            panel.addView(hostRow)
+        }
+
+        // Divider
+        panel.addView(View(context).apply {
+            setBackgroundColor(Color.rgb(38, 40, 48))
+        }, LinearLayout.LayoutParams(-1, dp(1)))
+
+        // Conversations list
+        val threads = (lastSnapshot["threads"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
+        val secLabel = TextView(context).apply {
+            text = if (active > 0) "对话情况（优先显示运行中）" else "最近对话"
+            textSize = 11f
+            setTextColor(Color.rgb(142, 142, 147))
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        panel.addView(secLabel)
+
+        if (threads.isEmpty()) {
+            panel.addView(TextView(context).apply {
+                text = "暂无对话数据"
+                textSize = 12f
+                setTextColor(Color.rgb(113, 113, 122))
+                setPadding(0, dp(6), 0, dp(6))
+            })
+        } else {
+            for (t in threads.take(4)) {
+                val tTitle = t["title"]?.toString().orEmpty().ifEmpty { "未命名对话" }
+                val tHost = t["hostLabel"]?.toString().orEmpty()
+                val tHostId = t["hostId"]?.toString().orEmpty()
+                val tId = t["threadId"]?.toString().orEmpty()
+                val tActive = t["active"] == true
+                val tUnread = t["unread"] == true
+                val tElapsed = t["elapsed"]?.toString().orEmpty()
+
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(7), dp(8), dp(7))
+                    background = GradientDrawable().apply {
+                        setColor(if (tActive) Color.argb(38, 251, 191, 36) else Color.argb(26, 255, 255, 255))
+                        cornerRadius = dp(10).toFloat()
+                    }
+                    setOnClickListener {
+                        collapsePanel()
+                        onEvent("onOpenThread", mapOf("hostId" to tHostId, "threadId" to tId))
+                    }
+                }
+                val dot = View(context).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(when {
+                            tActive -> Color.rgb(251, 191, 36)
+                            tUnread -> Color.rgb(129, 140, 248)
+                            else -> Color.rgb(82, 82, 91)
+                        })
+                    }
+                }
+                row.addView(dot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(8) })
+                val titleTv = TextView(context).apply {
+                    text = tTitle
+                    textSize = 12.5f
+                    setTextColor(Color.WHITE)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                row.addView(titleTv, LinearLayout.LayoutParams(0, -2, 1f))
+                val metaText = when {
+                    tActive && tElapsed.isNotEmpty() -> "$tHost · $tElapsed"
+                    tActive -> "$tHost · 运行中"
+                    else -> tHost
+                }
+                val metaTv = TextView(context).apply {
+                    text = metaText
+                    textSize = 10.5f
+                    setTextColor(if (tActive) Color.rgb(252, 211, 77) else Color.rgb(161, 161, 170))
+                    setPadding(dp(8), 0, 0, 0)
+                    maxLines = 1
+                }
+                row.addView(metaTv)
+                panel.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(5) })
+            }
+        }
+
+        // Jarvis status strip
+        val jarvisBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(9), dp(7), dp(9), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(38, 45, 212, 191))
+                cornerRadius = dp(10).toFloat()
+            }
+            setOnClickListener {
+                collapsePanel()
+                onEvent("onOpenJarvis", null)
+            }
+        }
+        val jText = TextView(context).apply {
+            text = when {
+                jarvisReply.isNotEmpty() -> "Jarvis：$jarvisReply"
+                jarvisStatus.isNotEmpty() -> "Jarvis · $jarvisStatus"
+                else -> "Jarvis 语音待命"
+            }
+            textSize = 11.5f
+            setTextColor(Color.rgb(153, 246, 228))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        jarvisBar.addView(jText, LinearLayout.LayoutParams(0, -2, 1f))
+        panel.addView(jarvisBar, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+        // Hint footer
+        panel.addView(TextView(context).apply {
+            text = if (jarvisHoldEnabled) {
+                "长按悬浮球对 Jarvis 说话 · 松开发送 · 上滑取消"
+            } else {
+                "已关闭长按 Jarvis 语音 · 可在设置中重新开启"
+            }
+            textSize = 10f
+            setTextColor(Color.rgb(113, 113, 122))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(7), 0, 0)
+        })
+    }
+
+    private fun gaugeCard(label: String, value: String, color: Int): LinearLayout {
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(7), dp(4), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(26, 255, 255, 255))
+                cornerRadius = dp(10).toFloat()
+            }
+            addView(TextView(context).apply {
+                text = value
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(color)
+                maxLines = 1
+                gravity = Gravity.CENTER
+            })
+            addView(TextView(context).apply {
+                text = label
+                textSize = 9.5f
+                setTextColor(Color.rgb(161, 161, 170))
+                maxLines = 1
+                gravity = Gravity.CENTER
+            })
+        }
+    }
+
+    private fun pillButton(text: String, color: Int, onClick: () -> Unit): TextView {
+        return TextView(context).apply {
+            this.text = text
+            textSize = 11.5f
+            setTextColor(color)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(36, 255, 255, 255))
+                cornerRadius = dp(8).toFloat()
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    // ────────────────────────── Drag & Edge Snap ──────────────────────────
+
+    private fun snapToEdge() {
+        val view = ballView ?: return
+        val (sw, _) = screenSize()
+        val targetX = if (ballParams.x + ballSize / 2 < sw / 2) edgeMargin else (sw - ballSize - edgeMargin).coerceAtLeast(edgeMargin)
+        val startX = ballParams.x
+        snapAnimator?.cancel()
+        snapAnimator = ValueAnimator.ofInt(startX, targetX).apply {
+            duration = 180L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                ballParams.x = anim.animatedValue as Int
+                runCatching { wm.updateViewLayout(view, ballParams) }
+            }
+            start()
+        }
+        savePosition(onRight = targetX > sw / 2, y = ballParams.y)
+    }
+
+    private fun savePosition(onRight: Boolean, y: Int) {
+        val (_, sh) = screenSize()
+        val yRatio = (y.toFloat() / sh.coerceAtLeast(1).toFloat()).coerceIn(0.08f, 0.85f)
+        prefs.edit().putBoolean("onRight", onRight).putFloat("yRatio", yRatio).remove("xRatio").apply()
+    }
+
+    private fun saveFreePosition(x: Int, y: Int) {
+        val (sw, sh) = screenSize()
+        val xRatio = (x.toFloat() / sw.coerceAtLeast(1).toFloat()).coerceIn(0f, 0.95f)
+        val yRatio = (y.toFloat() / sh.coerceAtLeast(1).toFloat()).coerceIn(0.08f, 0.85f)
+        prefs.edit()
+            .putBoolean("onRight", x + ballSize / 2 > sw / 2)
+            .putFloat("xRatio", xRatio)
+            .putFloat("yRatio", yRatio)
+            .apply()
+    }
+
+    private fun restorePosition() {
+        val (sw, sh) = screenSize()
+        val yRatio = prefs.getFloat("yRatio", 0.34f).coerceIn(0.08f, 0.85f)
+        if (!edgeSnapEnabled && prefs.contains("xRatio")) {
+            val xRatio = prefs.getFloat("xRatio", 0.85f).coerceIn(0f, 0.95f)
+            ballParams.x = (sw * xRatio).toInt().coerceIn(0, (sw - ballSize).coerceAtLeast(0))
+        } else {
+            val onRight = prefs.getBoolean("onRight", true)
+            ballParams.x = if (onRight) (sw - ballSize - edgeMargin).coerceAtLeast(edgeMargin) else edgeMargin
+        }
+        ballParams.y = (sh * yRatio).toInt().coerceIn(dp(48), (sh - ballSize - dp(48)).coerceAtLeast(dp(48)))
+    }
+
+    private fun cancelTimers() {
+        handler.removeCallbacks(ringShowRunnable)
+        handler.removeCallbacks(ringFrameRunnable)
+        handler.removeCallbacks(holdActivateRunnable)
+    }
+
+    private fun performHaptic(weak: Boolean) {
+        if (!hapticEnabled) return
+        try {
+            val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+            if (Build.VERSION.SDK_INT >= 26) {
+                vib.vibrate(
+                    VibrationEffect.createOneShot(
+                        if (weak) 18L else 38L,
+                        if (weak) 90 else 180,
+                    ),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(if (weak) 18L else 38L)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun screenSize(): Pair<Int, Int> {
+        val dm = context.resources.displayMetrics
+        return Pair(dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+
+    private fun dp(n: Int): Int = (n * density).toInt()
+
+    private class ProgressRingView(context: Context) : View(context) {
+        private val d = resources.displayMetrics.density
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x5571717A
+            style = Paint.Style.STROKE
+            strokeWidth = 3f * d
+        }
+        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF2DD4BF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f * d
+            strokeCap = Paint.Cap.ROUND
+        }
+        private var progress = 0f
+        private var active = false
+        private var cancelling = false
+
+        fun update(progress: Float, active: Boolean, cancelling: Boolean) {
+            this.progress = progress.coerceIn(0f, 1f)
+            this.active = active
+            this.cancelling = cancelling
+            arcPaint.color = when {
+                cancelling -> 0xFFFB7185.toInt()
+                active -> 0xFF2DD4BF.toInt()
+                else -> 0xFFE6E2FF.toInt()
+            }
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val stroke = arcPaint.strokeWidth
+            val r = (minOf(width, height) / 2f - stroke).coerceAtLeast(1f)
+            val cx = width / 2f
+            val cy = height / 2f
+            val rect = RectF(cx - r, cy - r, cx + r, cy + r)
+            canvas.drawArc(rect, 0f, 360f, false, trackPaint)
+            if (active || progress > 0f) {
+                canvas.drawArc(rect, -90f, if (active) 360f else 360f * progress, false, arcPaint)
+            }
+        }
+    }
+}

@@ -56,6 +56,9 @@ class JarvisSession extends ChangeNotifier {
   int _errors = 0, _epoch = 0;
   int finalCount = 0, acceptedCount = 0;
   bool _starting = false, screenOpen = false;
+  bool _pttMode = false, _pttWasActive = false, _pttStopAfterReply = false;
+  String _pttBuffer = '';
+  bool get pushToTalkActive => _pttMode;
   Future<void>? _initializing;
   VoidCallback? openScreen;
 
@@ -422,6 +425,82 @@ class JarvisSession extends ChangeNotifier {
     changed();
   }
 
+  /// Starts a push-to-talk capture from the floating ball (reuses full Jarvis session).
+  Future<void> startPushToTalk() async {
+    await init();
+    if (speaking) await interruptSpeech();
+    _pttWasActive = active;
+    _pttMode = true;
+    _pttStopAfterReply = false;
+    _pttBuffer = '';
+    partial = '';
+    if (!active) {
+      await start();
+    }
+    if (!active) {
+      _pttMode = false;
+      return;
+    }
+    status = '长按说话中';
+    feedback = '松开发送，上滑取消';
+    changed();
+  }
+
+  /// Releases push-to-talk and submits captured speech directly to Jarvis.
+  Future<void> finishPushToTalk() async {
+    if (!_pttMode) return;
+    final captured = _pttBuffer.trim().isNotEmpty
+        ? _pttBuffer.trim()
+        : partial.trim();
+    final stopAfter = !_pttWasActive;
+    _pttMode = false;
+    _pttBuffer = '';
+    partial = '';
+    _utteranceTimer?.cancel();
+    _utterance.clear();
+
+    if (captured.isEmpty) {
+      if (stopAfter) {
+        stop('未检测到语音');
+      } else {
+        status = '聆听中';
+        feedback = '未检测到语音';
+        changed();
+      }
+      return;
+    }
+    final cleaned = captured.replaceFirst(attention.wake, '').trim();
+    final query = cleaned.isNotEmpty ? cleaned : captured;
+    _pttStopAfterReply = stopAfter;
+    heard = query;
+    status = 'Jarvis 思考中';
+    feedback = '已发送语音';
+    changed();
+    await ask(query, voiceInput: true);
+    if (_pttStopAfterReply && !speaking) {
+      _pttStopAfterReply = false;
+      stop();
+    }
+  }
+
+  /// Cancels an active push-to-talk capture without sending anything to Jarvis.
+  void cancelPushToTalk() {
+    if (!_pttMode) return;
+    final stopNow = !_pttWasActive;
+    _pttMode = false;
+    _pttBuffer = '';
+    partial = '';
+    _utteranceTimer?.cancel();
+    _utterance.clear();
+    if (stopNow) {
+      stop('已取消语音');
+    } else {
+      status = '聆听中';
+      feedback = '已取消语音';
+      changed();
+    }
+  }
+
   Future<void> recognized(
     String s,
     double confidence, {
@@ -429,6 +508,17 @@ class JarvisSession extends ChangeNotifier {
   }) async {
     finalCount++;
     partial = '';
+    if (_pttMode) {
+      final t = s.trim();
+      if (t.isNotEmpty) {
+        _pttBuffer = _pttBuffer.isEmpty ? t : '$_pttBuffer $t';
+        heard = _pttBuffer;
+        status = '已听清 · 松开发送';
+        changed();
+      }
+      if (!streaming && active) listen(100);
+      return;
+    }
     final now = DateTime.now();
     final reason = _echo(s, now)
         ? 'echo'
@@ -623,6 +713,11 @@ class JarvisSession extends ChangeNotifier {
         speaking = false;
         _speechEndedAt = DateTime.now();
         if (call.arguments != true) feedback = '播报失败，请切换 TTS 引擎';
+        if (_pttStopAfterReply) {
+          _pttStopAfterReply = false;
+          stop();
+          return;
+        }
         attention.lastReply = DateTime.now();
         listen();
         changed();
