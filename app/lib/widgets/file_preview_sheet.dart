@@ -539,6 +539,115 @@ class _FilePreviewSheetState extends State<FilePreviewSheet> {
 
 // ────────────────────────── Video Player ──────────────────────────
 
+String _formatSpeed(double speed) =>
+    '${speed == speed.roundToDouble() ? speed.toInt() : speed}x';
+
+const List<double> _kPlaybackSpeeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+Future<void> _showSpeedPickerSheet(
+  BuildContext context, {
+  required double currentSpeed,
+  required ValueChanged<double> onSelected,
+  Color accent = const Color(0xFF38BDF8),
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: const Color(0xFF18181D),
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+    ),
+    builder: (ctx) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF3A3A3C),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              '播放倍速',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _kPlaybackSpeeds.map((s) {
+                final selected = (s - currentSpeed).abs() < 0.01;
+                return ChoiceChip(
+                  label: Text(_formatSpeed(s)),
+                  selected: selected,
+                  onSelected: (_) {
+                    onSelected(s);
+                    Navigator.pop(ctx);
+                  },
+                  selectedColor: accent.withValues(alpha: 0.25),
+                  backgroundColor: const Color(0xFF27272A),
+                  side: BorderSide(
+                    color: selected ? accent : const Color(0xFF3F3F46),
+                  ),
+                  labelStyle: TextStyle(
+                    color: selected ? accent : const Color(0xFFE4E4E7),
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  ),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              '提示：播放时长按视频画面可临时 2x（当前 ≥2x 时为 3x）加速，松手恢复。',
+              style: TextStyle(color: Color(0xFF8E8E93), fontSize: 11.5),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _buildBoostBadge(double boostSpeed) {
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+    decoration: BoxDecoration(
+      color: Colors.black.withValues(alpha: 0.72),
+      borderRadius: BorderRadius.circular(20),
+      border: Border.all(
+        color: const Color(0xFF38BDF8).withValues(alpha: 0.65),
+      ),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.fast_forward_rounded,
+            color: Color(0xFF38BDF8), size: 17),
+        const SizedBox(width: 5),
+        Text(
+          '长按 ${_formatSpeed(boostSpeed)} 加速中',
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 12.5,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
 class _RemoteVideoPlayer extends StatefulWidget {
   final CodexClient client;
   final String hostId;
@@ -576,6 +685,8 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
   String? _error;
   String _sourceLabel = '';
   double _speed = 1.0;
+  bool _longPressBoosting = false;
+  double _boostSpeed = 2.0;
   bool _muted = false;
   bool _showControls = true;
   bool _dragging = false;
@@ -679,12 +790,38 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
     }
   }
 
-  void _cycleSpeed() {
-    const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
-    final next = speeds[(speeds.indexOf(_speed) + 1) % speeds.length];
+  void _setSpeed(double next) {
     _speed = next;
-    _controller?.setPlaybackSpeed(next);
+    if (!_longPressBoosting) {
+      _controller?.setPlaybackSpeed(next);
+    }
     setState(() {});
+  }
+
+  void _pickSpeed() {
+    _showSpeedPickerSheet(
+      context,
+      currentSpeed: _speed,
+      onSelected: _setSpeed,
+    );
+  }
+
+  void _startLongPressBoost() {
+    final c = _controller;
+    if (c == null || !c.value.isPlaying || _longPressBoosting) return;
+    HapticFeedback.lightImpact();
+    final target = _speed >= 2.0 ? 3.0 : 2.0;
+    _longPressBoosting = true;
+    _boostSpeed = target;
+    c.setPlaybackSpeed(target);
+    setState(() {});
+  }
+
+  void _endLongPressBoost() {
+    if (!_longPressBoosting) return;
+    _longPressBoosting = false;
+    _controller?.setPlaybackSpeed(_speed);
+    if (mounted) setState(() {});
   }
 
   void _toggleMute() {
@@ -703,18 +840,28 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
     c.seekTo(clamped);
   }
 
-  void _openFullscreen() {
+  Future<void> _openFullscreen({bool? forceLandscape}) async {
     final c = _controller;
     if (c == null) return;
-    Navigator.of(context).push(
+    _endLongPressBoost();
+    final isLandscapeVideo = c.value.aspectRatio > 1.05;
+    final startLandscape = forceLandscape ?? isLandscapeVideo;
+    final updatedSpeed = await Navigator.of(context).push<double>(
       MaterialPageRoute(
         fullscreenDialog: true,
         builder: (_) => _FullscreenVideoPage(
           controller: c,
           title: widget.fileName,
+          initialSpeed: _speed,
+          startLandscape: startLandscape,
         ),
       ),
     );
+    if (mounted && updatedSpeed != null) {
+      setState(() {
+        _speed = updatedSpeed;
+      });
+    }
   }
 
   @override
@@ -834,6 +981,9 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
             width: double.infinity,
             child: GestureDetector(
               onTap: () => setState(() => _showControls = !_showControls),
+              onLongPressStart: (_) => _startLongPressBoost(),
+              onLongPressEnd: (_) => _endLongPressBoost(),
+              onLongPressCancel: _endLongPressBoost,
               child: Stack(
                 alignment: Alignment.center,
                 children: [
@@ -844,6 +994,11 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
                       child: VideoPlayer(c),
                     ),
                   ),
+                  if (_longPressBoosting)
+                    Positioned(
+                      top: 14,
+                      child: _buildBoostBadge(_boostSpeed),
+                    ),
                   if (val.isBuffering)
                     const CodexArcSpinner(size: 32, strokeWidth: 2.6),
                   if (_showControls && !val.isPlaying)
@@ -969,19 +1124,22 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
                     ),
                     const SizedBox(width: 4),
                     TextButton(
-                      onPressed: _cycleSpeed,
+                      onPressed: _pickSpeed,
                       style: TextButton.styleFrom(
-                        minimumSize: const Size(44, 34),
+                        minimumSize: const Size(42, 34),
                         padding: const EdgeInsets.symmetric(horizontal: 6),
-                        foregroundColor: Colors.white,
+                        foregroundColor: _speed != 1.0
+                            ? const Color(0xFF38BDF8)
+                            : Colors.white,
                       ),
                       child: Text(
-                        '${_speed == _speed.roundToDouble() ? _speed.toInt() : _speed}x',
+                        _formatSpeed(_speed),
                         style: const TextStyle(
                             fontSize: 12.5, fontWeight: FontWeight.w600),
                       ),
                     ),
                     IconButton(
+                      tooltip: '静音',
                       icon: Icon(
                         _muted
                             ? Icons.volume_off_rounded
@@ -992,9 +1150,16 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
                       onPressed: _toggleMute,
                     ),
                     IconButton(
+                      tooltip: '横屏全屏播放',
+                      icon: const Icon(Icons.screen_rotation_rounded,
+                          color: Color(0xFFA1A1AA), size: 19),
+                      onPressed: () => _openFullscreen(forceLandscape: true),
+                    ),
+                    IconButton(
+                      tooltip: '全屏',
                       icon: const Icon(Icons.fullscreen_rounded,
                           color: Color(0xFFA1A1AA), size: 22),
-                      onPressed: _openFullscreen,
+                      onPressed: () => _openFullscreen(),
                     ),
                   ],
                 ),
@@ -1010,10 +1175,14 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
 class _FullscreenVideoPage extends StatefulWidget {
   final VideoPlayerController controller;
   final String title;
+  final double initialSpeed;
+  final bool startLandscape;
 
   const _FullscreenVideoPage({
     required this.controller,
     required this.title,
+    required this.initialSpeed,
+    this.startLandscape = false,
   });
 
   @override
@@ -1022,17 +1191,86 @@ class _FullscreenVideoPage extends StatefulWidget {
 
 class _FullscreenVideoPageState extends State<_FullscreenVideoPage> {
   bool _showOverlay = true;
+  late bool _isLandscape;
+  late double _speed;
+  bool _longPressBoosting = false;
+  double _boostSpeed = 2.0;
 
   @override
   void initState() {
     super.initState();
+    _speed = widget.initialSpeed;
+    _isLandscape = widget.startLandscape;
     widget.controller.addListener(_tick);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _applyOrientation();
   }
 
   @override
   void dispose() {
+    if (_longPressBoosting) {
+      widget.controller.setPlaybackSpeed(_speed);
+    }
     widget.controller.removeListener(_tick);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.portraitDown,
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
     super.dispose();
+  }
+
+  void _applyOrientation() {
+    if (_isLandscape) {
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+    } else {
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.portraitUp,
+      ]);
+    }
+  }
+
+  void _toggleOrientation() {
+    setState(() => _isLandscape = !_isLandscape);
+    _applyOrientation();
+  }
+
+  void _setSpeed(double next) {
+    _speed = next;
+    if (!_longPressBoosting) {
+      widget.controller.setPlaybackSpeed(next);
+    }
+    setState(() {});
+  }
+
+  void _pickSpeed() {
+    _showSpeedPickerSheet(
+      context,
+      currentSpeed: _speed,
+      onSelected: _setSpeed,
+    );
+  }
+
+  void _startLongPressBoost() {
+    if (!widget.controller.value.isPlaying || _longPressBoosting) return;
+    HapticFeedback.lightImpact();
+    final target = _speed >= 2.0 ? 3.0 : 2.0;
+    _longPressBoosting = true;
+    _boostSpeed = target;
+    widget.controller.setPlaybackSpeed(target);
+    setState(() {});
+  }
+
+  void _endLongPressBoost() {
+    if (!_longPressBoosting) return;
+    _longPressBoosting = false;
+    widget.controller.setPlaybackSpeed(_speed);
+    if (mounted) setState(() {});
   }
 
   void _tick() {
@@ -1043,120 +1281,169 @@ class _FullscreenVideoPageState extends State<_FullscreenVideoPage> {
   Widget build(BuildContext context) {
     final c = widget.controller;
     final val = c.value;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: GestureDetector(
-        onTap: () => setState(() => _showOverlay = !_showOverlay),
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            Center(
-              child: AspectRatio(
-                aspectRatio: val.aspectRatio > 0 ? val.aspectRatio : 16 / 9,
-                child: VideoPlayer(c),
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) Navigator.pop(context, _speed);
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: GestureDetector(
+          onTap: () => setState(() => _showOverlay = !_showOverlay),
+          onLongPressStart: (_) => _startLongPressBoost(),
+          onLongPressEnd: (_) => _endLongPressBoost(),
+          onLongPressCancel: _endLongPressBoost,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Center(
+                child: AspectRatio(
+                  aspectRatio: val.aspectRatio > 0 ? val.aspectRatio : 16 / 9,
+                  child: VideoPlayer(c),
+                ),
               ),
-            ),
-            if (_showOverlay)
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: SafeArea(
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          Colors.black.withValues(alpha: 0.7),
-                          Colors.transparent,
+              if (_longPressBoosting)
+                Positioned(
+                  top: _isLandscape ? 16 : 52,
+                  child: _buildBoostBadge(_boostSpeed),
+                ),
+              if (_showOverlay)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: SafeArea(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Colors.black.withValues(alpha: 0.7),
+                            Colors.transparent,
+                          ],
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded,
+                                color: Colors.white),
+                            onPressed: () => Navigator.pop(context, _speed),
+                          ),
+                          Expanded(
+                            child: Text(
+                              widget.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white, fontSize: 14),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: _isLandscape ? '切换为竖屏' : '切换为横屏',
+                            icon: const Icon(Icons.screen_rotation_rounded,
+                                color: Colors.white),
+                            onPressed: _toggleOrientation,
+                          ),
                         ],
                       ),
-                    ),
-                    child: Row(
-                      children: [
-                        IconButton(
-                          icon: const Icon(Icons.close_rounded,
-                              color: Colors.white),
-                          onPressed: () => Navigator.pop(context),
-                        ),
-                        Expanded(
-                          child: Text(
-                            widget.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 14),
-                          ),
-                        ),
-                      ],
                     ),
                   ),
                 ),
-              ),
-            if (_showOverlay)
-              Positioned(
-                bottom: 0,
-                left: 0,
-                right: 0,
-                child: SafeArea(
-                  child: Container(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.bottomCenter,
-                        end: Alignment.topCenter,
-                        colors: [
-                          Colors.black.withValues(alpha: 0.75),
-                          Colors.transparent,
-                        ],
+              if (_showOverlay)
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: SafeArea(
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.bottomCenter,
+                          end: Alignment.topCenter,
+                          colors: [
+                            Colors.black.withValues(alpha: 0.75),
+                            Colors.transparent,
+                          ],
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      children: [
-                        IconButton(
-                          icon: Icon(
-                            val.isPlaying
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                            color: Colors.white,
-                            size: 28,
+                      child: Row(
+                        children: [
+                          IconButton(
+                            icon: Icon(
+                              val.isPlaying
+                                  ? Icons.pause_rounded
+                                  : Icons.play_arrow_rounded,
+                              color: Colors.white,
+                              size: 28,
+                            ),
+                            onPressed: () =>
+                                val.isPlaying ? c.pause() : c.play(),
                           ),
-                          onPressed: () =>
-                              val.isPlaying ? c.pause() : c.play(),
-                        ),
-                        Text(
-                          _formatDuration(val.position),
-                          style: const TextStyle(
-                              color: Colors.white70, fontSize: 12),
-                        ),
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            child: VideoProgressIndicator(
-                              c,
-                              allowScrubbing: true,
-                              colors: const VideoProgressColors(
-                                playedColor: Color(0xFF38BDF8),
-                                bufferedColor: Colors.white24,
-                                backgroundColor: Colors.white12,
+                          Text(
+                            _formatDuration(val.position),
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 12),
+                          ),
+                          Expanded(
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                              child: VideoProgressIndicator(
+                                c,
+                                allowScrubbing: true,
+                                colors: const VideoProgressColors(
+                                  playedColor: Color(0xFF38BDF8),
+                                  bufferedColor: Colors.white24,
+                                  backgroundColor: Colors.white12,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        Text(
-                          _formatDuration(val.duration),
-                          style: const TextStyle(
-                              color: Colors.white70, fontSize: 12),
-                        ),
-                      ],
+                          Text(
+                            _formatDuration(val.duration),
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 12),
+                          ),
+                          const SizedBox(width: 4),
+                          TextButton(
+                            onPressed: _pickSpeed,
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(42, 34),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                              foregroundColor: _speed != 1.0
+                                  ? const Color(0xFF38BDF8)
+                                  : Colors.white,
+                            ),
+                            child: Text(
+                              _formatSpeed(_speed),
+                              style: const TextStyle(
+                                  fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: _isLandscape ? '竖屏' : '横屏',
+                            icon: Icon(
+                              _isLandscape
+                                  ? Icons.stay_current_portrait_rounded
+                                  : Icons.stay_current_landscape_rounded,
+                              color: Colors.white70,
+                              size: 20,
+                            ),
+                            onPressed: _toggleOrientation,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -1298,12 +1585,17 @@ class _RemoteAudioPlayerState extends State<_RemoteAudioPlayer> {
     }
   }
 
-  void _cycleSpeed() {
-    const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
-    final next = speeds[(speeds.indexOf(_speed) + 1) % speeds.length];
-    _speed = next;
-    _player.setPlaybackRate(next);
-    setState(() {});
+  void _pickSpeed() {
+    _showSpeedPickerSheet(
+      context,
+      currentSpeed: _speed,
+      accent: const Color(0xFF34D399),
+      onSelected: (next) {
+        _speed = next;
+        _player.setPlaybackRate(next);
+        setState(() {});
+      },
+    );
   }
 
   void _toggleLoop() {
@@ -1559,13 +1851,15 @@ class _RemoteAudioPlayerState extends State<_RemoteAudioPlayer> {
                 ),
                 const SizedBox(width: 8),
                 TextButton(
-                  onPressed: _cycleSpeed,
+                  onPressed: _pickSpeed,
                   style: TextButton.styleFrom(
                     minimumSize: const Size(44, 36),
-                    foregroundColor: Colors.white,
+                    foregroundColor: _speed != 1.0
+                        ? const Color(0xFF34D399)
+                        : Colors.white,
                   ),
                   child: Text(
-                    '${_speed == _speed.roundToDouble() ? _speed.toInt() : _speed}x',
+                    _formatSpeed(_speed),
                     style: const TextStyle(
                         fontSize: 13, fontWeight: FontWeight.w600),
                   ),
