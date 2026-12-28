@@ -43,6 +43,12 @@ class VibeFloatingBallOverlay(
 
     private var ringView: ProgressRingView? = null
     private var panelView: LinearLayout? = null
+    private var panelScroll: ScrollView? = null
+    private var hostScroll: HorizontalScrollView? = null
+    private enum class PanelFilter { ALL, ONLINE, ACTIVE, UNREAD, LATENCY }
+    private var panelFilter = PanelFilter.ALL
+    private var panelHost: String? = null
+    private var panelRowLimit = 12
 
     private var snapAnimator: ValueAnimator? = null
     private var holdCancelledBySlide = false
@@ -217,6 +223,7 @@ class VibeFloatingBallOverlay(
     }
 
     fun updateSnapshot(snapshot: Map<*, *>) {
+        if (lastSnapshot == snapshot) return
         lastSnapshot = snapshot
         if (ballView == null) return
         renderBall()
@@ -228,6 +235,7 @@ class VibeFloatingBallOverlay(
 
     fun setJarvisState(state: Map<*, *>) {
         val label = state["status"]?.toString().orEmpty()
+        val labelChanged = jarvisStateLabel != label
         val listening = state["listening"] == true
         jarvisStateLabel = label
         if (!listening && jarvisRecording && gesture.state != FloatingBallPressGesture.State.HOLD_ACTIVE) {
@@ -235,8 +243,7 @@ class VibeFloatingBallOverlay(
             dismissRing()
         }
         renderBall()
-        if (panelExpanded) {
-            positionPanel()
+        if (panelExpanded && labelChanged) {
             renderPanelContent()
         }
     }
@@ -508,14 +515,20 @@ class VibeFloatingBallOverlay(
         panelExpanded = false
         val old = panelView ?: return
         panelView = null
+        panelScroll = null
+        hostScroll = null
+        panelFilter = PanelFilter.ALL
+        panelHost = null
+        panelRowLimit = 12
         runCatching { wm.removeViewImmediate(old) }
     }
 
     private fun positionPanel() {
         val (sw, sh) = screenSize()
-        val estimatedH = dp(310)
+        panelParams.width = panelWidth.coerceAtMost((sw - dp(24)).coerceAtLeast(1))
+        val estimatedH = dp(390).coerceAtMost((sh - dp(60)).coerceAtLeast(dp(100)))
         // Prefer placing horizontally centered, clamped strictly on screen even if ball is out-of-bounds
-        panelParams.x = ((sw - panelWidth) / 2).coerceAtLeast(dp(12))
+        panelParams.x = ((sw - panelParams.width) / 2).coerceAtLeast(0)
         val belowY = ballParams.y + ballSize + dp(10)
         val aboveY = ballParams.y - estimatedH - dp(10)
         val rawY = when {
@@ -530,6 +543,8 @@ class VibeFloatingBallOverlay(
 
     private fun renderPanelContent() {
         val panel = panelView ?: return
+        val scrollY = panelScroll?.scrollY ?: 0
+        val scrollX = hostScroll?.scrollX ?: 0
         panel.removeAllViews()
 
         val online = (lastSnapshot["onlineHosts"] as? Number)?.toInt() ?: 0
@@ -569,28 +584,34 @@ class VibeFloatingBallOverlay(
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, dp(8))
         }
-        gauges.addView(gaugeCard("在线主机", "$online/$total",
+        gauges.addView(gaugeCard(PanelFilter.ONLINE, "在线主机", "$online/$total",
             if (online > 0) Color.rgb(52, 211, 153) else Color.rgb(251, 113, 133)),
             LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
-        gauges.addView(gaugeCard("运行中", "$active",
+        gauges.addView(gaugeCard(PanelFilter.ACTIVE, "运行中", "$active",
             if (active > 0) Color.rgb(251, 191, 36) else Color.rgb(161, 161, 170)),
             LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
-        gauges.addView(gaugeCard("未读", "$unread",
+        gauges.addView(gaugeCard(PanelFilter.UNREAD, "未读", "$unread",
             if (unread > 0) Color.rgb(129, 140, 248) else Color.rgb(161, 161, 170)),
             LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
-        gauges.addView(gaugeCard("延迟", bestRtt?.let { "${it}ms" } ?: "--",
-            if (bestRtt != null && bestRtt < 80) Color.rgb(52, 211, 153) else Color.rgb(251, 191, 36)),
+        gauges.addView(gaugeCard(PanelFilter.LATENCY, "最快延迟", bestRtt?.let { "${it}ms" } ?: "—",
+            when {
+                bestRtt == null -> Color.rgb(161, 161, 170)
+                bestRtt < 80 -> Color.rgb(52, 211, 153)
+                else -> Color.rgb(251, 191, 36)
+            }),
             LinearLayout.LayoutParams(0, -2, 1f))
         panel.addView(gauges)
 
         // Host chips
         val hosts = (lastSnapshot["hosts"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
-        if (hosts.isNotEmpty()) {
+        val showHostDetails = panelFilter == PanelFilter.ONLINE || panelFilter == PanelFilter.LATENCY
+        if (hosts.isNotEmpty() && !showHostDetails) {
             val hostRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, 0, 0, dp(8))
             }
-            for (h in hosts.take(4)) {
+            for (h in hosts) {
+                val hostId = h["id"]?.toString().orEmpty()
                 val hName = h["label"]?.toString().orEmpty()
                 val hOnline = h["online"] == true
                 val hRtt = (h["rttMs"] as? Number)?.toInt()
@@ -600,16 +621,26 @@ class VibeFloatingBallOverlay(
                     textSize = 10.5f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
+                    minHeight = dp(30)
+                    gravity = Gravity.CENTER_VERTICAL
                     setTextColor(if (hOnline) Color.rgb(209, 250, 229) else Color.rgb(254, 205, 211))
                     setPadding(dp(8), dp(4), dp(8), dp(4))
                     background = GradientDrawable().apply {
                         setColor(if (hOnline) Color.argb(46, 52, 211, 153) else Color.argb(46, 251, 113, 133))
                         cornerRadius = dp(8).toFloat()
+                        if (panelHost == hostId) setStroke(dp(1), Color.rgb(94, 234, 212))
                     }
+                    if (hostId.isNotEmpty()) setOnClickListener { selectHost(hostId) }
                 }
                 hostRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
             }
-            panel.addView(hostRow)
+            val strip = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(hostRow)
+            }
+            hostScroll = strip
+            panel.addView(strip, LinearLayout.LayoutParams(-1, -2))
+            strip.post { strip.scrollTo(scrollX, 0) }
         }
 
         // Divider
@@ -619,23 +650,74 @@ class VibeFloatingBallOverlay(
 
         // Conversations list
         val threads = (lastSnapshot["threads"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
+            .filter { t ->
+                (panelHost == null || t["hostId"] == panelHost) &&
+                    when (panelFilter) {
+                        PanelFilter.ACTIVE -> t["active"] == true
+                        PanelFilter.UNREAD -> t["unread"] == true
+                        else -> true
+                    }
+            }
         val secLabel = TextView(context).apply {
-            text = if (active > 0) "对话情况（优先显示运行中）" else "最近对话"
+            val section = when (panelFilter) {
+                PanelFilter.ONLINE -> "主机连接"
+                PanelFilter.LATENCY -> "各主机延迟 · 从低到高"
+                PanelFilter.ACTIVE -> "运行中对话"
+                PanelFilter.UNREAD -> "未读对话"
+                else -> "最近对话"
+            }
+            val hostLabel = hosts.firstOrNull { it["id"] == panelHost }?.get("label")
+            text = if (hostLabel == null) section else "$hostLabel · $section"
             textSize = 11f
-            setTextColor(Color.rgb(142, 142, 147))
+            setTextColor(Color.rgb(174, 174, 184))
             setPadding(0, dp(8), 0, dp(4))
         }
         panel.addView(secLabel)
 
-        if (threads.isEmpty()) {
-            panel.addView(TextView(context).apply {
-                text = "暂无对话数据"
+        val rows = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val listHeight = dp(185).coerceAtMost((screenSize().second - dp(240)).coerceAtLeast(dp(80)))
+        val scroller = object : ScrollView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(listHeight, View.MeasureSpec.AT_MOST))
+            }
+        }.apply { addView(rows) }
+        panelScroll = scroller
+        panel.addView(scroller, LinearLayout.LayoutParams(-1, -2))
+        scroller.post { scroller.scrollTo(0, scrollY) }
+
+        if (showHostDetails && hosts.isNotEmpty()) {
+            val ordered = if (panelFilter == PanelFilter.LATENCY) {
+                hosts.sortedBy { h ->
+                    (h["rttMs"] as? Number)?.toInt()
+                        ?.takeIf { h["online"] == true && it >= 0 } ?: Int.MAX_VALUE
+                }
+            } else hosts
+            for (h in ordered) {
+                val id = h["id"]?.toString().orEmpty()
+                val name = h["name"]?.toString().orEmpty()
+                val label = h["label"]?.toString().orEmpty()
+                val rtt = (h["rttMs"] as? Number)?.toInt()?.takeIf { it >= 0 && h["online"] == true }
+                val detail = listOfNotNull(h["mode"]?.toString(), rtt?.let { "${it}ms" }).joinToString(" · ")
+                val title = if (label == name || name.isBlank()) label else "$label · $name"
+                rows.addView(pillButton("$title\n$detail  ›", Color.rgb(209, 250, 229)) {
+                    panelFilter = PanelFilter.ALL
+                    selectHost(id)
+                }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(5) })
+            }
+        } else if (threads.isEmpty() || showHostDetails) {
+            rows.addView(TextView(context).apply {
+                text = when (panelFilter) {
+                    PanelFilter.ACTIVE -> "当前没有运行中的对话"
+                    PanelFilter.UNREAD -> "没有未读对话"
+                    PanelFilter.ONLINE, PanelFilter.LATENCY -> "暂无主机数据"
+                    else -> "暂无对话数据"
+                }
                 textSize = 12f
-                setTextColor(Color.rgb(113, 113, 122))
+                setTextColor(Color.rgb(174, 174, 184))
                 setPadding(0, dp(6), 0, dp(6))
             })
         } else {
-            for (t in threads.take(4)) {
+            for (t in threads.take(panelRowLimit)) {
                 val tTitle = t["title"]?.toString().orEmpty().ifEmpty { "未命名对话" }
                 val tHost = t["hostLabel"]?.toString().orEmpty()
                 val tHostId = t["hostId"]?.toString().orEmpty()
@@ -643,16 +725,19 @@ class VibeFloatingBallOverlay(
                 val tActive = t["active"] == true
                 val tUnread = t["unread"] == true
                 val tElapsed = t["elapsed"]?.toString().orEmpty()
+                val current = t["current"] == true
 
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(38)
                     setPadding(dp(8), dp(7), dp(8), dp(7))
                     background = GradientDrawable().apply {
                         setColor(if (tActive) Color.argb(38, 251, 191, 36) else Color.argb(26, 255, 255, 255))
                         cornerRadius = dp(10).toFloat()
+                        if (current) setStroke(dp(1), Color.rgb(129, 140, 248))
                     }
-                    setOnClickListener {
+                    if (!current && tHostId.isNotEmpty() && tId.isNotEmpty()) setOnClickListener {
                         collapsePanel()
                         onEvent("onOpenThread", mapOf("hostId" to tHostId, "threadId" to tId))
                     }
@@ -677,6 +762,8 @@ class VibeFloatingBallOverlay(
                 }
                 row.addView(titleTv, LinearLayout.LayoutParams(0, -2, 1f))
                 val metaText = when {
+                    current && tElapsed.isNotEmpty() -> "当前 · $tElapsed"
+                    current -> "当前对话"
                     tActive && tElapsed.isNotEmpty() -> "$tHost · $tElapsed"
                     tActive -> "$tHost · 运行中"
                     else -> tHost
@@ -689,7 +776,14 @@ class VibeFloatingBallOverlay(
                     maxLines = 1
                 }
                 row.addView(metaTv)
-                panel.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(5) })
+                rows.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(5) })
+            }
+            if (threads.size > panelRowLimit) {
+                val more = (threads.size - panelRowLimit).coerceAtMost(12)
+                rows.addView(pillButton("再显示 $more 条", Color.rgb(165, 180, 252)) {
+                    panelRowLimit += more
+                    renderPanelContent()
+                })
             }
         }
 
@@ -709,9 +803,9 @@ class VibeFloatingBallOverlay(
         }
         val jText = TextView(context).apply {
             text = when {
-                jarvisReply.isNotEmpty() -> "Jarvis：$jarvisReply"
-                jarvisStatus.isNotEmpty() -> "Jarvis · $jarvisStatus"
-                else -> "Jarvis 语音待命"
+                jarvisReply.isNotEmpty() -> "Jarvis · $jarvisReply"
+                jarvisStatus.isNotEmpty() -> "Jarvis · $jarvisStatus  ›"
+                else -> "Jarvis 语音待命  ›"
             }
             textSize = 11.5f
             setTextColor(Color.rgb(153, 246, 228))
@@ -729,20 +823,37 @@ class VibeFloatingBallOverlay(
                 "已关闭长按 Jarvis 语音 · 可在设置中重新开启"
             }
             textSize = 10f
-            setTextColor(Color.rgb(113, 113, 122))
+            setTextColor(Color.rgb(174, 174, 184))
             gravity = Gravity.CENTER
             setPadding(0, dp(7), 0, 0)
         })
     }
 
-    private fun gaugeCard(label: String, value: String, color: Int): LinearLayout {
+    private fun selectHost(id: String) {
+        panelHost = if (panelHost == id) null else id
+        panelRowLimit = 12
+        panelScroll?.scrollTo(0, 0)
+        renderPanelContent()
+    }
+
+    private fun gaugeCard(filter: PanelFilter, label: String, value: String, color: Int): LinearLayout {
         return LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
+            isSelected = panelFilter == filter
+            contentDescription = "$label $value"
+            setOnClickListener {
+                panelFilter = if (panelFilter == filter) PanelFilter.ALL else filter
+                if (panelFilter == PanelFilter.ONLINE || panelFilter == PanelFilter.LATENCY) panelHost = null
+                panelRowLimit = 12
+                panelScroll?.scrollTo(0, 0)
+                renderPanelContent()
+            }
             setPadding(dp(4), dp(7), dp(4), dp(7))
             background = GradientDrawable().apply {
                 setColor(Color.argb(26, 255, 255, 255))
                 cornerRadius = dp(10).toFloat()
+                if (panelFilter == filter) setStroke(dp(1), color)
             }
             addView(TextView(context).apply {
                 text = value

@@ -57,6 +57,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _newThreadProjectPath;
   bool _creatingThread = false;
   CodexThread? _desktopSelectedThread;
+  bool _openingFloatingThread = false;
 
   static const _kHomeDraftKey = 'vibe_draft_home_quick_ask';
   Timer? _quickDraftTimer;
@@ -74,17 +75,19 @@ class _HomeScreenState extends State<HomeScreen> {
     final fb = FloatingBallService.of(widget.client);
     fb.onOpenJarvis = _openJarvis;
     fb.onOpenThread = (hostId, threadId) {
-      final key = '$hostId::$threadId';
-      if (fb.activeChatKey == key) return;
+      if (!mounted || _openingFloatingThread || fb.isCurrentThread(hostId, threadId)) return;
       final target = widget.client.allThreads
           .where((t) => t.hostId == hostId && t.id == threadId)
           .firstOrNull;
-      if (target != null && mounted) {
-        Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => ChatScreen(client: widget.client, thread: target),
-          ),
-        );
+      if (target != null) {
+        _openingFloatingThread = true;
+        try {
+          _openThread(target);
+        } finally {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _openingFloatingThread = false;
+          });
+        }
       }
     };
     fb.attach();

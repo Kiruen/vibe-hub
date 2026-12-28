@@ -105,7 +105,20 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         voice?.foreground(true)
+        val prefs = getSharedPreferences("vibe_floating_ball", MODE_PRIVATE)
+        if (prefs.getBoolean("enabled", false) && Settings.canDrawOverlays(this) &&
+            FloatingBallService.instance == null
+        ) {
+            runCatching { startFloatingBall() }.onFailure {
+                android.util.Log.w("VibeHub", "Could not restore floating ball", it)
+            }
+        }
         floatingBallChannel?.invokeMethod("onPermissionChanged", Settings.canDrawOverlays(this))
+    }
+
+    private fun startFloatingBall() {
+        val intent = Intent(this, FloatingBallService::class.java)
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
     }
 
     override fun onPause() {
@@ -175,11 +188,10 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     prefs.edit().putBoolean("enabled", enable).apply()
-                    val svc = Intent(this, FloatingBallService::class.java)
                     if (enable) {
-                        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+                        startFloatingBall()
                     } else {
-                        stopService(svc)
+                        stopService(Intent(this, FloatingBallService::class.java))
                     }
                     result.success(enable)
                 }

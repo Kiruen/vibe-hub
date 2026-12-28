@@ -36,7 +36,40 @@ class FloatingBallService extends ChangeNotifier {
 
   void Function(String hostId, String threadId)? onOpenThread;
   VoidCallback? onOpenJarvis;
-  String? activeChatKey;
+  String? _activeChatKey;
+  String? get activeChatKey => _activeChatKey;
+  set activeChatKey(String? key) {
+    if (_activeChatKey == key) return;
+    _activeChatKey = key;
+    unawaited(pushSnapshotNow());
+  }
+
+  static String threadKey(String hostId, String threadId) => '$hostId::$threadId';
+
+  Map<String, String> _threadAliases(List<CodexThread> threads) {
+    final aliases = <String, String>{};
+    final ambiguous = <String>{};
+    for (final thread in threads.where((t) => t.id.startsWith('t3:'))) {
+      final key = threadKey(thread.hostId, thread.id);
+      for (final nativeId in thread.nativeThreadIds) {
+        final nativeKey = threadKey(thread.hostId, nativeId);
+        if (aliases.putIfAbsent(nativeKey, () => key) != key) {
+          ambiguous.add(nativeKey);
+        }
+      }
+    }
+    ambiguous.forEach(aliases.remove);
+    return aliases;
+  }
+
+  bool isCurrentThread(String hostId, String threadId) {
+    final key = threadKey(hostId, threadId);
+    final current = activeChatKey;
+    if (key == current) return true;
+    if (current == null) return false;
+    final aliases = _threadAliases(client.allThreads);
+    return (aliases[key] ?? key) == (aliases[current] ?? current);
+  }
 
   void attach() {
     if (_attached) return;
@@ -231,77 +264,93 @@ class FloatingBallService extends ChangeNotifier {
           bestRtt = rtt;
         }
       }
-      final shortLabel = h.name.contains('-')
-          ? h.name.split('-').last
-          : (h.name.length > 6 ? h.name.substring(0, 6) : h.name);
+      final shortLabel = client.hostShortLabel(h.id);
       hostsPayload.add({
         'id': h.id,
         'label': shortLabel,
+        'name': h.name,
         'online': isOnline,
         'rttMs': rtt,
         'mode': t == ActiveTransport.direct
             ? '直连'
-            : (t == ActiveTransport.relay ? '中转' : '离线'),
+            : (t == ActiveTransport.relay ? '中转' : (isOnline ? '在线' : '离线')),
       });
     }
 
+    hostsPayload.sort((a, b) => (a['online'] == b['online'])
+        ? 0
+        : (a['online'] == true ? -1 : 1));
     final threads = client.allThreads
-        .where((t) => !client.getThreadMeta(t.hostId, t.id).hidden)
+        .where((t) => !t.isArchived && !client.getThreadMeta(t.hostId, t.id).hidden)
         .toList();
-    int activeCount = 0;
-    int unreadCount = 0;
-    for (final t in threads) {
-      if (t.isActive) activeCount++;
-      if (client.isThreadUnread(t)) unreadCount++;
+    final aliases = _threadAliases(threads);
+    final groups = <String, List<CodexThread>>{};
+    for (final thread in threads) {
+      final key = threadKey(thread.hostId, thread.id);
+      (groups[aliases[key] ?? key] ??= []).add(thread);
     }
 
-    // Prioritize running threads, then unread, then most recently updated
-    threads.sort((a, b) {
-      if (a.isActive != b.isActive) return a.isActive ? -1 : 1;
-      final aUnread = client.isThreadUnread(a);
-      final bUnread = client.isThreadUnread(b);
-      if (aUnread != bUnread) return aUnread ? -1 : 1;
-      return b.updatedAt.compareTo(a.updatedAt);
-    });
-
-    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final threadsPayload = threads.take(4).map((t) {
-      String elapsed = '';
-      final since = t.activeSince;
-      if (t.isActive && since != null && since > 0) {
-        final sec = (nowSec - since).clamp(0, 86400);
-        elapsed = sec >= 60 ? '${sec ~/ 60}m${sec % 60}s' : '${sec}s';
-      }
-      final meta = client.getThreadMeta(t.hostId, t.id);
-      final alias = meta.alias?.trim() ?? '';
-      final title = alias.isNotEmpty
-          ? alias
-          : (t.title.trim().isNotEmpty ? t.title.trim() : t.preview.trim());
-      final hName = client.hosts[t.hostId]?.name ?? t.hostId;
-      final hostLabel = hName.contains('-') ? hName.split('-').last : hName;
-      return {
-        'hostId': t.hostId,
-        'threadId': t.id,
-        'title': title.isNotEmpty ? title : '未命名对话',
-        'hostLabel': hostLabel,
-        'active': t.isActive,
-        'unread': client.isThreadUnread(t),
-        'elapsed': elapsed,
-      };
-    }).toList();
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final sorted = groups.entries.map((group) {
+      final rows = group.value;
+      final t = rows.firstWhere(
+        (row) => threadKey(row.hostId, row.id) == group.key,
+        orElse: () => rows.first,
+      );
+      final current = rows.any((row) => threadKey(row.hostId, row.id) == activeChatKey);
+      final running = rows.any((row) => row.isActive);
+      final unread = rows.any(client.isThreadUnread);
+      final starts = rows.where((row) => row.isActive)
+          .map((row) => row.activeSince ?? 0)
+          .map((start) => start > 1000000000000 ? start ~/ 1000 : start)
+          .where((start) => start > 0 && start <= now);
+      final elapsed = starts.isEmpty ? '' : _elapsedLabel(now - starts.reduce((a, b) => a < b ? a : b));
+      final alias = client.getThreadMeta(t.hostId, t.id).alias?.trim() ?? '';
+      final title = [alias, t.title.trim(), t.preview.trim(), '未命名对话']
+          .firstWhere((value) => value.isNotEmpty);
+      final updated = rows.map((row) => row.updatedDateTime.millisecondsSinceEpoch)
+          .reduce((a, b) => a > b ? a : b);
+      return (
+        running: running,
+        unread: unread,
+        updated: updated,
+        data: {
+          'hostId': t.hostId,
+          'threadId': t.id,
+          'title': title,
+          'hostLabel': client.hostShortLabel(t.hostId),
+          'active': running,
+          'unread': unread,
+          'current': current,
+          'elapsed': elapsed,
+        },
+      );
+    }).toList()
+      ..sort((a, b) {
+        if (a.running != b.running) return a.running ? -1 : 1;
+        if (a.unread != b.unread) return a.unread ? -1 : 1;
+        return b.updated.compareTo(a.updated);
+      });
 
     return {
       'onlineHosts': onlineHosts,
       'totalHosts': hostList.length,
-      'activeCount': activeCount,
-      'unreadCount': unreadCount,
+      'activeCount': sorted.where((row) => row.running).length,
+      'unreadCount': sorted.where((row) => row.unread).length,
       'bestRttMs': bestRtt,
       'hosts': hostsPayload,
-      'threads': threadsPayload,
+      'threads': sorted.map((row) => row.data).toList(),
       'jarvisStatus': jarvis.status,
       'jarvisReply': jarvis.reply,
       'jarvisActive': jarvis.active,
     };
+  }
+
+  static String _elapsedLabel(int seconds) {
+    if (seconds >= 86400) return '${seconds ~/ 86400}天${seconds ~/ 3600 % 24}小时';
+    if (seconds >= 3600) return '${seconds ~/ 3600}小时${seconds ~/ 60 % 60}分';
+    if (seconds >= 60) return '${seconds ~/ 60}分${seconds % 60}秒';
+    return '${seconds}秒';
   }
 
   Future<void> pushSnapshotNow() async {

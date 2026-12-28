@@ -57,7 +57,7 @@ class JarvisSession extends ChangeNotifier {
   int finalCount = 0, acceptedCount = 0;
   bool _starting = false, screenOpen = false;
   bool _pttMode = false, _pttWasActive = false, _pttStopAfterReply = false;
-  bool _pttFinalizing = false;
+  bool _pttFinalizing = false, _pttDispatching = false;
   int _pttSeq = 0;
   Completer<void>? _pttTailCompleter;
   String _pttBuffer = '';
@@ -282,6 +282,14 @@ class JarvisSession extends ChangeNotifier {
 
   void stop([String message = '已暂停']) {
     ++_epoch;
+    ++_pttSeq;
+    _pttMode = false;
+    _pttFinalizing = false;
+    _pttDispatching = false;
+    _pttStopAfterReply = false;
+    _pttBuffer = '';
+    _pttTailCompleter?.complete();
+    _pttTailCompleter = null;
     attention.lastReply = null;
     attention.wakeAt = null;
     _timer?.cancel();
@@ -308,9 +316,9 @@ class JarvisSession extends ChangeNotifier {
 
   void listen([int delay = 120]) {
     _timer?.cancel();
-    if (!active || speaking) return;
+    if (!active || speaking || _pttDispatching) return;
     _timer = Timer(Duration(milliseconds: delay), () {
-      if (!active || speaking) return;
+      if (!active || speaking || _pttDispatching) return;
       if (_usingNls && nls.connected) {
         status = 'NLS 聆听中';
         changed();
@@ -407,7 +415,7 @@ class JarvisSession extends ChangeNotifier {
   }
 
   void _partial(String value, {bool streaming = false}) {
-    if (value == partial) return;
+    if (_pttDispatching || value == partial) return;
     final now = DateTime.now();
     if (value.isNotEmpty && _echo(value, now)) return;
     if (speaking) {
@@ -453,7 +461,10 @@ class JarvisSession extends ChangeNotifier {
     _pttTailCompleter = null;
     _pttFinalizing = false;
     _pttMode = true;
+    final resumeCapture = _pttDispatching;
+    _pttWasActive = active && !_pttStopAfterReply;
     _pttStopAfterReply = false;
+    _pttDispatching = false;
     _pttBuffer = '';
     partial = '';
     heard = '';
@@ -464,9 +475,10 @@ class JarvisSession extends ChangeNotifier {
     if (!_pttMode || _pttSeq != mySeq) return;
     if (speaking) await interruptSpeech();
     if (!_pttMode || _pttSeq != mySeq) return;
-    _pttWasActive = active;
     if (!active) {
       await start();
+    } else if (resumeCapture) {
+      listen(0);
     }
     if (!_pttMode || _pttSeq != mySeq) return;
     if (!active) {
@@ -526,15 +538,18 @@ class JarvisSession extends ChangeNotifier {
     final cleaned = captured.replaceFirst(attention.wake, '').trim();
     final query = cleaned.isNotEmpty ? cleaned : captured;
     _pttStopAfterReply = stopAfter;
+    _pttDispatching = true;
+    _timer?.cancel();
+    _usingNls = false;
+    nls.stop();
     heard = query;
     status = 'Jarvis 思考中';
     feedback = '已发送语音';
     changed();
-    await ask(query, voiceInput: true);
-    if (_pttStopAfterReply && !speaking) {
-      _pttStopAfterReply = false;
-      stop();
-    }
+    await native('quiet');
+    if (_pttSeq != mySeq || !_pttDispatching) return;
+    // Releasing the button explicitly submits the utterance as one request.
+    await ask(query);
   }
 
   /// Cancels an active push-to-talk capture without sending anything to Jarvis.
@@ -565,6 +580,7 @@ class JarvisSession extends ChangeNotifier {
     double confidence, {
     bool streaming = false,
   }) async {
+    if (_pttDispatching) return;
     finalCount++;
     partial = '';
     if (_pttMode) {
@@ -732,6 +748,16 @@ class JarvisSession extends ChangeNotifier {
       return;
     }
     if (!active) return;
+    if (_pttDispatching &&
+        const {
+          'ready',
+          'speech',
+          'partial',
+          'heard',
+          'rms',
+        }.contains(call.method)) {
+      return;
+    }
     switch (call.method) {
       case 'microphone':
         microphone = call.arguments.toString();
@@ -780,7 +806,7 @@ class JarvisSession extends ChangeNotifier {
         if (call.arguments != true) feedback = '播报失败，请切换 TTS 引擎';
         if (_pttStopAfterReply) {
           _pttStopAfterReply = false;
-          stop();
+          stop(call.arguments == true ? '已完成' : '已回复');
           return;
         }
         attention.lastReply = DateTime.now();
@@ -919,7 +945,19 @@ class JarvisSession extends ChangeNotifier {
       target: result.isEmpty ? '' : work.current?.id ?? '',
       elapsedMs: stopwatch.elapsedMilliseconds,
     );
+    if (result.isEmpty && _queuedAsk != null) {
+      final next = _queuedAsk!;
+      _queuedAsk = null;
+      await ask(next, voiceInput: _queuedVoice);
+      return;
+    }
+    _pttDispatching = false;
     if (result.isEmpty) {
+      if (_pttStopAfterReply) {
+        feedback = '未能处理这条语音';
+        stop('未执行');
+        return;
+      }
       feedback = '已忽略无关或未说完的语音';
       status = active ? '聆听中' : '文字模式';
       if (active && !duplex) listen();
@@ -944,6 +982,11 @@ class JarvisSession extends ChangeNotifier {
       return;
     }
     speaking = active && tts != 'mute';
+    if (_pttStopAfterReply && !speaking) {
+      feedback = '已收到回复';
+      stop('已完成');
+      return;
+    }
     status = speaking
         ? '播报中'
         : active

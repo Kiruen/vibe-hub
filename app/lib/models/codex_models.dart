@@ -69,6 +69,7 @@ class CodexProject {
 
 class CodexThread {
   final String id;
+  final List<String> nativeThreadIds;
   final String hostId;
   final String title;
   final String preview;
@@ -83,6 +84,7 @@ class CodexThread {
 
   const CodexThread({
     required this.id,
+    this.nativeThreadIds = const [],
     required this.hostId,
     required this.title,
     required this.preview,
@@ -118,6 +120,7 @@ class CodexThread {
   }) {
     return CodexThread(
       id: id ?? this.id,
+      nativeThreadIds: nativeThreadIds,
       hostId: hostId ?? this.hostId,
       title: title ?? this.title,
       preview: preview,
@@ -136,6 +139,7 @@ class CodexThread {
     final rawActiveSince = json['activeSince'];
     return CodexThread(
       id: (json['id'] ?? '').toString(),
+      nativeThreadIds: (json['nativeThreadIds'] as List?)?.whereType<String>().toList() ?? const [],
       hostId: (json['hostId'] ?? fallbackHostId).toString(),
       title: (json['title'] ?? '未命名会话').toString(),
       preview: (json['preview'] ?? '').toString(),
@@ -152,6 +156,7 @@ class CodexThread {
 
   Map<String, dynamic> toJson() => {
         'id': id,
+        if (nativeThreadIds.isNotEmpty) 'nativeThreadIds': nativeThreadIds,
         'hostId': hostId,
         'title': title,
         'preview': preview,

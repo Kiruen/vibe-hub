@@ -453,9 +453,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
       }
     });
-    if (!_isDraft && _threadId.isNotEmpty) {
-      FloatingBallService.of(widget.client).activeChatKey = '$_activeHostId::$_threadId';
-    }
     if (_isDraft) {
       _loading = false;
       final action = widget.initialAction;
@@ -1632,6 +1629,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    if (ModalRoute.isCurrentOf(context) == true) {
+      final fb = FloatingBallService.of(widget.client);
+      final key = _isDraft || _threadId.isEmpty
+          ? null
+          : FloatingBallService.threadKey(_activeHostId, _threadId);
+      if (fb.activeChatKey != key) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+            fb.activeChatKey = key;
+          }
+        });
+      }
+    }
     final project = widget.client.hosts[_activeHostId]?.projects.where((p) =>
         _codexThread.projectId == null ? p.path == _codexThread.cwd : p.id == _codexThread.projectId).firstOrNull;
     final subtitle = project?.name ??

@@ -655,6 +655,7 @@ function buildCatalog() {
     const isActive = t3t.status === 'active' || antigravity.isRunning(t3t.id);
     all.set(t3t.id, {
       id: t3t.id,
+      nativeThreadIds: t3t.nativeThreadIds,
       hostId,
       title: t3t.title,
       preview: (ovMeta?.preview || t3t.preview || '').slice(0, 350),

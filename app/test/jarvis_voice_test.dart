@@ -181,6 +181,35 @@ void main() {
     session.stop();
   });
 
+  test(
+    'push to talk dispatches once and ignores late ASR after release',
+    () async {
+      await session.init();
+      session.tts = 'mute';
+      session.asr = 'system';
+      session.d.ai.provider = 'custom';
+      final quiet = Completer<void>();
+      messenger.setMockMethodCallHandler(JarvisSession.voice, (call) async {
+        methods.add(call.method);
+        if (call.method == 'quiet') await quiet.future;
+        return true;
+      });
+      await session.startPushToTalk();
+      await session.recognized('现在有多少正在运行的项目？', 1, streaming: true);
+      final submitted = session.finishPushToTalk();
+      await session.recognized('这是一条迟到的转写', 1, streaming: true);
+      quiet.complete();
+      await submitted;
+      expect(session.log.where((row) => row.$1 == '我').map((row) => row.$2), [
+        '现在有多少正在运行的项目？',
+      ]);
+      expect(session.reply, '当前有0个项目有任务运行。');
+      expect(session.status, '已完成');
+      expect(session.active, isFalse);
+      expect(methods.where((method) => method == 'quiet'), hasLength(1));
+    },
+  );
+
   test('identical partials are not redrawn', () async {
     session.active = true;
     for (var i = 0; i < 20; i++) {

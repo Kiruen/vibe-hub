@@ -530,6 +530,27 @@ class Dispatcher {
       final reports = await Future.wait(hostList.map((h) => hostReport(h, q)));
       return reports.join('。');
     }
+    if (!explicitSend.hasMatch(q) &&
+        RegExp(
+          r'^(?:现在|当前|目前)?(?:一共|总共)?(?:有)?(?:多少|几个)(?:个)?(?:正在运行|运行中)的?项目[。！？!?]*$',
+        ).hasMatch(q)) {
+      await _refresh(requestedScope?.host, _kind(q));
+      final projects = <(String, String)>{};
+      for (final row in catalog()) {
+        final thread = threads[row.id]!;
+        final projectId = thread.projectId;
+        if (thread.isActive &&
+            projectId != null &&
+            projectId.isNotEmpty &&
+            (requestedScope?.allows(row.host, thread.updatedDateTime) ??
+                true)) {
+          projects.add((thread.hostId, projectId));
+        }
+      }
+      decision = 'active-project-count';
+      final count = projects.length;
+      return '当前有${count}个项目有任务运行。';
+    }
     final multi =
         RegExp(
           r'^(运行中|正在运行)(的)?(任务|会话|对话)?$',

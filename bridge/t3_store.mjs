@@ -70,6 +70,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let db = null;
   let listStmt = null;
   let activeRunsStmt = null;
+  let nativeThreadsStmt = null;
   let threadStmt = null;
   let msgsStmt = null;
   let turnItemsStmt = null;
@@ -245,6 +246,20 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     if (!ensureDb()) return [];
     try {
       const activeStarts = getActiveThreadStarts(version);
+      const nativeThreads = new Map();
+      try {
+        nativeThreadsStmt ??= db.prepare(`
+          SELECT thread_id, payload_json
+          FROM orchestration_v2_projection_provider_threads WHERE provider = 'codex'
+        `);
+        for (const row of nativeThreadsStmt.all()) {
+          let id;
+          try { id = JSON.parse(row.payload_json)?.nativeThreadRef?.nativeId; } catch {}
+          if (typeof id !== 'string' || !id) continue;
+          if (!nativeThreads.has(row.thread_id)) nativeThreads.set(row.thread_id, new Set());
+          nativeThreads.get(row.thread_id).add(id);
+        }
+      } catch {} // Older T3 stores may not have provider thread projections.
       const rows = listStmt.all();
       const result = rows.map((r) => {
         const rawId = String(r.thread_id);
@@ -253,6 +268,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         return {
           id: `t3:${rawId}`,
           rawId,
+          nativeThreadIds: [...(nativeThreads.get(rawId) ?? [])],
           title: String(r.title || 'T3 对话').slice(0, 300),
           preview: `T3 · ${r.default_provider || 'antigravity'}`,
           cwd: String(r.workspace_root || ''),
