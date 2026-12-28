@@ -127,76 +127,81 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           ),
         ],
       ),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 320),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (sizeLabel.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    '安装包：${info.assetName} ($sizeLabel)',
-                    style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                  ),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (sizeLabel.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '安装包：${info.assetName} ($sizeLabel)',
+                  style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
                 ),
-              if (notes.isNotEmpty)
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1E2029),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: MarkdownBody(
-                    data: notes,
-                    shrinkWrap: true,
-                    styleSheet: MarkdownStyleSheet(
-                      p: const TextStyle(color: Color(0xFFD4D4D8), fontSize: 12.5, height: 1.45),
-                      h1: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700),
-                      h2: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
-                      h3: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5, fontWeight: FontWeight.w600),
-                      strong: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
-                      listBullet: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
-                      code: const TextStyle(color: Color(0xFF7DD3FC), backgroundColor: Color(0xFF111318), fontSize: 11.5),
+              ),
+            if (notes.isNotEmpty)
+              Flexible(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 280),
+                  child: SingleChildScrollView(
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1E2029),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: MarkdownBody(
+                        data: notes,
+                        shrinkWrap: true,
+                        styleSheet: MarkdownStyleSheet(
+                          p: const TextStyle(color: Color(0xFFD4D4D8), fontSize: 12.5, height: 1.45),
+                          h1: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700),
+                          h2: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                          h3: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5, fontWeight: FontWeight.w600),
+                          strong: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                          listBullet: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
+                          code: const TextStyle(color: Color(0xFF7DD3FC), backgroundColor: Color(0xFF111318), fontSize: 11.5),
+                        ),
+                        onTapLink: (_, href, __) {
+                          if (href != null && href.isNotEmpty) {
+                            launchUrl(Uri.parse(href), mode: LaunchMode.externalApplication);
+                          }
+                        },
+                      ),
                     ),
-                    onTapLink: (_, href, __) {
-                      if (href != null && href.isNotEmpty) {
-                        launchUrl(Uri.parse(href), mode: LaunchMode.externalApplication);
-                      }
-                    },
                   ),
                 ),
-              if (_downloading) ...[
-                const SizedBox(height: 14),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: LinearProgressIndicator(
-                    value: _progress > 0 ? _progress : null,
-                    backgroundColor: const Color(0xFF272A35),
-                    valueColor: const AlwaysStoppedAnimation(Color(0xFF2DD4BF)),
-                    minHeight: 6,
-                  ),
+              ),
+            if (_downloading) ...[
+              const SizedBox(height: 14),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: LinearProgressIndicator(
+                  value: _progress > 0 ? _progress : null,
+                  backgroundColor: const Color(0xFF272A35),
+                  valueColor: const AlwaysStoppedAnimation(Color(0xFF2DD4BF)),
+                  minHeight: 6,
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  _total > 0
-                      ? '正在下载 ${_fmtBytes(_received)} / ${_fmtBytes(_total)} (${(_progress.clamp(0, 1) * 100).toStringAsFixed(0)}%)'
-                      : '正在下载 ${_fmtBytes(_received)}…',
-                  style: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12),
-                ),
-              ],
-              if (_error != null) ...[
-                const SizedBox(height: 10),
-                Text(
-                  _error!,
-                  style: const TextStyle(color: Color(0xFFFB7185), fontSize: 12),
-                ),
-              ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _total > 0
+                    ? '正在下载 ${_fmtBytes(_received)} / ${_fmtBytes(_total)} (${(_progress.clamp(0, 1) * 100).toStringAsFixed(0)}%)'
+                    : '正在下载 ${_fmtBytes(_received)}…',
+                style: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12),
+              ),
             ],
-          ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                style: const TextStyle(color: Color(0xFFFB7185), fontSize: 12),
+              ),
+            ],
+          ],
         ),
       ),
       actions: [

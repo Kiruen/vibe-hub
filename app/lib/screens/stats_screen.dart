@@ -491,6 +491,81 @@ class _StatsScreenState extends State<StatsScreen> {
     );
   }
 
+  void _showTokenBreakdownSheet() {
+    final hasDetail = _tokInput > 0 || _tokOutput > 0;
+    final hitRate = _tokInput > 0
+        ? '${((_tokCachedInput / _tokInput) * 100).toStringAsFixed(1)}%'
+        : '—';
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF14151A),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF3F3F46),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  const Icon(Icons.bolt_rounded, color: Color(0xFFFBBF24), size: 20),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'Token 阶段明细',
+                      style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  Text(
+                    _tokensUsed > 0 ? _fmtTokens(_tokensUsed) : '—',
+                    style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                hasDetail
+                    ? '总计 ${_fmtNum(_tokensUsed)} · 缓存命中率 $hitRate'
+                    : '当前主机 Bridge 尚未返回分阶段明细，请确认电脑端 Bridge 已重启至最新版本后下拉刷新。',
+                style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5, height: 1.4),
+              ),
+              if (hasDetail) ...[
+                const SizedBox(height: 14),
+                _buildRankBars([
+                  _RankItem(name: '输入 (Input)', count: 0, tokens: _tokInput),
+                  _RankItem(name: '缓存读取 (Cached)', count: 0, tokens: _tokCachedInput),
+                  if (_tokCacheWrite > 0) _RankItem(name: '缓存写入 (Write)', count: 0, tokens: _tokCacheWrite),
+                  _RankItem(name: '输出 (Output)', count: 0, tokens: _tokOutput),
+                  if (_tokReasoning > 0) _RankItem(name: '推理输出 (Reasoning)', count: 0, tokens: _tokReasoning),
+                ], const [
+                  Color(0xFF60A5FA),
+                  Color(0xFF2DD4BF),
+                  Color(0xFF818CF8),
+                  Color(0xFFFBBF24),
+                  Color(0xFFF472B6),
+                ]),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildOverviewTab(String avgPerThread, String replyRatio) {
     return RefreshIndicator(
       color: const Color(0xFF2DD4BF),
@@ -521,12 +596,21 @@ class _StatsScreenState extends State<StatsScreen> {
                 icon: Icons.chat_bubble_outline_rounded,
               ),
               const SizedBox(width: 10),
-              _heroCard(
-                title: 'Token 总消耗',
-                value: _tokensUsed > 0 ? _fmtTokens(_tokensUsed) : '—',
-                sub: _tokensUsed > 0 ? _fmtNum(_tokensUsed) : '等待 Bridge 统计',
-                accent: const Color(0xFFFBBF24),
-                icon: Icons.bolt_rounded,
+              Expanded(
+                child: GestureDetector(
+                  onTap: _showTokenBreakdownSheet,
+                  child: Row(
+                    children: [
+                      _heroCard(
+                        title: 'Token 总消耗',
+                        value: _tokensUsed > 0 ? _fmtTokens(_tokensUsed) : '—',
+                        sub: _tokensUsed > 0 ? '${_fmtNum(_tokensUsed)} · 点击看明细' : '等待 Bridge 统计',
+                        accent: const Color(0xFFFBBF24),
+                        icon: Icons.bolt_rounded,
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ],
           ),
