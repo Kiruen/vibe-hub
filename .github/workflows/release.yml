@@ -35,17 +35,34 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         shell: bash
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            mkdir -p "$HOME/.android"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$HOME/.android/debug.keystore"
-            ls -l "$HOME/.android/debug.keystore"
-          else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; falling back to ephemeral runner debug keystore"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing!"
+            exit 1
           fi
+          KS="$RUNNER_TEMP/vibe-release.keystore"
+          mkdir -p "$HOME/.android"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS"
+          cp "$KS" "$HOME/.android/debug.keystore"
+          echo "VIBE_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+          echo "VIBE_KEYSTORE_PASS=android" >> "$GITHUB_ENV"
+          echo "VIBE_KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
+          echo "VIBE_KEY_PASS=android" >> "$GITHUB_ENV"
+          keytool -list -v -keystore "$KS" -storepass android -alias androiddebugkey | grep -E "SHA256|Valid"
 
       - name: Build release APK
         working-directory: app
         run: flutter build apk --release --dart-define=DEFAULT_RELAY=ws://1.15.222.244:17881/ws
+
+      - name: Verify APK signature matches expected keystore
+        shell: bash
+        run: |
+          APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -n 1)"
+          SIG="$("$APKSIGNER" verify --print-certs app/build/app/outputs/flutter-apk/app-release.apk | grep -i 'SHA-256' | head -n 1)"
+          echo "$SIG"
+          echo "$SIG" | grep -iq '0e056ee5d8f610286a587715e85a3e3360dcb72c041737894c97ce46a78fe85d' || {
+            echo "::error::APK signature mismatch! Expected 0e056ee5... but got: $SIG"
+            exit 1
+          }
 
       - name: Rename APK asset
         run: |

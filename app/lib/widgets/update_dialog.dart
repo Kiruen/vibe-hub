@@ -31,6 +31,16 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   String? _error;
   File? _downloadedFile;
 
+  @override
+  void initState() {
+    super.initState();
+    AppUpdater.getCachedApk(widget.info).then((file) {
+      if (file != null && mounted) {
+        setState(() => _downloadedFile = file);
+      }
+    });
+  }
+
   String _fmtBytes(int bytes) {
     if (bytes <= 0) return '';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(0)} KB';
@@ -211,7 +221,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               foregroundColor: const Color(0xFF0A1414),
             ),
             onPressed: _startDownloadAndInstall,
-            child: Text(_downloadedFile != null ? '立即安装' : '立即更新'),
+            child: Text(_downloadedFile != null ? '立即安装（已下载）' : '立即更新'),
           ),
         ],
       ],

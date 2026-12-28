@@ -15,6 +15,10 @@ export const TRIGGER_CATEGORIES = [
 export const ACTION_CATEGORIES = [
   { id: 'chat', label: '消息与会话', icon: 'send' },
   { id: 'notify', label: '通知与提醒', icon: 'notifications' },
+  { id: 'power', label: '电源与锁屏', icon: 'power_settings_new' },
+  { id: 'media', label: '音量与媒体', icon: 'volume_up' },
+  { id: 'desktop', label: '桌面与工具', icon: 'desktop_windows' },
+  { id: 'dev', label: '开发与 Git', icon: 'code' },
   { id: 'llm', label: 'LLM 智能动作', icon: 'psychology' },
   { id: 'thread', label: '会话与状态', icon: 'tune' },
   { id: 'rule', label: '规则编排', icon: 'account_tree' },
@@ -582,6 +586,32 @@ export const ACTION_TYPES = [
     description: '向另一台 VibeHub Bridge/Relay 的 /api/rules/:id/trigger 转发签名触发请求。',
     defaultConfig: { targetUrl: '', token: '', payloadTemplate: '' },
   },
+  // Power & Sleep (7)
+  { type: 'system.sleep', category: 'power', label: '电脑进入睡眠', description: '任务结束后让 Windows 进入睡眠（Suspend）省电。', defaultConfig: { delaySeconds: 0 } },
+  { type: 'system.hibernate', category: 'power', label: '电脑进入休眠', description: '保存内存到硬盘并休眠（Hibernate）。', defaultConfig: { delaySeconds: 0 } },
+  { type: 'system.shutdown', category: 'power', label: '定时关闭电脑', description: '延迟指定秒数后关机（默认 60 秒，可取消）。', defaultConfig: { delaySeconds: 60 } },
+  { type: 'system.restart', category: 'power', label: '定时重启电脑', description: '延迟指定秒数后重启系统（默认 60 秒）。', defaultConfig: { delaySeconds: 60 } },
+  { type: 'system.cancel_shutdown', category: 'power', label: '取消关机/重启计划', description: '执行 shutdown /a 中止待执行的关机或重启。', defaultConfig: {} },
+  { type: 'system.lock', category: 'power', label: '锁定电脑屏幕', description: '立即锁定当前 Windows 会话。', defaultConfig: {} },
+  { type: 'system.display_off', category: 'power', label: '关闭显示器（主机保持运行）', description: '仅熄屏不睡眠，适合后台持续跑任务。', defaultConfig: {} },
+  // Media & Audio (5)
+  { type: 'system.mute_toggle', category: 'media', label: '静音/取消静音切换', description: '切换系统主音量静音状态。', defaultConfig: {} },
+  { type: 'system.volume_up', category: 'media', label: '系统音量调大', description: '按步长调高系统音量。', defaultConfig: { steps: 3 } },
+  { type: 'system.volume_down', category: 'media', label: '系统音量调小', description: '按步长调低系统音量。', defaultConfig: { steps: 3 } },
+  { type: 'system.media_play_pause', category: 'media', label: '媒体播放/暂停', description: '发送全局播放/暂停媒体键。', defaultConfig: {} },
+  { type: 'system.beep', category: 'media', label: '电脑蜂鸣提示音', description: '通过扬声器播放提示音，方便离开屏幕时感知完成。', defaultConfig: { frequency: 880, durationMs: 350 } },
+  // Desktop & Utils (6)
+  { type: 'system.open_url', category: 'desktop', label: '浏览器打开指定网址', description: '使用系统默认浏览器打开 URL（支持模板变量）。', defaultConfig: { url: '' } },
+  { type: 'system.open_path', category: 'desktop', label: '打开文件或文件夹', description: '在资源管理器或默认应用中打开指定路径。', defaultConfig: { path: '' } },
+  { type: 'system.clipboard_set', category: 'desktop', label: '写入电脑剪贴板', description: '把回复摘要或指定文本复制到 Windows 剪贴板。', defaultConfig: { text: '{{event.summary}}' } },
+  { type: 'system.screenshot', category: 'desktop', label: '截取电脑屏幕截图', description: '保存全屏截图到临时目录并返回文件路径。', defaultConfig: {} },
+  { type: 'system.flush_dns', category: 'desktop', label: '刷新 DNS 缓存', description: '执行 ipconfig /flushdns 解决网络解析异常。', defaultConfig: {} },
+  { type: 'system.empty_temp', category: 'desktop', label: '清理临时目录缓存', description: '安全清理用户 Temp 下超过 24 小时的过期临时文件。', defaultConfig: {} },
+  // Dev & Git (4)
+  { type: 'dev.git_status', category: 'dev', label: '检查 Git 工作区状态', description: '在项目目录执行 git status -s 并记录结果。', defaultConfig: { cwd: '' } },
+  { type: 'dev.git_pull', category: 'dev', label: '自动拉取 Git 最新代码', description: '在项目目录执行 git pull --ff-only。', defaultConfig: { cwd: '' } },
+  { type: 'dev.npm_run', category: 'dev', label: '执行 npm 脚本', description: '在项目目录运行指定的 npm run <script>。', defaultConfig: { cwd: '', script: 'build' } },
+  { type: 'dev.open_terminal', category: 'dev', label: '在项目目录打开终端', description: '弹出 PowerShell 窗口并定位到工作目录。', defaultConfig: { cwd: '' } },
 ];
 
 export const TRIGGER_MAP = new Map(TRIGGER_TYPES.map((t) => [t.type, t]));

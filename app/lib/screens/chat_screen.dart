@@ -3481,6 +3481,116 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  int _quotaBannerSnoozedUntilMs = 0;
+
+  Widget _buildQuotaLimitBanner() {
+    final q = widget.client.getCachedHostQuota(_activeHostId);
+    if (q == null) return const SizedBox.shrink();
+    final codex = q['codex'];
+    if (codex is! Map) return const SizedBox.shrink();
+    Map? hit;
+    for (final key in ['primary', 'secondary']) {
+      final w = codex[key];
+      if (w is Map) {
+        final pct = (w['usedPercent'] is num)
+            ? (w['usedPercent'] as num).toDouble()
+            : double.tryParse('${w['usedPercent'] ?? 0}') ?? 0;
+        if (pct >= 99) {
+          hit = w;
+          break;
+        }
+      }
+    }
+    if (hit == null) return const SizedBox.shrink();
+    final rawReset = hit['resetsAt'];
+    int resetMs = 0;
+    if (rawReset is num) {
+      resetMs = rawReset > 1e11 ? rawReset.toInt() : (rawReset * 1000).toInt();
+    } else if (rawReset is String) {
+      resetMs = DateTime.tryParse(rawReset)?.millisecondsSinceEpoch ?? 0;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_quotaBannerSnoozedUntilMs > nowMs &&
+        (resetMs == 0 || _quotaBannerSnoozedUntilMs >= resetMs - 60000)) {
+      return const SizedBox.shrink();
+    }
+    String resetLabel = '即将重置';
+    if (resetMs > 0) {
+      final dt = DateTime.fromMillisecondsSinceEpoch(resetMs).toLocal();
+      resetLabel =
+          '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')} 重置';
+    }
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 2),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      decoration: BoxDecoration(
+        color: const Color(0xFF2B2112),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
+          width: 0.8,
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.speed_rounded, size: 14, color: Color(0xFFFBBF24)),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '额度已用尽 · $resetLabel',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Color(0xFFFDE68A),
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          GestureDetector(
+            onTap: () => showAutomationRulesSheet(
+              context: context,
+              client: widget.client,
+              hostId: _activeHostId,
+              scope: _threadId.isEmpty ? 'global' : 'thread',
+              threadId: _threadId,
+              threadTitle: _codexThread.title,
+              cwd: _codexThread.cwd,
+              initialDraftText: _inputCtrl.text.trim(),
+            ),
+            child: const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              child: Text(
+                '重置后继续',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+          GestureDetector(
+            onTap: () => setState(() {
+              _quotaBannerSnoozedUntilMs =
+                  resetMs > nowMs ? resetMs : nowMs + 3600000;
+            }),
+            child: const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              child: Text(
+                '静音至重置',
+                style: TextStyle(
+                  color: Color(0xFFD6D3D1),
+                  fontSize: 11.5,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildPendingAttachmentsBar() {
     if (_pendingAttachments.isEmpty) return const SizedBox.shrink();
     return Container(
@@ -4961,6 +5071,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ),
         _buildPendingMentionsBar(),
         _buildPendingAttachmentsBar(),
+        _buildQuotaLimitBanner(),
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
           child: Container(

@@ -26,6 +26,11 @@ class _StatsScreenState extends State<StatsScreen> {
   int _pinnedThreads = 0;
   int _totalProjects = 0;
   int _tokensUsed = 0;
+  int _tokInput = 0;
+  int _tokCachedInput = 0;
+  int _tokCacheWrite = 0;
+  int _tokOutput = 0;
+  int _tokReasoning = 0;
   int _onlineHosts = 0;
   int _hostsResponded = 0;
 
@@ -69,6 +74,7 @@ class _StatsScreenState extends State<StatsScreen> {
     final online = hosts.where((h) => h.online).toList();
     int totalMsg = 0, userMsg = 0, assistantMsg = 0;
     int totalThr = 0, activeThr = 0, pinnedThr = 0, totalProj = 0, tokSum = 0;
+    int tokIn = 0, tokCachedIn = 0, tokCacheWr = 0, tokOut = 0, tokReas = 0;
     int responded = 0;
     int nightCount = 0, curStreak = 0, longStreak = 0, wdTotal = 0, weTotal = 0, actDays = 0;
     String peakDay = '', latestTime = '';
@@ -154,6 +160,14 @@ class _StatsScreenState extends State<StatsScreen> {
             fallback: localThreads.where((t) => t.pinned).length);
         final hp = _toInt(totals['projects'], fallback: h.projects.length);
         final htok = _toInt(totals['tokensUsed']);
+        if (totals['tokenBreakdown'] is Map) {
+          final tb = totals['tokenBreakdown'] as Map;
+          tokIn += _toInt(tb['input']);
+          tokCachedIn += _toInt(tb['cachedInput']);
+          tokCacheWr += _toInt(tb['cacheWrite']);
+          tokOut += _toInt(tb['output']);
+          tokReas += _toInt(tb['reasoning']);
+        }
 
         totalMsg += hm;
         userMsg += hu;
@@ -332,6 +346,11 @@ class _StatsScreenState extends State<StatsScreen> {
       _pinnedThreads = pinnedThr;
       _totalProjects = totalProj;
       _tokensUsed = tokSum;
+      _tokInput = tokIn;
+      _tokCachedInput = tokCachedIn;
+      _tokCacheWrite = tokCacheWr;
+      _tokOutput = tokOut;
+      _tokReasoning = tokReas;
       _nightCount = derivedNight;
       _nightPct = nightPct;
       _currentStreak = curStreak;
@@ -523,6 +542,28 @@ class _StatsScreenState extends State<StatsScreen> {
               _miniKpi('均句/会话', avgPerThread, const Color(0xFFF472B6)),
             ],
           ),
+          if (_tokInput > 0 || _tokOutput > 0) ...[
+            const SizedBox(height: 14),
+            _sectionCard(
+              title: 'Token 阶段明细',
+              subtitle: _tokInput > 0
+                  ? '缓存命中率 ${((_tokCachedInput / _tokInput) * 100).toStringAsFixed(1)}%'
+                  : '来自本地 Codex rollout 统计',
+              child: _buildRankBars([
+                _RankItem(name: '输入 (Input)', count: 0, tokens: _tokInput),
+                _RankItem(name: '缓存读取 (Cached)', count: 0, tokens: _tokCachedInput),
+                if (_tokCacheWrite > 0) _RankItem(name: '缓存写入 (Write)', count: 0, tokens: _tokCacheWrite),
+                _RankItem(name: '输出 (Output)', count: 0, tokens: _tokOutput),
+                if (_tokReasoning > 0) _RankItem(name: '推理输出 (Reasoning)', count: 0, tokens: _tokReasoning),
+              ], const [
+                Color(0xFF60A5FA),
+                Color(0xFF2DD4BF),
+                Color(0xFF818CF8),
+                Color(0xFFFBBF24),
+                Color(0xFFF472B6),
+              ]),
+            ),
+          ],
           const SizedBox(height: 14),
           if (_providers.isNotEmpty) ...[
             _sectionCard(
@@ -599,7 +640,7 @@ class _StatsScreenState extends State<StatsScreen> {
                       : '按月聚合趋势',
           trailing: _buildGranularitySwitch(),
           child: SizedBox(
-            height: 200,
+            height: 205,
             child: _activeSeries.isEmpty
                 ? const Center(
                     child: Text(
@@ -607,12 +648,32 @@ class _StatsScreenState extends State<StatsScreen> {
                       style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 12.5),
                     ),
                   )
-                : CustomPaint(
-                    painter: _StackedBarPainter(
-                      points: _activeSeries,
-                      isHourly: _granularity == _Granularity.hour,
-                    ),
-                    child: const SizedBox.expand(),
+                : LayoutBuilder(
+                    builder: (context, constraints) {
+                      final isHr = _granularity == _Granularity.hour;
+                      final minBarW = isHr ? 18.0 : 28.0;
+                      final targetW = math.max(
+                        constraints.maxWidth,
+                        _activeSeries.length * minBarW,
+                      );
+                      final chart = SizedBox(
+                        width: targetW,
+                        height: 205,
+                        child: CustomPaint(
+                          painter: _StackedBarPainter(
+                            points: _activeSeries,
+                            isHourly: isHr,
+                          ),
+                        ),
+                      );
+                      if (isHr || targetW <= constraints.maxWidth) return chart;
+                      return SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        reverse: true,
+                        physics: const BouncingScrollPhysics(),
+                        child: chart,
+                      );
+                    },
                   ),
           ),
         ),

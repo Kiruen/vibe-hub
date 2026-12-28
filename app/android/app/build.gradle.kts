@@ -30,11 +30,26 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("releaseFromEnv") {
+            val envPath = System.getenv("VIBE_KEYSTORE_PATH")
+            if (!envPath.isNullOrBlank()) {
+                storeFile = file(envPath)
+                storePassword = System.getenv("VIBE_KEYSTORE_PASS") ?: "android"
+                keyAlias = System.getenv("VIBE_KEY_ALIAS") ?: "androiddebugkey"
+                keyPassword = System.getenv("VIBE_KEY_PASS") ?: "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            val envPath = System.getenv("VIBE_KEYSTORE_PATH")
+            signingConfig = if (!envPath.isNullOrBlank()) {
+                signingConfigs.getByName("releaseFromEnv")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

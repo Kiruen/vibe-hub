@@ -690,6 +690,7 @@ function totalMessagesCount() {
 
 let cachedStatsPayload = null;
 let cachedStatsAt = 0;
+let cachedStatsTokenBreakdown = { input: 0, cachedInput: 0, cacheWrite: 0, output: 0, reasoning: 0, total: 0 };
 function buildActivityStats() {
   const now = Date.now();
   if (cachedStatsPayload && now - cachedStatsAt < 60_000) return cachedStatsPayload;
@@ -741,7 +742,7 @@ function buildActivityStats() {
 
   try {
     const rows = state
-      .prepare(`SELECT id, title, name, cwd, model, reasoning_effort, model_provider, tokens_used, created_at, updated_at, archived, is_pinned FROM threads WHERE archived = 0`)
+      .prepare(`SELECT id, title, name, cwd, model, reasoning_effort, model_provider, tokens_used, rollout_path, created_at, updated_at, archived, is_pinned FROM threads WHERE archived = 0`)
       .all();
     const bump = (map, key, tokens) => {
       const k = key || 'unknown';
@@ -750,6 +751,7 @@ function buildActivityStats() {
       e.threads += 1;
       e.tokens += tokens;
     };
+    const tokenBreakdown = { input: 0, cachedInput: 0, cacheWrite: 0, output: 0, reasoning: 0, total: 0 };
     for (const r of rows) {
       const tok = Number(r.tokens_used) || 0;
       tokensUsed += tok;
@@ -762,15 +764,40 @@ function buildActivityStats() {
       if (ts > 0) {
         const ms = ts > 1e11 ? ts : ts * 1000;
         const dt = new Date(ms);
-        if (now - ms <= 90 * 86400_000) {
-          const day = dt.toISOString().slice(0, 10);
-          bumpDaily(day, 'assistant', 1);
-        }
+        const day = dt.toISOString().slice(0, 10);
+        bumpDaily(day, 'assistant', 1);
         hourly[dt.getHours()] += 1;
         if (ms > latestTs) {
           latestTs = ms;
           latestHour = `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
         }
+      }
+      if (r.rollout_path && tok > 0) {
+        try {
+          const st = fs.statSync(r.rollout_path);
+          const readLen = Math.min(st.size, 65536);
+          if (readLen > 0) {
+            const fd = fs.openSync(r.rollout_path, 'r');
+            const buf = Buffer.allocUnsafe(readLen);
+            fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+            fs.closeSync(fd);
+            const lines = buf.toString('utf8').split('\n');
+            for (let i = lines.length - 1; i >= 0; i--) {
+              if (!lines[i].includes('total_token_usage')) continue;
+              const obj = JSON.parse(lines[i]);
+              const u = obj?.payload?.info?.total_token_usage;
+              if (u) {
+                tokenBreakdown.input += Number(u.input_tokens) || 0;
+                tokenBreakdown.cachedInput += Number(u.cached_input_tokens) || 0;
+                tokenBreakdown.cacheWrite += Number(u.cache_write_input_tokens) || 0;
+                tokenBreakdown.output += Number(u.output_tokens) || 0;
+                tokenBreakdown.reasoning += Number(u.reasoning_output_tokens) || 0;
+                tokenBreakdown.total += Number(u.total_tokens) || 0;
+                break;
+              }
+            }
+          }
+        } catch {}
       }
     }
     topThreads = rows
@@ -784,10 +811,11 @@ function buildActivityStats() {
         provider: r.model_provider || 'codex',
         tokens: Number(r.tokens_used) || 0,
       }));
+    cachedStatsTokenBreakdown = tokenBreakdown;
   } catch {}
 
   const sortedDays = [...dailyMap.values()].sort((a, b) => a.day.localeCompare(b.day));
-  const daily = sortedDays.slice(-30);
+  const daily = sortedDays.slice(-365);
   const weeklyMap = new Map();
   const monthlyMap = new Map();
   let weekdayTotal = 0;
@@ -845,8 +873,8 @@ function buildActivityStats() {
   const nightCount = hourly[22] + hourly[23] + hourly[0] + hourly[1] + hourly[2] + hourly[3] + hourly[4];
   const nightPct = totalHourly > 0 ? Math.round((nightCount / totalHourly) * 100) : 0;
 
-  const weekly = [...weeklyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-12);
-  const monthly = [...monthlyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-12);
+  const weekly = [...weeklyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-104);
+  const monthly = [...monthlyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-60);
   const providers = [...providerMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);
   const models = [...modelMap.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 8);
   const reasoningEfforts = [...effortMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);
@@ -864,6 +892,7 @@ function buildActivityStats() {
       pinnedThreads: pinnedThreadIds.size,
       projects: projectData.length,
       tokensUsed,
+      tokenBreakdown: cachedStatsTokenBreakdown,
     },
     fun: {
       nightCount,

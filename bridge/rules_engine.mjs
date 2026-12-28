@@ -1225,6 +1225,134 @@ export function createRulesEngine({
         if (!resp.ok) throw new Error(`Relay HTTP ${resp.status}`);
         return { ok: true, status: resp.status };
       }
+      case 'system.sleep':
+      case 'system.hibernate':
+      case 'system.shutdown':
+      case 'system.restart':
+      case 'system.cancel_shutdown':
+      case 'system.lock':
+      case 'system.display_off':
+      case 'system.mute_toggle':
+      case 'system.volume_up':
+      case 'system.volume_down':
+      case 'system.media_play_pause':
+      case 'system.beep':
+      case 'system.open_url':
+      case 'system.open_path':
+      case 'system.clipboard_set':
+      case 'system.screenshot':
+      case 'system.flush_dns':
+      case 'system.empty_temp':
+      case 'dev.git_status':
+      case 'dev.git_pull':
+      case 'dev.npm_run':
+      case 'dev.open_terminal': {
+        const { execFile } = await import('node:child_process');
+        const runPs = (script) => new Promise((resolve, reject) => {
+          execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script], { timeout: 20000 }, (err, stdout, stderr) => {
+            if (err) reject(new Error(stderr?.trim() || err.message));
+            else resolve(String(stdout || '').trim());
+          });
+        });
+        const delay = Math.max(0, Math.min(86400, Number(cfg.delaySeconds) || 0));
+        const cwd = render(cfg.cwd || rule.cwd || process.cwd());
+        const t = action.type;
+        if (t === 'system.sleep') {
+          await runPs(`Start-Sleep -Seconds ${delay}; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)`);
+          return { ok: true, action: 'sleep', delay };
+        }
+        if (t === 'system.hibernate') {
+          await runPs(`Start-Sleep -Seconds ${delay}; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Hibernate', $false, $false)`);
+          return { ok: true, action: 'hibernate', delay };
+        }
+        if (t === 'system.shutdown') {
+          await runPs(`shutdown /s /t ${delay || 60}`);
+          return { ok: true, action: 'shutdown', delay: delay || 60 };
+        }
+        if (t === 'system.restart') {
+          await runPs(`shutdown /r /t ${delay || 60}`);
+          return { ok: true, action: 'restart', delay: delay || 60 };
+        }
+        if (t === 'system.cancel_shutdown') {
+          await runPs('shutdown /a');
+          return { ok: true, action: 'cancel_shutdown' };
+        }
+        if (t === 'system.lock') {
+          await runPs('rundll32.exe user32.dll,LockWorkStation');
+          return { ok: true, action: 'lock' };
+        }
+        if (t === 'system.display_off') {
+          await runPs(`Add-Type '[DllImport("user32.dll")]public static extern int SendMessage(int h,int m,int w,int l);' -Name W -PassThru | Out-Null; [W]::SendMessage(-1,0x0112,0xF170,2)`);
+          return { ok: true, action: 'display_off' };
+        }
+        if (t === 'system.mute_toggle') {
+          await runPs(`(New-Object -ComObject WScript.Shell).SendKeys([char]173)`);
+          return { ok: true };
+        }
+        if (t === 'system.volume_up' || t === 'system.volume_down') {
+          const code = t === 'system.volume_up' ? 175 : 174;
+          const steps = Math.max(1, Math.min(20, Number(cfg.steps) || 3));
+          await runPs(`$ws = New-Object -ComObject WScript.Shell; 1..${steps} | ForEach-Object { $ws.SendKeys([char]${code}) }`);
+          return { ok: true, steps };
+        }
+        if (t === 'system.media_play_pause') {
+          await runPs(`(New-Object -ComObject WScript.Shell).SendKeys([char]179)`);
+          return { ok: true };
+        }
+        if (t === 'system.beep') {
+          const f = Math.max(200, Math.min(4000, Number(cfg.frequency) || 880));
+          const ms = Math.max(100, Math.min(2000, Number(cfg.durationMs) || 350));
+          await runPs(`[console]::Beep(${f},${ms})`);
+          return { ok: true };
+        }
+        if (t === 'system.open_url') {
+          const url = render(cfg.url || '').replaceAll("'", "''");
+          if (!url) throw new Error('缺少 url');
+          await runPs(`Start-Process '${url}'`);
+          return { ok: true, url };
+        }
+        if (t === 'system.open_path') {
+          const p = render(cfg.path || '').replaceAll("'", "''");
+          if (!p) throw new Error('缺少 path');
+          await runPs(`Start-Process '${p}'`);
+          return { ok: true, path: p };
+        }
+        if (t === 'system.clipboard_set') {
+          const txt = render(cfg.text || '{{event.summary}}').replaceAll("'", "''");
+          await runPs(`Set-Clipboard -Value '${txt}'`);
+          return { ok: true };
+        }
+        if (t === 'system.screenshot') {
+          const out = await runPs(`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $f=Join-Path $env:TEMP ("vibehub_shot_"+[DateTimeOffset]::Now.ToUnixTimeSeconds()+".png"); $bmp.Save($f,[System.Drawing.Imaging.ImageFormat]::Png); $f`);
+          return { ok: true, path: out };
+        }
+        if (t === 'system.flush_dns') {
+          const out = await runPs('ipconfig /flushdns');
+          return { ok: true, output: out.slice(0, 300) };
+        }
+        if (t === 'system.empty_temp') {
+          await runPs(`Get-ChildItem $env:TEMP -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force -ErrorAction SilentlyContinue`);
+          return { ok: true };
+        }
+        if (t === 'dev.git_status') {
+          const out = await runPs(`Set-Location -LiteralPath '${cwd.replaceAll("'", "''")}'; git status -s`);
+          return { ok: true, output: out.slice(0, 600) };
+        }
+        if (t === 'dev.git_pull') {
+          const out = await runPs(`Set-Location -LiteralPath '${cwd.replaceAll("'", "''")}'; git pull --ff-only`);
+          return { ok: true, output: out.slice(0, 600) };
+        }
+        if (t === 'dev.npm_run') {
+          const script = String(cfg.script || 'build').replace(/[^a-zA-Z0-9:_-]/g, '');
+          const out = await runPs(`Set-Location -LiteralPath '${cwd.replaceAll("'", "''")}'; npm run ${script}`);
+          return { ok: true, output: out.slice(0, 600) };
+        }
+        if (t === 'dev.open_terminal') {
+          await runPs(`Start-Process pwsh -ArgumentList '-NoExit','-Command','Set-Location -LiteralPath ''${cwd.replaceAll("'", "''")}'''`);
+          return { ok: true, cwd };
+        }
+        return { ok: true };
+      }
       default:
         throw new Error(`未知动作类型: ${action.type}`);
     }

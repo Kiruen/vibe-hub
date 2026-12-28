@@ -180,11 +180,32 @@ class AppUpdater {
     }
   }
 
+  static Future<File?> getCachedApk(UpdateReleaseInfo info) async {
+    try {
+      final cacheDir = await getTemporaryDirectory();
+      final target = File('${cacheDir.path}/updates/vibe-hub-${info.version}.apk');
+      if (!await target.exists()) return null;
+      final len = await target.length();
+      if (len <= 0) return null;
+      if (info.assetSize > 0 && len != info.assetSize) return null;
+      return target;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Downloads APK asset into app cache/updates/ and reports progress `[0.0, 1.0]`.
+  /// Reuses an already-downloaded file when version and byte size match.
   static Future<File> downloadApk(
     UpdateReleaseInfo info, {
     required void Function(double progress, int received, int total) onProgress,
   }) async {
+    final cached = await getCachedApk(info);
+    if (cached != null) {
+      final len = await cached.length();
+      onProgress(1.0, len, len);
+      return cached;
+    }
     final cacheDir = await getTemporaryDirectory();
     final updatesDir = Directory('${cacheDir.path}/updates');
     if (!await updatesDir.exists()) {
