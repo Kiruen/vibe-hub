@@ -58,11 +58,13 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
     return '$mm/$dd $hh:$mi 重置';
   }
 
-  Widget _quotaBar(String label, int pct, dynamic resetAt) {
+  Widget _quotaBar(String label, double pct, dynamic resetAt) {
     final color = pct >= 90
         ? const Color(0xFFEF4444)
         : (pct >= 70 ? const Color(0xFFFBBF24) : const Color(0xFF34D399));
     final resetStr = _formatResetTime(resetAt);
+    final remStr = (100.0 - pct).clamp(0.0, 100.0).toStringAsFixed(2);
+    final usedStr = pct.clamp(0.0, 100.0).toStringAsFixed(2);
     return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Column(
@@ -74,8 +76,13 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                   style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 11.5)),
               const Spacer(),
               Text(
-                '已用 $pct%${resetStr.isNotEmpty ? " · $resetStr" : ""}',
-                style: TextStyle(color: color, fontSize: 11.5, fontWeight: FontWeight.w600),
+                '剩 $remStr% (已用 $usedStr%)${resetStr.isNotEmpty ? " · $resetStr" : ""}',
+                style: TextStyle(
+                  color: color,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
               ),
             ],
           ),
@@ -199,13 +206,13 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                     if (codex?['primaryUsedPct'] is num)
                       _quotaBar(
                         'Codex 5小时窗口',
-                        (codex!['primaryUsedPct'] as num).toInt(),
+                        (codex!['primaryUsedPct'] as num).toDouble(),
                         codex['primaryResetAt'],
                       ),
                     if (codex?['secondaryUsedPct'] is num)
                       _quotaBar(
                         'Codex 7天周额度',
-                        (codex!['secondaryUsedPct'] as num).toInt(),
+                        (codex!['secondaryUsedPct'] as num).toDouble(),
                         codex['secondaryResetAt'],
                       ),
                   ] else
@@ -224,10 +231,10 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                       if (parts.length >= 3) {
                         final rawGroup = parts[0];
                         final rawWin = parts[1];
-                        final pctMatch = RegExp(r'(\d+)%').firstMatch(parts[2]);
+                        final pctMatch = RegExp(r'(\d+(?:\.\d+)?)%').firstMatch(parts[2]);
                         if (pctMatch != null) {
-                          final rem = int.tryParse(pctMatch.group(1)!) ?? 0;
-                          final used = (100 - rem).clamp(0, 100);
+                          final rem = double.tryParse(pctMatch.group(1)!) ?? 0.0;
+                          final used = (100.0 - rem).clamp(0.0, 100.0);
                           final grp = rawGroup.toLowerCase().contains('gemini')
                               ? 'Gemini'
                               : (rawGroup.toLowerCase().contains('claude')
