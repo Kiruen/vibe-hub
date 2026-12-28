@@ -649,53 +649,71 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
         _darkInput(_nameCtrl, hint: '例如：5h额度恢复后继续执行'),
         const SizedBox(height: 12),
         _fieldLabel('触发条件（共 ${meta.triggers.length} 种）'),
-        _darkDropdown<String>(
-          value: _selectedTriggerType,
-          items: meta.triggers
-              .map(
-                (t) => DropdownMenuItem<String>(
-                  value: t.type,
-                  child: Text('[${t.category}] ${t.label}',
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 13)),
-                ),
-              )
-              .toList(),
-          onChanged: (v) {
-            if (v != null) setState(() => _selectedTriggerType = v);
+        _buildCategorizedPickerField(
+          title: '选择触发条件',
+          selectedLabel: triggerDef != null
+              ? '[${triggerDef.category}] ${triggerDef.label}'
+              : '请选择触发条件',
+          accent: const Color(0xFFA5B4FC),
+          onTap: () async {
+            final picked = await _showRuleOptionPicker(
+              context: context,
+              title: '选择触发条件（${meta.triggers.length} 种）',
+              selectedValue: _selectedTriggerType,
+              options: meta.triggers
+                  .map((t) => _RulePickerOption(
+                        value: t.type,
+                        category: t.category,
+                        label: t.label,
+                        description: t.description,
+                      ))
+                  .toList(),
+            );
+            if (picked != null && mounted) {
+              setState(() => _selectedTriggerType = picked);
+            }
           },
         ),
         if (triggerDef != null)
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: Text(triggerDef.description,
-                style: const TextStyle(color: Color(0xFF8E8E93), fontSize: 12)),
+                style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 12)),
           ),
         const SizedBox(height: 10),
         _buildTriggerParams(),
         const SizedBox(height: 16),
         _fieldLabel('执行动作（共 ${meta.actions.length} 种）'),
-        _darkDropdown<String>(
-          value: _selectedActionType,
-          items: meta.actions
-              .map(
-                (a) => DropdownMenuItem<String>(
-                  value: a.type,
-                  child: Text('[${a.category}] ${a.label}',
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 13)),
-                ),
-              )
-              .toList(),
-          onChanged: (v) {
-            if (v != null) setState(() => _selectedActionType = v);
+        _buildCategorizedPickerField(
+          title: '选择执行动作',
+          selectedLabel: actionDef != null
+              ? '[${actionDef.category}] ${actionDef.label}'
+              : '请选择执行动作',
+          accent: const Color(0xFF2DD4BF),
+          onTap: () async {
+            final picked = await _showRuleOptionPicker(
+              context: context,
+              title: '选择执行动作（${meta.actions.length} 种）',
+              selectedValue: _selectedActionType,
+              options: meta.actions
+                  .map((a) => _RulePickerOption(
+                        value: a.type,
+                        category: a.category,
+                        label: a.label,
+                        description: a.description,
+                      ))
+                  .toList(),
+            );
+            if (picked != null && mounted) {
+              setState(() => _selectedActionType = picked);
+            }
           },
         ),
         if (actionDef != null)
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: Text(actionDef.description,
-                style: const TextStyle(color: Color(0xFF8E8E93), fontSize: 12)),
+                style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 12)),
           ),
         const SizedBox(height: 10),
         _buildActionParams(),
@@ -1407,4 +1425,345 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
           ),
         ),
       );
+
+  Widget _buildCategorizedPickerField({
+    required String title,
+    required String selectedLabel,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1F1F24),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: const Color(0xFF2F2F36)),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.manage_search_rounded, size: 17, color: accent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                selectedLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 13),
+              ),
+            ),
+            const Icon(Icons.unfold_more_rounded, size: 18, color: Color(0xFFA1A1AA)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RulePickerOption {
+  final String value;
+  final String category;
+  final String label;
+  final String description;
+  const _RulePickerOption({
+    required this.value,
+    required this.category,
+    required this.label,
+    required this.description,
+  });
+}
+
+Future<String?> _showRuleOptionPicker({
+  required BuildContext context,
+  required String title,
+  required String? selectedValue,
+  required List<_RulePickerOption> options,
+}) {
+  return showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: const Color(0xFF141418),
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    ),
+    builder: (ctx) => _RuleOptionPickerSheet(
+      title: title,
+      selectedValue: selectedValue,
+      options: options,
+    ),
+  );
+}
+
+class _RuleOptionPickerSheet extends StatefulWidget {
+  final String title;
+  final String? selectedValue;
+  final List<_RulePickerOption> options;
+  const _RuleOptionPickerSheet({
+    required this.title,
+    required this.selectedValue,
+    required this.options,
+  });
+
+  @override
+  State<_RuleOptionPickerSheet> createState() => _RuleOptionPickerSheetState();
+}
+
+class _RuleOptionPickerSheetState extends State<_RuleOptionPickerSheet> {
+  final _searchCtrl = TextEditingController();
+  String _query = '';
+  final Set<String> _expanded = {};
+
+  @override
+  void initState() {
+    super.initState();
+    // Auto-expand the category containing the currently selected value
+    for (final o in widget.options) {
+      if (o.value == widget.selectedValue) {
+        _expanded.add(o.category);
+        break;
+      }
+    }
+    if (_expanded.isEmpty && widget.options.isNotEmpty) {
+      _expanded.add(widget.options.first.category);
+    }
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final q = _query.trim().toLowerCase();
+    final grouped = <String, List<_RulePickerOption>>{};
+    for (final o in widget.options) {
+      if (q.isNotEmpty) {
+        final hay = '${o.category} ${o.label} ${o.description} ${o.value}'.toLowerCase();
+        if (!hay.contains(q)) continue;
+      }
+      grouped.putIfAbsent(o.category, () => []).add(o);
+    }
+    final categories = grouped.keys.toList();
+    final allExpanded = categories.isNotEmpty && categories.every(_expanded.contains);
+
+    return SafeArea(
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.78,
+        child: Column(
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: const Color(0xFF3F3F46),
+                borderRadius: BorderRadius.circular(99),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      widget.title,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      setState(() {
+                        if (allExpanded) {
+                          _expanded.clear();
+                        } else {
+                          _expanded.addAll(categories);
+                        }
+                      });
+                    },
+                    child: Text(
+                      allExpanded ? '全部折叠' : '全部展开',
+                      style: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: TextField(
+                controller: _searchCtrl,
+                onChanged: (v) => setState(() => _query = v),
+                style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                decoration: InputDecoration(
+                  hintText: '搜索名称、分类、描述或类型…',
+                  hintStyle: const TextStyle(color: Color(0xFF8E8E93), fontSize: 13),
+                  prefixIcon: const Icon(Icons.search_rounded, size: 19, color: Color(0xFF9CA3AF)),
+                  suffixIcon: _query.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.close_rounded, size: 18, color: Color(0xFF9CA3AF)),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _query = '');
+                          },
+                        )
+                      : null,
+                  filled: true,
+                  fillColor: const Color(0xFF1F1F26),
+                  contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(color: Color(0xFF2E2E36)),
+                  ),
+                ),
+              ),
+            ),
+            Expanded(
+              child: categories.isEmpty
+                  ? const Center(
+                      child: Text(
+                        '没有匹配的选项',
+                        style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 13),
+                      ),
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
+                      itemCount: categories.length,
+                      itemBuilder: (context, idx) {
+                        final cat = categories[idx];
+                        final items = grouped[cat]!;
+                        final isOpen = q.isNotEmpty || _expanded.contains(cat);
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1B1B22),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFF292932), width: 0.8),
+                          ),
+                          child: Column(
+                            children: [
+                              InkWell(
+                                borderRadius: BorderRadius.circular(12),
+                                onTap: () {
+                                  if (q.isNotEmpty) return;
+                                  setState(() {
+                                    if (isOpen) {
+                                      _expanded.remove(cat);
+                                    } else {
+                                      _expanded.add(cat);
+                                    }
+                                  });
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        isOpen
+                                            ? Icons.keyboard_arrow_down_rounded
+                                            : Icons.keyboard_arrow_right_rounded,
+                                        size: 18,
+                                        color: const Color(0xFF9CA3AF),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          cat,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF262630),
+                                          borderRadius: BorderRadius.circular(99),
+                                        ),
+                                        child: Text(
+                                          '${items.length}',
+                                          style: const TextStyle(
+                                            color: Color(0xFFA1A1AA),
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              if (isOpen) ...[
+                                const Divider(color: Color(0xFF262630), height: 1),
+                                ...items.map((o) {
+                                  final selected = o.value == widget.selectedValue;
+                                  return InkWell(
+                                    onTap: () => Navigator.of(context).pop(o.value),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                      decoration: BoxDecoration(
+                                        color: selected
+                                            ? const Color(0xFF2DD4BF).withValues(alpha: 0.12)
+                                            : null,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  o.label,
+                                                  style: TextStyle(
+                                                    color: selected ? const Color(0xFF5EEAD4) : Colors.white,
+                                                    fontSize: 13,
+                                                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                                                  ),
+                                                ),
+                                                if (o.description.isNotEmpty) ...[
+                                                  const SizedBox(height: 2),
+                                                  Text(
+                                                    o.description,
+                                                    maxLines: 2,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      color: Color(0xFF9CA3AF),
+                                                      fontSize: 11.5,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                          ),
+                                          if (selected)
+                                            const Icon(Icons.check_rounded, size: 18, color: Color(0xFF2DD4BF)),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                }),
+                              ],
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }

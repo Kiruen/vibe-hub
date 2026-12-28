@@ -526,23 +526,29 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         if (r.role === 'user') user = Number(r.cnt) || 0;
         if (r.role === 'assistant') assistant = Number(r.cnt) || 0;
       }
-      const cutoff = Math.floor(now / 1000) - 30 * 86400;
+      const cutoff = Math.floor(now / 1000) - 90 * 86400;
+      const epochExpr = `CASE
+        WHEN typeof(created_at) IN ('integer','real') AND created_at > 100000000000 THEN created_at / 1000
+        WHEN typeof(created_at) IN ('integer','real') THEN created_at
+        ELSE CAST(strftime('%s', created_at) AS INTEGER)
+      END`;
       const dailyRows = db.prepare(`
         SELECT
-          strftime('%Y-%m-%d', CASE WHEN created_at > 100000000000 THEN created_at / 1000 ELSE created_at END, 'unixepoch', 'localtime') AS day,
+          strftime('%Y-%m-%d', ${epochExpr}, 'unixepoch', 'localtime') AS day,
           role,
           COUNT(*) AS cnt
         FROM orchestration_v2_projection_messages
         WHERE role IN ('user','assistant')
-          AND (CASE WHEN created_at > 100000000000 THEN created_at / 1000 ELSE created_at END) >= ?
+          AND (${epochExpr}) >= ?
         GROUP BY day, role
       `).all(cutoff);
       const hourlyRows = db.prepare(`
         SELECT
-          CAST(strftime('%H', CASE WHEN created_at > 100000000000 THEN created_at / 1000 ELSE created_at END, 'unixepoch', 'localtime') AS INTEGER) AS hr,
+          CAST(strftime('%H', ${epochExpr}, 'unixepoch', 'localtime') AS INTEGER) AS hr,
           COUNT(*) AS cnt
         FROM orchestration_v2_projection_messages
         WHERE role IN ('user','assistant')
+          AND (${epochExpr}) > 0
         GROUP BY hr
       `).all();
       const hourly = new Array(24).fill(0);

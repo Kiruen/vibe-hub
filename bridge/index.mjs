@@ -688,6 +688,209 @@ function totalMessagesCount() {
   return cachedCodexMsgCount + t3Count;
 }
 
+let cachedStatsPayload = null;
+let cachedStatsAt = 0;
+function buildActivityStats() {
+  const now = Date.now();
+  if (cachedStatsPayload && now - cachedStatsAt < 60_000) return cachedStatsPayload;
+
+  let userMessages = 0;
+  let assistantMessages = 0;
+  const dailyMap = new Map();
+  const hourly = new Array(24).fill(0);
+  const weekdays = new Array(7).fill(0); // 0=Mon..6=Sun
+  const bumpDaily = (day, role, cnt) => {
+    if (!day) return;
+    let entry = dailyMap.get(day);
+    if (!entry) {
+      entry = { day, user: 0, assistant: 0, total: 0 };
+      dailyMap.set(day, entry);
+    }
+    if (role === 'user') entry.user += cnt;
+    else entry.assistant += cnt;
+    entry.total = entry.user + entry.assistant;
+  };
+
+  try {
+    const roleRows = history
+      .prepare("SELECT role_key AS role, COUNT(*) AS cnt FROM (SELECT CASE WHEN item_type='userMessage' THEN 'user' ELSE 'assistant' END AS role_key FROM thread_items WHERE item_type IN ('userMessage','agentMessage')) GROUP BY role_key")
+      .all();
+    for (const r of roleRows) {
+      if (r.role === 'user') userMessages += Number(r.cnt) || 0;
+      else assistantMessages += Number(r.cnt) || 0;
+    }
+  } catch {}
+
+  const t3Stats = typeof t3Store.getStats === 'function' ? t3Store.getStats() : null;
+  if (t3Stats) {
+    userMessages += Number(t3Stats.user) || 0;
+    assistantMessages += Number(t3Stats.assistant) || 0;
+    for (const d of t3Stats.daily || []) bumpDaily(d.day, d.role, Number(d.cnt) || 0);
+    for (let h = 0; h < 24; h++) hourly[h] += Number(t3Stats.hourly?.[h]) || 0;
+  }
+
+  // Codex thread stats (tokens_used, model, provider, reasoning_effort, top threads/projects)
+  let tokensUsed = 0;
+  const providerMap = new Map();
+  const modelMap = new Map();
+  const projectMap = new Map();
+  const effortMap = new Map();
+  let topThreads = [];
+  let latestHour = null;
+  let latestTs = 0;
+
+  try {
+    const rows = state
+      .prepare(`SELECT id, title, name, cwd, model, reasoning_effort, model_provider, tokens_used, created_at, updated_at, archived, is_pinned FROM threads WHERE archived = 0`)
+      .all();
+    const bump = (map, key, tokens) => {
+      const k = key || 'unknown';
+      let e = map.get(k);
+      if (!e) { e = { name: k, threads: 0, tokens: 0 }; map.set(k, e); }
+      e.threads += 1;
+      e.tokens += tokens;
+    };
+    for (const r of rows) {
+      const tok = Number(r.tokens_used) || 0;
+      tokensUsed += tok;
+      bump(providerMap, r.model_provider || 'codex', tok);
+      if (r.model) bump(modelMap, r.model, tok);
+      if (r.reasoning_effort) bump(effortMap, r.reasoning_effort, tok);
+      const proj = r.cwd ? String(r.cwd).split(/[\\/]/).filter(Boolean).pop() || r.cwd : '未分类';
+      bump(projectMap, proj, tok);
+      const ts = Number(r.updated_at) || Number(r.created_at) || 0;
+      if (ts > 0) {
+        const ms = ts > 1e11 ? ts : ts * 1000;
+        const dt = new Date(ms);
+        if (now - ms <= 90 * 86400_000) {
+          const day = dt.toISOString().slice(0, 10);
+          bumpDaily(day, 'assistant', 1);
+        }
+        hourly[dt.getHours()] += 1;
+        if (ms > latestTs) {
+          latestTs = ms;
+          latestHour = `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+        }
+      }
+    }
+    topThreads = rows
+      .filter((r) => (Number(r.tokens_used) || 0) > 0)
+      .sort((a, b) => (Number(b.tokens_used) || 0) - (Number(a.tokens_used) || 0))
+      .slice(0, 8)
+      .map((r) => ({
+        id: r.id,
+        title: (r.name || r.title || '未命名会话').slice(0, 80),
+        model: r.model || '',
+        provider: r.model_provider || 'codex',
+        tokens: Number(r.tokens_used) || 0,
+      }));
+  } catch {}
+
+  const sortedDays = [...dailyMap.values()].sort((a, b) => a.day.localeCompare(b.day));
+  const daily = sortedDays.slice(-30);
+  const weeklyMap = new Map();
+  const monthlyMap = new Map();
+  let weekdayTotal = 0;
+  let weekendTotal = 0;
+  let peakDay = null;
+  let longestStreak = 0;
+  let runningStreak = 0;
+  let prevDayMs = null;
+
+  for (const d of sortedDays) {
+    const dt = new Date(d.day + 'T00:00:00');
+    if (Number.isNaN(dt.getTime())) continue;
+    const dow = (dt.getDay() + 6) % 7; // Mon=0..Sun=6
+    weekdays[dow] += d.total;
+    if (dow < 5) weekdayTotal += d.total;
+    else weekendTotal += d.total;
+    if (!peakDay || d.total > peakDay.total) peakDay = { day: d.day, total: d.total };
+    const dayMs = dt.getTime();
+    if (prevDayMs !== null && Math.round((dayMs - prevDayMs) / 86400_000) === 1) {
+      runningStreak += 1;
+    } else {
+      runningStreak = 1;
+    }
+    if (runningStreak > longestStreak) longestStreak = runningStreak;
+    prevDayMs = dayMs;
+
+    const mon = new Date(dt);
+    mon.setDate(dt.getDate() - dow);
+    const wkKey = mon.toISOString().slice(0, 10);
+    const wk = weeklyMap.get(wkKey) || { label: wkKey.slice(5), key: wkKey, user: 0, assistant: 0, total: 0 };
+    wk.user += d.user; wk.assistant += d.assistant; wk.total += d.total;
+    weeklyMap.set(wkKey, wk);
+    const moKey = d.day.slice(0, 7);
+    const mo = monthlyMap.get(moKey) || { label: moKey, key: moKey, user: 0, assistant: 0, total: 0 };
+    mo.user += d.user; mo.assistant += d.assistant; mo.total += d.total;
+    monthlyMap.set(moKey, mo);
+  }
+
+  let currentStreak = 0;
+  if (sortedDays.length > 0) {
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const lastDay = sortedDays[sortedDays.length - 1].day;
+    const diffFromToday = Math.round((new Date(todayKey + 'T00:00:00') - new Date(lastDay + 'T00:00:00')) / 86400_000);
+    if (diffFromToday <= 1) {
+      currentStreak = 1;
+      for (let i = sortedDays.length - 2; i >= 0; i--) {
+        const diff = Math.round((new Date(sortedDays[i + 1].day + 'T00:00:00') - new Date(sortedDays[i].day + 'T00:00:00')) / 86400_000);
+        if (diff === 1) currentStreak += 1;
+        else break;
+      }
+    }
+  }
+
+  const totalHourly = hourly.reduce((a, b) => a + b, 0);
+  const nightCount = hourly[22] + hourly[23] + hourly[0] + hourly[1] + hourly[2] + hourly[3] + hourly[4];
+  const nightPct = totalHourly > 0 ? Math.round((nightCount / totalHourly) * 100) : 0;
+
+  const weekly = [...weeklyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-12);
+  const monthly = [...monthlyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-12);
+  const providers = [...providerMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);
+  const models = [...modelMap.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 8);
+  const reasoningEfforts = [...effortMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);
+  const topProjects = [...projectMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads).slice(0, 8);
+
+  cachedStatsPayload = {
+    hostId,
+    hostName,
+    totals: {
+      messages: userMessages + assistantMessages,
+      userMessages,
+      assistantMessages,
+      threads: latestThreads.size,
+      activeThreads: [...latestThreads.values()].filter((t) => t.status === 'active').length,
+      pinnedThreads: pinnedThreadIds.size,
+      projects: projectData.length,
+      tokensUsed,
+    },
+    fun: {
+      nightCount,
+      nightPct,
+      currentStreak,
+      longestStreak,
+      peakDay,
+      weekdayTotal,
+      weekendTotal,
+      latestActiveTime: latestHour,
+      activeDays: sortedDays.length,
+    },
+    daily,
+    weekly,
+    monthly,
+    hourly,
+    weekdays,
+    providers,
+    models,
+    reasoningEfforts,
+    topProjects,
+    topThreads,
+  };
+  cachedStatsAt = now;
+  return cachedStatsPayload;
+}
+
 function buildDirectSnapshot() {
   const { projects, all } = buildCatalog();
   const defs = readCodexDefaults();
@@ -2736,145 +2939,6 @@ const httpServer = createServer((req, res) => {
     stream.pipe(res);
     return;
   }
-
-let cachedStatsPayload = null;
-let cachedStatsAt = 0;
-function buildActivityStats() {
-  const now = Date.now();
-  if (cachedStatsPayload && now - cachedStatsAt < 60_000) return cachedStatsPayload;
-
-  let userMessages = 0;
-  let assistantMessages = 0;
-  const dailyMap = new Map();
-  const hourly = new Array(24).fill(0);
-  const bumpDaily = (day, role, cnt) => {
-    if (!day) return;
-    let entry = dailyMap.get(day);
-    if (!entry) {
-      entry = { day, user: 0, assistant: 0, total: 0 };
-      dailyMap.set(day, entry);
-    }
-    if (role === 'user') entry.user += cnt;
-    else entry.assistant += cnt;
-    entry.total = entry.user + entry.assistant;
-  };
-
-  try {
-    const roleRows = history
-      .prepare("SELECT role_key AS role, COUNT(*) AS cnt FROM (SELECT CASE WHEN item_type='userMessage' THEN 'user' ELSE 'assistant' END AS role_key FROM thread_items WHERE item_type IN ('userMessage','agentMessage')) GROUP BY role_key")
-      .all();
-    for (const r of roleRows) {
-      if (r.role === 'user') userMessages += Number(r.cnt) || 0;
-      else assistantMessages += Number(r.cnt) || 0;
-    }
-  } catch {}
-
-  const t3Stats = typeof t3Store.getStats === 'function' ? t3Store.getStats() : null;
-  if (t3Stats) {
-    userMessages += Number(t3Stats.user) || 0;
-    assistantMessages += Number(t3Stats.assistant) || 0;
-    for (const d of t3Stats.daily || []) bumpDaily(d.day, d.role, Number(d.cnt) || 0);
-    for (let h = 0; h < 24; h++) hourly[h] += Number(t3Stats.hourly?.[h]) || 0;
-  }
-
-  // Codex thread stats (tokens_used, model, provider, top threads/projects)
-  let tokensUsed = 0;
-  const providerMap = new Map();
-  const modelMap = new Map();
-  const projectMap = new Map();
-  let topThreads = [];
-
-  try {
-    const rows = state
-      .prepare(`SELECT id, title, name, cwd, model, model_provider, tokens_used, created_at, updated_at, archived, is_pinned FROM threads WHERE archived = 0`)
-      .all();
-    const bump = (map, key, tokens) => {
-      const k = key || 'unknown';
-      let e = map.get(k);
-      if (!e) { e = { name: k, threads: 0, tokens: 0 }; map.set(k, e); }
-      e.threads += 1;
-      e.tokens += tokens;
-    };
-    for (const r of rows) {
-      const tok = Number(r.tokens_used) || 0;
-      tokensUsed += tok;
-      bump(providerMap, r.model_provider || 'codex', tok);
-      if (r.model) bump(modelMap, r.model, tok);
-      const proj = r.cwd ? String(r.cwd).split(/[\\/]/).filter(Boolean).pop() || r.cwd : '未分类';
-      bump(projectMap, proj, tok);
-      // Add Codex thread-level activity into daily/hourly fallback if turn timestamps exist
-      const ts = Number(r.updated_at) || Number(r.created_at) || 0;
-      if (ts > 0) {
-        const dt = new Date(ts > 1e11 ? ts : ts * 1000);
-        if (now - dt.getTime() <= 30 * 86400_000) {
-          const day = dt.toISOString().slice(0, 10);
-          bumpDaily(day, 'assistant', 1);
-        }
-        hourly[dt.getHours()] += 1;
-      }
-    }
-    topThreads = rows
-      .filter((r) => (Number(r.tokens_used) || 0) > 0)
-      .sort((a, b) => (Number(b.tokens_used) || 0) - (Number(a.tokens_used) || 0))
-      .slice(0, 8)
-      .map((r) => ({
-        id: r.id,
-        title: (r.name || r.title || '未命名会话').slice(0, 80),
-        model: r.model || '',
-        provider: r.model_provider || 'codex',
-        tokens: Number(r.tokens_used) || 0,
-      }));
-  } catch {}
-
-  const daily = [...dailyMap.values()].sort((a, b) => a.day.localeCompare(b.day)).slice(-30);
-  const weeklyMap = new Map();
-  const monthlyMap = new Map();
-  for (const d of dailyMap.values()) {
-    const dt = new Date(d.day + 'T00:00:00');
-    if (Number.isNaN(dt.getTime())) continue;
-    const dayOfWeek = (dt.getDay() + 6) % 7;
-    const mon = new Date(dt);
-    mon.setDate(dt.getDate() - dayOfWeek);
-    const wkKey = mon.toISOString().slice(0, 10);
-    const wk = weeklyMap.get(wkKey) || { label: wkKey.slice(5), key: wkKey, user: 0, assistant: 0, total: 0 };
-    wk.user += d.user; wk.assistant += d.assistant; wk.total += d.total;
-    weeklyMap.set(wkKey, wk);
-    const moKey = d.day.slice(0, 7);
-    const mo = monthlyMap.get(moKey) || { label: moKey, key: moKey, user: 0, assistant: 0, total: 0 };
-    mo.user += d.user; mo.assistant += d.assistant; mo.total += d.total;
-    monthlyMap.set(moKey, mo);
-  }
-  const weekly = [...weeklyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-12);
-  const monthly = [...monthlyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-12);
-  const providers = [...providerMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);
-  const models = [...modelMap.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 8);
-  const topProjects = [...projectMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads).slice(0, 8);
-
-  cachedStatsPayload = {
-    hostId,
-    hostName,
-    totals: {
-      messages: userMessages + assistantMessages,
-      userMessages,
-      assistantMessages,
-      threads: latestThreads.size,
-      activeThreads: [...latestThreads.values()].filter((t) => t.status === 'active').length,
-      pinnedThreads: pinnedThreadIds.size,
-      projects: projectData.length,
-      tokensUsed,
-    },
-    daily,
-    weekly,
-    monthly,
-    hourly,
-    providers,
-    models,
-    topProjects,
-    topThreads,
-  };
-  cachedStatsAt = now;
-  return cachedStatsPayload;
-}
 
   if (url.pathname === '/api/stats' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });

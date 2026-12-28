@@ -1400,15 +1400,71 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     if (_appVersion.isNotEmpty) ...[
                       const SizedBox(height: 2.5),
-                      Text(
-                        _appVersion,
-                        style: const TextStyle(
-                          color: Color(0xFF8B8B94),
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w500,
-                          letterSpacing: 0.35,
-                          height: 1.0,
-                          fontFeatures: [FontFeature.tabularFigures()],
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () async {
+                          HapticFeedback.selectionClick();
+                          if (_availableUpdate != null) {
+                            await showUpdateDialog(context, _availableUpdate!);
+                            return;
+                          }
+                          final info = await AppUpdater.checkForUpdate(manual: true);
+                          if (!mounted) return;
+                          if (info != null) {
+                            setState(() {
+                              _availableUpdate = info;
+                              _updateBannerDismissed = false;
+                            });
+                            await showUpdateDialog(context, info);
+                          } else {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('当前已是最新版本', style: TextStyle(color: Colors.white)),
+                                backgroundColor: Color(0xFF27272E),
+                                duration: Duration(seconds: 2),
+                              ),
+                            );
+                          }
+                        },
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_availableUpdate != null) ...[
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF2DD4BF),
+                                  shape: BoxShape.circle,
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: const Color(0xFF2DD4BF).withValues(alpha: 0.75),
+                                      blurRadius: 6,
+                                      spreadRadius: 1,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                            ],
+                            Text(
+                              _availableUpdate != null
+                                  ? '$_appVersion · 新版'
+                                  : _appVersion,
+                              style: TextStyle(
+                                color: _availableUpdate != null
+                                    ? const Color(0xFF5EEAD4)
+                                    : const Color(0xFF8B8B94),
+                                fontSize: 10.5,
+                                fontWeight: _availableUpdate != null
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                letterSpacing: 0.35,
+                                height: 1.0,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],

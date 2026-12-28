@@ -29,12 +29,26 @@ class _StatsScreenState extends State<StatsScreen> {
   int _onlineHosts = 0;
   int _hostsResponded = 0;
 
+  // Fun metrics
+  int _nightCount = 0;
+  int _nightPct = 0;
+  int _currentStreak = 0;
+  int _longestStreak = 0;
+  String _peakDay = '';
+  int _peakDayTotal = 0;
+  int _weekdayTotal = 0;
+  int _weekendTotal = 0;
+  String _latestActiveTime = '';
+  int _activeDays = 0;
+
   final List<int> _hourly = List.filled(24, 0);
+  final List<int> _weekdays = List.filled(7, 0);
   List<_BarPoint> _daily = const [];
   List<_BarPoint> _weekly = const [];
   List<_BarPoint> _monthly = const [];
   List<_RankItem> _providers = const [];
   List<_RankItem> _models = const [];
+  List<_RankItem> _efforts = const [];
   List<_RankItem> _topProjects = const [];
   List<_ThreadRank> _topThreads = const [];
   List<_HostSummary> _hostSummaries = const [];
@@ -56,13 +70,18 @@ class _StatsScreenState extends State<StatsScreen> {
     int totalMsg = 0, userMsg = 0, assistantMsg = 0;
     int totalThr = 0, activeThr = 0, pinnedThr = 0, totalProj = 0, tokSum = 0;
     int responded = 0;
+    int nightCount = 0, curStreak = 0, longStreak = 0, wdTotal = 0, weTotal = 0, actDays = 0;
+    String peakDay = '', latestTime = '';
+    int peakDayTotal = 0;
 
     final hourly = List<int>.filled(24, 0);
+    final weekdays = List<int>.filled(7, 0);
     final dailyMap = <String, _BarPoint>{};
     final weeklyMap = <String, _BarPoint>{};
     final monthlyMap = <String, _BarPoint>{};
     final provMap = <String, _RankItem>{};
     final modelMap = <String, _RankItem>{};
+    final effortMap = <String, _RankItem>{};
     final projMap = <String, _RankItem>{};
     final threadsList = <_ThreadRank>[];
     final hostSummaries = <_HostSummary>[];
@@ -93,6 +112,11 @@ class _StatsScreenState extends State<StatsScreen> {
           tokens: prev.tokens + tokens,
         );
       }
+    }
+
+    String weekKeyFor(DateTime dt) {
+      final mon = dt.subtract(Duration(days: dt.weekday - 1));
+      return '${mon.year.toString().padLeft(4, '0')}-${mon.month.toString().padLeft(2, '0')}-${mon.day.toString().padLeft(2, '0')}';
     }
 
     for (final h in hosts) {
@@ -140,10 +164,37 @@ class _StatsScreenState extends State<StatsScreen> {
         totalProj += hp;
         tokSum += htok;
 
+        if (res['fun'] is Map) {
+          final f = res['fun'] as Map;
+          nightCount += _toInt(f['nightCount']);
+          curStreak = math.max(curStreak, _toInt(f['currentStreak']));
+          longStreak = math.max(longStreak, _toInt(f['longestStreak']));
+          wdTotal += _toInt(f['weekdayTotal']);
+          weTotal += _toInt(f['weekendTotal']);
+          actDays = math.max(actDays, _toInt(f['activeDays']));
+          if (f['latestActiveTime'] != null && f['latestActiveTime'].toString().isNotEmpty) {
+            latestTime = f['latestActiveTime'].toString();
+          }
+          if (f['peakDay'] is Map) {
+            final pd = f['peakDay'] as Map;
+            final pt = _toInt(pd['total']);
+            if (pt > peakDayTotal) {
+              peakDayTotal = pt;
+              peakDay = (pd['day'] ?? '').toString();
+            }
+          }
+        }
+
         final rawHourly = res['hourly'];
         if (rawHourly is List) {
           for (var i = 0; i < 24 && i < rawHourly.length; i++) {
             hourly[i] += _toInt(rawHourly[i]);
+          }
+        }
+        final rawWeekdays = res['weekdays'];
+        if (rawWeekdays is List) {
+          for (var i = 0; i < 7 && i < rawWeekdays.length; i++) {
+            weekdays[i] += _toInt(rawWeekdays[i]);
           }
         }
         for (final raw in (res['daily'] as List?) ?? const []) {
@@ -179,6 +230,12 @@ class _StatsScreenState extends State<StatsScreen> {
         for (final raw in (res['models'] as List?) ?? const []) {
           if (raw is Map) {
             addRank(modelMap, (raw['name'] ?? '').toString(),
+                _toInt(raw['threads']), _toInt(raw['tokens']));
+          }
+        }
+        for (final raw in (res['reasoningEfforts'] as List?) ?? const []) {
+          if (raw is Map) {
+            addRank(effortMap, (raw['name'] ?? '').toString(),
                 _toInt(raw['threads']), _toInt(raw['tokens']));
           }
         }
@@ -218,9 +275,17 @@ class _StatsScreenState extends State<StatsScreen> {
           addRank(provMap, t.provider, 1, 0);
           final dt = DateTime.fromMillisecondsSinceEpoch(t.updatedAt * 1000);
           hourly[dt.hour] += 1;
+          weekdays[dt.weekday - 1] += 1;
+          if (dt.weekday <= 5) {
+            wdTotal += 1;
+          } else {
+            weTotal += 1;
+          }
           final day =
               '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
           addBar(dailyMap, day, day.substring(5), 0, 1);
+          final wkKey = weekKeyFor(dt);
+          addBar(weeklyMap, wkKey, wkKey.substring(5), 0, 1);
           final mo = day.substring(0, 7);
           addBar(monthlyMap, mo, mo, 0, 1);
         }
@@ -235,15 +300,20 @@ class _StatsScreenState extends State<StatsScreen> {
       }
     }
 
-    final sortedDaily = dailyMap.values.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
-    final sortedWeekly = weeklyMap.values.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
-    final sortedMonthly = monthlyMap.values.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
+    final totalHr = hourly.fold<int>(0, (a, b) => a + b);
+    final derivedNight = nightCount > 0
+        ? nightCount
+        : (hourly[22] + hourly[23] + hourly[0] + hourly[1] + hourly[2] + hourly[3] + hourly[4]);
+    final nightPct = totalHr > 0 ? ((derivedNight / totalHr) * 100).round() : 0;
+
+    final sortedDaily = dailyMap.values.toList()..sort((a, b) => a.key.compareTo(b.key));
+    final sortedWeekly = weeklyMap.values.toList()..sort((a, b) => a.key.compareTo(b.key));
+    final sortedMonthly = monthlyMap.values.toList()..sort((a, b) => a.key.compareTo(b.key));
     final sortedProv = provMap.values.toList()
       ..sort((a, b) => b.tokens != a.tokens ? b.tokens.compareTo(a.tokens) : b.count.compareTo(a.count));
     final sortedModels = modelMap.values.toList()
+      ..sort((a, b) => b.tokens != a.tokens ? b.tokens.compareTo(a.tokens) : b.count.compareTo(a.count));
+    final sortedEfforts = effortMap.values.toList()
       ..sort((a, b) => b.tokens != a.tokens ? b.tokens.compareTo(a.tokens) : b.count.compareTo(a.count));
     final sortedProj = projMap.values.toList()
       ..sort((a, b) => b.tokens != a.tokens ? b.tokens.compareTo(a.tokens) : b.count.compareTo(a.count));
@@ -262,14 +332,28 @@ class _StatsScreenState extends State<StatsScreen> {
       _pinnedThreads = pinnedThr;
       _totalProjects = totalProj;
       _tokensUsed = tokSum;
+      _nightCount = derivedNight;
+      _nightPct = nightPct;
+      _currentStreak = curStreak;
+      _longestStreak = longStreak;
+      _peakDay = peakDay;
+      _peakDayTotal = peakDayTotal;
+      _weekdayTotal = wdTotal;
+      _weekendTotal = weTotal;
+      _latestActiveTime = latestTime;
+      _activeDays = actDays > 0 ? actDays : dailyMap.length;
       for (var i = 0; i < 24; i++) {
         _hourly[i] = hourly[i];
+      }
+      for (var i = 0; i < 7; i++) {
+        _weekdays[i] = weekdays[i];
       }
       _daily = sortedDaily.length > 30 ? sortedDaily.sublist(sortedDaily.length - 30) : sortedDaily;
       _weekly = sortedWeekly.length > 12 ? sortedWeekly.sublist(sortedWeekly.length - 12) : sortedWeekly;
       _monthly = sortedMonthly.length > 12 ? sortedMonthly.sublist(sortedMonthly.length - 12) : sortedMonthly;
       _providers = sortedProv;
       _models = sortedModels.take(8).toList();
+      _efforts = sortedEfforts;
       _topProjects = sortedProj.take(8).toList();
       _topThreads = threadsList.take(8).toList();
       _hostSummaries = hostSummaries;
@@ -324,283 +408,470 @@ class _StatsScreenState extends State<StatsScreen> {
     final avgPerThread = _totalThreads > 0 && _totalMessages > 0
         ? (_totalMessages / _totalThreads).toStringAsFixed(1)
         : '—';
+    final replyRatio = _userMessages > 0
+        ? '1 : ${(_assistantMessages / _userMessages).toStringAsFixed(1)}'
+        : '—';
     final peakHourIdx = _hourly.indexWhere((e) => e == _hourly.reduce(math.max));
     final peakHourVal = peakHourIdx >= 0 ? _hourly[peakHourIdx] : 0;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
+    return DefaultTabController(
+      length: 4,
+      child: Scaffold(
         backgroundColor: Colors.black,
-        surfaceTintColor: Colors.transparent,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-        title: const Text(
-          '活动与 Token 统计',
-          style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.refresh_rounded, color: Color(0xFFA1A1AA)),
-            onPressed: _loading ? null : _loadStats,
+        appBar: AppBar(
+          backgroundColor: Colors.black,
+          surfaceTintColor: Colors.transparent,
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
+            onPressed: () => Navigator.of(context).pop(),
           ),
-        ],
-      ),
-      body: RefreshIndicator(
-        color: const Color(0xFF2DD4BF),
-        backgroundColor: const Color(0xFF18181C),
-        onRefresh: _loadStats,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
+          title: const Text(
+            '活动与 Token 统计',
+            style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
+          ),
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.refresh_rounded, color: Color(0xFFA1A1AA)),
+              onPressed: _loading ? null : _loadStats,
+            ),
+          ],
+          bottom: const TabBar(
+            indicatorColor: Color(0xFF2DD4BF),
+            labelColor: Color(0xFF5EEAD4),
+            unselectedLabelColor: Color(0xFF9CA3AF),
+            dividerColor: Color(0xFF23232B),
+            tabs: [
+              Tab(text: '总览'),
+              Tab(text: '趋势'),
+              Tab(text: '排行'),
+              Tab(text: '趣味'),
+            ],
+          ),
+        ),
+        body: Column(
           children: [
             if (_loading)
-              const Padding(
-                padding: EdgeInsets.only(bottom: 12),
-                child: LinearProgressIndicator(
-                  minHeight: 2,
-                  color: Color(0xFF2DD4BF),
-                  backgroundColor: Color(0xFF1E293B),
-                ),
+              const LinearProgressIndicator(
+                minHeight: 2,
+                color: Color(0xFF2DD4BF),
+                backgroundColor: Color(0xFF1E293B),
               ),
-            if (_error != null)
-              Container(
-                margin: const EdgeInsets.only(bottom: 12),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF3B1A1F),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(_error!, style: const TextStyle(color: Color(0xFFFEE2E2), fontSize: 12.5)),
-              ),
-            // Hero KPI row
-            Row(
-              children: [
-                _heroCard(
-                  title: '累计消息',
-                  value: _totalMessages > 0 ? _fmtNum(_totalMessages) : '—',
-                  sub: _userMessages > 0
-                      ? '问 ${_fmtNum(_userMessages)} · 答 ${_fmtNum(_assistantMessages)}'
-                      : '实时聚合',
-                  accent: const Color(0xFF2DD4BF),
-                  icon: Icons.chat_bubble_outline_rounded,
-                ),
-                const SizedBox(width: 10),
-                _heroCard(
-                  title: 'Token 总消耗',
-                  value: _tokensUsed > 0 ? _fmtTokens(_tokensUsed) : '—',
-                  sub: _tokensUsed > 0 ? _fmtNum(_tokensUsed) : '等待 Bridge 统计',
-                  accent: const Color(0xFFFBBF24),
-                  icon: Icons.bolt_rounded,
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                _miniKpi('对话', _fmtNum(_totalThreads), const Color(0xFFA5B4FC)),
-                const SizedBox(width: 8),
-                _miniKpi('运行中', '$_activeThreads', const Color(0xFF34D399)),
-                const SizedBox(width: 8),
-                _miniKpi('项目', _fmtNum(_totalProjects), const Color(0xFF60A5FA)),
-                const SizedBox(width: 8),
-                _miniKpi('均句/会话', avgPerThread, const Color(0xFFF472B6)),
-              ],
-            ),
-            const SizedBox(height: 16),
-
-            // Time-series chart with granularity switcher
-            _sectionCard(
-              title: '活动时间分布',
-              subtitle: _granularity == _Granularity.hour && peakHourVal > 0
-                  ? '最活跃时段：${peakHourIdx.toString().padLeft(2, '0')}:00（${_fmtNum(peakHourVal)}）'
-                  : _granularity == _Granularity.day
-                      ? '近 30 天趋势（蓝=提问，青=回复）'
-                      : _granularity == _Granularity.week
-                          ? '按周聚合趋势'
-                          : '按月聚合趋势',
-              trailing: _buildGranularitySwitch(),
-              child: SizedBox(
-                height: 190,
-                child: _activeSeries.isEmpty
-                    ? const Center(
-                        child: Text(
-                          '暂无该粒度的数据',
-                          style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 12.5),
-                        ),
-                      )
-                    : CustomPaint(
-                        painter: _StackedBarPainter(
-                          points: _activeSeries,
-                          isHourly: _granularity == _Granularity.hour,
-                        ),
-                        child: const SizedBox.expand(),
-                      ),
-              ),
-            ),
-            const SizedBox(height: 14),
-
-            // Providers
-            if (_providers.isNotEmpty) ...[
-              _sectionCard(
-                title: 'Provider 分布',
-                subtitle: '按会话数与 Token 消耗统计',
-                child: _buildRankBars(_providers, const [
-                  Color(0xFF2DD4BF),
-                  Color(0xFF60A5FA),
-                  Color(0xFFA5B4FC),
-                  Color(0xFFFBBF24),
-                  Color(0xFFF472B6),
-                ]),
-              ),
-              const SizedBox(height: 14),
-            ],
-
-            // Models
-            if (_models.isNotEmpty) ...[
-              _sectionCard(
-                title: '模型 Token 排行',
-                subtitle: '按实际 tokens_used 排序 Top ${_models.length}',
-                child: _buildRankBars(_models, const [
-                  Color(0xFFFBBF24),
-                  Color(0xFFFB923C),
-                  Color(0xFFA5B4FC),
-                  Color(0xFF60A5FA),
-                  Color(0xFF2DD4BF),
-                ]),
-              ),
-              const SizedBox(height: 14),
-            ],
-
-            // Projects
-            if (_topProjects.isNotEmpty) ...[
-              _sectionCard(
-                title: '最活跃项目 Top ${_topProjects.length}',
-                subtitle: '按 Token 与会话数综合排序',
-                child: _buildRankBars(_topProjects, const [
-                  Color(0xFF60A5FA),
-                  Color(0xFF818CF8),
-                  Color(0xFF2DD4BF),
-                  Color(0xFF34D399),
-                  Color(0xFFFBBF24),
-                ]),
-              ),
-              const SizedBox(height: 14),
-            ],
-
-            // Top threads
-            if (_topThreads.isNotEmpty) ...[
-              _sectionCard(
-                title: 'Token 最高对话 Top ${_topThreads.length}',
-                subtitle: '展示消耗最高的会话明细',
-                child: Column(
-                  children: List.generate(_topThreads.length, (i) {
-                    final t = _topThreads[i];
-                    return Padding(
-                      padding: EdgeInsets.only(bottom: i == _topThreads.length - 1 ? 0 : 10),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 22,
-                            height: 22,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: i < 3
-                                  ? const Color(0xFFFBBF24).withValues(alpha: 0.18)
-                                  : const Color(0xFF23232A),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              '${i + 1}',
-                              style: TextStyle(
-                                color: i < 3 ? const Color(0xFFFBBF24) : const Color(0xFFA1A1AA),
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  t.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(color: Colors.white, fontSize: 13),
-                                ),
-                                Text(
-                                  [t.hostName, if (t.model.isNotEmpty) t.model].join(' · '),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 11),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            _fmtTokens(t.tokens),
-                            style: const TextStyle(
-                              color: Color(0xFFFBBF24),
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w700,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
-                ),
-              ),
-              const SizedBox(height: 14),
-            ],
-
-            // Hosts breakdown
-            _sectionCard(
-              title: '主机明细',
-              subtitle: '在线 $_onlineHosts/${_hostSummaries.length} · 实时统计已接入 $_hostsResponded 台 · 置顶 $_pinnedThreads',
-              child: Column(
-                children: _hostSummaries.map((h) {
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 8,
-                          height: 8,
-                          decoration: BoxDecoration(
-                            color: h.online ? const Color(0xFF34D399) : const Color(0xFF71717A),
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            h.name,
-                            style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w500),
-                          ),
-                        ),
-                        Text(
-                          '${h.projects}项目 · ${h.threads}对话'
-                          '${h.messages > 0 ? ' · ${_fmtNum(h.messages)}句' : ''}'
-                          '${h.tokens > 0 ? ' · ${_fmtTokens(h.tokens)}' : ''}',
-                          style: const TextStyle(
-                            color: Color(0xFFA1A1AA),
-                            fontSize: 11.5,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                }).toList(),
+            Expanded(
+              child: TabBarView(
+                children: [
+                  _buildOverviewTab(avgPerThread, replyRatio),
+                  _buildTrendsTab(peakHourIdx, peakHourVal),
+                  _buildRankingTab(),
+                  _buildFunTab(replyRatio),
+                ],
               ),
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildOverviewTab(String avgPerThread, String replyRatio) {
+    return RefreshIndicator(
+      color: const Color(0xFF2DD4BF),
+      backgroundColor: const Color(0xFF18181C),
+      onRefresh: _loadStats,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
+        children: [
+          if (_error != null)
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFF3B1A1F),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(_error!, style: const TextStyle(color: Color(0xFFFEE2E2), fontSize: 12.5)),
+            ),
+          Row(
+            children: [
+              _heroCard(
+                title: '累计消息',
+                value: _totalMessages > 0 ? _fmtNum(_totalMessages) : '—',
+                sub: _userMessages > 0
+                    ? '问 ${_fmtNum(_userMessages)} · 答 ${_fmtNum(_assistantMessages)}'
+                    : '实时聚合',
+                accent: const Color(0xFF2DD4BF),
+                icon: Icons.chat_bubble_outline_rounded,
+              ),
+              const SizedBox(width: 10),
+              _heroCard(
+                title: 'Token 总消耗',
+                value: _tokensUsed > 0 ? _fmtTokens(_tokensUsed) : '—',
+                sub: _tokensUsed > 0 ? _fmtNum(_tokensUsed) : '等待 Bridge 统计',
+                accent: const Color(0xFFFBBF24),
+                icon: Icons.bolt_rounded,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              _miniKpi('对话', _fmtNum(_totalThreads), const Color(0xFFA5B4FC)),
+              const SizedBox(width: 8),
+              _miniKpi('运行中', '$_activeThreads', const Color(0xFF34D399)),
+              const SizedBox(width: 8),
+              _miniKpi('项目', _fmtNum(_totalProjects), const Color(0xFF60A5FA)),
+              const SizedBox(width: 8),
+              _miniKpi('均句/会话', avgPerThread, const Color(0xFFF472B6)),
+            ],
+          ),
+          const SizedBox(height: 14),
+          if (_providers.isNotEmpty) ...[
+            _sectionCard(
+              title: 'Provider 分布',
+              subtitle: '问答比 $replyRatio · 共 ${_providers.length} 种 Provider',
+              child: _buildRankBars(_providers, const [
+                Color(0xFF2DD4BF),
+                Color(0xFF60A5FA),
+                Color(0xFFA5B4FC),
+                Color(0xFFFBBF24),
+                Color(0xFFF472B6),
+              ]),
+            ),
+            const SizedBox(height: 14),
+          ],
+          _sectionCard(
+            title: '主机明细',
+            subtitle: '在线 $_onlineHosts/${_hostSummaries.length} · 实时统计已接入 $_hostsResponded 台 · 置顶 $_pinnedThreads',
+            child: Column(
+              children: _hostSummaries.map((h) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: h.online ? const Color(0xFF34D399) : const Color(0xFF71717A),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          h.name,
+                          style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w500),
+                        ),
+                      ),
+                      Text(
+                        '${h.projects}项目 · ${h.threads}对话'
+                        '${h.messages > 0 ? ' · ${_fmtNum(h.messages)}句' : ''}'
+                        '${h.tokens > 0 ? ' · ${_fmtTokens(h.tokens)}' : ''}',
+                        style: const TextStyle(
+                          color: Color(0xFFA1A1AA),
+                          fontSize: 11.5,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTrendsTab(int peakHourIdx, int peakHourVal) {
+    final weekdayPoints = const ['一', '二', '三', '四', '五', '六', '日'];
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
+      children: [
+        _sectionCard(
+          title: '活动时间分布',
+          subtitle: _granularity == _Granularity.hour && peakHourVal > 0
+              ? '最活跃时段：${peakHourIdx.toString().padLeft(2, '0')}:00（${_fmtNum(peakHourVal)}）'
+              : _granularity == _Granularity.day
+                  ? '近 30 天趋势（蓝=提问，青=回复）'
+                  : _granularity == _Granularity.week
+                      ? '按周聚合趋势'
+                      : '按月聚合趋势',
+          trailing: _buildGranularitySwitch(),
+          child: SizedBox(
+            height: 200,
+            child: _activeSeries.isEmpty
+                ? const Center(
+                    child: Text(
+                      '暂无该粒度的数据',
+                      style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 12.5),
+                    ),
+                  )
+                : CustomPaint(
+                    painter: _StackedBarPainter(
+                      points: _activeSeries,
+                      isHourly: _granularity == _Granularity.hour,
+                    ),
+                    child: const SizedBox.expand(),
+                  ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        _sectionCard(
+          title: '星期活跃分布',
+          subtitle: '周一 ~ 周日的活跃频率对比',
+          child: SizedBox(
+            height: 165,
+            child: CustomPaint(
+              painter: _StackedBarPainter(
+                points: List.generate(
+                  7,
+                  (i) => _BarPoint(
+                    key: '$i',
+                    label: weekdayPoints[i],
+                    user: 0,
+                    assistant: _weekdays[i],
+                  ),
+                ),
+                isHourly: false,
+              ),
+              child: const SizedBox.expand(),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRankingTab() {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
+      children: [
+        if (_models.isNotEmpty) ...[
+          _sectionCard(
+            title: '模型 Token 排行',
+            subtitle: '按实际 tokens_used 排序 Top ${_models.length}',
+            child: _buildRankBars(_models, const [
+              Color(0xFFFBBF24),
+              Color(0xFFFB923C),
+              Color(0xFFA5B4FC),
+              Color(0xFF60A5FA),
+              Color(0xFF2DD4BF),
+            ]),
+          ),
+          const SizedBox(height: 14),
+        ],
+        if (_efforts.isNotEmpty) ...[
+          _sectionCard(
+            title: '推理强度分布',
+            subtitle: '按 reasoning_effort 统计 Token 与会话数',
+            child: _buildRankBars(_efforts, const [
+              Color(0xFFF472B6),
+              Color(0xFFA5B4FC),
+              Color(0xFF60A5FA),
+              Color(0xFF2DD4BF),
+            ]),
+          ),
+          const SizedBox(height: 14),
+        ],
+        if (_topProjects.isNotEmpty) ...[
+          _sectionCard(
+            title: '最活跃项目 Top ${_topProjects.length}',
+            subtitle: '按 Token 与会话数综合排序',
+            child: _buildRankBars(_topProjects, const [
+              Color(0xFF60A5FA),
+              Color(0xFF818CF8),
+              Color(0xFF2DD4BF),
+              Color(0xFF34D399),
+              Color(0xFFFBBF24),
+            ]),
+          ),
+          const SizedBox(height: 14),
+        ],
+        if (_topThreads.isNotEmpty)
+          _sectionCard(
+            title: 'Token 最高对话 Top ${_topThreads.length}',
+            subtitle: '展示消耗最高的会话明细',
+            child: Column(
+              children: List.generate(_topThreads.length, (i) {
+                final t = _topThreads[i];
+                return Padding(
+                  padding: EdgeInsets.only(bottom: i == _topThreads.length - 1 ? 0 : 10),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 22,
+                        height: 22,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: i < 3
+                              ? const Color(0xFFFBBF24).withValues(alpha: 0.18)
+                              : const Color(0xFF23232A),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '${i + 1}',
+                          style: TextStyle(
+                            color: i < 3 ? const Color(0xFFFBBF24) : const Color(0xFFA1A1AA),
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              t.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white, fontSize: 13),
+                            ),
+                            Text(
+                              [t.hostName, if (t.model.isNotEmpty) t.model].join(' · '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 11),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        _fmtTokens(t.tokens),
+                        style: const TextStyle(
+                          color: Color(0xFFFBBF24),
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildFunTab(String replyRatio) {
+    final totalWeek = _weekdayTotal + _weekendTotal;
+    final wdPct = totalWeek > 0 ? ((_weekdayTotal / totalWeek) * 100).round() : 0;
+    final wePct = totalWeek > 0 ? 100 - wdPct : 0;
+    final avgTokPerThread = _totalThreads > 0 && _tokensUsed > 0
+        ? _fmtTokens(_tokensUsed ~/ _totalThreads)
+        : '—';
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
+      children: [
+        Row(
+          children: [
+            _heroCard(
+              title: '夜猫子指数',
+              value: '$_nightPct%',
+              sub: '22:00-05:00 共 ${_fmtNum(_nightCount)} 次',
+              accent: const Color(0xFFA5B4FC),
+              icon: Icons.nightlight_round,
+            ),
+            const SizedBox(width: 10),
+            _heroCard(
+              title: '最长连胜',
+              value: _longestStreak > 0 ? '$_longestStreak 天' : '—',
+              sub: '当前连胜 $_currentStreak 天',
+              accent: const Color(0xFFFB923C),
+              icon: Icons.local_fire_department_rounded,
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            _heroCard(
+              title: '最高产单日',
+              value: _peakDayTotal > 0 ? _fmtNum(_peakDayTotal) : '—',
+              sub: _peakDay.isNotEmpty ? _peakDay : '暂无纪录',
+              accent: const Color(0xFF2DD4BF),
+              icon: Icons.emoji_events_rounded,
+            ),
+            const SizedBox(width: 10),
+            _heroCard(
+              title: '话痨比例',
+              value: replyRatio,
+              sub: '提问 : AI 回复',
+              accent: const Color(0xFFF472B6),
+              icon: Icons.record_voice_over_rounded,
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        _sectionCard(
+          title: '工作日 vs 周末',
+          subtitle: '工作日 $wdPct%（${_fmtNum(_weekdayTotal)}） · 周末 $wePct%（${_fmtNum(_weekendTotal)}）',
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(99),
+            child: SizedBox(
+              height: 14,
+              child: Row(
+                children: [
+                  Expanded(
+                    flex: math.max(1, wdPct),
+                    child: Container(color: const Color(0xFF60A5FA)),
+                  ),
+                  Expanded(
+                    flex: math.max(1, wePct),
+                    child: Container(color: const Color(0xFFF472B6)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        _sectionCard(
+          title: '更多趣味指标',
+          subtitle: '基于真实本地会话与 SQLite 记录聚合',
+          child: Column(
+            children: [
+              _funRow('单会话平均 Token', avgTokPerThread, const Color(0xFFFBBF24)),
+              _funRow('累计活跃天数', '$_activeDays 天', const Color(0xFF34D399)),
+              _funRow('最近活跃时刻', _latestActiveTime.isNotEmpty ? _latestActiveTime : '—', const Color(0xFF60A5FA)),
+              _funRow('置顶收藏会话', '$_pinnedThreads 个', const Color(0xFFA5B4FC)),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _funRow(String label, String value, Color accent) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      child: Row(
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(label, style: const TextStyle(color: Color(0xFFE4E4E7), fontSize: 13)),
+          ),
+          Text(
+            value,
+            style: TextStyle(
+              color: accent,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w700,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -963,7 +1234,6 @@ class _StackedBarPainter extends CustomPainter {
       }
     }
 
-    // Peak label at top right
     final peakTp = TextPainter(
       text: TextSpan(
         text: '峰值 ${_fmtShort(maxVal)}',
