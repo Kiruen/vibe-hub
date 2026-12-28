@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/app_updater.dart';
 
@@ -87,10 +88,20 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     }
   }
 
+  String _cleanReleaseNotes(String raw) {
+    final lines = raw
+        .split('\n')
+        .where((l) => !RegExp(r'^\s*\*{0,2}Full Changelog\*{0,2}\s*:', caseSensitive: false).hasMatch(l))
+        .toList();
+    final cleaned = lines.join('\n').trim();
+    return cleaned.isEmpty ? '日常修复与体验优化。' : cleaned;
+  }
+
   @override
   Widget build(BuildContext context) {
     final info = widget.info;
     final sizeLabel = _fmtBytes(_total > 0 ? _total : info.assetSize);
+    final notes = info.body.isNotEmpty ? _cleanReleaseNotes(info.body) : '';
     return AlertDialog(
       backgroundColor: const Color(0xFF16181F),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
@@ -121,7 +132,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                     style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
                   ),
                 ),
-              if (info.body.isNotEmpty)
+              if (notes.isNotEmpty)
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(10),
@@ -129,13 +140,23 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                     color: const Color(0xFF1E2029),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: Text(
-                    info.body,
-                    style: const TextStyle(
-                      color: Color(0xFFD4D4D8),
-                      fontSize: 12.5,
-                      height: 1.4,
+                  child: MarkdownBody(
+                    data: notes,
+                    shrinkWrap: true,
+                    styleSheet: MarkdownStyleSheet(
+                      p: const TextStyle(color: Color(0xFFD4D4D8), fontSize: 12.5, height: 1.45),
+                      h1: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700),
+                      h2: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                      h3: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5, fontWeight: FontWeight.w600),
+                      strong: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                      listBullet: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
+                      code: const TextStyle(color: Color(0xFF7DD3FC), backgroundColor: Color(0xFF111318), fontSize: 11.5),
                     ),
+                    onTapLink: (_, href, __) {
+                      if (href != null && href.isNotEmpty) {
+                        launchUrl(Uri.parse(href), mode: LaunchMode.externalApplication);
+                      }
+                    },
                   ),
                 ),
               if (_downloading) ...[
