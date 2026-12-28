@@ -988,17 +988,21 @@ class _HomeScreenState extends State<HomeScreen> {
                     color: const Color(0xFFA5B4FC),
                     backgroundColor: const Color(0xFF1C1C1E),
                     onRefresh: () => widget.client.reconnectNow(),
-                    child: _buildThreadList(sections),
+                    child: _buildThreadList(
+                      sections,
+                      bottomPadding: isDesktop ? 16 : 98,
+                    ),
                   ),
                 ),
               ],
             ),
-            Positioned(
-              left: 14,
-              right: 14,
-              bottom: 12,
-              child: _buildFloatingAskBar(),
-            ),
+            if (!isDesktop)
+              Positioned(
+                left: 14,
+                right: 14,
+                bottom: 12,
+                child: _buildFloatingAskBar(),
+              ),
           ],
         );
 
@@ -1787,7 +1791,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildThreadList(List<_ThreadSection> sections) {
+  Widget _buildThreadList(
+    List<_ThreadSection> sections, {
+    required double bottomPadding,
+  }) {
     if (!widget.client.initialized) {
       return const Center(child: CodexArcSpinner(size: 26, strokeWidth: 2.4));
     }
@@ -2014,7 +2021,7 @@ class _HomeScreenState extends State<HomeScreen> {
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       physics: const BouncingScrollPhysics(
           parent: AlwaysScrollableScrollPhysics()),
-      padding: EdgeInsets.fromLTRB(16, 8 * listScale, 16, 98),
+      padding: EdgeInsets.fromLTRB(16, 8 * listScale, 16, bottomPadding),
       itemCount: sections.length,
       itemBuilder: (context, idx) {
         final section = sections[idx];
