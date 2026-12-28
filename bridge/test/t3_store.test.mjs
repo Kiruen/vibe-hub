@@ -116,3 +116,28 @@ test('t3_store reports waiting runs and background command executions as active 
     cleanup();
   }
 });
+
+test('pages messages and tools with identical timestamps without dropping older replies', () => {
+  const { dir, db, cleanup } = makeTempT3Db();
+  const store = createT3Store(dir);
+  try {
+    const time = '2026-12-25T06:10:00.000Z';
+    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES ('t', 'p1', 'Timeline', 'codex', ?, ?, NULL, NULL, '{}')").run(time, time);
+    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES ('reply', 't', 'assistant', 0, ?, ?)").run(
+      time, JSON.stringify({ text: 'See the video' }),
+    );
+    const insert = db.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 't', 'command_execution', 'completed', ?, ?, '{}')");
+    for (let i = 0; i < 130; i++) insert.run(`command-${i}`, i, time);
+
+    const first = store.readThread('t3:t');
+    assert.equal(first.items.length, 120);
+    assert.equal(first.more, true);
+    const older = store.readThread('t3:t', first.before);
+    assert.equal(older.more, false);
+    assert.equal(older.items[0].text, 'See the video');
+    assert.equal(new Set([...older.items, ...first.items].map(item => item.id)).size, 131);
+  } finally {
+    store.close();
+    cleanup();
+  }
+});

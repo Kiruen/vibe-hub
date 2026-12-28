@@ -17,6 +17,18 @@ Widget _wrap(Widget child) {
 
 void main() {
   group('RichMarkdownView Widget Tests', () {
+    testWidgets('routes a desktop video embed to the file preview',
+        (tester) async {
+      String? openedPath;
+      await tester.pumpWidget(_wrap(RichMarkdownView(
+        data: '![双机位短片](C:/Projects/Example/camera.mp4)',
+        onTapLink: (_, href, _) => openedPath = href,
+      )));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('▶ 双机位短片', findRichText: true));
+      expect(openedPath, 'C:/Projects/Example/camera.mp4');
+    });
+
     testWidgets('renders fenced SVG natively and toggles source code view',
         (tester) async {
       const md = '''

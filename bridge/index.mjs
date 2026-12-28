@@ -1083,8 +1083,8 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
         reasoningEffort: t3.reasoningEffort || '',
         items: mergedItems,
         prompts: [],
-        more: false,
-        before: null,
+        more: t3.more,
+        before: t3.before,
       },
     };
   }
@@ -1910,6 +1910,12 @@ async function handleRequest(method, params, source, clientWs) {
     }
   }
   if (method === 'thread.older') {
+    if (String(threadId || '').startsWith('t3:')) {
+      if (!Number.isSafeInteger(params.before)) throw new Error('无效的历史分页位置');
+      const older = t3Store.readThread(threadId, params.before);
+      if (!older) throw new Error('历史分页已过期，请重新打开对话');
+      return { items: older.items, more: older.more, before: older.before };
+    }
     getRow(threadId);
     const appCursor = appCursors.resolve(threadId, params.before);
     const older = appCursor ? await fetchAppHistoryPage(threadId, appCursor) : page(threadId, params.before);

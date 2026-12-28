@@ -11,6 +11,19 @@ String preprocessMarkdownForDisplay(String raw) {
   if (raw.isEmpty) return raw;
   var s = raw;
 
+  // Desktop also uses Markdown image syntax to embed playable video files.
+  s = s.replaceAllMapped(
+    RegExp(
+      r'!\[([^\]\n]*)\]\((<?[^)\n]+?\.(?:mp4|m4v|mov|webm|mkv|ogv)(?:\?[^)\n>]*)?>?)\)',
+      caseSensitive: false,
+    ),
+    (match) {
+      final title = match.group(1)!.trim();
+      final target = match.group(2)!;
+      return '[▶ ${title.isEmpty ? '播放视频' : title}](${target.startsWith('<') ? target : '<$target>'})';
+    },
+  );
+
   // 0a. ChatGPT internal URL tokens: \uE200url\uE202LABEL\uE202HREF\uE201 -> [LABEL](HREF)
   s = s.replaceAllMapped(
     RegExp('\uE200url\uE202([^\uE201\uE202]+)\uE202([^\uE201\uE202]+)\uE201'),

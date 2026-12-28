@@ -2,6 +2,7 @@ import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { createCursorStore } from './history_lag.mjs';
 
 function guessAttachmentMime(filePath) {
   const lower = String(filePath || '').toLowerCase();
@@ -72,8 +73,9 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let activeRunsStmt = null;
   let nativeThreadsStmt = null;
   let threadStmt = null;
-  let msgsStmt = null;
-  let turnItemsStmt = null;
+  let timelineStmt = null;
+  const cursors = createCursorStore();
+  const pageSize = 120;
   let cachedListVersion = '';
   let cachedList = [];
   let cachedActiveVersion = '';
@@ -150,20 +152,27 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         WHERE t.thread_id = ?
         LIMIT 1
       `);
-      msgsStmt = db.prepare(`
-        SELECT message_id, role, streaming, created_at, payload_json
-        FROM orchestration_v2_projection_messages
-        WHERE thread_id = ?
-        ORDER BY created_at DESC
-        LIMIT 150
-      `);
-      turnItemsStmt = db.prepare(`
-        SELECT turn_item_id, type, status, updated_at, payload_json
-        FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ?
-          AND type IN ('reasoning', 'command_execution', 'dynamic_tool', 'file_change', 'web_search', 'file_search')
-        ORDER BY updated_at DESC
-        LIMIT 80
+      timelineStmt = db.prepare(`
+        WITH timeline AS (
+          SELECT message_id, NULL AS turn_item_id, role, streaming, created_at,
+                 NULL AS type, NULL AS status, NULL AS updated_at, payload_json,
+                 created_at AS sort_key, 'm:' || message_id AS item_key
+          FROM orchestration_v2_projection_messages WHERE thread_id = ?
+          UNION ALL
+          SELECT NULL, turn_item_id, NULL, NULL, NULL, type, status, updated_at, payload_json,
+                 CASE WHEN json_valid(payload_json) THEN
+                   CASE WHEN type = 'dynamic_tool' AND payload_json LIKE '%htmlRender%' THEN
+                     COALESCE(json_extract(payload_json, '$.completedAt'),
+                              json_extract(payload_json, '$.startedAt'), updated_at)
+                   ELSE COALESCE(json_extract(payload_json, '$.createdAt'), updated_at) END
+                 ELSE updated_at END,
+                 't:' || turn_item_id
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ?
+            AND type IN ('reasoning', 'command_execution', 'dynamic_tool', 'file_change', 'web_search', 'file_search')
+        )
+        SELECT * FROM timeline WHERE (sort_key, item_key) < (?, ?)
+        ORDER BY sort_key DESC, item_key DESC LIMIT ?
       `);
       return true;
     } catch {
@@ -182,7 +191,6 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           AND type = 'dynamic_tool'
           AND payload_json LIKE '%htmlRender%'
         ORDER BY ordinal ASC
-        LIMIT 60
       `);
       const rows = stmt.all(rawId);
       const renders = [];
@@ -288,18 +296,24 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  function readThread(prefixedId) {
+  function readThread(prefixedId, before = null) {
     const rawId = String(prefixedId || '').replace(/^t3:/, '');
     if (!rawId) return null;
     const version = getDbVersion();
     const hit = cachedThreads.get(rawId);
-    if (version && hit && hit.version === version) return hit.value;
+    if (before === null && version && hit && hit.version === version) return hit.value;
     if (!ensureDb()) return null;
     try {
       const row = threadStmt.get(rawId);
       if (!row) return null;
-      const msgRows = msgsStmt.all(rawId).reverse();
-      const renders = listHtmlRenders(rawId);
+      const cursor = before === null ? { sortKey: '~', itemKey: '~' } : cursors.resolve(rawId, before);
+      if (!cursor) return null;
+      const rows = timelineStmt.all(rawId, rawId, cursor.sortKey, cursor.itemKey, pageSize + 1);
+      const visible = rows.slice(0, pageSize);
+      const oldest = visible.at(-1);
+      const more = rows.length > pageSize;
+      const order = new Map(visible.map((entry, index) => [entry.item_key, index]));
+      const msgRows = visible.filter(entry => entry.message_id !== null);
       const timeline = [];
       for (const m of msgRows) {
         let payload = null;
@@ -357,7 +371,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         if (!text && attachments.length === 0 && annotations.length === 0) continue;
         const role = m.role === 'user' ? 'user' : 'assistant';
         timeline.push({
-          sortKey: String(m.created_at || ''),
+          order: order.get(m.item_key),
           item: {
             id: String(m.message_id || `t3m-${timeline.length}`),
             ...(String(m.message_id).startsWith('m-local-') ? { clientId: m.message_id } : {}),
@@ -372,7 +386,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         });
       }
       // Include intermediate thinking (reasoning) and tool operations so active/past T3 turns show full progress
-      const tItems = turnItemsStmt ? turnItemsStmt.all(rawId).reverse() : [];
+      const tItems = visible.filter(entry => entry.turn_item_id !== null);
       for (const ti of tItems) {
         let p = {};
         try {
@@ -387,7 +401,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           const rText = String(p.text || p.summary || p.content || '').trim();
           if (!rText) continue;
           timeline.push({
-            sortKey: String(p.createdAt || ti.updated_at || ''),
+            order: order.get(ti.item_key),
             item: {
               id: String(ti.turn_item_id),
               kind: 'reasoning',
@@ -414,7 +428,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           else if (p.text && typeof p.text === 'string') detailParts.push(p.text.slice(0, 1200));
           const detailStr = detailParts.join('\n\n').slice(0, 1500);
           timeline.push({
-            sortKey: String(p.createdAt || ti.updated_at || ''),
+            order: order.get(ti.item_key),
             item: {
               id: String(ti.turn_item_id),
               kind: 'tool',
@@ -427,9 +441,12 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           });
         }
       }
-      for (const hr of renders) {
+      const hasRenders = tItems.some(ti => ti.type === 'dynamic_tool' && ti.payload_json?.includes('htmlRender'));
+      for (const hr of hasRenders ? listHtmlRenders(rawId) : []) {
+        const index = order.get(`t:${hr.id}`);
+        if (index === undefined) continue;
         timeline.push({
-          sortKey: hr.createdAt,
+          order: index,
           item: {
             id: `t3html-${hr.attachmentId}`,
             kind: 'assistant',
@@ -439,7 +456,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           },
         });
       }
-      timeline.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+      timeline.sort((a, b) => b.order - a.order);
       const items = timeline.map((x) => x.item);
       let model = '';
       let reasoningEffort = '';
@@ -467,12 +484,12 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         reasoningEffort,
         status: isActive ? 'active' : 'idle',
         activeSince: activeSince > 0 ? activeSince : null,
-        items: items.slice(-80),
+        items,
         prompts: [],
-        more: false,
-        before: null,
+        more,
+        before: more ? cursors.remember(rawId, { sortKey: oldest.sort_key, itemKey: oldest.item_key }) : null,
       };
-      if (version) {
+      if (version && before === null) {
         if (cachedThreads.size >= 40) {
           cachedThreads.delete(cachedThreads.keys().next().value);
         }
