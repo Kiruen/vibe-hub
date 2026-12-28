@@ -689,6 +689,7 @@ function totalMessagesCount() {
 }
 
 let cachedStatsPayload = null;
+const threadActiveSince = new Map();
 let cachedStatsAt = 0;
 let cachedStatsTokenBreakdown = { input: 0, cachedInput: 0, cacheWrite: 0, output: 0, reasoning: 0, total: 0 };
 function buildActivityStats() {
@@ -1152,9 +1153,21 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
   const ovMeta = threadOverlayMeta.get(threadId);
   const lastProv = threadLastProvider.get(threadId) || ovMeta?.provider || '';
   const status = row.archived ? 'archived' : isThreadActive(threadId) ? 'active' : 'idle';
-  const activeSince = status === 'active' && lastProv !== 'antigravity' && recentlyStarted(lastTurn)
-    ? toSeconds(lastTurn.started_at)
-    : 0;
+  let activeSince = 0;
+  if (status === 'active') {
+    const turnStart = lastTurn?.status === 'inProgress' ? toSeconds(lastTurn.started_at) : 0;
+    if (turnStart > 0) {
+      activeSince = turnStart;
+      threadActiveSince.set(threadId, activeSince);
+    } else if (threadActiveSince.has(threadId)) {
+      activeSince = threadActiveSince.get(threadId);
+    } else {
+      activeSince = Math.floor(Date.now() / 1000);
+      threadActiveSince.set(threadId, activeSince);
+    }
+  } else {
+    threadActiveSince.delete(threadId);
+  }
   return {
     thread: {
       id: threadId,
