@@ -71,7 +71,8 @@ class VibeFloatingBallOverlay(
         ballSize,
         overlayType(),
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
         PixelFormat.TRANSLUCENT,
     ).apply {
         gravity = Gravity.TOP or Gravity.START
@@ -166,11 +167,14 @@ class VibeFloatingBallOverlay(
             runCatching { wm.updateViewLayout(v, ballParams) }
         }
         renderBall()
-        if (panelExpanded) renderPanelContent()
+        if (panelExpanded) {
+            positionPanel()
+            renderPanelContent()
+        }
     }
 
     fun resetPosition() {
-        prefs.edit().remove("onRight").remove("yRatio").remove("xRatio").apply()
+        prefs.edit().remove("onRight").remove("yRatio").remove("xRatio").remove("ballFreeX").remove("ballFreeY").apply()
         restorePosition()
         ballView?.let { runCatching { wm.updateViewLayout(it, ballParams) } }
         if (panelExpanded) positionPanel()
@@ -195,6 +199,8 @@ class VibeFloatingBallOverlay(
     fun hide() {
         cancelTimers()
         gesture.reset()
+        jarvisRecording = false
+        holdCancelledBySlide = false
         snapAnimator?.cancel()
         collapsePanel()
         dismissRing()
@@ -214,7 +220,10 @@ class VibeFloatingBallOverlay(
         lastSnapshot = snapshot
         if (ballView == null) return
         renderBall()
-        if (panelExpanded) renderPanelContent()
+        if (panelExpanded) {
+            positionPanel()
+            renderPanelContent()
+        }
     }
 
     fun setJarvisState(state: Map<*, *>) {
@@ -226,7 +235,10 @@ class VibeFloatingBallOverlay(
             dismissRing()
         }
         renderBall()
-        if (panelExpanded) renderPanelContent()
+        if (panelExpanded) {
+            positionPanel()
+            renderPanelContent()
+        }
     }
 
     private fun buildBall() {
@@ -325,8 +337,12 @@ class VibeFloatingBallOverlay(
                     }
                     if (gesture.state == FloatingBallPressGesture.State.DRAGGING) {
                         val (sw, sh) = screenSize()
-                        ballParams.x = (startWinX + dx).toInt().coerceIn(0, (sw - ballSize).coerceAtLeast(0))
-                        ballParams.y = (startWinY + dy).toInt().coerceIn(dp(28), (sh - ballSize - dp(28)).coerceAtLeast(dp(28)))
+                        val minX = -ballSize + dp(18)
+                        val maxX = sw - dp(18)
+                        val minY = -ballSize + dp(18)
+                        val maxY = sh - dp(18)
+                        ballParams.x = (startWinX + dx).toInt().coerceIn(minX, maxX)
+                        ballParams.y = (startWinY + dy).toInt().coerceIn(minY, maxY)
                         runCatching { wm.updateViewLayout(view, ballParams) }
                     }
                     true
@@ -498,15 +514,17 @@ class VibeFloatingBallOverlay(
     private fun positionPanel() {
         val (sw, sh) = screenSize()
         val estimatedH = dp(310)
-        // Prefer placing horizontally next to the ball's side
+        // Prefer placing horizontally centered, clamped strictly on screen even if ball is out-of-bounds
         panelParams.x = ((sw - panelWidth) / 2).coerceAtLeast(dp(12))
         val belowY = ballParams.y + ballSize + dp(10)
         val aboveY = ballParams.y - estimatedH - dp(10)
-        panelParams.y = when {
+        val rawY = when {
             belowY + estimatedH <= sh - dp(24) -> belowY
             aboveY >= dp(36) -> aboveY
             else -> dp(72)
         }
+        val maxY = (sh - estimatedH - dp(24)).coerceAtLeast(dp(36))
+        panelParams.y = rawY.coerceIn(dp(36), maxY)
         panelView?.let { runCatching { wm.updateViewLayout(it, panelParams) } }
     }
 
@@ -538,11 +556,12 @@ class VibeFloatingBallOverlay(
             collapsePanel()
             onEvent("onOpenApp", null)
         })
-        header.addView(pillButton("关闭", Color.rgb(161, 161, 170)) {
-            collapsePanel()
-        }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = dp(6)
-        })
+        header.addView(
+            pillButton("关闭", Color.rgb(161, 161, 170)) {
+                collapsePanel()
+            },
+            LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) },
+        )
         panel.addView(header)
 
         // Gauges Row
@@ -784,27 +803,29 @@ class VibeFloatingBallOverlay(
     }
 
     private fun saveFreePosition(x: Int, y: Int) {
-        val (sw, sh) = screenSize()
-        val xRatio = (x.toFloat() / sw.coerceAtLeast(1).toFloat()).coerceIn(0f, 0.95f)
-        val yRatio = (y.toFloat() / sh.coerceAtLeast(1).toFloat()).coerceIn(0.08f, 0.85f)
+        val (sw, _) = screenSize()
         prefs.edit()
             .putBoolean("onRight", x + ballSize / 2 > sw / 2)
-            .putFloat("xRatio", xRatio)
-            .putFloat("yRatio", yRatio)
+            .putInt("ballFreeX", x)
+            .putInt("ballFreeY", y)
             .apply()
     }
 
     private fun restorePosition() {
         val (sw, sh) = screenSize()
-        val yRatio = prefs.getFloat("yRatio", 0.34f).coerceIn(0.08f, 0.85f)
-        if (!edgeSnapEnabled && prefs.contains("xRatio")) {
-            val xRatio = prefs.getFloat("xRatio", 0.85f).coerceIn(0f, 0.95f)
-            ballParams.x = (sw * xRatio).toInt().coerceIn(0, (sw - ballSize).coerceAtLeast(0))
+        val minX = -ballSize + dp(18)
+        val maxX = sw - dp(18)
+        val minY = -ballSize + dp(18)
+        val maxY = sh - dp(18)
+        if (!edgeSnapEnabled && prefs.contains("ballFreeX") && prefs.contains("ballFreeY")) {
+            ballParams.x = prefs.getInt("ballFreeX", sw - ballSize - edgeMargin).coerceIn(minX, maxX)
+            ballParams.y = prefs.getInt("ballFreeY", (sh * 0.34f).toInt()).coerceIn(minY, maxY)
         } else {
             val onRight = prefs.getBoolean("onRight", true)
+            val yRatio = prefs.getFloat("yRatio", 0.34f).coerceIn(0.08f, 0.85f)
             ballParams.x = if (onRight) (sw - ballSize - edgeMargin).coerceAtLeast(edgeMargin) else edgeMargin
+            ballParams.y = (sh * yRatio).toInt().coerceIn(dp(48), (sh - ballSize - dp(48)).coerceAtLeast(dp(48)))
         }
-        ballParams.y = (sh * yRatio).toInt().coerceIn(dp(48), (sh - ballSize - dp(48)).coerceAtLeast(dp(48)))
     }
 
     private fun cancelTimers() {

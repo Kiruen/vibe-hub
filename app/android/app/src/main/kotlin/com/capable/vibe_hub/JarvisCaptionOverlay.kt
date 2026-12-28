@@ -76,6 +76,7 @@ class JarvisCaptionOverlay(
         windowEnabled = prefs.getBoolean("jarvisWindowEnabled", true)
         windowPinned = prefs.getBoolean("jarvisWindowPinned", false)
         if (!windowEnabled) {
+            dismissedManually = false
             handler.removeCallbacks(autoHideRunnable)
             detach()
             return
@@ -201,9 +202,9 @@ class JarvisCaptionOverlay(
 
         val closeTv = TextView(context).apply {
             text = "×"
-            textSize = 14f
+            textSize = 15f
             setTextColor(Color.rgb(161, 161, 170))
-            setPadding(dp(6), 0, dp(2), 0)
+            setPadding(dp(10), dp(4), dp(4), dp(4))
             setOnClickListener {
                 dismissedManually = true
                 handler.removeCallbacks(autoHideRunnable)

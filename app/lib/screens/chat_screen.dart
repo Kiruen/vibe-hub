@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../models/chat_timeline.dart';
 import '../services/codex_client.dart';
+import '../services/floating_ball_service.dart';
 import '../services/attachment_drafts.dart';
 import '../services/draft_clipboard.dart';
 import '../services/thread_notes.dart';
@@ -453,6 +454,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
       }
     });
+    if (!_isDraft && _threadId.isNotEmpty) {
+      FloatingBallService.of(widget.client).activeChatKey = '$_activeHostId::$_threadId';
+    }
     if (_isDraft) {
       _loading = false;
       final action = widget.initialAction;
@@ -656,6 +660,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _queueRetryDelay?.cancel();
     widget.client.removeThreadEventListener(_onThreadEvent);
     if (_threadId.isNotEmpty) {
+      final fb = FloatingBallService.of(widget.client);
+      if (fb.activeChatKey == '$_activeHostId::$_threadId') {
+        fb.activeChatKey = null;
+      }
       unawaited(widget.client.unsubscribeThread(_activeHostId, _threadId));
     }
     _scrollCtrl.dispose();
@@ -2125,9 +2133,29 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               },
             ),
           if (_status == 'active')
-            const Padding(
-              padding: EdgeInsets.only(right: 4),
-              child: CodexArcSpinner(size: 18, strokeWidth: 2),
+            GestureDetector(
+              onTap: () => unawaited(_silentResync()),
+              child: Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CodexArcSpinner(size: 14, strokeWidth: 1.8),
+                    if (_activeSince != null) ...[
+                      const SizedBox(width: 4),
+                      Text(
+                        '${DateTime.now().difference(_activeSince!).inSeconds.clamp(0, 864000)}s',
+                        style: const TextStyle(
+                          color: Color(0xFF2DD4BF),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             )
           else
             GestureDetector(
@@ -3548,109 +3576,377 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Widget _buildRunningTaskStrip() {
     if (_status != 'active') return const SizedBox.shrink();
-    ChatItem? runningTool;
+    final runningTools = <ChatItem>[];
     bool hasStreamingReasoning = false;
     bool hasStreamingAssistant = false;
     for (int i = _items.length - 1; i >= 0; i--) {
       final it = _items[i];
       if (!it.isStreaming) continue;
-      if (it.kind == 'tool' && runningTool == null) {
-        runningTool = it;
-        break;
+      if (it.kind == 'tool') {
+        runningTools.add(it);
+      } else if (it.kind == 'reasoning') {
+        hasStreamingReasoning = true;
+      } else if (it.kind == 'assistant') {
+        hasStreamingAssistant = true;
       }
-      if (it.kind == 'reasoning') hasStreamingReasoning = true;
-      if (it.kind == 'assistant') hasStreamingAssistant = true;
     }
 
-    final label = runningTool != null
-        ? ((runningTool.title?.trim().isNotEmpty == true)
-            ? runningTool.title!.trim()
-            : (runningTool.text.trim().isNotEmpty
-                ? runningTool.text.trim()
-                : '正在执行工具任务…'))
-        : hasStreamingReasoning
-            ? '正在思考中…'
-            : hasStreamingAssistant
-                ? '正在生成回复…'
-                : '正在运行任务…';
-    final detailSnippet = runningTool?.detail?.trim().replaceAll(RegExp(r'\s+'), ' ') ?? '';
+    String itemLabel(ChatItem it) {
+      final t = it.title?.trim() ?? '';
+      if (t.isNotEmpty) return t;
+      final tx = it.text.trim();
+      if (tx.isNotEmpty) return tx;
+      return '执行工具任务';
+    }
+
+    String itemDetail(ChatItem it) {
+      final d = it.detail?.trim().replaceAll(RegExp(r'\s+'), ' ') ?? '';
+      return d;
+    }
+
+    final lines = <({String text, ChatItem? item})>[];
+    for (final t in runningTools.take(2)) {
+      final lbl = itemLabel(t);
+      final det = itemDetail(t);
+      lines.add((
+        text: det.isNotEmpty ? '$lbl · $det' : lbl,
+        item: t,
+      ));
+    }
+    if (runningTools.length > 2) {
+      lines.add((
+        text: '另有 ${runningTools.length - 2} 项任务运行中…',
+        item: runningTools.first,
+      ));
+    } else if (lines.isEmpty && hasStreamingReasoning) {
+      lines.add((text: '正在思考中…', item: null));
+    } else if (lines.isEmpty && hasStreamingAssistant) {
+      lines.add((text: '正在生成回复…', item: null));
+    } else if (lines.isEmpty) {
+      lines.add((text: '等待后端响应…', item: null));
+    }
+
+    final primaryTool = runningTools.isNotEmpty ? runningTools.first : null;
+
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        _openRunningTasksSheet(
+          runningTools: runningTools,
+          hasStreamingReasoning: hasStreamingReasoning,
+          hasStreamingAssistant: hasStreamingAssistant,
+        );
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: const Color(0xFF141720),
+          borderRadius: BorderRadius.circular(13),
+          border: Border.all(
+            color: const Color(0xFF2DD4BF).withValues(alpha: 0.28),
+            width: 0.7,
+          ),
+        ),
+        child: Row(
+          children: [
+            const CodexArcSpinner(size: 11, strokeWidth: 1.5),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (int i = 0; i < lines.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 1.5),
+                    Text(
+                      lines[i].text,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: i == 0
+                            ? const Color(0xFFE4E4E7)
+                            : const Color(0xFFA1A1AA),
+                        fontSize: i == 0 ? 10.5 : 9.8,
+                        height: 1.15,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 4),
+            const Icon(
+              Icons.open_in_full_rounded,
+              size: 12,
+              color: Color(0xFF71717A),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openRunningTasksSheet({
+    required List<ChatItem> runningTools,
+    required bool hasStreamingReasoning,
+    required bool hasStreamingAssistant,
+  }) {
+    String itemLabel(ChatItem it) {
+      final t = it.title?.trim() ?? '';
+      if (t.isNotEmpty) return t;
+      final tx = it.text.trim();
+      if (tx.isNotEmpty) return tx;
+      return '执行工具任务';
+    }
+
+    ChatItem? latestReasoning;
+    ChatItem? latestAssistant;
+    for (int i = _items.length - 1; i >= 0; i--) {
+      final it = _items[i];
+      if (!it.isStreaming) continue;
+      if (latestReasoning == null && it.kind == 'reasoning') latestReasoning = it;
+      if (latestAssistant == null && it.kind == 'assistant') latestAssistant = it;
+    }
     final elapsedSec = _activeSince != null
         ? DateTime.now().difference(_activeSince!).inSeconds.clamp(0, 864000)
         : null;
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
-      child: GestureDetector(
-        onTap: () {
-          if (runningTool != null) {
-            _openToolDetailSheet(runningTool, label);
-          } else {
-            unawaited(_silentResync());
-          }
-        },
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: BoxDecoration(
-            color: const Color(0xFF141720),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: const Color(0xFF2DD4BF).withValues(alpha: 0.32),
-              width: 0.8,
-            ),
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF14151A),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(ctx).size.height * 0.65,
           ),
-          child: Row(
-            children: [
-              const CodexArcSpinner(size: 12, strokeWidth: 1.6),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF3F3F46),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
                   children: [
-                    Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Color(0xFFE4E4E7),
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
+                    const CodexArcSpinner(size: 14, strokeWidth: 1.8),
+                    const SizedBox(width: 8),
+                    const Text(
+                      '运行中任务详情',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                    if (detailSnippet.isNotEmpty)
+                    if (elapsedSec != null) ...[
+                      const SizedBox(width: 8),
                       Text(
-                        detailSnippet,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        '${elapsedSec}s',
                         style: const TextStyle(
-                          color: Color(0xFF8E8E93),
-                          fontSize: 10.5,
-                          fontFamily: 'monospace',
+                          color: Color(0xFF2DD4BF),
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: [FontFeature.tabularFigures()],
                         ),
                       ),
+                    ],
+                    const Spacer(),
+                    IconButton(
+                      tooltip: '刷新同步',
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        unawaited(_silentResync());
+                      },
+                      icon: const Icon(Icons.refresh_rounded,
+                          size: 18, color: Color(0xFFA1A1AA)),
+                    ),
                   ],
                 ),
-              ),
-              if (elapsedSec != null) ...[
-                const SizedBox(width: 8),
-                Text(
-                  '${elapsedSec}s',
-                  style: const TextStyle(
-                    color: Color(0xFF2DD4BF),
-                    fontSize: 11,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                const SizedBox(height: 8),
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      if (runningTools.isNotEmpty) ...[
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Text(
+                            '正在执行的工具 (${runningTools.length})',
+                            style: const TextStyle(
+                              color: Color(0xFFA1A1AA),
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ),
+                        for (final it in runningTools)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(12),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _openToolDetailSheet(it, itemLabel(it));
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF1C1E26),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: const Color(0xFF2E313D),
+                                    width: 0.7,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        const CodexArcSpinner(
+                                            size: 11, strokeWidth: 1.5),
+                                        const SizedBox(width: 7),
+                                        Expanded(
+                                          child: Text(
+                                            itemLabel(it),
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ),
+                                        const Icon(
+                                          Icons.chevron_right_rounded,
+                                          size: 16,
+                                          color: Color(0xFF71717A),
+                                        ),
+                                      ],
+                                    ),
+                                    if (it.detail?.trim().isNotEmpty == true) ...[
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        it.detail!.trim(),
+                                        maxLines: 4,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Color(0xFF9CA3AF),
+                                          fontSize: 11.5,
+                                          fontFamily: 'monospace',
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                      if (hasStreamingReasoning && latestReasoning != null) ...[
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 6),
+                          child: Text(
+                            '当前思考过程',
+                            style: TextStyle(
+                              color: Color(0xFFA1A1AA),
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          margin: const EdgeInsets.only(bottom: 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF171B26),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: const Color(0xFF3B82F6).withValues(alpha: 0.35),
+                              width: 0.7,
+                            ),
+                          ),
+                          child: Text(
+                            latestReasoning.text.trim().isNotEmpty
+                                ? latestReasoning.text.trim()
+                                : '正在思考中…',
+                            maxLines: 6,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFFCBD5E1),
+                              fontSize: 12,
+                              height: 1.35,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (hasStreamingAssistant && latestAssistant != null) ...[
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 6),
+                          child: Text(
+                            '正在生成的回复预览',
+                            style: TextStyle(
+                              color: Color(0xFFA1A1AA),
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1C1E26),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            latestAssistant.text.trim().isNotEmpty
+                                ? latestAssistant.text.trim()
+                                : '正在输出回复…',
+                            maxLines: 6,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFFE4E4E7),
+                              fontSize: 12,
+                              height: 1.35,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (runningTools.isEmpty &&
+                          !hasStreamingReasoning &&
+                          !hasStreamingAssistant)
+                        Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1C1E26),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            '当前回合状态为运行中，暂未收到具体工具条目。可点击右上角刷新同步最新进度。\n主机：$_activeHostId · 对话：$_threadId',
+                            style: const TextStyle(
+                              color: Color(0xFFA1A1AA),
+                              fontSize: 12,
+                              height: 1.45,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
               ],
-              const SizedBox(width: 4),
-              Icon(
-                runningTool != null
-                    ? Icons.open_in_full_rounded
-                    : Icons.refresh_rounded,
-                size: 13,
-                color: const Color(0xFF71717A),
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -4416,21 +4712,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _ => raw,
         };
 
-    String selectedModelPillText() {
-      if (_isDraft && _selectedProvider == 't3') return 'T3 · 项目模型';
-      final parts = <String>[];
+    String selectedProviderLabel() {
+      if (_isDraft && _selectedProvider == 't3') return 'T3';
+      return _selectedProvider == 'antigravity' ? 'Antigravity' : 'Codex';
+    }
+
+    String selectedModelSubText() {
+      if (_isDraft && _selectedProvider == 't3') return '项目模型';
       final isExplicitModel = _selectedModel != null;
-      if (_selectedProvider == 'antigravity') {
-        parts.add('Antigravity');
-        parts.add(_selectedModel ?? _resolveDefaultModelName('antigravity'));
-      } else {
-        parts.add('Codex');
-        parts.add(_selectedModel ?? _resolveDefaultModelName('codex'));
-      }
+      final base = _selectedProvider == 'antigravity'
+          ? (_selectedModel ?? _resolveDefaultModelName('antigravity'))
+          : (_selectedModel ?? _resolveDefaultModelName('codex'));
       final efRaw = _selectedEffort ??
           (_selectedProvider == 'codex' && hostDefaultEffort.isNotEmpty
               ? hostDefaultEffort
               : null);
+      final parts = <String>[base];
       if (efRaw != null && efRaw.isNotEmpty) {
         parts.add(effortLabel(efRaw));
       }
@@ -4544,20 +4841,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
           ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(18, 0, 18, 4),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 5),
           child: Row(
             children: [
-              Flexible(
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 148),
                 child: Container(
                   padding: EdgeInsets.fromLTRB(
-                      10, 4, hasCustomModel ? 6 : 10, 4),
+                      9, 4, hasCustomModel ? 5 : 9, 4),
                   decoration: BoxDecoration(
                     color: _selectedProvider == 'antigravity'
                         ? const Color(0xFF172554)
                         : hasCustomModel
                             ? const Color(0xFF1A2E26)
                             : const Color(0xFF16161A),
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(13),
                     border: Border.all(
                       color: _selectedProvider == 'antigravity'
                           ? const Color(0xFF3B82F6)
@@ -4573,33 +4871,56 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       Flexible(
                         child: GestureDetector(
                           onTap: _openModelEffortSheet,
-                          child: Row(
+                          child: Column(
                             mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Icon(
-                                _selectedProvider == 'antigravity'
-                                    ? Icons.auto_awesome_rounded
-                                    : Icons.bolt_rounded,
-                                size: 13,
-                                color: _selectedProvider == 'antigravity'
-                                    ? const Color(0xFF60A5FA)
-                                    : hasCustomModel
-                                        ? const Color(0xFF34D399)
-                                        : const Color(0xFFA1A1AA),
-                              ),
-                              const SizedBox(width: 5),
-                              Flexible(
-                                child: Text(
-                                  selectedModelPillText(),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: hasCustomModel
-                                        ? Colors.white
-                                        : const Color(0xFFD4D4D8),
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w500,
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    _selectedProvider == 'antigravity'
+                                        ? Icons.auto_awesome_rounded
+                                        : Icons.bolt_rounded,
+                                    size: 10.5,
+                                    color: _selectedProvider == 'antigravity'
+                                        ? const Color(0xFF60A5FA)
+                                        : hasCustomModel
+                                            ? const Color(0xFF34D399)
+                                            : const Color(0xFFA1A1AA),
                                   ),
+                                  const SizedBox(width: 3),
+                                  Flexible(
+                                    child: Text(
+                                      selectedProviderLabel(),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: _selectedProvider == 'antigravity'
+                                            ? const Color(0xFF93C5FD)
+                                            : hasCustomModel
+                                                ? const Color(0xFF6EE7B7)
+                                                : const Color(0xFFA1A1AA),
+                                        fontSize: 9.5,
+                                        height: 1.1,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 1.5),
+                              Text(
+                                selectedModelSubText(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: hasCustomModel
+                                      ? Colors.white
+                                      : const Color(0xFFD4D4D8),
+                                  fontSize: 10.5,
+                                  height: 1.15,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
                             ],
@@ -4607,7 +4928,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ),
                       ),
                       if (hasCustomModel) ...[
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 4),
                         GestureDetector(
                           onTap: () {
                             HapticFeedback.selectionClick();
@@ -4620,7 +4941,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           child: const Padding(
                             padding: EdgeInsets.all(2),
                             child: Icon(Icons.close_rounded,
-                                size: 13.5, color: Color(0xFFA1A1AA)),
+                                size: 12.5, color: Color(0xFFA1A1AA)),
                           ),
                         ),
                       ],
@@ -4628,40 +4949,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-              if (_status == 'active' && _activeSince != null) ...[
+              if (_status == 'active') ...[
                 const SizedBox(width: 8),
-                GestureDetector(
-                  onTap: () => unawaited(_silentResync()),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF18181D),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                          color: const Color(0xFF27272A), width: 0.7),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const CodexArcSpinner(size: 11, strokeWidth: 1.5),
-                        const SizedBox(width: 5),
-                        Text(
-                          '运行中 ${DateTime.now().difference(_activeSince!).inSeconds.clamp(0, 864000)}s',
-                          style: const TextStyle(
-                            color: Color(0xFFA1A1AA),
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+                Expanded(child: _buildRunningTaskStrip()),
               ],
             ],
           ),
         ),
-        _buildRunningTaskStrip(),
         _buildPendingMentionsBar(),
         _buildPendingAttachmentsBar(),
         Padding(

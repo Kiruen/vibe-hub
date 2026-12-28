@@ -70,6 +70,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final fb = FloatingBallService.of(widget.client);
     fb.onOpenJarvis = _openJarvis;
     fb.onOpenThread = (hostId, threadId) {
+      final key = '$hostId::$threadId';
+      if (fb.activeChatKey == key) return;
       final target = widget.client.allThreads
           .where((t) => t.hostId == hostId && t.id == threadId)
           .firstOrNull;
@@ -163,6 +165,9 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     JarvisSession.of(widget.client).openScreen = null;
+    final fb = FloatingBallService.of(widget.client);
+    fb.onOpenJarvis = null;
+    fb.onOpenThread = null;
     _quickDraftTimer?.cancel();
     _quickAskCtrl.removeListener(_onQuickDraftChanged);
     _searchCtrl.dispose();

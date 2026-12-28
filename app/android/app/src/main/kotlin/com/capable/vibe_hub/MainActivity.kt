@@ -113,10 +113,21 @@ class MainActivity : FlutterActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra("jarvis_open", false)) voice?.open()
+        setIntent(intent)
+        handleLaunchExtras(intent)
+    }
+
+    private fun handleLaunchExtras(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra("jarvis_open", false)) {
+            intent.removeExtra("jarvis_open")
+            voice?.open()
+        }
         val openHostId = intent.getStringExtra("open_host_id")
         val openThreadId = intent.getStringExtra("open_thread_id")
         if (!openHostId.isNullOrEmpty() && !openThreadId.isNullOrEmpty()) {
+            intent.removeExtra("open_host_id")
+            intent.removeExtra("open_thread_id")
             floatingBallChannel?.invokeMethod(
                 "onOpenThread",
                 mapOf("hostId" to openHostId, "threadId" to openThreadId),
@@ -190,6 +201,10 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(null)
                 }
+                "consumePendingLaunch" -> {
+                    handleLaunchExtras(intent)
+                    result.success(null)
+                }
                 "getSettings" -> {
                     result.success(
                         mapOf(
@@ -224,6 +239,7 @@ class MainActivity : FlutterActivity() {
                 "resetPosition" -> {
                     prefs.edit()
                         .remove("onRight").remove("yRatio").remove("xRatio")
+                        .remove("ballFreeX").remove("ballFreeY")
                         .remove("jarvisWinX").remove("jarvisWinY")
                         .apply()
                     FloatingBallService.instance?.resetPosition()

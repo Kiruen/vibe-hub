@@ -57,8 +57,11 @@ class JarvisSession extends ChangeNotifier {
   int finalCount = 0, acceptedCount = 0;
   bool _starting = false, screenOpen = false;
   bool _pttMode = false, _pttWasActive = false, _pttStopAfterReply = false;
+  bool _pttFinalizing = false;
+  int _pttSeq = 0;
+  Completer<void>? _pttTailCompleter;
   String _pttBuffer = '';
-  bool get pushToTalkActive => _pttMode;
+  bool get pushToTalkActive => _pttMode || _pttFinalizing;
   Future<void>? _initializing;
   VoidCallback? openScreen;
 
@@ -412,6 +415,15 @@ class JarvisSession extends ChangeNotifier {
       unawaited(interruptSpeech());
     }
     partial = value;
+    if (_pttMode) {
+      final combined = _combinePttText(_pttBuffer, value);
+      if (combined.isNotEmpty) heard = combined;
+      status = value.isEmpty
+          ? (_pttBuffer.isNotEmpty ? '已听清 · 松开发送' : '长按说话中')
+          : '转写中 · 松开发送';
+      changed();
+      return;
+    }
     if (!_utterance.isEmpty) {
       _scheduleUtterance(streaming: streaming);
     } else if (value.isEmpty) {
@@ -425,20 +437,43 @@ class JarvisSession extends ChangeNotifier {
     changed();
   }
 
+  String _combinePttText(String buffer, String partialText) {
+    final b = buffer.trim();
+    final p = partialText.trim();
+    if (b.isEmpty) return p;
+    if (p.isEmpty) return b;
+    if (b.endsWith(p)) return b;
+    return '$b $p';
+  }
+
   /// Starts a push-to-talk capture from the floating ball (reuses full Jarvis session).
   Future<void> startPushToTalk() async {
-    await init();
-    if (speaking) await interruptSpeech();
-    _pttWasActive = active;
+    final mySeq = ++_pttSeq;
+    _pttTailCompleter?.complete();
+    _pttTailCompleter = null;
+    _pttFinalizing = false;
     _pttMode = true;
     _pttStopAfterReply = false;
     _pttBuffer = '';
     partial = '';
+    heard = '';
+    status = '准备收音…';
+    feedback = '松开发送，上滑取消';
+    changed();
+    await init();
+    if (!_pttMode || _pttSeq != mySeq) return;
+    if (speaking) await interruptSpeech();
+    if (!_pttMode || _pttSeq != mySeq) return;
+    _pttWasActive = active;
     if (!active) {
       await start();
     }
+    if (!_pttMode || _pttSeq != mySeq) return;
     if (!active) {
       _pttMode = false;
+      status = '麦克风未就绪';
+      feedback = '请检查麦克风权限后重试';
+      changed();
       return;
     }
     status = '长按说话中';
@@ -447,13 +482,32 @@ class JarvisSession extends ChangeNotifier {
   }
 
   /// Releases push-to-talk and submits captured speech directly to Jarvis.
+  /// Waits briefly for trailing final ASR output so the end of the sentence is not lost.
   Future<void> finishPushToTalk() async {
-    if (!_pttMode) return;
-    final captured = _pttBuffer.trim().isNotEmpty
-        ? _pttBuffer.trim()
-        : partial.trim();
+    if (!_pttMode || _pttFinalizing) return;
+    final mySeq = ++_pttSeq;
+    _pttFinalizing = true;
     final stopAfter = !_pttWasActive;
+
+    // Give streaming/native ASR a short grace window to deliver the tail final packet.
+    if (active && (_pttBuffer.trim().isEmpty || partial.trim().isNotEmpty)) {
+      status = '收尾转写中…';
+      feedback = '正在确认最后一句';
+      changed();
+      final wait = Completer<void>();
+      _pttTailCompleter = wait;
+      await wait.future.timeout(
+        const Duration(milliseconds: 650),
+        onTimeout: () {},
+      );
+      if (identical(_pttTailCompleter, wait)) _pttTailCompleter = null;
+    }
+
+    if (!_pttMode || _pttSeq != mySeq) return;
+
+    final captured = _combinePttText(_pttBuffer, partial);
     _pttMode = false;
+    _pttFinalizing = false;
     _pttBuffer = '';
     partial = '';
     _utteranceTimer?.cancel();
@@ -485,9 +539,14 @@ class JarvisSession extends ChangeNotifier {
 
   /// Cancels an active push-to-talk capture without sending anything to Jarvis.
   void cancelPushToTalk() {
-    if (!_pttMode) return;
+    if (!_pttMode && !_pttFinalizing) return;
+    ++_pttSeq;
+    final c = _pttTailCompleter;
+    _pttTailCompleter = null;
+    if (c != null && !c.isCompleted) c.complete();
     final stopNow = !_pttWasActive;
     _pttMode = false;
+    _pttFinalizing = false;
     _pttBuffer = '';
     partial = '';
     _utteranceTimer?.cancel();
@@ -513,8 +572,14 @@ class JarvisSession extends ChangeNotifier {
       if (t.isNotEmpty) {
         _pttBuffer = _pttBuffer.isEmpty ? t : '$_pttBuffer $t';
         heard = _pttBuffer;
-        status = '已听清 · 松开发送';
+        status = _pttFinalizing ? '收尾转写中…' : '已听清 · 松开发送';
         changed();
+      }
+      if (_pttFinalizing) {
+        final c = _pttTailCompleter;
+        _pttTailCompleter = null;
+        if (c != null && !c.isCompleted) c.complete();
+        return;
       }
       if (!streaming && active) listen(100);
       return;

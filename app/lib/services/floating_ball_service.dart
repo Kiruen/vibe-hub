@@ -36,6 +36,7 @@ class FloatingBallService extends ChangeNotifier {
 
   void Function(String hostId, String threadId)? onOpenThread;
   VoidCallback? onOpenJarvis;
+  String? activeChatKey;
 
   void attach() {
     if (_attached) return;
@@ -43,6 +44,9 @@ class FloatingBallService extends ChangeNotifier {
     client.addListener(_scheduleSync);
     jarvis.addListener(_onJarvisChanged);
     unawaited(refreshStatus());
+    unawaited(
+      _channel.invokeMethod<void>('consumePendingLaunch').catchError((_) => null),
+    );
   }
 
   @override
@@ -169,6 +173,7 @@ class FloatingBallService extends ChangeNotifier {
       }
       final ok = await _channel.invokeMethod<bool>('setEnabled', next) ?? false;
       enabled = ok;
+      if (!ok) _syncTimer?.cancel();
       notifyListeners();
       if (ok) await pushSnapshotNow();
       return ok;

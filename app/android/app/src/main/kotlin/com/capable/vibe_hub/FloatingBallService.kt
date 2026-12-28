@@ -35,12 +35,11 @@ class FloatingBallService : Service() {
                     hostId = args?.get("hostId")?.toString(),
                     threadId = args?.get("threadId")?.toString(),
                 )
+                else -> onEvent?.invoke(event, args)
             }
-            onEvent?.invoke(event, args)
         }
         jarvisOverlay = JarvisCaptionOverlay(this) {
             launchMain(openJarvis = true)
-            onEvent?.invoke("onOpenJarvis", null)
         }
         startForegroundNotification()
         overlay?.show()
