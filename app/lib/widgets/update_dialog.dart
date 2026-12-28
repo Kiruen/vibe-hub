@@ -1,0 +1,199 @@
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../services/app_updater.dart';
+
+Future<void> showUpdateDialog(
+  BuildContext context,
+  UpdateReleaseInfo info,
+) {
+  return showDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    builder: (_) => _UpdateDialog(info: info),
+  );
+}
+
+class _UpdateDialog extends StatefulWidget {
+  const _UpdateDialog({required this.info});
+  final UpdateReleaseInfo info;
+
+  @override
+  State<_UpdateDialog> createState() => _UpdateDialogState();
+}
+
+class _UpdateDialogState extends State<_UpdateDialog> {
+  bool _downloading = false;
+  double _progress = 0;
+  int _received = 0;
+  int _total = 0;
+  String? _error;
+  File? _downloadedFile;
+
+  String _fmtBytes(int bytes) {
+    if (bytes <= 0) return '';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Future<void> _startDownloadAndInstall() async {
+    setState(() {
+      _downloading = true;
+      _error = null;
+      _progress = 0;
+      _received = 0;
+      _total = widget.info.assetSize;
+    });
+    try {
+      final file = _downloadedFile ??
+          await AppUpdater.downloadApk(
+            widget.info,
+            onProgress: (p, rec, tot) {
+              if (!mounted) return;
+              setState(() {
+                _progress = p;
+                _received = rec;
+                _total = tot;
+              });
+            },
+          );
+      _downloadedFile = file;
+      if (!mounted) return;
+      final canInstall = await AppUpdater.canInstallPackages();
+      if (!canInstall) {
+        setState(() {
+          _downloading = false;
+          _error = '请先允许 VibeHub 安装未知应用，授权后再次点击「立即安装」';
+        });
+        await AppUpdater.openInstallPermissionSettings();
+        return;
+      }
+      final launched = await AppUpdater.installApk(file.path);
+      if (!mounted) return;
+      if (launched) {
+        Navigator.of(context).pop();
+      } else {
+        setState(() {
+          _downloading = false;
+          _error = '未能调起系统安装器，可点击「浏览器打开」手动下载';
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _error = '下载失败：$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final info = widget.info;
+    final sizeLabel = _fmtBytes(_total > 0 ? _total : info.assetSize);
+    return AlertDialog(
+      backgroundColor: const Color(0xFF16181F),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      title: Row(
+        children: [
+          const Icon(Icons.system_update_rounded, color: Color(0xFF2DD4BF), size: 22),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '发现新版本 ${info.tagName}',
+              style: const TextStyle(color: Colors.white, fontSize: 16),
+            ),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 320),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (sizeLabel.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    '安装包：${info.assetName} ($sizeLabel)',
+                    style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                  ),
+                ),
+              if (info.body.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF1E2029),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    info.body,
+                    style: const TextStyle(
+                      color: Color(0xFFD4D4D8),
+                      fontSize: 12.5,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
+              if (_downloading) ...[
+                const SizedBox(height: 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: LinearProgressIndicator(
+                    value: _progress > 0 ? _progress : null,
+                    backgroundColor: const Color(0xFF272A35),
+                    valueColor: const AlwaysStoppedAnimation(Color(0xFF2DD4BF)),
+                    minHeight: 6,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _total > 0
+                      ? '正在下载 ${_fmtBytes(_received)} / ${_fmtBytes(_total)} (${(_progress.clamp(0, 1) * 100).toStringAsFixed(0)}%)'
+                      : '正在下载 ${_fmtBytes(_received)}…',
+                  style: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _error!,
+                  style: const TextStyle(color: Color(0xFFFB7185), fontSize: 12),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        if (!_downloading) ...[
+          TextButton(
+            onPressed: () async {
+              await AppUpdater.ignoreVersion(info.version);
+              if (context.mounted) Navigator.of(context).pop();
+            },
+            child: const Text('忽略此版本', style: TextStyle(color: Color(0xFF71717A))),
+          ),
+          TextButton(
+            onPressed: () => launchUrl(
+              Uri.parse(info.htmlUrl),
+              mode: LaunchMode.externalApplication,
+            ),
+            child: const Text('浏览器打开', style: TextStyle(color: Color(0xFFA1A1AA))),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF2DD4BF),
+              foregroundColor: const Color(0xFF0A1414),
+            ),
+            onPressed: _startDownloadAndInstall,
+            child: Text(_downloadedFile != null ? '立即安装' : '立即更新'),
+          ),
+        ],
+      ],
+    );
+  }
+}

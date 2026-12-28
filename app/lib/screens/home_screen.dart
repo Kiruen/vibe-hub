@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
+import '../services/app_updater.dart';
 import '../services/floating_ball_service.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
@@ -16,6 +17,7 @@ import '../widgets/codex_spinner.dart';
 import '../widgets/connection_sheet.dart';
 import '../widgets/meta_sheets.dart';
 import '../widgets/rich_markdown.dart';
+import '../widgets/update_dialog.dart';
 import 'chat_screen.dart';
 import 'settings_screen.dart';
 
@@ -84,6 +86,13 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     };
     fb.attach();
+    Future<void>.delayed(const Duration(seconds: 3), () async {
+      if (!mounted) return;
+      final info = await AppUpdater.checkForUpdate();
+      if (info != null && mounted) {
+        await showUpdateDialog(context, info);
+      }
+    });
     _quickAskCtrl.addListener(_onQuickDraftChanged);
     _restoreQuickDraft();
     _refreshDraftKeys();

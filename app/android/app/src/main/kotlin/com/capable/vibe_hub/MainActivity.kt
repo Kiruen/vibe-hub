@@ -8,6 +8,8 @@ import android.os.Build
 import android.provider.MediaStore
 import android.net.Uri
 import android.provider.Settings
+import androidx.core.content.FileProvider
+import java.io.File
 import android.graphics.Bitmap
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
@@ -248,6 +250,49 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vibe/updater")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "canInstallPackages" -> {
+                        val ok = if (Build.VERSION.SDK_INT >= 26) {
+                            packageManager.canRequestPackageInstalls()
+                        } else true
+                        result.success(ok)
+                    }
+                    "openInstallPermissionSettings" -> {
+                        if (Build.VERSION.SDK_INT >= 26) {
+                            val i = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName"),
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { startActivity(i) }
+                        }
+                        result.success(null)
+                    }
+                    "installApk" -> {
+                        val path = call.arguments?.toString().orEmpty()
+                        val file = File(path)
+                        if (!file.exists()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val ok = runCatching {
+                            val uri = if (Build.VERSION.SDK_INT >= 24) {
+                                FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                            } else {
+                                Uri.fromFile(file)
+                            }
+                            val i = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            startActivity(i)
+                        }.isSuccess
+                        result.success(ok)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (call.method == "draftDir") {

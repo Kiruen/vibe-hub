@@ -3,8 +3,10 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
+import '../services/app_updater.dart';
 import '../services/floating_ball_service.dart';
 import '../widgets/host_backup_card.dart';
+import '../widgets/update_dialog.dart';
 import 'events_settings_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -28,6 +30,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _autoCompactSaving = false;
   String? _autoCompactHostId;
   String? _autoCompactError;
+  bool _autoCheckUpdates = true;
+  bool _checkingUpdate = false;
 
   @override
   void initState() {
@@ -38,6 +42,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _relayCtrl = TextEditingController(text: widget.client.relayUrl);
     _tokenCtrl = TextEditingController(text: widget.client.token);
     _loadAutoCompactGuard();
+    AppUpdater.isAutoCheckEnabled().then((v) {
+      if (mounted) setState(() => _autoCheckUpdates = v);
+    });
+  }
+
+  Future<void> _manualCheckUpdate() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final info = await AppUpdater.checkForUpdate(manual: true);
+      if (!mounted) return;
+      if (info != null) {
+        await showUpdateDialog(context, info);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('当前已是最新版本'),
+            backgroundColor: Color(0xFF262628),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('检查更新失败：$e'),
+          backgroundColor: const Color(0xFF262628),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
   }
 
   Future<void> _loadAutoCompactGuard() async {
@@ -1019,6 +1055,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             );
                           },
                         ),
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      SwitchListTile.adaptive(
+                        activeColor: const Color(0xFF2DD4BF),
+                        dense: true,
+                        title: const Text(
+                          '自动检查更新',
+                          style: TextStyle(color: Colors.white, fontSize: 14),
+                        ),
+                        subtitle: const Text(
+                          '启动时从 GitHub Releases 检查新版本 APK（每 4 小时最多一次）',
+                          style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                        ),
+                        value: _autoCheckUpdates,
+                        onChanged: (v) {
+                          HapticFeedback.selectionClick();
+                          setState(() => _autoCheckUpdates = v);
+                          AppUpdater.setAutoCheckEnabled(v);
+                        },
+                      ),
+                      ListTile(
+                        dense: true,
+                        title: const Text(
+                          '检查并下载更新',
+                          style: TextStyle(color: Colors.white, fontSize: 14),
+                        ),
+                        subtitle: const Text(
+                          '直接下载 GitHub Release APK 并覆盖安装',
+                          style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                        ),
+                        trailing: _checkingUpdate
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Color(0xFF2DD4BF),
+                                ),
+                              )
+                            : const Icon(
+                                Icons.download_rounded,
+                                color: Color(0xFF2DD4BF),
+                                size: 20,
+                              ),
+                        onTap: _manualCheckUpdate,
                       ),
                     ],
                   ),
