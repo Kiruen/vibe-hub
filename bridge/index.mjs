@@ -815,7 +815,7 @@ function buildActivityStats() {
   } catch {}
 
   const sortedDays = [...dailyMap.values()].sort((a, b) => a.day.localeCompare(b.day));
-  const daily = sortedDays.slice(-365);
+  const daily = sortedDays;
   const weeklyMap = new Map();
   const monthlyMap = new Map();
   let weekdayTotal = 0;
@@ -873,8 +873,8 @@ function buildActivityStats() {
   const nightCount = hourly[22] + hourly[23] + hourly[0] + hourly[1] + hourly[2] + hourly[3] + hourly[4];
   const nightPct = totalHourly > 0 ? Math.round((nightCount / totalHourly) * 100) : 0;
 
-  const weekly = [...weeklyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-104);
-  const monthly = [...monthlyMap.values()].sort((a, b) => a.key.localeCompare(b.key)).slice(-60);
+  const weekly = [...weeklyMap.values()].sort((a, b) => a.key.localeCompare(b.key));
+  const monthly = [...monthlyMap.values()].sort((a, b) => a.key.localeCompare(b.key));
   const providers = [...providerMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);
   const models = [...modelMap.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 8);
   const reasoningEfforts = [...effortMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);

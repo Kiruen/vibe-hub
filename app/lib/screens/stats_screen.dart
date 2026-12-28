@@ -367,9 +367,9 @@ class _StatsScreenState extends State<StatsScreen> {
       for (var i = 0; i < 7; i++) {
         _weekdays[i] = weekdays[i];
       }
-      _daily = sortedDaily.length > 30 ? sortedDaily.sublist(sortedDaily.length - 30) : sortedDaily;
-      _weekly = sortedWeekly.length > 12 ? sortedWeekly.sublist(sortedWeekly.length - 12) : sortedWeekly;
-      _monthly = sortedMonthly.length > 12 ? sortedMonthly.sublist(sortedMonthly.length - 12) : sortedMonthly;
+      _daily = sortedDaily;
+      _weekly = sortedWeekly;
+      _monthly = sortedMonthly;
       _providers = sortedProv;
       _models = sortedModels.take(8).toList();
       _efforts = sortedEfforts;
@@ -718,10 +718,10 @@ class _StatsScreenState extends State<StatsScreen> {
           subtitle: _granularity == _Granularity.hour && peakHourVal > 0
               ? '最活跃时段：${peakHourIdx.toString().padLeft(2, '0')}:00（${_fmtNum(peakHourVal)}）'
               : _granularity == _Granularity.day
-                  ? '近 30 天趋势（蓝=提问，青=回复）'
+                  ? (_daily.isEmpty ? '全部历史（蓝=提问，青=回复）' : '全部历史 ${_daily.first.label} ~ ${_daily.last.label} · 共 ${_daily.length} 天（蓝=提问，青=回复）')
                   : _granularity == _Granularity.week
                       ? '按周聚合趋势'
-                      : '按月聚合趋势',
+                      : '按月聚合 · 全部历史（左滑看更早）',
           trailing: _buildGranularitySwitch(),
           child: SizedBox(
             height: 205,

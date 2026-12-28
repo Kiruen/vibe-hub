@@ -526,7 +526,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         if (r.role === 'user') user = Number(r.cnt) || 0;
         if (r.role === 'assistant') assistant = Number(r.cnt) || 0;
       }
-      const cutoff = Math.floor(now / 1000) - 90 * 86400;
+      const cutoff = 0; // all-time
       const epochExpr = `CASE
         WHEN typeof(created_at) IN ('integer','real') AND created_at > 100000000000 THEN created_at / 1000
         WHEN typeof(created_at) IN ('integer','real') THEN created_at
