@@ -493,10 +493,13 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                               ),
                             ),
                             Text(
-                              '${h.projects.length} 项目 · ${h.threads.length} 对话',
+                              h.messageCount > 0
+                                  ? '${h.projects.length} 项目 · ${h.threads.length} 对话 · ${h.messageCount} 句'
+                                  : '${h.projects.length} 项目 · ${h.threads.length} 对话',
                               style: const TextStyle(
-                                color: Color(0xFF8E8E93),
+                                color: Color(0xFFA1A1AA),
                                 fontSize: 12,
+                                fontFeatures: [FontFeature.tabularFigures()],
                               ),
                             ),
                           ],
@@ -700,9 +703,9 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
     HapticFeedback.lightImpact();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(msg),
+        content: Text(msg, style: const TextStyle(color: Colors.white)),
         duration: const Duration(seconds: 2),
-        backgroundColor: const Color(0xFF262628),
+        backgroundColor: const Color(0xFF27272E),
       ),
     );
   }

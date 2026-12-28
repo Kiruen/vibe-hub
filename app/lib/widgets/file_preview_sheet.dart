@@ -217,8 +217,8 @@ class _FilePreviewSheetState extends State<FilePreviewSheet> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(message),
-        backgroundColor: const Color(0xFF262628),
+        content: Text(message, style: const TextStyle(color: Colors.white)),
+        backgroundColor: const Color(0xFF27272E),
         duration: const Duration(seconds: 2),
       ),
     );

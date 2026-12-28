@@ -181,9 +181,9 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                   HapticFeedback.selectionClick();
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
-                      content: Text('已复制工作区路径'),
+                      content: Text('已复制工作区路径', style: TextStyle(color: Colors.white)),
                       duration: Duration(seconds: 1),
-                      backgroundColor: Color(0xFF262628),
+                      backgroundColor: Color(0xFF27272E),
                     ),
                   );
                 },
@@ -205,7 +205,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                       ),
                     ),
                     const Icon(Icons.copy_rounded,
-                        size: 12, color: Color(0xFF52525B)),
+                        size: 12, color: Color(0xFF9CA3AF)),
                   ],
                 ),
               ),
@@ -654,7 +654,7 @@ Widget _field(String label, TextEditingController ctrl, String hint,
         style: const TextStyle(color: Colors.white, fontSize: 13.5),
         decoration: InputDecoration(
           hintText: hint,
-          hintStyle: const TextStyle(color: Color(0xFF636366), fontSize: 13),
+          hintStyle: const TextStyle(color: Color(0xFF8E8E93), fontSize: 13),
           filled: true,
           fillColor: const Color(0xFF1C1C20),
           contentPadding:

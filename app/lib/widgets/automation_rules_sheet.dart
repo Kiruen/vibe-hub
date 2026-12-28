@@ -480,9 +480,9 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
       SnackBar(
-        content: Text(msg),
+        content: Text(msg, style: const TextStyle(color: Colors.white)),
         duration: const Duration(seconds: 2),
-        backgroundColor: const Color(0xFF262628),
+        backgroundColor: const Color(0xFF27272E),
         behavior: SnackBarBehavior.floating,
       ),
     );

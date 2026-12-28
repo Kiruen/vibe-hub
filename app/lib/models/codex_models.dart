@@ -173,6 +173,7 @@ class CodexHost {
   final bool chatgptLoggedIn;
   final String defaultModel;
   final String defaultReasoningEffort;
+  final int messageCount;
   final List<CodexProject> projects;
   final Map<String, CodexThread> threads;
 
@@ -183,6 +184,7 @@ class CodexHost {
     this.chatgptLoggedIn = false,
     this.defaultModel = '',
     this.defaultReasoningEffort = '',
+    this.messageCount = 0,
     required this.projects,
     required this.threads,
   });
@@ -200,6 +202,7 @@ class CodexHost {
         threads[t.id] = t;
       }
     }
+    final rawMsgCount = json['totalMessages'] ?? json['messages'] ?? json['messageCount'];
     return CodexHost(
       id: hostId,
       name: (json['name'] ?? hostId).toString(),
@@ -207,6 +210,7 @@ class CodexHost {
       chatgptLoggedIn: json['chatgptLoggedIn'] == true,
       defaultModel: (json['defaultModel'] ?? '').toString(),
       defaultReasoningEffort: (json['defaultReasoningEffort'] ?? '').toString(),
+      messageCount: (rawMsgCount is num) ? rawMsgCount.toInt() : 0,
       projects: projects,
       threads: threads,
     );
@@ -219,6 +223,7 @@ class CodexHost {
         'chatgptLoggedIn': chatgptLoggedIn,
         'defaultModel': defaultModel,
         'defaultReasoningEffort': defaultReasoningEffort,
+        'totalMessages': messageCount,
         'projects': projects.map((p) => p.toJson()).toList(),
         'threads': threads.values.map((t) => t.toJson()).toList(),
       };

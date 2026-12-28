@@ -59,8 +59,70 @@ class _CodexMobileAppState extends State<CodexMobileApp>
         canvasColor: Colors.black,
         colorScheme: const ColorScheme.dark(
           surface: Colors.black,
+          onSurface: Colors.white,
+          onSurfaceVariant: Color(0xFFA1A1AA),
+          inverseSurface: Color(0xFF27272E),
+          onInverseSurface: Colors.white,
           primary: Colors.white,
+          onPrimary: Colors.black,
           secondary: Color(0xFFA5B4FC),
+        ),
+        snackBarTheme: SnackBarThemeData(
+          backgroundColor: const Color(0xFF27272E),
+          contentTextStyle: const TextStyle(
+            color: Colors.white,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w500,
+          ),
+          actionTextColor: const Color(0xFF93C5FD),
+          closeIconColor: Colors.white70,
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: const BorderSide(color: Color(0xFF3F3F46), width: 0.8),
+          ),
+          elevation: 6,
+        ),
+        dialogTheme: DialogThemeData(
+          backgroundColor: const Color(0xFF18181C),
+          titleTextStyle: const TextStyle(
+            color: Colors.white,
+            fontSize: 17,
+            fontWeight: FontWeight.w600,
+          ),
+          contentTextStyle: const TextStyle(
+            color: Color(0xFFE4E4E7),
+            fontSize: 14,
+            height: 1.45,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: const BorderSide(color: Color(0xFF2E2E36), width: 0.9),
+          ),
+        ),
+        bottomSheetTheme: const BottomSheetThemeData(
+          backgroundColor: Color(0xFF141418),
+          modalBackgroundColor: Color(0xFF141418),
+        ),
+        popupMenuTheme: PopupMenuThemeData(
+          color: const Color(0xFF1E1E24),
+          textStyle: const TextStyle(color: Colors.white, fontSize: 13.5),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: const BorderSide(color: Color(0xFF33333B), width: 0.8),
+          ),
+        ),
+        tooltipTheme: TooltipThemeData(
+          decoration: BoxDecoration(
+            color: const Color(0xFF27272E),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: const Color(0xFF3F3F46), width: 0.8),
+          ),
+          textStyle: const TextStyle(color: Colors.white, fontSize: 12),
+        ),
+        dividerTheme: const DividerThemeData(
+          color: Color(0xFF26262C),
+          thickness: 0.8,
         ),
         textSelectionTheme: const TextSelectionThemeData(
           cursorColor: Color(0xFF60A5FA),

@@ -36,8 +36,10 @@ class AppUpdater {
   static const _channel = MethodChannel('vibe/updater');
 
   static const _kAutoCheck = 'updater_auto_check_v1';
+  static const _kCheckIntervalMinutes = 'updater_check_interval_min_v1';
   static const _kLastCheckAt = 'updater_last_check_ms_v1';
   static const _kIgnoredVersion = 'updater_ignored_version_v1';
+  static const int defaultCheckIntervalMinutes = 120;
 
   static String normalizeVersion(String raw) {
     var s = raw.trim();
@@ -78,6 +80,17 @@ class AppUpdater {
     await prefs.setBool(_kAutoCheck, enabled);
   }
 
+  static Future<int> getCheckIntervalMinutes() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getInt(_kCheckIntervalMinutes) ?? defaultCheckIntervalMinutes;
+    return v.clamp(1, 10080);
+  }
+
+  static Future<void> setCheckIntervalMinutes(int minutes) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kCheckIntervalMinutes, minutes.clamp(1, 10080));
+  }
+
   static Future<void> ignoreVersion(String version) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kIgnoredVersion, normalizeVersion(version));
@@ -100,8 +113,8 @@ class AppUpdater {
     if (!manual) {
       if (!(prefs.getBool(_kAutoCheck) ?? true)) return null;
       final lastMs = prefs.getInt(_kLastCheckAt) ?? 0;
-      // Throttle background checks to once every 4 hours
-      if (nowMs - lastMs < const Duration(hours: 4).inMilliseconds) return null;
+      final intervalMin = (prefs.getInt(_kCheckIntervalMinutes) ?? defaultCheckIntervalMinutes).clamp(1, 10080);
+      if (nowMs - lastMs < Duration(minutes: intervalMin).inMilliseconds) return null;
     }
     await prefs.setInt(_kLastCheckAt, nowMs);
 

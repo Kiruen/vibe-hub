@@ -494,6 +494,76 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     };
   }
 
+  let cachedMsgCount = 0;
+  let cachedMsgCountAt = 0;
+  function countMessages() {
+    const now = Date.now();
+    if (cachedMsgCount > 0 && now - cachedMsgCountAt < 60_000) return cachedMsgCount;
+    if (!ensureDb()) return cachedMsgCount;
+    try {
+      const row = db.prepare(
+        "SELECT COUNT(*) AS cnt FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant')"
+      ).get();
+      cachedMsgCount = Number(row?.cnt) || 0;
+      cachedMsgCountAt = now;
+    } catch {}
+    return cachedMsgCount;
+  }
+
+  let cachedStats = null;
+  let cachedStatsAt = 0;
+  function getStats() {
+    const now = Date.now();
+    if (cachedStats && now - cachedStatsAt < 60_000) return cachedStats;
+    if (!ensureDb()) return { user: 0, assistant: 0, total: 0, daily: [], hourly: new Array(24).fill(0) };
+    try {
+      const roles = db.prepare(
+        "SELECT role, COUNT(*) AS cnt FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant') GROUP BY role"
+      ).all();
+      let user = 0;
+      let assistant = 0;
+      for (const r of roles) {
+        if (r.role === 'user') user = Number(r.cnt) || 0;
+        if (r.role === 'assistant') assistant = Number(r.cnt) || 0;
+      }
+      const cutoff = Math.floor(now / 1000) - 30 * 86400;
+      const dailyRows = db.prepare(`
+        SELECT
+          strftime('%Y-%m-%d', CASE WHEN created_at > 100000000000 THEN created_at / 1000 ELSE created_at END, 'unixepoch', 'localtime') AS day,
+          role,
+          COUNT(*) AS cnt
+        FROM orchestration_v2_projection_messages
+        WHERE role IN ('user','assistant')
+          AND (CASE WHEN created_at > 100000000000 THEN created_at / 1000 ELSE created_at END) >= ?
+        GROUP BY day, role
+      `).all(cutoff);
+      const hourlyRows = db.prepare(`
+        SELECT
+          CAST(strftime('%H', CASE WHEN created_at > 100000000000 THEN created_at / 1000 ELSE created_at END, 'unixepoch', 'localtime') AS INTEGER) AS hr,
+          COUNT(*) AS cnt
+        FROM orchestration_v2_projection_messages
+        WHERE role IN ('user','assistant')
+        GROUP BY hr
+      `).all();
+      const hourly = new Array(24).fill(0);
+      for (const r of hourlyRows) {
+        const h = Number(r.hr);
+        if (h >= 0 && h < 24) hourly[h] = Number(r.cnt) || 0;
+      }
+      cachedStats = {
+        user,
+        assistant,
+        total: user + assistant,
+        daily: dailyRows.map((r) => ({ day: r.day, role: r.role, cnt: Number(r.cnt) || 0 })),
+        hourly,
+      };
+      cachedStatsAt = now;
+      return cachedStats;
+    } catch {
+      return { user: 0, assistant: 0, total: 0, daily: [], hourly: new Array(24).fill(0) };
+    }
+  }
+
   function close() {
     try { db?.close(); } catch {}
     db = null;
@@ -502,5 +572,5 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     cachedThreads.clear();
   }
 
-  return { listThreads, readThread, projectForDirectory, getHtmlAttachmentPath, getDbVersion, close };
+  return { listThreads, readThread, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, close };
 }

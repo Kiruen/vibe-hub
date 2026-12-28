@@ -63,6 +63,8 @@ class _HomeScreenState extends State<HomeScreen> {
   Set<String> _draftThreadKeys = const {};
   Set<String> _noteThreadKeys = const {};
   SharedPreferences? _draftPrefs;
+  UpdateReleaseInfo? _availableUpdate;
+  bool _updateBannerDismissed = false;
   String _appVersion = '';
 
   @override
@@ -90,7 +92,10 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       final info = await AppUpdater.checkForUpdate();
       if (info != null && mounted) {
-        await showUpdateDialog(context, info);
+        setState(() {
+          _availableUpdate = info;
+          _updateBannerDismissed = false;
+        });
       }
     });
     _quickAskCtrl.addListener(_onQuickDraftChanged);
@@ -316,8 +321,8 @@ class _HomeScreenState extends State<HomeScreen> {
     if (target == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('请先等待主机连接完成'),
-          backgroundColor: Color(0xFF262628),
+          content: Text('请先等待主机连接完成', style: TextStyle(color: Colors.white)),
+          backgroundColor: Color(0xFF27272E),
         ),
       );
       return;
@@ -356,8 +361,8 @@ class _HomeScreenState extends State<HomeScreen> {
     if (cwd == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('请先连接主机并选择项目'),
-          backgroundColor: Color(0xFF262628),
+          content: Text('请先连接主机并选择项目', style: TextStyle(color: Colors.white)),
+          backgroundColor: Color(0xFF27272E),
         ),
       );
       return;
@@ -395,8 +400,8 @@ class _HomeScreenState extends State<HomeScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content:
-              Text('创建会话失败: ${e.toString().replaceFirst("Exception: ", "")}'),
-          backgroundColor: const Color(0xFF2A1417),
+              Text('创建会话失败: ${e.toString().replaceFirst("Exception: ", "")}', style: const TextStyle(color: Color(0xFFFEE2E2))),
+          backgroundColor: const Color(0xFF3B1A1F),
         ),
       );
     }
@@ -970,6 +975,8 @@ class _HomeScreenState extends State<HomeScreen> {
               children: [
                 _buildHeader(),
                 _buildFilterPills(),
+                if (_availableUpdate != null && !_updateBannerDismissed)
+                  _buildUpdateAvailableBanner(_availableUpdate!),
                 if (activeThreads.isNotEmpty && !_onlyActive && !_searchMode)
                   _buildLiveActiveBanner(activeThreads),
                 if (_showHidden) _buildHiddenBanner(),
@@ -1093,6 +1100,74 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         );
       },
+    );
+  }
+
+  Widget _buildUpdateAvailableBanner(UpdateReleaseInfo info) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: const Color(0xFF0F1F21),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: const Color(0xFF2DD4BF).withValues(alpha: 0.45),
+            width: 0.8,
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: const BoxDecoration(
+                color: Color(0xFF2DD4BF),
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                '发现新版本 v${info.version}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Color(0xFFCCFBF1),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            GestureDetector(
+              onTap: () => showUpdateDialog(context, info),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF2DD4BF),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                child: const Text(
+                  '更新',
+                  style: TextStyle(
+                    color: Color(0xFF0A1414),
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            GestureDetector(
+              onTap: () => setState(() => _updateBannerDismissed = true),
+              child: const Padding(
+                padding: EdgeInsets.all(2),
+                child: Icon(Icons.close_rounded, size: 15, color: Color(0xFF9CA3AF)),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1782,12 +1857,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                 if (hid.isNotEmpty) ...[
                                   const Text(' · ',
                                       style: TextStyle(
-                                          color: Color(0xFF52525B),
+                                          color: Color(0xFF8E8E93),
                                           fontSize: 11.5)),
                                   Text(
                                     widget.client.hostShortLabel(hid),
                                     style: const TextStyle(
-                                      color: Color(0xFF71717A),
+                                      color: Color(0xFF9CA3AF),
                                       fontSize: 11.5,
                                     ),
                                   ),
@@ -1797,7 +1872,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   Text(
                                     timeStr,
                                     style: const TextStyle(
-                                      color: Color(0xFF636366),
+                                      color: Color(0xFF9CA3AF),
                                       fontSize: 11,
                                     ),
                                   ),
@@ -2185,7 +2260,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         Text(
                           relTime,
                           style: const TextStyle(
-                            color: Color(0xFF636366),
+                            color: Color(0xFF9CA3AF),
                             fontSize: 10.5,
                             fontFeatures: [FontFeature.tabularFigures()],
                           ),
@@ -2217,7 +2292,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     : Text(
                         relTime,
                         style: const TextStyle(
-                          color: Color(0xFF636366),
+                          color: Color(0xFF9CA3AF),
                           fontSize: 11.5,
                           fontFeatures: [FontFeature.tabularFigures()],
                         ),

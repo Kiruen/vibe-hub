@@ -672,6 +672,14 @@ class CodexClient extends ChangeNotifier {
     notifyListeners();
   }
 
+  int get totalMessageCount {
+    var total = 0;
+    for (final h in hosts.values) {
+      total += h.messageCount;
+    }
+    return total;
+  }
+
   List<CodexThread> get allThreads {
     final list = <CodexThread>[];
     for (final h in hosts.values) {
@@ -1244,6 +1252,7 @@ class CodexClient extends ChangeNotifier {
           chatgptLoggedIn: existing.chatgptLoggedIn,
           defaultModel: existing.defaultModel,
           defaultReasoningEffort: existing.defaultReasoningEffort,
+          messageCount: existing.messageCount,
           projects: existing.projects,
           threads: existing.threads,
         );
@@ -1293,6 +1302,11 @@ class CodexClient extends ChangeNotifier {
             (msg['defaultReasoningEffort'] ?? '').toString().isNotEmpty
                 ? msg['defaultReasoningEffort'].toString()
                 : existing.defaultReasoningEffort,
+        messageCount: (msg['totalMessages'] is num)
+            ? (msg['totalMessages'] as num).toInt()
+            : (msg['messages'] is num)
+                ? (msg['messages'] as num).toInt()
+                : existing.messageCount,
         projects: projects,
         threads: threads,
       );
@@ -2460,6 +2474,11 @@ class CodexClient extends ChangeNotifier {
   }
 
   // ---- Automation Rule Engine / Delayed Messages (delegated to PC Bridge) ----
+
+  Future<Map<String, dynamic>> fetchHostStats(String hostId) async {
+    return request(hostId, 'stats.get', const {},
+        timeout: const Duration(seconds: 12));
+  }
 
   Future<Map<String, dynamic>> fetchRulesMeta(String hostId) async {
     return request(hostId, 'rules.meta', const {},

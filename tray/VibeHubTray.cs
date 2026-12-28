@@ -182,6 +182,7 @@ namespace VibeHubTray
         public string HostName = "";
         public int Projects;
         public int Threads;
+        public int Messages;
         public int UptimeSec;
     }
 
@@ -475,6 +476,7 @@ namespace VibeHubTray
                     snap.HostName = MatchString(json, "hostName");
                     snap.Projects = MatchInt(json, "projects");
                     snap.Threads = MatchInt(json, "threads");
+                    snap.Messages = MatchInt(json, "messages");
                     snap.UptimeSec = MatchInt(json, "uptimeSec");
                 }
             }
@@ -638,7 +640,9 @@ namespace VibeHubTray
                 {
                     string relay = h.RelayConnected ? "中转在线" : "中转重连中";
                     string host = string.IsNullOrEmpty(h.HostName) ? "本机" : h.HostName;
-                    _itemStatus.Text = string.Format("{0} · {1}项目/{2}对话 · {3}", host, h.Projects, h.Threads, relay);
+                    _itemStatus.Text = h.Messages > 0
+                        ? string.Format("{0} · {1}项目/{2}对话/{3}句 · {4}", host, h.Projects, h.Threads, h.Messages, relay)
+                        : string.Format("{0} · {1}项目/{2}对话 · {3}", host, h.Projects, h.Threads, relay);
                     _tray.Text = Truncate(string.Format("VibeHub ({0}) · {1}", host, relay), 63);
                     _tray.Icon = h.RelayConnected ? _iconOnline : _iconWarn;
                     _itemToggle.Text = "停止 Bridge 服务";

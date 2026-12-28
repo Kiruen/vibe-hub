@@ -136,7 +136,8 @@ $updateStatus = {
         $sr.Close(); $resp.Close()
         $script:failCount = 0
         $relayTag = if ($json.relayConnected) { "中转在线" } else { "中转重连" }
-        $itemStatus.Text = "$($json.hostName) · $($json.projects)项目/$($json.threads)对话 · $relayTag"
+        $msgPart = if ($json.messages -and [int]$json.messages -gt 0) { "/$($json.messages)句" } else { "" }
+        $itemStatus.Text = "$($json.hostName) · $($json.projects)项目/$($json.threads)对话$msgPart · $relayTag"
         $tray.Text = "VibeHub ($($json.hostName)) · $relayTag"
         $tray.Icon = $iconOnline
     } catch {

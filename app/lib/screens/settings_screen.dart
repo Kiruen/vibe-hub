@@ -8,6 +8,7 @@ import '../services/floating_ball_service.dart';
 import '../widgets/host_backup_card.dart';
 import '../widgets/update_dialog.dart';
 import 'events_settings_screen.dart';
+import 'stats_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final CodexClient client;
@@ -31,6 +32,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _autoCompactHostId;
   String? _autoCompactError;
   bool _autoCheckUpdates = true;
+  int _checkIntervalMinutes = AppUpdater.defaultCheckIntervalMinutes;
   bool _checkingUpdate = false;
 
   @override
@@ -45,6 +47,134 @@ class _SettingsScreenState extends State<SettingsScreen> {
     AppUpdater.isAutoCheckEnabled().then((v) {
       if (mounted) setState(() => _autoCheckUpdates = v);
     });
+    AppUpdater.getCheckIntervalMinutes().then((v) {
+      if (mounted) setState(() => _checkIntervalMinutes = v);
+    });
+  }
+
+  Future<void> _pickCheckIntervalMinutes() async {
+    final ctrl = TextEditingController(text: '$_checkIntervalMinutes');
+    final result = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('自定义检查频率'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '输入自动检查 GitHub Releases 更新的间隔（分钟，1 - 10080）：',
+              style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              keyboardType: TextInputType.number,
+              autofocus: true,
+              style: const TextStyle(color: Colors.white, fontSize: 15),
+              decoration: InputDecoration(
+                suffixText: '分钟',
+                suffixStyle: const TextStyle(color: Color(0xFFA1A1AA)),
+                filled: true,
+                fillColor: const Color(0xFF23232A),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: const BorderSide(color: Color(0xFF3F3F46)),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [30, 60, 120, 240, 720]
+                  .map(
+                    (m) => ActionChip(
+                      label: Text('$m 分钟', style: const TextStyle(color: Colors.white, fontSize: 11.5)),
+                      backgroundColor: _checkIntervalMinutes == m
+                          ? const Color(0xFF134E4A)
+                          : const Color(0xFF23232A),
+                      side: BorderSide(
+                        color: _checkIntervalMinutes == m
+                            ? const Color(0xFF2DD4BF)
+                            : const Color(0xFF3F3F46),
+                      ),
+                      onPressed: () => Navigator.of(ctx).pop(m),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF2DD4BF),
+              foregroundColor: const Color(0xFF0A1414),
+            ),
+            onPressed: () {
+              final parsed = int.tryParse(ctrl.text.trim());
+              if (parsed == null || parsed < 1) return;
+              Navigator.of(ctx).pop(parsed.clamp(1, 10080));
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (result != null && mounted) {
+      setState(() => _checkIntervalMinutes = result);
+      await AppUpdater.setCheckIntervalMinutes(result);
+      _toast('已设为每 $result 分钟检查一次');
+    }
+  }
+
+  static String _formatCount(int n) {
+    final s = n.toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
+
+  Widget _statChip(String label, String value, Color accent) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1C1C22),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: const Color(0xFF2B2B34), width: 0.8),
+        ),
+        child: Column(
+          children: [
+            Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: accent,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 10.5),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _manualCheckUpdate() async {
@@ -58,8 +188,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('当前已是最新版本'),
-            backgroundColor: Color(0xFF262628),
+            content: Text('当前已是最新版本', style: TextStyle(color: Colors.white)),
+            backgroundColor: Color(0xFF27272E),
           ),
         );
       }
@@ -67,8 +197,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('检查更新失败：$e'),
-          backgroundColor: const Color(0xFF262628),
+          content: Text('检查更新失败：$e', style: const TextStyle(color: Color(0xFFFEE2E2))),
+          backgroundColor: const Color(0xFF3B1A1F),
         ),
       );
     } finally {
@@ -143,9 +273,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     HapticFeedback.lightImpact();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(msg),
+        content: Text(msg, style: const TextStyle(color: Colors.white)),
         duration: const Duration(seconds: 2),
-        backgroundColor: const Color(0xFF262628),
+        backgroundColor: const Color(0xFF27272E),
       ),
     );
   }
@@ -184,7 +314,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           decoration: InputDecoration(
             hintText: '粘贴导出的 JSON 配置…',
-            hintStyle: const TextStyle(color: Color(0xFF71717A)),
+            hintStyle: const TextStyle(color: Color(0xFF8E8E93)),
             filled: true,
             fillColor: const Color(0xFF111114),
             border: OutlineInputBorder(
@@ -419,8 +549,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   if (!ok && v && ctx.mounted) {
                                     ScaffoldMessenger.of(ctx).showSnackBar(
                                       const SnackBar(
-                                        content: Text('请在系统设置中允许 VibeHub 显示悬浮窗，返回后再次开启'),
-                                        backgroundColor: Color(0xFF262628),
+                                        content: Text('请在系统设置中允许 VibeHub 显示悬浮窗，返回后再次开启', style: TextStyle(color: Colors.white)),
+                                        backgroundColor: Color(0xFF27272E),
                                       ),
                                     );
                                   }
@@ -1015,16 +1145,63 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _sectionTitle('关于 VibeHub'),
                   _card(
                     children: [
-                      ListTile(
-                        title: const Text(
-                          '运行状态',
-                          style: TextStyle(color: Colors.white, fontSize: 14.5),
-                        ),
-                        trailing: Text(
-                          '$onlineHosts/${c.hostList.length} 主机 · ${c.allHostProjects.length} 项目 · ${c.allThreads.length} 对话',
-                          style: const TextStyle(
-                            color: Color(0xFF8E8E93),
-                            fontSize: 12.5,
+                      InkWell(
+                        borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => StatsScreen(client: c),
+                            ),
+                          );
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  const Text(
+                                    '运行状态',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  const Spacer(),
+                                  const Text(
+                                    '详细统计',
+                                    style: TextStyle(
+                                      color: Color(0xFF2DD4BF),
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  const Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 16,
+                                    color: Color(0xFF2DD4BF),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              Row(
+                                children: [
+                                  _statChip('主机', '$onlineHosts/${c.hostList.length}', const Color(0xFF34D399)),
+                                  const SizedBox(width: 6),
+                                  _statChip('项目', _formatCount(c.allHostProjects.length), const Color(0xFF60A5FA)),
+                                  const SizedBox(width: 6),
+                                  _statChip('对话', _formatCount(c.allThreads.length), const Color(0xFFA5B4FC)),
+                                  if (c.totalMessageCount > 0) ...[
+                                    const SizedBox(width: 6),
+                                    _statChip('消息句', _formatCount(c.totalMessageCount), const Color(0xFFFBBF24)),
+                                  ],
+                                ],
+                              ),
+                            ],
                           ),
                         ),
                       ),
@@ -1064,9 +1241,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           '自动检查更新',
                           style: TextStyle(color: Colors.white, fontSize: 14),
                         ),
-                        subtitle: const Text(
-                          '启动时从 GitHub Releases 检查新版本 APK（每 4 小时最多一次）',
-                          style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                        subtitle: Text(
+                          '从 GitHub Releases 检查新版本 APK（每 $_checkIntervalMinutes 分钟最多一次）',
+                          style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 11.5),
                         ),
                         value: _autoCheckUpdates,
                         onChanged: (v) {
@@ -1075,6 +1252,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           AppUpdater.setAutoCheckEnabled(v);
                         },
                       ),
+                      if (_autoCheckUpdates)
+                        ListTile(
+                          dense: true,
+                          title: const Text(
+                            '检查频率',
+                            style: TextStyle(color: Colors.white, fontSize: 14),
+                          ),
+                          subtitle: const Text(
+                            '自定义自动检查更新的间隔时间（分钟）',
+                            style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 11.5),
+                          ),
+                          trailing: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1C1C22),
+                              borderRadius: BorderRadius.circular(99),
+                              border: Border.all(color: const Color(0xFF2DD4BF).withValues(alpha: 0.45)),
+                            ),
+                            child: Text(
+                              '$_checkIntervalMinutes 分钟',
+                              style: const TextStyle(
+                                color: Color(0xFF2DD4BF),
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ),
+                          onTap: _pickCheckIntervalMinutes,
+                        ),
                       ListTile(
                         dense: true,
                         title: const Text(
@@ -1083,7 +1290,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                         subtitle: const Text(
                           '直接下载 GitHub Release APK 并覆盖安装',
-                          style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                          style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 11.5),
                         ),
                         trailing: _checkingUpdate
                             ? const SizedBox(

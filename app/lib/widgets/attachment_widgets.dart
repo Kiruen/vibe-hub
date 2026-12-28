@@ -211,9 +211,9 @@ Future<void> _saveImageToDownloads(
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('已保存到 $outPath'),
+          content: Text('已保存到 $outPath', style: const TextStyle(color: Colors.white)),
           duration: const Duration(seconds: 2),
-          backgroundColor: const Color(0xFF262628),
+          backgroundColor: const Color(0xFF27272E),
         ),
       );
     }
@@ -221,8 +221,8 @@ Future<void> _saveImageToDownloads(
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('保存失败: $e'),
-          backgroundColor: const Color(0xFF2A1417),
+          content: Text('保存失败: $e', style: const TextStyle(color: Color(0xFFFEE2E2))),
+          backgroundColor: const Color(0xFF3B1A1F),
         ),
       );
     }
@@ -319,9 +319,9 @@ void _showImageContextMenu({
               Clipboard.setData(ClipboardData(text: title));
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
-                  content: Text('已复制文件名'),
+                  content: Text('已复制文件名', style: TextStyle(color: Colors.white)),
                   duration: Duration(seconds: 1),
-                  backgroundColor: Color(0xFF262628),
+                  backgroundColor: Color(0xFF27272E),
                 ),
               );
             },
@@ -344,9 +344,9 @@ void _showImageContextMenu({
                 Clipboard.setData(ClipboardData(text: remotePath));
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
-                    content: Text('已复制路径'),
+                    content: Text('已复制路径', style: TextStyle(color: Colors.white)),
                     duration: Duration(seconds: 1),
-                    backgroundColor: Color(0xFF262628),
+                    backgroundColor: Color(0xFF27272E),
                   ),
                 );
               },

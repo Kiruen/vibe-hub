@@ -175,7 +175,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               await AppUpdater.ignoreVersion(info.version);
               if (context.mounted) Navigator.of(context).pop();
             },
-            child: const Text('忽略此版本', style: TextStyle(color: Color(0xFF71717A))),
+            child: const Text('忽略此版本', style: TextStyle(color: Color(0xFFA1A1AA))),
           ),
           TextButton(
             onPressed: () => launchUrl(

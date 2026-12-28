@@ -187,10 +187,10 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(
-            color: Color(0xFF71717A), fontSize: 11.5, fontFamily: 'monospace'),
+            color: Color(0xFF9CA3AF), fontSize: 11.5, fontFamily: 'monospace'),
       ),
       trailing: const Icon(Icons.copy_rounded,
-          color: Color(0xFF71717A), size: 16),
+          color: Color(0xFF9CA3AF), size: 16),
       onTap: () {
         if (value.isEmpty) return;
         Clipboard.setData(ClipboardData(text: value));
@@ -369,7 +369,7 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
                           labelStyle: const TextStyle(
                               color: Color(0xFF8E8E93), fontSize: 12.5),
                           hintText: 'http://127.0.0.1:xxxx/api/events',
-                          hintStyle: const TextStyle(color: Color(0xFF52525B)),
+                          hintStyle: const TextStyle(color: Color(0xFF8E8E93)),
                           filled: true,
                           fillColor: const Color(0xFF1C1C20),
                           border: OutlineInputBorder(

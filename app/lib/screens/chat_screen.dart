@@ -1422,8 +1422,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                  '停止失败 (${e.toString().replaceFirst("Exception: ", "")})'),
-              backgroundColor: const Color(0xFF262628),
+                  '停止失败 (${e.toString().replaceFirst("Exception: ", "")})',
+                  style: const TextStyle(color: Color(0xFFFEE2E2))),
+              backgroundColor: const Color(0xFF3B1A1F),
             ),
           );
         }
@@ -2561,7 +2562,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             ? Icons.keyboard_arrow_up_rounded
                             : Icons.keyboard_arrow_down_rounded,
                         size: 16,
-                        color: const Color(0xFF636366),
+                        color: const Color(0xFF9CA3AF),
                       ),
                   ],
                 ),
@@ -2634,7 +2635,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             ],
                             const SizedBox(width: 4),
                             const Icon(Icons.chevron_right_rounded,
-                                size: 15, color: Color(0xFF636366)),
+                                size: 15, color: Color(0xFF9CA3AF)),
                           ],
                         ),
                       ),
@@ -3020,8 +3021,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     HapticFeedback.mediumImpact();
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
-        content: Text('正在创建对话分支…'),
-        backgroundColor: Color(0xFF222228),
+        content: Text('正在创建对话分支…', style: TextStyle(color: Colors.white)),
+        backgroundColor: Color(0xFF27272E),
         duration: Duration(seconds: 2),
       ),
     );
@@ -3056,7 +3057,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           const SnackBar(
-            content: Text('已创建对话分支，正在进入新分支…'),
+            content: Text('已创建对话分支，正在进入新分支…', style: TextStyle(color: Colors.white)),
             backgroundColor: Color(0xFF1E293B),
             duration: Duration(seconds: 2),
           ),
@@ -3077,8 +3078,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             SnackBar(
               content: Text(e.toString().contains('操作不受支持')
                   ? '目标机器的 Bridge 需要更新才能创建此分支'
-                  : '创建分支失败: ${e.toString().replaceFirst("Exception: ", "")}'),
-              backgroundColor: const Color(0xFF2A1417),
+                  : '创建分支失败: ${e.toString().replaceFirst("Exception: ", "")}',
+                  style: const TextStyle(color: Color(0xFFFEE2E2))),
+              backgroundColor: const Color(0xFF3B1A1F),
             ),
           );
       }
@@ -3260,8 +3262,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       } else if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('未找到对应的引用会话'),
-            backgroundColor: Color(0xFF262628),
+            content: Text('未找到对应的引用会话', style: TextStyle(color: Colors.white)),
+            backgroundColor: Color(0xFF27272E),
           ),
         );
       }
@@ -3472,9 +3474,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     HapticFeedback.selectionClick();
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
-        content: Text('已复制内容'),
+        content: Text('已复制内容', style: TextStyle(color: Colors.white)),
         duration: Duration(seconds: 1),
-        backgroundColor: Color(0xFF262628),
+        backgroundColor: Color(0xFF27272E),
       ),
     );
   }
@@ -4021,8 +4023,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('语音输入不可用：${e.toString().replaceFirst("PlatformException(", "").split(",").first}'),
-            backgroundColor: const Color(0xFF262628),
+            content: Text('语音输入不可用：${e.toString().replaceFirst("PlatformException(", "").split(",").first}',
+                style: const TextStyle(color: Color(0xFFFEE2E2))),
+            backgroundColor: const Color(0xFF3B1A1F),
           ),
         );
       }
