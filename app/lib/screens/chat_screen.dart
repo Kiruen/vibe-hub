@@ -1726,21 +1726,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 files: changedFiles,
                 onTap: () => showChangedFilesSheet(context, changedFiles),
               ),
-            if (!_isChatGptDraft && _chatGptConvId == null &&
-                !_threadId.startsWith('t3:') && _selectedProvider == 'codex')
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: FilterChip(
-                    label: const Text('自动批准命令'),
-                    selected: _isDraft ? _draftAutoApproveCommands : _autoApproveCommands,
-                    onSelected: _changingCommandApproval || _sending
-                        ? null
-                        : _setCommandAutoApproval,
-                  ),
-                ),
-              ),
             _buildComposer(),
           ],
         ),
@@ -5066,8 +5051,58 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ),
                 ),
               ),
+              if (!_isChatGptDraft &&
+                  _chatGptConvId == null &&
+                  !_threadId.startsWith('t3:') &&
+                  _selectedProvider == 'codex') ...[
+                const SizedBox(width: 6),
+                Builder(builder: (context) {
+                  final approved = _isDraft
+                      ? _draftAutoApproveCommands
+                      : _autoApproveCommands;
+                  final disabled = _changingCommandApproval || _sending;
+                  return GestureDetector(
+                    onTap: disabled
+                        ? null
+                        : () {
+                            HapticFeedback.selectionClick();
+                            _setCommandAutoApproval(!approved);
+                          },
+                    child: Opacity(
+                      opacity: disabled ? 0.5 : 1.0,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: approved
+                              ? const Color(0xFF1A2E26)
+                              : const Color(0xFF16161A),
+                          borderRadius: BorderRadius.circular(11),
+                          border: Border.all(
+                            color: approved
+                                ? const Color(0xFF34D399)
+                                : const Color(0xFF2B2B32),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: Text(
+                          '自动批准',
+                          style: TextStyle(
+                            color: approved
+                                ? const Color(0xFF6EE7B7)
+                                : const Color(0xFFA1A1AA),
+                            fontSize: 10.0,
+                            height: 1.15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              ],
               if (_status == 'active') ...[
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 Expanded(child: _buildRunningTaskStrip()),
               ],
             ],
