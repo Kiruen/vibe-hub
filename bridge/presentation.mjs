@@ -19,6 +19,7 @@ function statusFor(item, hint) {
 export function guessMime(filePath) {
   const ext = extname(filePath || '').toLowerCase();
   switch (ext) {
+    // Images
     case '.png':
       return 'image/png';
     case '.jpg':
@@ -30,14 +31,105 @@ export function guessMime(filePath) {
       return 'image/gif';
     case '.bmp':
       return 'image/bmp';
+    case '.svg':
+      return 'image/svg+xml';
+    case '.ico':
+      return 'image/x-icon';
+    case '.heic':
+      return 'image/heic';
+    case '.heif':
+      return 'image/heif';
+    case '.avif':
+      return 'image/avif';
+    case '.tif':
+    case '.tiff':
+      return 'image/tiff';
+    // Video
+    case '.mp4':
+    case '.m4v':
+      return 'video/mp4';
+    case '.mov':
+      return 'video/quicktime';
+    case '.webm':
+      return 'video/webm';
+    case '.mkv':
+      return 'video/x-matroska';
+    case '.avi':
+      return 'video/x-msvideo';
+    case '.3gp':
+      return 'video/3gpp';
+    case '.flv':
+      return 'video/x-flv';
+    case '.wmv':
+      return 'video/x-ms-wmv';
+    case '.ogv':
+      return 'video/ogg';
+    case '.mts':
+    case '.m2ts':
+      return 'video/mp2t';
+    // Audio
+    case '.mp3':
+      return 'audio/mpeg';
+    case '.wav':
+      return 'audio/wav';
+    case '.m4a':
+      return 'audio/mp4';
+    case '.aac':
+      return 'audio/aac';
+    case '.ogg':
+    case '.oga':
+      return 'audio/ogg';
+    case '.opus':
+      return 'audio/opus';
+    case '.flac':
+      return 'audio/flac';
+    case '.wma':
+      return 'audio/x-ms-wma';
+    case '.amr':
+      return 'audio/amr';
+    case '.aiff':
+    case '.aif':
+      return 'audio/aiff';
+    // Documents & text
     case '.pdf':
       return 'application/pdf';
+    case '.html':
+    case '.htm':
+      return 'text/html; charset=utf-8';
+    case '.css':
+      return 'text/css; charset=utf-8';
+    case '.js':
+    case '.mjs':
+    case '.cjs':
+      return 'text/javascript; charset=utf-8';
     case '.json':
-      return 'application/json';
-    case '.txt':
+    case '.jsonl':
+      return 'application/json; charset=utf-8';
+    case '.xml':
+      return 'application/xml; charset=utf-8';
+    case '.csv':
+      return 'text/csv; charset=utf-8';
     case '.md':
+    case '.markdown':
+      return 'text/markdown; charset=utf-8';
+    case '.txt':
     case '.log':
-      return 'text/plain';
+    case '.yaml':
+    case '.yml':
+    case '.toml':
+    case '.ini':
+    case '.env':
+      return 'text/plain; charset=utf-8';
+    // Archives & binaries
+    case '.zip':
+      return 'application/zip';
+    case '.gz':
+    case '.tgz':
+      return 'application/gzip';
+    case '.7z':
+      return 'application/x-7z-compressed';
+    case '.apk':
+      return 'application/vnd.android.package-archive';
     default:
       return 'application/octet-stream';
   }

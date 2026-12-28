@@ -2294,6 +2294,149 @@ class CodexClient extends ChangeNotifier {
         timeout: const Duration(seconds: 15));
   }
 
+  /// Builds an authenticated direct HTTP streaming URL for a host file.
+  /// Returns null if no direct link is currently active or token is empty.
+  String? fileStreamUrl(
+    String hostId,
+    String path, {
+    bool download = false,
+  }) {
+    final base = directHttpBaseForHost(hostId);
+    if (base == null || base.isEmpty || token.isEmpty) return null;
+    final params = <String, String>{
+      'path': path,
+      'token': token,
+      if (download) 'download': '1',
+    };
+    final query = params.entries
+        .map((e) =>
+            '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+        .join('&');
+    return '$base/api/file?$query';
+  }
+
+  /// Reads a bounded chunk of a remote file over WebSocket RPC (works on relay).
+  Future<Map<String, dynamic>> readFileChunk(
+    String hostId,
+    String path, {
+    int offset = 0,
+    int length = 512 * 1024,
+  }) async {
+    return request(
+      hostId,
+      'file.readChunk',
+      {'path': path, 'offset': offset, 'length': length},
+      timeout: const Duration(seconds: 30),
+    );
+  }
+
+  /// Downloads a remote file via `file.readChunk` RPC into an in-memory buffer.
+  /// Suitable for images/SVG/small media over relay or when HTTP stream fails.
+  Future<Uint8List> downloadFileBytes(
+    String hostId,
+    String path, {
+    int maxBytes = 24 * 1024 * 1024,
+    int chunkSize = 512 * 1024,
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final builder = BytesBuilder(copy: false);
+    int offset = 0;
+    int total = 0;
+    while (true) {
+      final res = await readFileChunk(
+        hostId,
+        path,
+        offset: offset,
+        length: chunkSize,
+      );
+      total = (res['size'] as num?)?.toInt() ?? total;
+      if (total > maxBytes) {
+        throw Exception(
+          '文件体积较大（${(total / (1024 * 1024)).toStringAsFixed(1)} MB），请连接直连通道播放',
+        );
+      }
+      final b64 = res['dataBase64']?.toString() ?? '';
+      final chunk = b64.isEmpty ? Uint8List(0) : base64Decode(b64);
+      if (chunk.isNotEmpty) {
+        builder.add(chunk);
+        offset += chunk.length;
+        onProgress?.call(offset, total);
+      }
+      final eof = res['eof'] == true || chunk.isEmpty || (total > 0 && offset >= total);
+      if (eof) break;
+    }
+    return builder.takeBytes();
+  }
+
+  /// Streams a remote file into a temporary local file via `file.readChunk` RPC.
+  /// Enables smooth video/audio playback even when connected strictly through relay.
+  Future<File> downloadFileToCache(
+    String hostId,
+    String path, {
+    required String fileName,
+    int maxBytes = 120 * 1024 * 1024,
+    int chunkSize = 512 * 1024,
+    bool Function()? isCancelled,
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final safeName = fileName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final hash = base64Url
+        .encode(utf8.encode('$hostId::$path'))
+        .replaceAll('=', '');
+    final key = hash.length > 24 ? hash.substring(hash.length - 24) : hash;
+    final cacheDir = Directory('${Directory.systemTemp.path}/vibehub_preview');
+    if (!await cacheDir.exists()) {
+      await cacheDir.create(recursive: true);
+    }
+    final target = File('${cacheDir.path}/${key}_$safeName');
+    final tmp = File('${target.path}.part');
+    final sink = tmp.openWrite();
+    int offset = 0;
+    int total = 0;
+    try {
+      while (true) {
+        if (isCancelled?.call() == true) {
+          throw Exception('已取消下载');
+        }
+        final res = await readFileChunk(
+          hostId,
+          path,
+          offset: offset,
+          length: chunkSize,
+        );
+        total = (res['size'] as num?)?.toInt() ?? total;
+        if (total > maxBytes) {
+          throw Exception(
+            '文件超过 ${(maxBytes / (1024 * 1024)).round()} MB 缓存上限，请切换直连观看',
+          );
+        }
+        final b64 = res['dataBase64']?.toString() ?? '';
+        final chunk = b64.isEmpty ? Uint8List(0) : base64Decode(b64);
+        if (chunk.isNotEmpty) {
+          sink.add(chunk);
+          offset += chunk.length;
+          onProgress?.call(offset, total);
+        }
+        final eof =
+            res['eof'] == true || chunk.isEmpty || (total > 0 && offset >= total);
+        if (eof) break;
+      }
+      await sink.flush();
+      await sink.close();
+      if (await target.exists()) await target.delete();
+      await tmp.rename(target.path);
+      return target;
+    } catch (e) {
+      await sink.close();
+      if (await tmp.exists()) {
+        try {
+          await tmp.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
   Future<void> interruptThread(String hostId, String threadId) async {
     await request(hostId, 'thread.interrupt', {'threadId': threadId});
   }

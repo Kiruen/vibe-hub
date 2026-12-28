@@ -11,6 +11,7 @@ import { recall } from './recall.mjs';
 import { nlsToken } from './jarvis_nls.mjs';
 import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, startQueuedItem, steer, validateUploads } from './delivery.mjs';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
+import { inspectFileForPreview, parseByteRange, readFileChunk, resolvePreviewFile } from './file_preview.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
 import { createT3Store } from './t3_store.mjs';
 import { createEventBus } from './event_bus.mjs';
@@ -2210,25 +2211,15 @@ async function handleRequest(method, params, source, clientWs) {
     return chatgpt.readConversation(convId);
   }
   if (method === 'file.read') {
-    let rawPath = String(params?.path || '').trim();
-    rawPath = rawPath.replace(/^file:\/\/\//i, '').replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
-    try { rawPath = decodeURIComponent(rawPath); } catch {}
-    if (!rawPath || !existsSync(rawPath)) {
-      throw new Error('主机上未找到该文件');
-    }
-    const st = statSync(rawPath);
-    if (!st.isFile()) throw new Error('目标不是文件');
-    const maxBytes = 256 * 1024;
-    const rawBuf = readFileSync(rawPath);
-    const truncated = rawBuf.length > maxBytes;
-    const content = (truncated ? rawBuf.subarray(0, maxBytes) : rawBuf).toString('utf8');
-    return {
-      name: basename(rawPath),
-      path: rawPath,
-      size: st.size,
-      truncated,
-      content,
-    };
+    return inspectFileForPreview(params?.path, {
+      maxTextBytes: Math.min(1024 * 1024, Math.max(16 * 1024, Number(params?.maxBytes || 256 * 1024))),
+    });
+  }
+  if (method === 'file.readChunk') {
+    return readFileChunk(params?.path, {
+      offset: params?.offset,
+      length: params?.length,
+    });
   }
   if (method !== 'thread.send' && method !== 'thread.start') {
     throw new Error('操作不受支持: ' + method);
@@ -3079,6 +3070,76 @@ refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
         },
       );
     });
+    return;
+  }
+  if (url.pathname === '/api/file' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const token = extractToken(req);
+    if (!safeEqual(token, accessToken)) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    const rawPath = url.searchParams.get('path') || '';
+    const forceDownload = url.searchParams.get('download') === '1';
+    try {
+      const { realPath, name, mime, st } = resolvePreviewFile(rawPath);
+      const total = st.size;
+      const encodedName = encodeURIComponent(name);
+      const dispositionType = forceDownload ? 'attachment' : 'inline';
+      const commonHeaders = {
+        'Content-Type': mime,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, max-age=120',
+        'Content-Disposition': `${dispositionType}; filename*=UTF-8''${encodedName}`,
+        'Access-Control-Allow-Origin': '*',
+      };
+      const parsed = parseByteRange(req.headers.range, total);
+      if (parsed === 'invalid') {
+        res.writeHead(416, {
+          ...commonHeaders,
+          'Content-Range': `bytes */${total}`,
+        });
+        res.end();
+        return;
+      }
+      if (parsed) {
+        const { start, end } = parsed;
+        const chunkLen = end - start + 1;
+        res.writeHead(206, {
+          ...commonHeaders,
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Content-Length': chunkLen,
+        });
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = createReadStream(realPath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) res.writeHead(500);
+          res.end();
+        });
+        stream.pipe(res);
+        return;
+      }
+      res.writeHead(200, {
+        ...commonHeaders,
+        'Content-Length': total,
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = createReadStream(realPath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
     return;
   }
   if (url.pathname === '/t3-html') {

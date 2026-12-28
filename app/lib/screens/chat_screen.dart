@@ -20,6 +20,7 @@ import '../widgets/branch_target_sheet.dart';
 import '../widgets/codex_spinner.dart';
 import '../widgets/connection_sheet.dart';
 import '../widgets/diff_viewer.dart';
+import '../widgets/file_preview_sheet.dart';
 import '../widgets/mention_picker.dart';
 import '../widgets/meta_sheets.dart';
 import '../widgets/rich_markdown.dart';
@@ -3239,115 +3240,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       return;
     }
 
-    // 3. Local file path (file:///... or C:/... or /...) -> preview right inside app!
+    // 3. Local file path (file:///... or C:/... or /...) -> rich multi-type preview inside app!
     if (!mounted) return;
     _unfocus();
-    showModalBottomSheet(
+    await showFilePreviewSheet(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF121215),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (_) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.78,
-        minChildSize: 0.4,
-        maxChildSize: 0.94,
-        builder: (ctx, scrollController) => FutureBuilder<Map<String, dynamic>>(
-          future: widget.client.readTextFile(_activeHostId, link),
-          builder: (ctx, snap) {
-            final title = snap.data?['name']?.toString() ?? label;
-            return Column(
-              children: [
-                const SizedBox(height: 10),
-                Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF3A3A3C),
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 12, 12, 8),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.description_outlined,
-                          size: 18, color: Color(0xFFA5B4FC)),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                      if (snap.hasData)
-                        IconButton(
-                          icon: const Icon(Icons.copy_rounded,
-                              size: 18, color: Color(0xFFA1A1AA)),
-                          onPressed: () =>
-                              _copyText(snap.data?['content']?.toString() ?? ''),
-                        ),
-                      IconButton(
-                        icon: const Icon(Icons.close_rounded,
-                            size: 20, color: Color(0xFF8E8E93)),
-                        onPressed: () => Navigator.pop(ctx),
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(color: Color(0xFF232328), height: 1),
-                Expanded(
-                  child: snap.connectionState == ConnectionState.waiting
-                      ? const Center(
-                          child: CodexArcSpinner(size: 24, strokeWidth: 2.2),
-                        )
-                      : snap.hasError
-                          ? Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(24),
-                                child: Text(
-                                  '无法打开文件：${snap.error.toString().replaceFirst("Exception: ", "")}\n\n$link',
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                      color: Color(0xFFA1A1AA), fontSize: 13),
-                                ),
-                              ),
-                            )
-                          : SingleChildScrollView(
-                              controller: scrollController,
-                              padding: const EdgeInsets.all(16),
-                              child: title.toLowerCase().endsWith('.md')
-                                  ? RichMarkdownView(
-                                      data: snap.data?['content']?.toString() ?? '',
-                                      fontSize: 14.5,
-                                      selectable: true,
-                                      onTapLink: (t, h, _) =>
-                                          _handleMarkdownLink(t, h),
-                                    )
-                                  : SelectableText(
-                                      snap.data?['content']?.toString() ?? '',
-                                      style: const TextStyle(
-                                        color: Color(0xFFE4E4E7),
-                                        fontFamily: 'monospace',
-                                        fontSize: 12.5,
-                                        height: 1.5,
-                                      ),
-                                    ),
-                            ),
-                ),
-              ],
-            );
-          },
-        ),
-      ),
+      client: widget.client,
+      hostId: _activeHostId,
+      path: link,
+      label: label,
+      onTapLink: (t, h) => _handleMarkdownLink(t, h),
     );
   }
 
