@@ -4907,12 +4907,53 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return provider == 'antigravity' ? 'gemini-4-neon' : 'gpt-5.4';
   }
 
+  Widget _composerControl({
+    required String label,
+    required VoidCallback? onTap,
+    Color? accent,
+    bool? toggled,
+  }) {
+    final ink = accent ?? const Color(0xFFB4B4BD);
+    return Semantics(
+      button: true,
+      enabled: onTap != null,
+      toggled: toggled,
+      child: Material(
+        color: accent?.withValues(alpha: 0.09) ?? const Color(0xFF252528),
+        borderRadius: BorderRadius.circular(9),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(9),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 32),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: Align(
+                widthFactor: 1,
+                heightFactor: 1,
+                child: Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: onTap == null ? ink.withValues(alpha: 0.55) : ink,
+                    fontSize: 10,
+                    height: 1.15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildComposer() {
     final canSend = _inputCtrl.text.trim().isNotEmpty ||
         _pendingAttachments.isNotEmpty ||
         _pendingMentions.isNotEmpty;
     final hostObj = widget.client.hosts[_activeHostId];
-    final hostDefaultModel = hostObj?.defaultModel ?? '';
     final hostDefaultEffort = hostObj?.defaultReasoningEffort ?? '';
     final hasCustomModel = _selectedModel != null ||
         _selectedEffort != null ||
@@ -4929,14 +4970,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _ => raw,
         };
 
-    String selectedProviderLabel() {
-      if (_isDraft && _selectedProvider == 't3') return 'T3';
-      return _selectedProvider == 'antigravity' ? 'Antigravity' : 'Codex';
-    }
-
     String selectedModelSubText() {
       if (_isDraft && _selectedProvider == 't3') return '项目模型';
-      final isExplicitModel = _selectedModel != null;
       final base = _selectedProvider == 'antigravity'
           ? (_selectedModel ?? _resolveDefaultModelName('antigravity'))
           : (_selectedModel ?? _resolveDefaultModelName('codex'));
@@ -4948,9 +4983,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (efRaw != null && efRaw.isNotEmpty) {
         parts.add(effortLabel(efRaw));
       }
-      final joined = parts.join(' · ');
-      return isExplicitModel ? joined : '$joined (默认)';
+      return parts.join(' · ');
     }
+
+    final showAutoApprove = !_isChatGptDraft &&
+        _chatGptConvId == null &&
+        !_threadId.startsWith('t3:') &&
+        _selectedProvider == 'codex';
+    final approved = _isDraft ? _draftAutoApproveCommands : _autoApproveCommands;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -5057,176 +5097,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             ),
           ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 5),
-          child: Row(
-            children: [
-              ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: _status == 'active'
-                      ? MediaQuery.of(context).size.width * 0.58
-                      : MediaQuery.of(context).size.width - 32,
-                ),
-                child: Container(
-                  padding: EdgeInsets.fromLTRB(
-                      9, 4, hasCustomModel ? 5 : 9, 4),
-                  decoration: BoxDecoration(
-                    color: _selectedProvider == 'antigravity'
-                        ? const Color(0xFF172554)
-                        : hasCustomModel
-                            ? const Color(0xFF1A2E26)
-                            : const Color(0xFF16161A),
-                    borderRadius: BorderRadius.circular(13),
-                    border: Border.all(
-                      color: _selectedProvider == 'antigravity'
-                          ? const Color(0xFF3B82F6)
-                          : hasCustomModel
-                              ? const Color(0xFF34D399)
-                              : const Color(0xFF2B2B32),
-                      width: 0.7,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Flexible(
-                        child: GestureDetector(
-                          onTap: _openModelEffortSheet,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    _selectedProvider == 'antigravity'
-                                        ? Icons.auto_awesome_rounded
-                                        : Icons.bolt_rounded,
-                                    size: 10.5,
-                                    color: _selectedProvider == 'antigravity'
-                                        ? const Color(0xFF60A5FA)
-                                        : hasCustomModel
-                                            ? const Color(0xFF34D399)
-                                            : const Color(0xFFA1A1AA),
-                                  ),
-                                  const SizedBox(width: 3),
-                                  Flexible(
-                                    child: Text(
-                                      selectedProviderLabel(),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: _selectedProvider == 'antigravity'
-                                            ? const Color(0xFF93C5FD)
-                                            : hasCustomModel
-                                                ? const Color(0xFF6EE7B7)
-                                                : const Color(0xFFA1A1AA),
-                                        fontSize: 9.5,
-                                        height: 1.1,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 1.5),
-                              Text(
-                                selectedModelSubText(),
-                                maxLines: 2,
-                                softWrap: true,
-                                style: TextStyle(
-                                  color: hasCustomModel
-                                      ? Colors.white
-                                      : const Color(0xFFD4D4D8),
-                                  fontSize: 10.5,
-                                  height: 1.15,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      if (hasCustomModel) ...[
-                        const SizedBox(width: 4),
-                        GestureDetector(
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            setState(() {
-                              _selectedProvider = 'codex';
-                              _selectedModel = null;
-                              _selectedEffort = null;
-                            });
-                          },
-                          child: const Padding(
-                            padding: EdgeInsets.all(2),
-                            child: Icon(Icons.close_rounded,
-                                size: 12.5, color: Color(0xFFA1A1AA)),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-              if (!_isChatGptDraft &&
-                  _chatGptConvId == null &&
-                  !_threadId.startsWith('t3:') &&
-                  _selectedProvider == 'codex') ...[
-                const SizedBox(width: 6),
-                Builder(builder: (context) {
-                  final approved = _isDraft
-                      ? _draftAutoApproveCommands
-                      : _autoApproveCommands;
-                  final disabled = _changingCommandApproval || _sending;
-                  return GestureDetector(
-                    onTap: disabled
-                        ? null
-                        : () {
-                            HapticFeedback.selectionClick();
-                            _setCommandAutoApproval(!approved);
-                          },
-                    child: Opacity(
-                      opacity: disabled ? 0.5 : 1.0,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 7, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: approved
-                              ? const Color(0xFF1A2E26)
-                              : const Color(0xFF16161A),
-                          borderRadius: BorderRadius.circular(11),
-                          border: Border.all(
-                            color: approved
-                                ? const Color(0xFF34D399)
-                                : const Color(0xFF2B2B32),
-                            width: 0.7,
-                          ),
-                        ),
-                        child: Text(
-                          '自动批准',
-                          style: TextStyle(
-                            color: approved
-                                ? const Color(0xFF6EE7B7)
-                                : const Color(0xFFA1A1AA),
-                            fontSize: 10.0,
-                            height: 1.15,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                }),
-              ],
-              if (_status == 'active') ...[
-                const SizedBox(width: 6),
-                Expanded(child: _buildRunningTaskStrip()),
-              ],
-            ],
+        if (_status == 'active')
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 5),
+            child: _buildRunningTaskStrip(),
           ),
-        ),
         _buildPendingMentionsBar(),
         _buildPendingAttachmentsBar(),
         _buildQuotaLimitBanner(),
@@ -5304,20 +5179,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                    GestureDetector(
-                      onTap: _sending ? null : _openModelEffortSheet,
-                      child: SizedBox(
-                        width: 28,
-                        height: 32,
-                        child: Icon(
-                          Icons.tune_rounded,
-                          size: 16.5,
-                          color: hasCustomModel
-                              ? const Color(0xFF34D399)
-                              : const Color(0xFF8E8E93),
-                        ),
-                      ),
-                    ),
                     SizedBox(
                       width: 28,
                       height: 32,
@@ -5375,7 +5236,40 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          Flexible(
+                            child: _composerControl(
+                              label: selectedModelSubText(),
+                              accent: hasCustomModel
+                                  ? (_selectedProvider == 'antigravity'
+                                      ? const Color(0xFF93C5FD)
+                                      : const Color(0xFF6EE7B7))
+                                  : null,
+                              onTap: _sending ? null : _openModelEffortSheet,
+                            ),
+                          ),
+                          if (showAutoApprove) ...[
+                            const SizedBox(width: 5),
+                            _composerControl(
+                              label: '自动批准',
+                              toggled: approved,
+                              accent: approved ? const Color(0xFF6EE7B7) : null,
+                              onTap: _changingCommandApproval || _sending
+                                  ? null
+                                  : () {
+                                      HapticFeedback.selectionClick();
+                                      _setCommandAutoApproval(!approved);
+                                    },
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     if (_status == 'active' && !canSend)
                       GestureDetector(
                         onTap: _interrupt,
