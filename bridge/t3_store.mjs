@@ -121,8 +121,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         ORDER BY activity_at DESC
         LIMIT 200
       `);
-      // Match T3's partial index orchestration_v2_projection_turn_items_shell_pending_idx
-      // so active-task lookup reads ~2 index rows instead of scanning all 37k+ rows.
+      // Keep the partial-index predicate and exclude idle subagents from active work.
       activeRunsStmt = db.prepare(`
         SELECT thread_id, requested_at AS started_at
         FROM orchestration_v2_projection_runs
@@ -133,6 +132,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         FROM orchestration_v2_projection_turn_items
         WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
           AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+          AND status IN ('running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
       `);
       threadStmt = db.prepare(`
         SELECT
