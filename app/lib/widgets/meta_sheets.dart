@@ -14,7 +14,38 @@ String _prettyDisplayPath(String raw) {
   return raw;
 }
 
-const List<String> kPresetTags = ['重要', '待跟进', '生产', '排障', '灵感', '归档'];
+const List<String> kTopicTags = ['重要', '待跟进', '生产', '排障', '灵感', '归档'];
+const List<String> kReviewTags = [
+  '满意',
+  '好方案',
+  '部分完成',
+  '待验证',
+  '不满意',
+  '需返工',
+  '卡住了',
+  '踩坑',
+];
+const List<String> kPresetTags = [...kTopicTags, ...kReviewTags];
+
+Color _reviewTagColor(String tag) {
+  switch (tag) {
+    case '满意':
+    case '好方案':
+      return const Color(0xFF2DD4BF);
+    case '部分完成':
+    case '踩坑':
+      return const Color(0xFFFBBF24);
+    case '待验证':
+      return const Color(0xFF38BDF8);
+    case '需返工':
+      return const Color(0xFFFB923C);
+    case '不满意':
+    case '卡住了':
+      return const Color(0xFFFB7185);
+    default:
+      return const Color(0xFFA5B4FC);
+  }
+}
 
 class ThreadActionSheet extends StatefulWidget {
   final CodexClient client;
@@ -273,7 +304,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
               spacing: 6,
               runSpacing: 6,
               children: [
-                ...kPresetTags.map((tag) {
+                ...kTopicTags.map((tag) {
                   final selected = _tags.contains(tag);
                   return GestureDetector(
                     onTap: () {
@@ -339,6 +370,55 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                           ),
                         )),
               ],
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              '结果与评价',
+              style: TextStyle(color: Color(0xFF8E8E93), fontSize: 12),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: kReviewTags.map((tag) {
+                final selected = _tags.contains(tag);
+                final accent = _reviewTagColor(tag);
+                return GestureDetector(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() {
+                      if (selected) {
+                        _tags.remove(tag);
+                      } else {
+                        _tags.add(tag);
+                      }
+                    });
+                    _persistFlagsAndTags();
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? accent.withValues(alpha: 0.22)
+                          : const Color(0xFF1F1F24),
+                      borderRadius: BorderRadius.circular(99),
+                      border: Border.all(
+                        color: selected ? accent : const Color(0xFF2E2E34),
+                        width: 0.9,
+                      ),
+                    ),
+                    child: Text(
+                      '#$tag',
+                      style: TextStyle(
+                        color: selected ? accent : const Color(0xFFA1A1AA),
+                        fontSize: 12,
+                        fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
             ),
             const SizedBox(height: 8),
             Row(
