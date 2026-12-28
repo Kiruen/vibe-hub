@@ -27,7 +27,7 @@ const List<String> kReviewTags = [
 ];
 const List<String> kPresetTags = [...kTopicTags, ...kReviewTags];
 
-Color _reviewTagColor(String tag) {
+Color reviewTagColor(String tag) {
   switch (tag) {
     case '满意':
     case '好方案':
@@ -44,6 +44,29 @@ Color _reviewTagColor(String tag) {
       return const Color(0xFFFB7185);
     default:
       return const Color(0xFFA5B4FC);
+  }
+}
+
+IconData? reviewTagIcon(String tag) {
+  switch (tag) {
+    case '满意':
+      return Icons.check_rounded;
+    case '好方案':
+      return Icons.auto_awesome_rounded;
+    case '部分完成':
+      return Icons.timelapse_rounded;
+    case '待验证':
+      return Icons.help_outline_rounded;
+    case '不满意':
+      return Icons.thumb_down_outlined;
+    case '需返工':
+      return Icons.replay_rounded;
+    case '卡住了':
+      return Icons.block_rounded;
+    case '踩坑':
+      return Icons.warning_amber_rounded;
+    default:
+      return null;
   }
 }
 
@@ -382,7 +405,8 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
               runSpacing: 6,
               children: kReviewTags.map((tag) {
                 final selected = _tags.contains(tag);
-                final accent = _reviewTagColor(tag);
+                final accent = reviewTagColor(tag);
+                final icon = reviewTagIcon(tag);
                 return GestureDetector(
                   onTap: () {
                     HapticFeedback.selectionClick();
@@ -400,21 +424,36 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                         horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
                       color: selected
-                          ? accent.withValues(alpha: 0.22)
+                          ? accent.withValues(alpha: 0.18)
                           : const Color(0xFF1F1F24),
                       borderRadius: BorderRadius.circular(99),
                       border: Border.all(
-                        color: selected ? accent : const Color(0xFF2E2E34),
-                        width: 0.9,
+                        color: selected
+                            ? accent.withValues(alpha: 0.85)
+                            : const Color(0xFF2E2E34),
+                        width: 0.85,
                       ),
                     ),
-                    child: Text(
-                      '#$tag',
-                      style: TextStyle(
-                        color: selected ? accent : const Color(0xFFA1A1AA),
-                        fontSize: 12,
-                        fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                      ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (icon != null) ...[
+                          Icon(
+                            icon,
+                            size: 13,
+                            color: selected ? accent : accent.withValues(alpha: 0.78),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        Text(
+                          tag,
+                          style: TextStyle(
+                            color: selected ? accent : const Color(0xFFD4D4D8),
+                            fontSize: 12,
+                            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 );

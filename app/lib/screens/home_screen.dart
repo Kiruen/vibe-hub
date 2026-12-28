@@ -1718,14 +1718,27 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           ...userTags.map((tag) {
             final sel = _selectedTag == tag;
+            final icon = reviewTagIcon(tag);
+            final accent = icon != null
+                ? reviewTagColor(tag)
+                : const Color(0xFFA5B4FC);
             return Padding(
               padding: const EdgeInsets.only(left: 6),
               child: _pill(
                 selected: sel,
-                accentColor: const Color(0xFFA5B4FC),
+                accentColor: accent,
                 onTap: () =>
                     setState(() => _selectedTag = sel ? null : tag),
-                child: Text('#$tag'),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (icon != null) ...[
+                      Icon(icon, size: 12, color: accent),
+                      const SizedBox(width: 3),
+                    ],
+                    Text(icon != null ? tag : '#$tag'),
+                  ],
+                ),
               ),
             );
           }),
@@ -2294,22 +2307,48 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       if (meta.tags.isNotEmpty) ...[
                         const SizedBox(width: 6),
-                        ...meta.tags.take(2).map((tag) => Container(
-                              margin: const EdgeInsets.only(right: 4),
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 5.5, vertical: 1),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF232234),
-                                borderRadius: BorderRadius.circular(5),
-                              ),
-                              child: Text(
-                                '#$tag',
-                                style: const TextStyle(
-                                  color: Color(0xFFA5B4FC),
-                                  fontSize: 10.5,
+                        ...meta.tags.take(3).map((tag) {
+                          final icon = reviewTagIcon(tag);
+                          final accent = icon != null
+                              ? reviewTagColor(tag)
+                              : const Color(0xFFA5B4FC);
+                          return Container(
+                            margin: const EdgeInsets.only(right: 4),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: icon != null
+                                  ? accent.withValues(alpha: 0.14)
+                                  : const Color(0xFF232234),
+                              borderRadius: BorderRadius.circular(5),
+                              border: icon != null
+                                  ? Border.all(
+                                      color: accent.withValues(alpha: 0.4),
+                                      width: 0.6,
+                                    )
+                                  : null,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (icon != null) ...[
+                                  Icon(icon, size: 10.5, color: accent),
+                                  const SizedBox(width: 2.5),
+                                ],
+                                Text(
+                                  icon != null ? tag : '#$tag',
+                                  style: TextStyle(
+                                    color: accent,
+                                    fontSize: 10.5,
+                                    fontWeight: icon != null
+                                        ? FontWeight.w500
+                                        : FontWeight.w400,
+                                  ),
                                 ),
-                              ),
-                            )),
+                              ],
+                            ),
+                          );
+                        }),
                       ],
                       if (c.exactTime && relTime.isNotEmpty) ...[
                         const SizedBox(width: 8),
