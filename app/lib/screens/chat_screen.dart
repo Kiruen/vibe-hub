@@ -1223,6 +1223,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       return;
     }
     if ((rawText.isEmpty && atts.isEmpty && mentions.isEmpty) || _sending) return;
+    if (overrideText == null) _focusNode.unfocus();
     HapticFeedback.lightImpact();
     _draftSaveTimer?.cancel();
 

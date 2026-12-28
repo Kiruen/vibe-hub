@@ -139,8 +139,13 @@ void main() {
     expect(find.text('draft.png'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
+    final composer = find.byType(TextField);
+    await tester.tap(composer);
+    await tester.pump();
+    expect(tester.widget<TextField>(composer).focusNode!.hasFocus, isTrue);
     await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
     await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(composer).focusNode!.hasFocus, isFalse);
     expect(client.sentAttachments, 1);
     expect(find.text('已排队'), findsNothing);
     expect(find.byType(Image), findsNothing);
