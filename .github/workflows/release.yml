@@ -30,6 +30,19 @@ jobs:
         working-directory: app
         run: flutter pub get
 
+      - name: Restore Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$HOME/.android/debug.keystore"
+            ls -l "$HOME/.android/debug.keystore"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; falling back to ephemeral runner debug keystore"
+          fi
+
       - name: Build release APK
         working-directory: app
         run: flutter build apk --release --dart-define=DEFAULT_RELAY=ws://1.15.222.244:17881/ws
