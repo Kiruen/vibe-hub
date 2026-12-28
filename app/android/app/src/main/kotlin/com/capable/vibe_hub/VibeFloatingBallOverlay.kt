@@ -3,12 +3,14 @@ package com.capable.vibe_hub
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.*
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.*
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.*
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.widget.*
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -51,6 +53,18 @@ class VibeFloatingBallOverlay(
     private var panelRowLimit = 12
 
     private var snapAnimator: ValueAnimator? = null
+    private var ballOrbit: TaskOrbit? = null
+    private var panelOrbit: TaskOrbit? = null
+    private val orbitAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
+        duration = 2800L
+        repeatCount = ValueAnimator.INFINITE
+        interpolator = LinearInterpolator()
+        addUpdateListener {
+            val angle = it.animatedValue as Float
+            ballOrbit?.angle = angle
+            panelOrbit?.angle = angle
+        }
+    }
     private var holdCancelledBySlide = false
     private var panelExpanded = false
     private var jarvisRecording = false
@@ -210,6 +224,7 @@ class VibeFloatingBallOverlay(
         jarvisRecording = false
         holdCancelledBySlide = false
         snapAnimator?.cancel()
+        orbitAnimator.cancel()
         collapsePanel()
         dismissRing()
         ballView?.let { runCatching { wm.removeViewImmediate(it) } }
@@ -217,6 +232,7 @@ class VibeFloatingBallOverlay(
         ballLine1 = null
         ballLine2 = null
         ballBg = null
+        ballOrbit = null
     }
 
     fun togglePanel() {
@@ -284,6 +300,7 @@ class VibeFloatingBallOverlay(
 
         val container = FrameLayout(context).apply {
             background = bg
+            foreground = TaskOrbit(null).also { ballOrbit = it }
             alpha = ballOpacity
             elevation = dp(10).toFloat()
             addView(col, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
@@ -413,6 +430,8 @@ class VibeFloatingBallOverlay(
         val l1 = ballLine1 ?: return
         val l2 = ballLine2 ?: return
         val bg = ballBg ?: return
+        val active = (lastSnapshot["activeCount"] as? Number)?.toInt() ?: 0
+        updateTaskOrbit(active > 0 && !jarvisRecording)
 
         if (jarvisRecording) {
             if (holdCancelledBySlide) {
@@ -435,12 +454,11 @@ class VibeFloatingBallOverlay(
 
         val online = (lastSnapshot["onlineHosts"] as? Number)?.toInt() ?: 0
         val total = (lastSnapshot["totalHosts"] as? Number)?.toInt() ?: 0
-        val active = (lastSnapshot["activeCount"] as? Number)?.toInt() ?: 0
         val unread = (lastSnapshot["unreadCount"] as? Number)?.toInt() ?: 0
         val bestRtt = (lastSnapshot["bestRttMs"] as? Number)?.toInt()
 
         val strokeColor = when {
-            active > 0 -> Color.rgb(251, 191, 36)       // Amber: running turns
+            active > 0 -> Color.argb(150, 251, 191, 36) // The orbit highlights this track.
             online == 0 && total > 0 -> Color.rgb(251, 113, 133) // Rose: all offline
             online > 0 -> Color.rgb(52, 211, 153)       // Emerald: healthy
             else -> Color.rgb(129, 140, 248)            // Indigo: initializing
@@ -508,6 +526,8 @@ class VibeFloatingBallOverlay(
             elevation = dp(16).toFloat()
         }
         panelView = panel
+        panel.foreground = TaskOrbit(dp(18).toFloat()).also { panelOrbit = it }
+        renderBall()
         renderPanelContent()
         positionPanel()
         runCatching { wm.addView(panel, panelParams) }
@@ -517,6 +537,7 @@ class VibeFloatingBallOverlay(
         panelExpanded = false
         val old = panelView ?: return
         panelView = null
+        panelOrbit = null
         panelScroll = null
         hostScroll = null
         panelFilter = PanelFilter.ALL
@@ -836,6 +857,59 @@ class VibeFloatingBallOverlay(
         panelRowLimit = 12
         panelScroll?.scrollTo(0, 0)
         renderPanelContent()
+    }
+
+    private fun updateTaskOrbit(running: Boolean) {
+        ballOrbit?.running = running
+        panelOrbit?.running = running
+        val animate = running && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())
+        if (animate && !orbitAnimator.isStarted) orbitAnimator.start()
+        if (!animate && orbitAnimator.isStarted) orbitAnimator.cancel()
+    }
+
+    private inner class TaskOrbit(private val corner: Float?) : Drawable() {
+        private val rect = RectF()
+        private val matrix = Matrix()
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        var running = false
+            set(value) {
+                if (field == value) return
+                field = value
+                invalidateSelf()
+            }
+        var angle = 0f
+            set(value) {
+                if (field == value) return
+                field = value
+                if (running) invalidateSelf()
+            }
+
+        override fun onBoundsChange(bounds: Rect) {
+            rect.set(bounds)
+            val inset = density * 1.7f
+            rect.inset(inset, inset)
+            paint.shader = SweepGradient(
+                rect.centerX(), rect.centerY(),
+                intArrayOf(0x00FBBF24, 0x00FBBF24, 0x4DFBBF24, 0xD9FBBF24.toInt(), 0xFFFFEDAA.toInt(), 0x00FBBF24),
+                floatArrayOf(0f, 0.68f, 0.78f, 0.9f, 0.96f, 1f),
+            )
+        }
+
+        override fun draw(canvas: Canvas) {
+            if (!running || !isVisible || rect.isEmpty) return
+            matrix.setRotate(angle, rect.centerX(), rect.centerY())
+            paint.shader?.setLocalMatrix(matrix)
+            paint.strokeWidth = density * 2f
+            if (corner == null) canvas.drawOval(rect, paint)
+            else canvas.drawRoundRect(rect, corner, corner, paint)
+        }
+
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(filter: ColorFilter?) { paint.colorFilter = filter }
+        @Deprecated("Deprecated in Android")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     private fun gaugeCard(filter: PanelFilter, label: String, value: String, color: Int): LinearLayout {

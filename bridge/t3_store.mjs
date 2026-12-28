@@ -561,6 +561,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       const hourlyRows = db.prepare(`
         SELECT
           CAST(strftime('%H', ${epochExpr}, 'unixepoch', 'localtime') AS INTEGER) AS hr,
+          SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
+          MAX(${epochExpr}) AS latest,
           COUNT(*) AS cnt
         FROM orchestration_v2_projection_messages
         WHERE role IN ('user','assistant')
@@ -568,9 +570,15 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         GROUP BY hr
       `).all();
       const hourly = new Array(24).fill(0);
+      const hourlyUser = new Array(24).fill(0);
+      let latestActivityAt = 0;
       for (const r of hourlyRows) {
         const h = Number(r.hr);
-        if (h >= 0 && h < 24) hourly[h] = Number(r.cnt) || 0;
+        if (h >= 0 && h < 24) {
+          hourly[h] = Number(r.cnt) || 0;
+          hourlyUser[h] = Number(r.users) || 0;
+        }
+        latestActivityAt = Math.max(latestActivityAt, (Number(r.latest) || 0) * 1000);
       }
       cachedStats = {
         user,
@@ -578,6 +586,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         total: user + assistant,
         daily: dailyRows.map((r) => ({ day: r.day, role: r.role, cnt: Number(r.cnt) || 0 })),
         hourly,
+        hourlyUser,
+        latestActivityAt,
       };
       cachedStatsAt = now;
       return cachedStats;

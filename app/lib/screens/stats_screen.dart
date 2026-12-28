@@ -15,6 +15,7 @@ class StatsScreen extends StatefulWidget {
 
 class _StatsScreenState extends State<StatsScreen> {
   bool _loading = true;
+  bool _requestInFlight = false;
   String? _error;
   _Granularity _granularity = _Granularity.day;
 
@@ -31,6 +32,14 @@ class _StatsScreenState extends State<StatsScreen> {
   int _tokCacheWrite = 0;
   int _tokOutput = 0;
   int _tokReasoning = 0;
+  int _tokenThreads = 0;
+  bool _tokenAverageAvailable = true;
+  int _detailedThreads = 0;
+  int _detailedTokens = 0;
+  int _cacheRateInput = 0;
+  int _cacheRateRead = 0;
+  final _stageThreads = <String, int>{};
+  final _unknownStages = <String>{};
   int _onlineHosts = 0;
   int _hostsResponded = 0;
 
@@ -47,6 +56,8 @@ class _StatsScreenState extends State<StatsScreen> {
   int _activeDays = 0;
 
   final List<int> _hourly = List.filled(24, 0);
+  final List<int> _hourlyUser = List.filled(24, 0);
+  bool _hasHourlySplit = false;
   final List<int> _weekdays = List.filled(7, 0);
   List<_BarPoint> _daily = const [];
   List<_BarPoint> _weekly = const [];
@@ -65,6 +76,8 @@ class _StatsScreenState extends State<StatsScreen> {
   }
 
   Future<void> _loadStats() async {
+    if (_requestInFlight) return;
+    _requestInFlight = true;
     setState(() {
       _loading = true;
       _error = null;
@@ -72,15 +85,28 @@ class _StatsScreenState extends State<StatsScreen> {
 
     final hosts = widget.client.hostList;
     final online = hosts.where((h) => h.online).toList();
+    final pending = {
+      for (final h in online)
+        h.id: widget.client.fetchHostStats(h.id)
+            .then<Map<String, dynamic>?>((data) => data['totals'] is Map ? data : null)
+            .catchError((Object _) => null),
+    };
     int totalMsg = 0, userMsg = 0, assistantMsg = 0;
     int totalThr = 0, activeThr = 0, pinnedThr = 0, totalProj = 0, tokSum = 0;
     int tokIn = 0, tokCachedIn = 0, tokCacheWr = 0, tokOut = 0, tokReas = 0;
     int responded = 0;
-    int nightCount = 0, curStreak = 0, longStreak = 0, wdTotal = 0, weTotal = 0, actDays = 0;
+    int curStreak = 0, longStreak = 0, wdTotal = 0, weTotal = 0;
+    int tokenThreads = 0, detailedThreads = 0, detailedTokens = 0;
+    bool tokenAverageAvailable = true;
+    int cacheRateInput = 0, cacheRateRead = 0, latestTs = 0;
+    final stageThreads = <String, int>{};
+    final unknownStages = <String>{};
     String peakDay = '', latestTime = '';
     int peakDayTotal = 0;
 
     final hourly = List<int>.filled(24, 0);
+    final hourlyUser = List<int>.filled(24, 0);
+    var hasHourlySplit = true;
     final weekdays = List<int>.filled(7, 0);
     final dailyMap = <String, _BarPoint>{};
     final weeklyMap = <String, _BarPoint>{};
@@ -106,13 +132,14 @@ class _StatsScreenState extends State<StatsScreen> {
       }
     }
 
-    void addRank(Map<String, _RankItem> map, String name, int count, int tokens) {
+    void addRank(Map<String, _RankItem> map, String name, int count, int tokens, {String? identity}) {
       if (name.isEmpty) return;
-      final prev = map[name];
+      final key = identity ?? name;
+      final prev = map[key];
       if (prev == null) {
-        map[name] = _RankItem(name: name, count: count, tokens: tokens);
+        map[key] = _RankItem(name: name, count: count, tokens: tokens);
       } else {
-        map[name] = _RankItem(
+        map[key] = _RankItem(
           name: name,
           count: prev.count + count,
           tokens: prev.tokens + tokens,
@@ -120,16 +147,10 @@ class _StatsScreenState extends State<StatsScreen> {
       }
     }
 
-    String weekKeyFor(DateTime dt) {
-      final mon = dt.subtract(Duration(days: dt.weekday - 1));
-      return '${mon.year.toString().padLeft(4, '0')}-${mon.month.toString().padLeft(2, '0')}-${mon.day.toString().padLeft(2, '0')}';
-    }
-
     for (final h in hosts) {
-      final localThreads = h.threads.values.toList();
+      final localThreads = h.threads.values.where((t) => !t.isArchived).toList();
       if (!h.online) {
         totalThr += localThreads.length;
-        activeThr += localThreads.where((t) => t.isActive).length;
         pinnedThr += localThreads.where((t) => t.pinned).length;
         totalProj += h.projects.length;
         totalMsg += h.messageCount;
@@ -145,21 +166,25 @@ class _StatsScreenState extends State<StatsScreen> {
       }
 
       try {
-        final res = await widget.client.fetchHostStats(h.id);
+        final res = await pending[h.id];
+        if (res == null) throw StateError('Host statistics unavailable');
         responded++;
         final totals = (res['totals'] is Map)
             ? Map<String, dynamic>.from(res['totals'] as Map)
             : const <String, dynamic>{};
-        final hm = _toInt(totals['messages']);
+        final hm = _toInt(totals['messages'], fallback: h.messageCount);
         final hu = _toInt(totals['userMessages']);
         final ha = _toInt(totals['assistantMessages']);
         final ht = _toInt(totals['threads'], fallback: localThreads.length);
-        final hact = _toInt(totals['activeThreads'],
-            fallback: localThreads.where((t) => t.isActive).length);
+        final hact = localThreads.isEmpty ? _toInt(totals['activeThreads'])
+            : localThreads.where((t) => t.isActive).length;
         final hpin = _toInt(totals['pinnedThreads'],
             fallback: localThreads.where((t) => t.pinned).length);
         final hp = _toInt(totals['projects'], fallback: h.projects.length);
         final htok = _toInt(totals['tokensUsed']);
+        final hostTokenThreads = _toInt(totals['tokenThreads']);
+        tokenThreads += hostTokenThreads;
+        if (htok > 0 && hostTokenThreads == 0) tokenAverageAvailable = false;
         if (totals['tokenBreakdown'] is Map) {
           final tb = totals['tokenBreakdown'] as Map;
           tokIn += _toInt(tb['input']);
@@ -167,6 +192,19 @@ class _StatsScreenState extends State<StatsScreen> {
           tokCacheWr += _toInt(tb['cacheWrite']);
           tokOut += _toInt(tb['output']);
           tokReas += _toInt(tb['reasoning']);
+          detailedThreads += _toInt(tb['detailedThreads']);
+          detailedTokens += _toInt(tb['total']);
+          cacheRateInput += _toInt(tb['cacheRateInput']);
+          cacheRateRead += _toInt(tb['cacheRateRead']);
+          final counts = tb['stageThreads'];
+          for (final key in const ['input', 'cachedInput', 'cacheWrite', 'output', 'reasoning']) {
+            final count = counts is Map ? counts[key] : null;
+            if (count is num) {
+              stageThreads.update(key, (n) => n + count.toInt(), ifAbsent: () => count.toInt());
+            } else if (_toInt(tb[key]) > 0) {
+              unknownStages.add(key);
+            }
+          }
         }
 
         totalMsg += hm;
@@ -180,29 +218,20 @@ class _StatsScreenState extends State<StatsScreen> {
 
         if (res['fun'] is Map) {
           final f = res['fun'] as Map;
-          nightCount += _toInt(f['nightCount']);
-          curStreak = math.max(curStreak, _toInt(f['currentStreak']));
-          longStreak = math.max(longStreak, _toInt(f['longestStreak']));
-          wdTotal += _toInt(f['weekdayTotal']);
-          weTotal += _toInt(f['weekendTotal']);
-          actDays = math.max(actDays, _toInt(f['activeDays']));
-          if (f['latestActiveTime'] != null && f['latestActiveTime'].toString().isNotEmpty) {
-            latestTime = f['latestActiveTime'].toString();
-          }
-          if (f['peakDay'] is Map) {
-            final pd = f['peakDay'] as Map;
-            final pt = _toInt(pd['total']);
-            if (pt > peakDayTotal) {
-              peakDayTotal = pt;
-              peakDay = (pd['day'] ?? '').toString();
-            }
-          }
+          latestTs = math.max(latestTs, _toInt(f['latestActivityAt']));
         }
 
         final rawHourly = res['hourly'];
+        final rawHourlyUser = res['hourlyUser'];
         if (rawHourly is List) {
           for (var i = 0; i < 24 && i < rawHourly.length; i++) {
-            hourly[i] += _toInt(rawHourly[i]);
+            final count = math.max(0, _toInt(rawHourly[i]));
+            hourly[i] += count;
+            if (rawHourlyUser is List && i < rawHourlyUser.length) {
+              hourlyUser[i] += _toInt(rawHourlyUser[i]).clamp(0, count);
+            } else if (count > 0) {
+              hasHourlySplit = false;
+            }
           }
         }
         final rawWeekdays = res['weekdays'];
@@ -211,7 +240,7 @@ class _StatsScreenState extends State<StatsScreen> {
             weekdays[i] += _toInt(rawWeekdays[i]);
           }
         }
-        for (final raw in (res['daily'] as List?) ?? const []) {
+        for (final raw in _statsList(res['daily'])) {
           if (raw is Map) {
             final day = (raw['day'] ?? '').toString();
             if (day.isEmpty) continue;
@@ -219,7 +248,7 @@ class _StatsScreenState extends State<StatsScreen> {
             addBar(dailyMap, day, label, _toInt(raw['user']), _toInt(raw['assistant']));
           }
         }
-        for (final raw in (res['weekly'] as List?) ?? const []) {
+        for (final raw in _statsList(res['weekly'])) {
           if (raw is Map) {
             final key = (raw['key'] ?? raw['label'] ?? '').toString();
             final label = (raw['label'] ?? key).toString();
@@ -227,7 +256,7 @@ class _StatsScreenState extends State<StatsScreen> {
             addBar(weeklyMap, key, label, _toInt(raw['user']), _toInt(raw['assistant']));
           }
         }
-        for (final raw in (res['monthly'] as List?) ?? const []) {
+        for (final raw in _statsList(res['monthly'])) {
           if (raw is Map) {
             final key = (raw['key'] ?? raw['label'] ?? '').toString();
             final label = (raw['label'] ?? key).toString();
@@ -235,31 +264,32 @@ class _StatsScreenState extends State<StatsScreen> {
             addBar(monthlyMap, key, label, _toInt(raw['user']), _toInt(raw['assistant']));
           }
         }
-        for (final raw in (res['providers'] as List?) ?? const []) {
+        for (final raw in _statsList(res['providers'])) {
           if (raw is Map) {
             addRank(provMap, (raw['name'] ?? '').toString().trim().toLowerCase(),
                 _toInt(raw['threads']), _toInt(raw['tokens']));
           }
         }
-        for (final raw in (res['models'] as List?) ?? const []) {
+        for (final raw in _statsList(res['models'])) {
           if (raw is Map) {
             addRank(modelMap, (raw['name'] ?? '').toString(),
                 _toInt(raw['threads']), _toInt(raw['tokens']));
           }
         }
-        for (final raw in (res['reasoningEfforts'] as List?) ?? const []) {
+        for (final raw in _statsList(res['reasoningEfforts'])) {
           if (raw is Map) {
             addRank(effortMap, (raw['name'] ?? '').toString(),
                 _toInt(raw['threads']), _toInt(raw['tokens']));
           }
         }
-        for (final raw in (res['topProjects'] as List?) ?? const []) {
+        for (final raw in _statsList(res['topProjects'])) {
           if (raw is Map) {
             addRank(projMap, (raw['name'] ?? '').toString(),
-                _toInt(raw['threads']), _toInt(raw['tokens']));
+                _toInt(raw['threads']), _toInt(raw['tokens']),
+                identity: '${h.id}:${raw['key'] ?? raw['name']}');
           }
         }
-        for (final raw in (res['topThreads'] as List?) ?? const []) {
+        for (final raw in _statsList(res['topThreads'])) {
           if (raw is Map) {
             threadsList.add(_ThreadRank(
               hostName: h.name,
@@ -285,24 +315,6 @@ class _StatsScreenState extends State<StatsScreen> {
         pinnedThr += localThreads.where((t) => t.pinned).length;
         totalProj += h.projects.length;
         totalMsg += h.messageCount;
-        for (final t in localThreads) {
-          addRank(provMap, t.provider, 1, 0);
-          final dt = DateTime.fromMillisecondsSinceEpoch(t.updatedAt * 1000);
-          hourly[dt.hour] += 1;
-          weekdays[dt.weekday - 1] += 1;
-          if (dt.weekday <= 5) {
-            wdTotal += 1;
-          } else {
-            weTotal += 1;
-          }
-          final day =
-              '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
-          addBar(dailyMap, day, day.substring(5), 0, 1);
-          final wkKey = weekKeyFor(dt);
-          addBar(weeklyMap, wkKey, wkKey.substring(5), 0, 1);
-          final mo = day.substring(0, 7);
-          addBar(monthlyMap, mo, mo, 0, 1);
-        }
         hostSummaries.add(_HostSummary(
           name: h.name,
           online: true,
@@ -315,12 +327,32 @@ class _StatsScreenState extends State<StatsScreen> {
     }
 
     final totalHr = hourly.fold<int>(0, (a, b) => a + b);
-    final derivedNight = nightCount > 0
-        ? nightCount
-        : (hourly[22] + hourly[23] + hourly[0] + hourly[1] + hourly[2] + hourly[3] + hourly[4]);
+    final derivedNight = hourly[22] + hourly[23] + hourly[0] + hourly[1] + hourly[2] + hourly[3] + hourly[4];
     final nightPct = totalHr > 0 ? ((derivedNight / totalHr) * 100).round() : 0;
 
     final sortedDaily = dailyMap.values.toList()..sort((a, b) => a.key.compareTo(b.key));
+    wdTotal = weekdays.take(5).fold(0, (a, b) => a + b);
+    weTotal = weekdays.skip(5).fold(0, (a, b) => a + b);
+    final today = DateTime.now();
+    final calendarToday = DateTime.utc(today.year, today.month, today.day);
+    DateTime? previousDay;
+    var streak = 0;
+    for (final point in sortedDaily.where((point) => point.total > 0)) {
+      final day = DateTime.tryParse('${point.key}T00:00:00Z');
+      if (day == null || day.isAfter(calendarToday)) continue;
+      streak = previousDay != null && day.difference(previousDay).inDays == 1 ? streak + 1 : 1;
+      previousDay = day;
+      longStreak = math.max(longStreak, streak);
+      if (point.total >= peakDayTotal) {
+        peakDay = point.key;
+        peakDayTotal = point.total;
+      }
+    }
+    if (previousDay != null && calendarToday.difference(previousDay).inDays <= 1) curStreak = streak;
+    if (latestTs > 0) {
+      final latest = DateTime.fromMillisecondsSinceEpoch(latestTs);
+      latestTime = latest.toIso8601String().substring(0, 16).replaceFirst('T', ' ');
+    }
     final sortedWeekly = weeklyMap.values.toList()..sort((a, b) => a.key.compareTo(b.key));
     final sortedMonthly = monthlyMap.values.toList()..sort((a, b) => a.key.compareTo(b.key));
     final sortedProv = provMap.values.toList()
@@ -336,6 +368,9 @@ class _StatsScreenState extends State<StatsScreen> {
     if (!mounted) return;
     setState(() {
       _loading = false;
+      _requestInFlight = false;
+      _error = hosts.isEmpty ? '暂无已连接主机'
+          : responded < hosts.length ? '已取得 $responded/${hosts.length} 台主机的详细统计，汇总可能不完整。' : null;
       _onlineHosts = online.length;
       _hostsResponded = responded;
       _totalMessages = totalMsg;
@@ -351,6 +386,14 @@ class _StatsScreenState extends State<StatsScreen> {
       _tokCacheWrite = tokCacheWr;
       _tokOutput = tokOut;
       _tokReasoning = tokReas;
+      _tokenThreads = tokenThreads;
+      _tokenAverageAvailable = tokenAverageAvailable;
+      _detailedThreads = detailedThreads;
+      _detailedTokens = detailedTokens;
+      _cacheRateInput = cacheRateInput;
+      _cacheRateRead = cacheRateRead;
+      _stageThreads..clear()..addAll(stageThreads);
+      _unknownStages..clear()..addAll(unknownStages);
       _nightCount = derivedNight;
       _nightPct = nightPct;
       _currentStreak = curStreak;
@@ -360,9 +403,11 @@ class _StatsScreenState extends State<StatsScreen> {
       _weekdayTotal = wdTotal;
       _weekendTotal = weTotal;
       _latestActiveTime = latestTime;
-      _activeDays = actDays > 0 ? actDays : dailyMap.length;
+      _activeDays = sortedDaily.where((point) => point.total > 0).length;
+      _hasHourlySplit = hasHourlySplit;
       for (var i = 0; i < 24; i++) {
         _hourly[i] = hourly[i];
+        _hourlyUser[i] = hourlyUser[i];
       }
       for (var i = 0; i < 7; i++) {
         _weekdays[i] = weekdays[i];
@@ -378,6 +423,8 @@ class _StatsScreenState extends State<StatsScreen> {
       _hostSummaries = hostSummaries;
     });
   }
+
+  static List<dynamic> _statsList(Object? value) => value is List ? value : const [];
 
   static int _toInt(dynamic v, {int fallback = 0}) {
     if (v is num) return v.toInt();
@@ -409,8 +456,8 @@ class _StatsScreenState extends State<StatsScreen> {
           (h) => _BarPoint(
             key: '$h',
             label: h.toString().padLeft(2, '0'),
-            user: 0,
-            assistant: _hourly[h],
+            user: _hasHourlySplit ? _hourlyUser[h] : 0,
+            assistant: _hourly[h] - (_hasHourlySplit ? _hourlyUser[h] : 0),
           ),
         );
       case _Granularity.day:
@@ -450,6 +497,7 @@ class _StatsScreenState extends State<StatsScreen> {
           ),
           actions: [
             IconButton(
+              tooltip: '刷新统计',
               icon: const Icon(Icons.refresh_rounded, color: Color(0xFFA1A1AA)),
               onPressed: _loading ? null : _loadStats,
             ),
@@ -491,19 +539,68 @@ class _StatsScreenState extends State<StatsScreen> {
     );
   }
 
+  bool get _hasTokenDetail => _tokenStages.any((stage) => stage.tokens > 0);
+
+  String get _tokenCoverage {
+    final parts = <String>[
+      if (_tokenThreads > 0 && _detailedThreads > 0) '明细覆盖 ${_fmtNum(_detailedThreads)}/${_fmtNum(_tokenThreads)} 个会话',
+      if (_cacheRateInput > 0) '缓存命中率 ${(_cacheRateRead * 100 / _cacheRateInput).toStringAsFixed(1)}%',
+    ];
+    return parts.isEmpty ? '已读取的 Codex 用量记录' : parts.join(' · ');
+  }
+
+  List<({String key, String name, int tokens, Color color, String note})> get _tokenStages => [
+    (key: 'input', name: '输入', tokens: _tokInput, color: const Color(0xFF60A5FA), note: '输入 Token 包含缓存读取。'),
+    (key: 'cachedInput', name: '缓存读取', tokens: _tokCachedInput, color: const Color(0xFF2DD4BF), note: '已计入输入 Token。'),
+    (key: 'cacheWrite', name: '缓存写入', tokens: _tokCacheWrite, color: const Color(0xFFF472B6), note: '来自记录中单独上报的缓存写入。'),
+    (key: 'output', name: '输出', tokens: _tokOutput, color: const Color(0xFF818CF8), note: '输出 Token 包含已上报的推理输出。'),
+    (key: 'reasoning', name: '推理输出', tokens: _tokReasoning, color: const Color(0xFFFBBF24), note: '已计入输出 Token。'),
+  ];
+
+  Widget _buildTokenStages() {
+    final stages = _tokenStages.where((stage) => stage.tokens > 0).toList();
+    final max = stages.fold<int>(1, (value, stage) => math.max(value, stage.tokens));
+    return Column(
+      children: [
+        for (final stage in stages)
+          _metricBar(
+            stage.name,
+            [
+              _fmtTokens(stage.tokens),
+              if (_stageThreads[stage.key] case final count?) '${_fmtNum(count)} 会话${_unknownStages.contains(stage.key) ? '已确认' : ''}'
+              else '会话数未知',
+            ].join(' · '),
+            stage.tokens / max,
+            stage.color,
+            () => _showMetric(stage.name,
+                '${_fmtNum(stage.tokens)} Token\n${stage.note}'),
+          ),
+      ],
+    );
+  }
+
+  void _showMetric(String title, String detail) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF202128),
+        title: Text(title, style: const TextStyle(color: Colors.white)),
+        content: SelectableText(detail, style: const TextStyle(color: Color(0xFFE4E4E7))),
+        actions: [TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('关闭'))],
+      ),
+    );
+  }
+
   void _showTokenBreakdownSheet() {
-    final hasDetail = _tokInput > 0 || _tokOutput > 0;
-    final hitRate = _tokInput > 0
-        ? '${((_tokCachedInput / _tokInput) * 100).toStringAsFixed(1)}%'
-        : '—';
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF14151A),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (ctx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -538,26 +635,20 @@ class _StatsScreenState extends State<StatsScreen> {
               ),
               const SizedBox(height: 6),
               Text(
-                hasDetail
-                    ? '总计 ${_fmtNum(_tokensUsed)} · 缓存命中率 $hitRate'
-                    : '当前主机 Bridge 尚未返回分阶段明细，请确认电脑端 Bridge 已重启至最新版本后下拉刷新。',
+                _hasTokenDetail
+                    ? '记录总量 ${_fmtNum(_tokensUsed)} · $_tokenCoverage'
+                    : '当前没有可用的阶段明细。',
                 style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5, height: 1.4),
               ),
-              if (hasDetail) ...[
+              if (_hasTokenDetail) ...[
                 const SizedBox(height: 14),
-                _buildRankBars([
-                  _RankItem(name: '输入 (Input)', count: 0, tokens: _tokInput),
-                  _RankItem(name: '缓存读取 (Cached)', count: 0, tokens: _tokCachedInput),
-                  if (_tokCacheWrite > 0) _RankItem(name: '缓存写入 (Write)', count: 0, tokens: _tokCacheWrite),
-                  _RankItem(name: '输出 (Output)', count: 0, tokens: _tokOutput),
-                  if (_tokReasoning > 0) _RankItem(name: '推理输出 (Reasoning)', count: 0, tokens: _tokReasoning),
-                ], const [
-                  Color(0xFF60A5FA),
-                  Color(0xFF2DD4BF),
-                  Color(0xFF818CF8),
-                  Color(0xFFFBBF24),
-                  Color(0xFFF472B6),
-                ]),
+                _buildTokenStages(),
+                const SizedBox(height: 6),
+                Text(
+                  '${_detailedTokens > 0 ? '可拆解 ${_fmtNum(_detailedTokens)} Token。' : ''}'
+                  '缓存读取包含在输入中，推理包含在输出中。',
+                  style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 11.5),
+                ),
               ],
             ],
           ),
@@ -572,6 +663,7 @@ class _StatsScreenState extends State<StatsScreen> {
       backgroundColor: const Color(0xFF18181C),
       onRefresh: _loadStats,
       child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
         children: [
           if (_error != null)
@@ -589,7 +681,7 @@ class _StatsScreenState extends State<StatsScreen> {
               _heroCard(
                 title: '累计消息',
                 value: _totalMessages > 0 ? _fmtNum(_totalMessages) : '—',
-                sub: _userMessages > 0
+                sub: _userMessages + _assistantMessages > 0
                     ? '问 ${_fmtNum(_userMessages)} · 答 ${_fmtNum(_assistantMessages)}'
                     : '实时聚合',
                 accent: const Color(0xFF2DD4BF),
@@ -626,26 +718,12 @@ class _StatsScreenState extends State<StatsScreen> {
               _miniKpi('均句/会话', avgPerThread, const Color(0xFFF472B6)),
             ],
           ),
-          if (_tokInput > 0 || _tokOutput > 0) ...[
+          if (_hasTokenDetail) ...[
             const SizedBox(height: 14),
             _sectionCard(
               title: 'Token 阶段明细',
-              subtitle: _tokInput > 0
-                  ? '缓存命中率 ${((_tokCachedInput / _tokInput) * 100).toStringAsFixed(1)}%'
-                  : '来自本地 Codex rollout 统计',
-              child: _buildRankBars([
-                _RankItem(name: '输入 (Input)', count: 0, tokens: _tokInput),
-                _RankItem(name: '缓存读取 (Cached)', count: 0, tokens: _tokCachedInput),
-                if (_tokCacheWrite > 0) _RankItem(name: '缓存写入 (Write)', count: 0, tokens: _tokCacheWrite),
-                _RankItem(name: '输出 (Output)', count: 0, tokens: _tokOutput),
-                if (_tokReasoning > 0) _RankItem(name: '推理输出 (Reasoning)', count: 0, tokens: _tokReasoning),
-              ], const [
-                Color(0xFF60A5FA),
-                Color(0xFF2DD4BF),
-                Color(0xFF818CF8),
-                Color(0xFFFBBF24),
-                Color(0xFFF472B6),
-              ]),
+              subtitle: _tokenCoverage,
+              child: _buildTokenStages(),
             ),
           ],
           const SizedBox(height: 14),
@@ -718,7 +796,7 @@ class _StatsScreenState extends State<StatsScreen> {
           subtitle: _granularity == _Granularity.hour && peakHourVal > 0
               ? '最活跃时段：${peakHourIdx.toString().padLeft(2, '0')}:00（${_fmtNum(peakHourVal)}）'
               : _granularity == _Granularity.day
-                  ? (_daily.isEmpty ? '全部历史（蓝=提问，青=回复）' : '全部历史 ${_daily.first.label} ~ ${_daily.last.label} · 共 ${_daily.length} 天（蓝=提问，青=回复）')
+                  ? (_daily.isEmpty ? '暂无消息历史' : '${_daily.first.key} 至 ${_daily.last.key} · $_activeDays 个活跃日')
                   : _granularity == _Granularity.week
                       ? '按周聚合趋势'
                       : '按月聚合 · 全部历史（左滑看更早）',
@@ -729,7 +807,7 @@ class _StatsScreenState extends State<StatsScreen> {
             height: 205,
             scrollable: _granularity != _Granularity.hour,
             emptyText: '暂无该粒度的数据',
-            showSplit: _granularity != _Granularity.hour,
+            showSplit: _granularity != _Granularity.hour || _hasHourlySplit,
             key: ValueKey('trend-${_granularity.name}'),
           ),
         ),
@@ -761,6 +839,8 @@ class _StatsScreenState extends State<StatsScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
       children: [
+        if (!_loading && _models.isEmpty && _efforts.isEmpty && _topProjects.isEmpty && _topThreads.isEmpty)
+          const Center(child: Text('暂无排行数据', style: TextStyle(color: Color(0xFFA1A1AA)))),
         if (_models.isNotEmpty) ...[
           _sectionCard(
             title: '模型 Token 排行',
@@ -876,8 +956,8 @@ class _StatsScreenState extends State<StatsScreen> {
     final totalWeek = _weekdayTotal + _weekendTotal;
     final wdPct = totalWeek > 0 ? ((_weekdayTotal / totalWeek) * 100).round() : 0;
     final wePct = totalWeek > 0 ? 100 - wdPct : 0;
-    final avgTokPerThread = _totalThreads > 0 && _tokensUsed > 0
-        ? _fmtTokens(_tokensUsed ~/ _totalThreads)
+    final avgTokPerThread = _tokenAverageAvailable && _tokenThreads > 0
+        ? _fmtTokens(_tokensUsed ~/ _tokenThreads)
         : '—';
 
     return ListView(
@@ -887,7 +967,7 @@ class _StatsScreenState extends State<StatsScreen> {
           children: [
             _heroCard(
               title: '夜猫子指数',
-              value: '$_nightPct%',
+              value: _hourly.every((count) => count == 0) ? '—' : '$_nightPct%',
               sub: '22:00-05:00 共 ${_fmtNum(_nightCount)} 次',
               accent: const Color(0xFFA5B4FC),
               icon: Icons.nightlight_round,
@@ -932,12 +1012,12 @@ class _StatsScreenState extends State<StatsScreen> {
               height: 14,
               child: Row(
                 children: [
-                  Expanded(
-                    flex: math.max(1, wdPct),
+                  if (_weekdayTotal > 0) Expanded(
+                    flex: _weekdayTotal,
                     child: Container(color: const Color(0xFF60A5FA)),
                   ),
-                  Expanded(
-                    flex: math.max(1, wePct),
+                  if (_weekendTotal > 0) Expanded(
+                    flex: _weekendTotal,
                     child: Container(color: const Color(0xFFF472B6)),
                   ),
                 ],
@@ -951,7 +1031,7 @@ class _StatsScreenState extends State<StatsScreen> {
           subtitle: '基于真实本地会话与 SQLite 记录聚合',
           child: Column(
             children: [
-              _funRow('单会话平均 Token', avgTokPerThread, const Color(0xFFFBBF24)),
+              _funRow('有用量会话的平均 Token', avgTokPerThread, const Color(0xFFFBBF24)),
               _funRow('累计活跃天数', '$_activeDays 天', const Color(0xFF34D399)),
               _funRow('最近活跃时刻', _latestActiveTime.isNotEmpty ? _latestActiveTime : '—', const Color(0xFF60A5FA)),
               _funRow('置顶收藏会话', '$_pinnedThreads 个', const Color(0xFFA5B4FC)),
@@ -1172,42 +1252,48 @@ class _StatsScreenState extends State<StatsScreen> {
   }
 
   Widget _buildRankBars(List<_RankItem> items, List<Color> palette) {
-    final useTokens = items.any((e) => e.tokens > 0);
-    final maxVal = items.fold<int>(
-      1,
-      (m, e) => math.max(m, useTokens ? e.tokens : e.count),
+    final useTokens = items.any((item) => item.tokens > 0);
+    final max = items.fold<int>(
+      1, (value, item) => math.max(value, useTokens ? item.tokens : item.count),
     );
     return Column(
-      children: List.generate(items.length, (i) {
-        final item = items[i];
-        final val = useTokens ? item.tokens : item.count;
-        final ratio = (val / maxVal).clamp(0.03, 1.0);
-        final color = palette[i % palette.length];
-        return Padding(
-          padding: EdgeInsets.only(bottom: i == items.length - 1 ? 0 : 10),
+      children: [
+        for (final (i, item) in items.indexed)
+          _metricBar(
+            item.name,
+            useTokens ? '${_fmtTokens(item.tokens)} · ${_fmtNum(item.count)} 会话'
+                : '${_fmtNum(item.count)} 会话',
+            (useTokens ? item.tokens : item.count) / max,
+            palette[i % palette.length],
+            () => _showMetric(item.name, '${_fmtNum(item.tokens)} Token\n${_fmtNum(item.count)} 个会话'),
+          ),
+      ],
+    );
+  }
+
+  Widget _metricBar(String name, String value, double ratio, Color color, VoidCallback onTap) {
+    return Semantics(
+      button: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 5),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
                   Expanded(
-                    child: Text(
-                      item.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w500),
-                    ),
+                    child: Text(name, style: const TextStyle(
+                      color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w500,
+                    )),
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    useTokens
-                        ? '${_fmtTokens(item.tokens)} · ${item.count}会话'
-                        : '${item.count} 会话',
-                    style: const TextStyle(
-                      color: Color(0xFFA1A1AA),
-                      fontSize: 11.5,
+                  Flexible(
+                    child: Text(value, textAlign: TextAlign.end, style: const TextStyle(
+                      color: Color(0xFFB4B4BE), fontSize: 11.5,
                       fontFeatures: [FontFeature.tabularFigures()],
-                    ),
+                    )),
                   ),
                 ],
               ),
@@ -1215,7 +1301,7 @@ class _StatsScreenState extends State<StatsScreen> {
               ClipRRect(
                 borderRadius: BorderRadius.circular(99),
                 child: LinearProgressIndicator(
-                  value: ratio,
+                  value: ratio.clamp(0, 1),
                   minHeight: 7,
                   color: color,
                   backgroundColor: const Color(0xFF23232B),
@@ -1223,8 +1309,8 @@ class _StatsScreenState extends State<StatsScreen> {
               ),
             ],
           ),
-        );
-      }),
+        ),
+      ),
     );
   }
 }
@@ -1305,8 +1391,11 @@ class _InteractiveBarChartState extends State<_InteractiveBarChart> {
   @override
   void didUpdateWidget(covariant _InteractiveBarChart oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (_selectedIdx != null && _selectedIdx! >= widget.points.length) {
-      _selectedIdx = null;
+    final i = _selectedIdx;
+    if (i != null && i < oldWidget.points.length) {
+      final key = oldWidget.points[i].key;
+      final next = widget.points.indexWhere((point) => point.key == key);
+      _selectedIdx = next < 0 ? null : next;
     }
   }
 
@@ -1323,7 +1412,7 @@ class _InteractiveBarChartState extends State<_InteractiveBarChart> {
   @override
   Widget build(BuildContext context) {
     final pts = widget.points;
-    if (pts.isEmpty) {
+    if (pts.isEmpty || pts.every((point) => point.total == 0)) {
       return SizedBox(
         height: widget.height,
         child: Center(
