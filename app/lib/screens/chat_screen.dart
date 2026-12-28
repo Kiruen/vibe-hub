@@ -24,6 +24,7 @@ import '../widgets/diff_viewer.dart';
 import '../widgets/file_preview_sheet.dart';
 import '../widgets/mention_picker.dart';
 import '../widgets/meta_sheets.dart';
+import '../widgets/model_picker_quota.dart';
 import '../widgets/rich_markdown.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -2127,68 +2128,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 }
               },
             ),
-          if (_status == 'active')
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: _openRunningTasksSheet,
-              child: Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const CodexArcSpinner(size: 14, strokeWidth: 1.8),
-                    if (_activeSince != null) ...[
-                      const SizedBox(width: 4),
-                      Text(
-                        '${DateTime.now().difference(_activeSince!).inSeconds.clamp(0, 1 << 53)}s',
-                        style: const TextStyle(
-                          color: Color(0xFF2DD4BF),
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            )
-          else
-            GestureDetector(
-              onTap: () {
-                HapticFeedback.lightImpact();
-                showModalBottomSheet(
-                  context: context,
-                  isScrollControlled: true,
-                  backgroundColor: Colors.transparent,
-                  builder: (_) => ConnectionSheet(client: c),
-                );
-              },
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1C1C1E),
-                  borderRadius: BorderRadius.circular(99),
-                ),
-                child: Text(
-                  hostTransport == ActiveTransport.direct
-                      ? (hostRtt != null ? '直连 ${hostRtt}ms' : '直连')
-                      : hostTransport == ActiveTransport.relay
-                          ? (hostRtt != null ? '中转 ${hostRtt}ms' : '中转')
-                          : '离线',
-                  style: TextStyle(
-                    color: hostTransport == ActiveTransport.direct
-                        ? const Color(0xFF34D399)
-                        : hostTransport == ActiveTransport.relay
-                            ? const Color(0xFF60A5FA)
-                            : const Color(0xFF8E8E93),
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ),
-            ),
+          _buildTaskStatusButton(hostTransport, hostRtt),
         ],
       ),
     );
@@ -2473,13 +2413,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final expanded = _expandedTools.contains(item.id);
       final isReasoning = item.kind == 'reasoning';
       final hasBody = (isReasoning && item.text.trim().isNotEmpty) ||
-          (item.detail?.isNotEmpty ?? false);
+          (item.detail?.isNotEmpty ?? false) || item.changes.isNotEmpty;
       final header = isReasoning
           ? (item.isStreaming ? '正在思考…' : '思考过程')
           : (item.title ?? item.text);
+      final compact = !isReasoning && !expanded;
+      final executable = compact
+          ? RegExp(r'^"([^"\r\n]+[\\/](?:pwsh|powershell|cmd|bash|wsl)\.exe)"(?=\s|$)',
+                  caseSensitive: false).firstMatch(header)
+          : null;
+      final preview = executable == null
+          ? header
+          : '${executable.group(1)!.split(RegExp(r'[\\/]+')).last}${header.substring(executable.end)}';
 
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
+        padding: EdgeInsets.symmetric(vertical: compact ? 2 : 3),
         child: GestureDetector(
           onTap: () {
             if (item.changes.isNotEmpty || (isReasoning && item.text.trim().isNotEmpty)) {
@@ -2496,10 +2444,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           },
           onLongPress: () => _openToolContextMenu(item, header),
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            padding: EdgeInsets.symmetric(horizontal: 10, vertical: compact ? 5 : 7),
             decoration: BoxDecoration(
               color: const Color(0xFF121214),
-              borderRadius: BorderRadius.circular(14),
+              borderRadius: BorderRadius.circular(compact ? 9 : 12),
               border: Border.all(
                 color: isReasoning && item.isStreaming
                     ? const Color(0xFF3B82F6).withValues(alpha: 0.45)
@@ -2513,31 +2461,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 Row(
                   children: [
                     if (item.isStreaming)
-                      const Padding(
-                        padding: EdgeInsets.only(right: 8),
-                        child: CodexArcSpinner(size: 13, strokeWidth: 1.7),
-                      )
+                      const CodexArcSpinner(size: 12, strokeWidth: 1.6)
                     else
                       Icon(
                         isReasoning
                             ? Icons.auto_awesome_rounded
                             : Icons.terminal_rounded,
-                        size: 14,
+                        size: compact ? 12 : 14,
                         color: item.status == 'failed'
                             ? const Color(0xFFF87171)
                             : isReasoning
                                 ? const Color(0xFFA5B4FC)
                                 : const Color(0xFF8E8E93),
                       ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        header,
+                        preview,
                         maxLines: expanded ? 6 : 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Color(0xFFA1A1AA),
-                          fontSize: 13,
+                        style: TextStyle(
+                          color: const Color(0xFFA1A1AA),
+                          fontSize: compact ? 11.5 : 13,
                           fontFamily: 'monospace',
                         ),
                       ),
@@ -2556,17 +2501,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         expanded
                             ? Icons.keyboard_arrow_up_rounded
                             : Icons.keyboard_arrow_down_rounded,
-                        size: 16,
+                        size: compact ? 14 : 16,
                         color: const Color(0xFF9CA3AF),
                       ),
                   ],
                 ),
-                // Always display thinking content inline (4-line preview by default, full when streaming or expanded)
+                // Keep the collapsed preview compact while streaming and expanded text remain readable.
                 if (isReasoning && item.text.trim().isNotEmpty) ...[
                   const SizedBox(height: 6),
                   Text(
                     item.text.trim(),
-                    maxLines: (expanded || item.isStreaming) ? null : 4,
+                    maxLines: (expanded || item.isStreaming) ? null : 2,
                     overflow: (expanded || item.isStreaming)
                         ? TextOverflow.visible
                         : TextOverflow.ellipsis,
@@ -3804,8 +3749,73 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  String? get _activeElapsed {
+    final started = _activeSince;
+    if (_status != 'active' || started == null) return null;
+    final elapsed = DateTime.now().difference(started);
+    if (elapsed.inSeconds <= 0) return '0s';
+    if (elapsed.inDays > 0) return '${elapsed.inDays}d ${elapsed.inHours % 24}h';
+    if (elapsed.inHours > 0) return '${elapsed.inHours}h ${elapsed.inMinutes % 60}m';
+    if (elapsed.inMinutes > 0) return '${elapsed.inMinutes}m ${elapsed.inSeconds % 60}s';
+    return '${elapsed.inSeconds}s';
+  }
+
+  String _connectionLabel(ActiveTransport transport, int? rtt) {
+    if (transport == ActiveTransport.disconnected) return '离线';
+    final route = transport == ActiveTransport.direct ? '直连' : '中转';
+    return rtt == null ? route : '$route ${rtt}ms';
+  }
+
+  Widget _buildTaskStatusButton(ActiveTransport transport, int? rtt) {
+    final running = _status == 'active';
+    final online = transport != ActiveTransport.disconnected;
+    final color = running
+        ? const Color(0xFF5EEAD4)
+        : online ? const Color(0xFF6EE7B7) : const Color(0xFFA1A1AA);
+    final label = running ? _activeElapsed ?? '运行中' : _connectionLabel(transport, rtt);
+    return Tooltip(
+      message: running ? '任务信息 · 正在运行' : '任务信息 · ${online ? '当前空闲' : '主机离线'}',
+      child: TextButton(
+        onPressed: _openRunningTasksSheet,
+        style: TextButton.styleFrom(
+          foregroundColor: color,
+          backgroundColor: const Color(0xFF171A1C),
+          side: BorderSide(color: color.withValues(alpha: 0.18)),
+          minimumSize: const Size(0, 32),
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          shape: const StadiumBorder(),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (running)
+              const CodexArcSpinner(size: 12, strokeWidth: 1.6)
+            else
+              Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: color.withValues(alpha: 0.12),
+                  border: Border.all(color: color, width: 1.35),
+                ),
+              ),
+            const SizedBox(width: 5),
+            Text(label, style: const TextStyle(
+              fontSize: 11, fontWeight: FontWeight.w600,
+              fontFeatures: [FontFeature.tabularFigures()],
+            )),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildRunningTasksSheet(BuildContext ctx) {
     final isActive = _status == 'active';
+    final client = widget.client;
+    final transport = client.transportForHost(_activeHostId);
+    final connection = _connectionLabel(transport, client.rttForHost(_activeHostId));
     final runningTools = <ChatItem>[];
     String itemLabel(ChatItem it) {
       final t = it.title?.trim() ?? '';
@@ -3826,9 +3836,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (latestAssistant == null && it.kind == 'assistant')
         latestAssistant = it;
     }
-    final elapsedSec = _activeSince != null
-        ? DateTime.now().difference(_activeSince!).inSeconds.clamp(0, 1 << 53)
-        : null;
     int completedTools = 0;
     int userMsgCnt = 0;
     int aiMsgCnt = 0;
@@ -3837,7 +3844,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (it.kind == 'user') userMsgCnt++;
       if (it.kind == 'assistant') aiMsgCnt++;
     }
-    final startedAtStr = _activeSince != null
+    final startedAtStr = isActive && _activeSince != null
         ? '${_activeSince!.hour.toString().padLeft(2, '0')}:${_activeSince!.minute.toString().padLeft(2, '0')}:${_activeSince!.second.toString().padLeft(2, '0')}'
         : null;
     final modelStr =
@@ -3929,15 +3936,30 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       color: Color(0xFF9CA3AF),
                     ),
                   const SizedBox(width: 8),
-                  const Text(
-                    '任务信息',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
+                  Flexible(
+                    child: Text(
+                      isActive ? '任务信息 · 运行中' : '任务信息 · ${_isDraft ? '新会话' : '空闲'}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                   const Spacer(),
+                  IconButton(
+                    tooltip: '连接详情 · $connection',
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      showModalBottomSheet<void>(
+                        context: context,
+                        isScrollControlled: true,
+                        backgroundColor: Colors.transparent,
+                        builder: (_) => ConnectionSheet(client: client),
+                      );
+                    },
+                    icon: const Icon(Icons.wifi_rounded, size: 18, color: Color(0xFFA1A1AA)),
+                  ),
                   IconButton(
                     tooltip: '刷新同步',
                     onPressed: () {
@@ -3978,7 +4000,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         const SizedBox(width: 6),
                         statTile(
                           '已耗时',
-                          elapsedSec != null ? '${elapsedSec}s' : '—',
+                          _activeElapsed ?? '—',
                           const Color(0xFFFBBF24),
                         ),
                       ],
@@ -3993,7 +4015,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           color: const Color(0xFF93C5FD),
                         ),
                         if (startedAtStr != null) infoTag('开始 $startedAtStr'),
-                        infoTag('主机 ${_activeHostId}'),
+                        infoTag('${client.hostShortLabel(_activeHostId)} · $connection'),
                         if (_selectedProvider == 'codex')
                           infoTag(
                             autoApproved ? '自动批准已开' : '自动批准已关',
@@ -4362,8 +4384,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     _unfocus();
     HapticFeedback.lightImpact();
+    final hostId = _activeHostId;
+    final hostLabel = widget.client.hostShortLabel(hostId);
     List<Map<String, dynamic>> providers =
-        widget.client.getCachedHostProviders(_activeHostId) ?? [];
+        widget.client.getCachedHostProviders(hostId) ?? [];
     bool loadingProviders = providers.isEmpty;
 
     String effortLabel(String e) {
@@ -4390,7 +4414,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
 
     bool showModelList = true;
-    String activeTab = _selectedProvider; // 'favorites' | 'codex' | 'antigravity'
+    String activeTab = _selectedProvider == 'antigravity' ? 'antigravity' : 'codex';
     String modelQuery = '';
 
     showModalBottomSheet(
@@ -4405,7 +4429,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           if (loadingProviders) {
             loadingProviders = false;
             widget.client
-                .fetchHostProviders(_activeHostId)
+                .fetchHostProviders(hostId)
                 .then((fetched) {
               if (ctx.mounted) {
                 setModalState(() => providers = fetched);
@@ -4440,14 +4464,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           final currentEffortText = _selectedEffort == null
               ? '默认'
               : effortLabel(_selectedEffort!);
-          final provBadge = _selectedProvider == 'antigravity'
-              ? 'Antigravity'
-              : 'Codex';
-          final currentModelDisplay = currentModelObj != null
-              ? '$provBadge · ${(currentModelObj['name'] ?? _selectedModel)}'
-              : (_selectedModel != null
-                  ? '$provBadge · $_selectedModel'
-                  : '$provBadge · ${_resolveDefaultModelName(_selectedProvider)} (默认) (${widget.client.hostShortLabel(_activeHostId)})');
+          final currentModelDisplay = currentModelObj?['name']?.toString() ??
+              _selectedModel ?? _resolveDefaultModelName(_selectedProvider);
+          final quotaProvider = activeTab == 'favorites' ? _selectedProvider : activeTab;
+          final modelAccent = _selectedProvider == 'antigravity'
+              ? const Color(0xFF93C5FD)
+              : const Color(0xFF6EE7B7);
 
           // Build display list based on activeTab ('favorites' | 'codex' | 'antigravity')
           List<Map<String, dynamic>> displayModels;
@@ -4538,70 +4560,66 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 maxHeight: MediaQuery.of(ctx).size.height * 0.82,
               ),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    // Top bar: ⚡ | Effort Title | ↻ Reset
+                    Container(
+                      width: 30,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF494A52),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
                     Row(
                       children: [
-                        Icon(
-                          Icons.bolt_rounded,
-                          color: _selectedEffort != null
-                              ? const Color(0xFF38BDF8)
-                              : const Color(0xFF71717A),
-                          size: 22,
+                        Container(
+                          width: 32,
+                          height: 32,
+                          decoration: BoxDecoration(
+                            color: modelAccent.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Icon(Icons.bolt_rounded, color: modelAccent, size: 18),
                         ),
+                        const SizedBox(width: 9),
                         Expanded(
-                          child: Column(
-                            children: [
-                              Text(
-                                currentEffortText,
-                                style: const TextStyle(
-                                  color: Color(0xFF7DD3FC),
-                                  fontSize: 19,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: 0.2,
-                                ),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              setModalState(() => showModelList = !showModelList);
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Row(
+                                children: [
+                                  Flexible(child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(currentModelDisplay,
+                                          style: const TextStyle(color: Colors.white, fontSize: 15,
+                                              fontWeight: FontWeight.w700)),
+                                      Text('主机 $hostLabel · ${_selectedModel == null ? '跟随主机' : '已选模型'}',
+                                          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 10.5)),
+                                    ],
+                                  )),
+                                  const SizedBox(width: 4),
+                                  Icon(showModelList ? Icons.expand_less : Icons.expand_more,
+                                      color: const Color(0xFFA1A1AA), size: 17),
+                                ],
                               ),
-                              const SizedBox(height: 3),
-                              GestureDetector(
-                                onTap: () {
-                                  HapticFeedback.selectionClick();
-                                  setModalState(
-                                      () => showModelList = !showModelList);
-                                },
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Flexible(
-                                      child: Text(
-                                        currentModelDisplay,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: Color(0xFFA1A1AA),
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.w500,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 2),
-                                    Icon(
-                                      showModelList
-                                          ? Icons.keyboard_arrow_down_rounded
-                                          : Icons.chevron_right_rounded,
-                                      color: const Color(0xFF71717A),
-                                      size: 17,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
-                        GestureDetector(
-                          onTap: () {
+                        IconButton(
+                          tooltip: '恢复默认模型和档位',
+                          iconSize: 18,
+                          visualDensity: VisualDensity.compact,
+                          color: const Color(0xFFA1A1AA),
+                          onPressed: () {
                             HapticFeedback.selectionClick();
                             setState(() {
                               _selectedProvider = 'codex';
@@ -4610,57 +4628,66 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             });
                             setModalState(() => activeTab = 'codex');
                           },
-                          child: const Padding(
-                            padding: EdgeInsets.all(4),
-                            child: Icon(Icons.refresh_rounded,
-                                color: Color(0xFF71717A), size: 21),
+                          icon: const Icon(Icons.restart_alt_rounded),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 9),
+                    Row(
+                      children: [
+                        const Text('思考档位', style: TextStyle(
+                            color: Color(0xFFA1A1AA), fontSize: 11.5)),
+                        const SizedBox(width: 7),
+                        Text(currentEffortText, style: TextStyle(
+                            color: modelAccent, fontSize: 11.5, fontWeight: FontWeight.w700)),
+                        Expanded(
+                          child: SliderTheme(
+                            data: SliderTheme.of(ctx).copyWith(
+                              trackHeight: 4,
+                              activeTrackColor: modelAccent,
+                              inactiveTrackColor: const Color(0xFF383B43),
+                              thumbColor: modelAccent,
+                              thumbShape: const RoundSliderThumbShape(
+                                enabledThumbRadius: 7,
+                                elevation: 1,
+                              ),
+                              overlayShape:
+                                  const RoundSliderOverlayShape(overlayRadius: 14),
+                              activeTickMarkColor: const Color(0xFF1A2E29),
+                              inactiveTickMarkColor: const Color(0xFF848791),
+                              tickMarkShape: const RoundSliderTickMarkShape(tickMarkRadius: 1.5),
+                            ),
+                            child: Slider(
+                              value: currentIndex.toDouble(),
+                              min: 0,
+                              max: sliderSteps.length > 1 ? (sliderSteps.length - 1).toDouble() : 1,
+                              divisions: sliderSteps.length > 1 ? sliderSteps.length - 1 : null,
+                              label: currentEffortText,
+                              semanticFormatterCallback: (value) {
+                                final effort = sliderSteps[value.round().clamp(0, sliderSteps.length - 1)];
+                                return effort == null ? '默认' : effortLabel(effort);
+                              },
+                              onChanged: sliderSteps.length <= 1 ? null : (value) {
+                                final next = sliderSteps[value.round()];
+                                if (next == _selectedEffort) return;
+                                HapticFeedback.selectionClick();
+                                setState(() => _selectedEffort = next);
+                                setModalState(() {});
+                              },
+                            ),
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 18),
-                    // Thick pill-shaped discrete blue slider
-                    SliderTheme(
-                      data: SliderTheme.of(ctx).copyWith(
-                        trackHeight: 28,
-                        activeTrackColor: const Color(0xFF0A84FF),
-                        inactiveTrackColor: const Color(0xFF2C2C30),
-                        thumbColor: Colors.white,
-                        thumbShape: const RoundSliderThumbShape(
-                          enabledThumbRadius: 15,
-                          elevation: 3,
-                        ),
-                        overlayShape:
-                            const RoundSliderOverlayShape(overlayRadius: 22),
-                        activeTickMarkColor: const Color(0x80FFFFFF),
-                        inactiveTickMarkColor: const Color(0x40FFFFFF),
-                        tickMarkShape: const RoundSliderTickMarkShape(
-                          tickMarkRadius: 2.5,
-                        ),
-                      ),
-                      child: Slider(
-                        value: currentIndex.toDouble(),
-                        min: 0,
-                        max: (sliderSteps.length - 1).toDouble(),
-                        divisions: sliderSteps.length > 1
-                            ? sliderSteps.length - 1
-                            : 1,
-                        onChanged: (v) {
-                          final idx =
-                              v.round().clamp(0, sliderSteps.length - 1);
-                          final next = sliderSteps[idx];
-                          if (next != _selectedEffort) {
-                            HapticFeedback.selectionClick();
-                            setState(() => _selectedEffort = next);
-                            setModalState(() {});
-                          }
-                        },
-                      ),
+                    const SizedBox(height: 5),
+                    ModelPickerQuota(
+                      key: ValueKey(hostId),
+                      client: widget.client,
+                      hostId: hostId,
+                      provider: quotaProvider,
                     ),
                     if (showModelList) ...[
-                      const SizedBox(height: 14),
-                      const Divider(color: Color(0xFF2C2C30), height: 1),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 10),
                       // T3-style Provider Tabs: ★ 常用 | Codex | Antigravity
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
@@ -4709,7 +4736,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           prefixIcon: const Icon(Icons.search_rounded,
                               color: Color(0xFF71717A), size: 18),
                           hintText:
-                              '搜索模型 · ${widget.client.hostShortLabel(_activeHostId)}',
+                              '搜索模型',
                           hintStyle: const TextStyle(
                               color: Color(0xFF71717A), fontSize: 13.5),
                           filled: true,
@@ -4748,6 +4775,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   setState(() {
                                     _selectedProvider = 'codex';
                                     _selectedModel = null;
+                                    _selectedEffort = null;
                                   });
                                   setModalState(() {});
                                 },
