@@ -337,10 +337,10 @@ class VibeFloatingBallOverlay(
                     }
                     if (gesture.state == FloatingBallPressGesture.State.DRAGGING) {
                         val (sw, sh) = screenSize()
-                        val minX = -ballSize + dp(18)
-                        val maxX = sw - dp(18)
-                        val minY = -ballSize + dp(18)
-                        val maxY = sh - dp(18)
+                        val minX = -ballSize + dp(14)
+                        val maxX = sw - dp(14)
+                        val minY = -ballSize + dp(14)
+                        val maxY = sh - dp(14)
                         ballParams.x = (startWinX + dx).toInt().coerceIn(minX, maxX)
                         ballParams.y = (startWinY + dy).toInt().coerceIn(minY, maxY)
                         runCatching { wm.updateViewLayout(view, ballParams) }
@@ -780,7 +780,16 @@ class VibeFloatingBallOverlay(
 
     private fun snapToEdge() {
         val view = ballView ?: return
-        val (sw, _) = screenSize()
+        val (sw, sh) = screenSize()
+        // If user intentionally tucked the ball past any screen boundary, preserve that tucked position!
+        val isTucked = ballParams.x < 0 ||
+            ballParams.x + ballSize > sw ||
+            ballParams.y < 0 ||
+            ballParams.y + ballSize > sh
+        if (isTucked) {
+            saveFreePosition(ballParams.x, ballParams.y)
+            return
+        }
         val targetX = if (ballParams.x + ballSize / 2 < sw / 2) edgeMargin else (sw - ballSize - edgeMargin).coerceAtLeast(edgeMargin)
         val startX = ballParams.x
         snapAnimator?.cancel()
@@ -799,7 +808,13 @@ class VibeFloatingBallOverlay(
     private fun savePosition(onRight: Boolean, y: Int) {
         val (_, sh) = screenSize()
         val yRatio = (y.toFloat() / sh.coerceAtLeast(1).toFloat()).coerceIn(0.08f, 0.85f)
-        prefs.edit().putBoolean("onRight", onRight).putFloat("yRatio", yRatio).remove("xRatio").apply()
+        prefs.edit()
+            .putBoolean("onRight", onRight)
+            .putFloat("yRatio", yRatio)
+            .remove("xRatio")
+            .remove("ballFreeX")
+            .remove("ballFreeY")
+            .apply()
     }
 
     private fun saveFreePosition(x: Int, y: Int) {
@@ -813,11 +828,11 @@ class VibeFloatingBallOverlay(
 
     private fun restorePosition() {
         val (sw, sh) = screenSize()
-        val minX = -ballSize + dp(18)
-        val maxX = sw - dp(18)
-        val minY = -ballSize + dp(18)
-        val maxY = sh - dp(18)
-        if (!edgeSnapEnabled && prefs.contains("ballFreeX") && prefs.contains("ballFreeY")) {
+        val minX = -ballSize + dp(14)
+        val maxX = sw - dp(14)
+        val minY = -ballSize + dp(14)
+        val maxY = sh - dp(14)
+        if (prefs.contains("ballFreeX") && prefs.contains("ballFreeY")) {
             ballParams.x = prefs.getInt("ballFreeX", sw - ballSize - edgeMargin).coerceIn(minX, maxX)
             ballParams.y = prefs.getInt("ballFreeY", (sh * 0.34f).toInt()).coerceIn(minY, maxY)
         } else {
