@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
 import { basename, extname, join, relative, resolve } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -773,14 +773,14 @@ function buildActivityStats() {
         }
       }
       if (r.rollout_path && tok > 0) {
+        let fd = null;
         try {
-          const st = fs.statSync(r.rollout_path);
-          const readLen = Math.min(st.size, 65536);
+          const st = statSync(r.rollout_path);
+          const readLen = Math.min(st.size, 131072);
           if (readLen > 0) {
-            const fd = fs.openSync(r.rollout_path, 'r');
+            fd = openSync(r.rollout_path, 'r');
             const buf = Buffer.allocUnsafe(readLen);
-            fs.readSync(fd, buf, 0, readLen, st.size - readLen);
-            fs.closeSync(fd);
+            readSync(fd, buf, 0, readLen, st.size - readLen);
             const lines = buf.toString('utf8').split('\n');
             for (let i = lines.length - 1; i >= 0; i--) {
               if (!lines[i].includes('total_token_usage')) continue;
@@ -797,7 +797,11 @@ function buildActivityStats() {
               }
             }
           }
-        } catch {}
+        } catch {} finally {
+          if (fd !== null) {
+            try { closeSync(fd); } catch {}
+          }
+        }
       }
     }
     topThreads = rows

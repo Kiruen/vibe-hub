@@ -4958,7 +4958,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           child: Row(
             children: [
               ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 148),
+                constraints: BoxConstraints(
+                  maxWidth: _status == 'active'
+                      ? MediaQuery.of(context).size.width * 0.58
+                      : MediaQuery.of(context).size.width - 32,
+                ),
                 child: Container(
                   padding: EdgeInsets.fromLTRB(
                       9, 4, hasCustomModel ? 5 : 9, 4),
@@ -5025,8 +5029,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               const SizedBox(height: 1.5),
                               Text(
                                 selectedModelSubText(),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                maxLines: 2,
+                                softWrap: true,
                                 style: TextStyle(
                                   color: hasCustomModel
                                       ? Colors.white

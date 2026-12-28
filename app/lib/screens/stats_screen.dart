@@ -237,7 +237,7 @@ class _StatsScreenState extends State<StatsScreen> {
         }
         for (final raw in (res['providers'] as List?) ?? const []) {
           if (raw is Map) {
-            addRank(provMap, (raw['name'] ?? '').toString(),
+            addRank(provMap, (raw['name'] ?? '').toString().trim().toLowerCase(),
                 _toInt(raw['threads']), _toInt(raw['tokens']));
           }
         }
@@ -604,7 +604,7 @@ class _StatsScreenState extends State<StatsScreen> {
                       _heroCard(
                         title: 'Token 总消耗',
                         value: _tokensUsed > 0 ? _fmtTokens(_tokensUsed) : '—',
-                        sub: _tokensUsed > 0 ? '${_fmtNum(_tokensUsed)} · 点击看明细' : '等待 Bridge 统计',
+                        sub: _tokensUsed > 0 ? '点击查看阶段明细 ›' : '等待 Bridge 统计',
                         accent: const Color(0xFFFBBF24),
                         icon: Icons.bolt_rounded,
                       ),
@@ -723,65 +723,34 @@ class _StatsScreenState extends State<StatsScreen> {
                       ? '按周聚合趋势'
                       : '按月聚合 · 全部历史（左滑看更早）',
           trailing: _buildGranularitySwitch(),
-          child: SizedBox(
+          child: _InteractiveBarChart(
+            points: _activeSeries,
+            isHourly: _granularity == _Granularity.hour,
             height: 205,
-            child: _activeSeries.isEmpty
-                ? const Center(
-                    child: Text(
-                      '暂无该粒度的数据',
-                      style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 12.5),
-                    ),
-                  )
-                : LayoutBuilder(
-                    builder: (context, constraints) {
-                      final isHr = _granularity == _Granularity.hour;
-                      final minBarW = isHr ? 18.0 : 28.0;
-                      final targetW = math.max(
-                        constraints.maxWidth,
-                        _activeSeries.length * minBarW,
-                      );
-                      final chart = SizedBox(
-                        width: targetW,
-                        height: 205,
-                        child: CustomPaint(
-                          painter: _StackedBarPainter(
-                            points: _activeSeries,
-                            isHourly: isHr,
-                          ),
-                        ),
-                      );
-                      if (isHr || targetW <= constraints.maxWidth) return chart;
-                      return SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        reverse: true,
-                        physics: const BouncingScrollPhysics(),
-                        child: chart,
-                      );
-                    },
-                  ),
+            scrollable: _granularity != _Granularity.hour,
+            emptyText: '暂无该粒度的数据',
+            showSplit: _granularity != _Granularity.hour,
+            key: ValueKey('trend-${_granularity.name}'),
           ),
         ),
         const SizedBox(height: 14),
         _sectionCard(
           title: '星期活跃分布',
-          subtitle: '周一 ~ 周日的活跃频率对比',
-          child: SizedBox(
-            height: 165,
-            child: CustomPaint(
-              painter: _StackedBarPainter(
-                points: List.generate(
-                  7,
-                  (i) => _BarPoint(
-                    key: '$i',
-                    label: weekdayPoints[i],
-                    user: 0,
-                    assistant: _weekdays[i],
-                  ),
-                ),
-                isHourly: false,
+          subtitle: '周一 ~ 周日的活跃频率对比 · 点击柱子查看数值',
+          child: _InteractiveBarChart(
+            points: List.generate(
+              7,
+              (i) => _BarPoint(
+                key: '周${weekdayPoints[i]}',
+                label: weekdayPoints[i],
+                user: 0,
+                assistant: _weekdays[i],
               ),
-              child: const SizedBox.expand(),
             ),
+            isHourly: false,
+            height: 165,
+            scrollable: false,
+            showSplit: false,
           ),
         ),
       ],
@@ -1308,16 +1277,183 @@ class _HostSummary {
   });
 }
 
+class _InteractiveBarChart extends StatefulWidget {
+  final List<_BarPoint> points;
+  final bool isHourly;
+  final double height;
+  final bool scrollable;
+  final bool showSplit;
+  final String emptyText;
+
+  const _InteractiveBarChart({
+    super.key,
+    required this.points,
+    required this.isHourly,
+    required this.height,
+    required this.scrollable,
+    required this.showSplit,
+    this.emptyText = '暂无数据',
+  });
+
+  @override
+  State<_InteractiveBarChart> createState() => _InteractiveBarChartState();
+}
+
+class _InteractiveBarChartState extends State<_InteractiveBarChart> {
+  int? _selectedIdx;
+
+  @override
+  void didUpdateWidget(covariant _InteractiveBarChart oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_selectedIdx != null && _selectedIdx! >= widget.points.length) {
+      _selectedIdx = null;
+    }
+  }
+
+  String _fmtInt(int n) {
+    final s = n.toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pts = widget.points;
+    if (pts.isEmpty) {
+      return SizedBox(
+        height: widget.height,
+        child: Center(
+          child: Text(
+            widget.emptyText,
+            style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 12.5),
+          ),
+        ),
+      );
+    }
+
+    final sel = (_selectedIdx != null && _selectedIdx! < pts.length)
+        ? pts[_selectedIdx!]
+        : null;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (sel != null)
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1D222D),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: const Color(0xFF2DD4BF).withValues(alpha: 0.45),
+                width: 0.8,
+              ),
+            ),
+            child: Row(
+              children: [
+                Text(
+                  widget.isHourly ? '${sel.label}:00' : sel.key,
+                  style: const TextStyle(
+                    color: Color(0xFF2DD4BF),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    widget.showSplit
+                        ? '总计 ${_fmtInt(sel.total)}（问 ${_fmtInt(sel.user)} · 答 ${_fmtInt(sel.assistant)}）'
+                        : '总计 ${_fmtInt(sel.total)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                GestureDetector(
+                  onTap: () => setState(() => _selectedIdx = null),
+                  child: const Padding(
+                    padding: EdgeInsets.only(left: 4),
+                    child: Icon(Icons.close_rounded,
+                        size: 14, color: Color(0xFF9CA3AF)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        SizedBox(
+          height: widget.height,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final minBarW = widget.isHourly ? 18.0 : 28.0;
+              final targetW = widget.scrollable
+                  ? math.max(constraints.maxWidth, pts.length * minBarW)
+                  : constraints.maxWidth;
+              final chart = GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: (details) {
+                  final slotW = targetW / pts.length;
+                  final idx = (details.localPosition.dx / slotW)
+                      .floor()
+                      .clamp(0, pts.length - 1);
+                  setState(() {
+                    _selectedIdx = _selectedIdx == idx ? null : idx;
+                  });
+                },
+                child: SizedBox(
+                  width: targetW,
+                  height: widget.height,
+                  child: CustomPaint(
+                    painter: _StackedBarPainter(
+                      points: pts,
+                      isHourly: widget.isHourly,
+                      selectedIndex: _selectedIdx,
+                    ),
+                  ),
+                ),
+              );
+              if (!widget.scrollable || targetW <= constraints.maxWidth) {
+                return chart;
+              }
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                reverse: true,
+                physics: const BouncingScrollPhysics(),
+                child: chart,
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _StackedBarPainter extends CustomPainter {
   final List<_BarPoint> points;
   final bool isHourly;
+  final int? selectedIndex;
 
-  _StackedBarPainter({required this.points, required this.isHourly});
+  _StackedBarPainter({
+    required this.points,
+    required this.isHourly,
+    this.selectedIndex,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
     if (points.isEmpty) return;
-    const topPad = 18.0;
+    const topPad = 20.0;
     const bottomPad = 22.0;
     final chartH = size.height - topPad - bottomPad;
     final maxVal = points.fold<int>(1, (m, p) => math.max(m, p.total));
@@ -1332,8 +1468,7 @@ class _StackedBarPainter extends CustomPainter {
       canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
     }
 
-    final userPaint = Paint()..color = const Color(0xFF60A5FA);
-    final aiPaint = Paint()..color = const Color(0xFF2DD4BF);
+    final hasSelection = selectedIndex != null && selectedIndex! < points.length;
     final labelStep = points.length <= 8
         ? 1
         : points.length <= 16
@@ -1344,6 +1479,13 @@ class _StackedBarPainter extends CustomPainter {
 
     for (var i = 0; i < points.length; i++) {
       final p = points[i];
+      final isSel = hasSelection && i == selectedIndex;
+      final alpha = hasSelection && !isSel ? 0.38 : 1.0;
+      final userPaint = Paint()
+        ..color = const Color(0xFF60A5FA).withValues(alpha: alpha);
+      final aiPaint = Paint()
+        ..color = const Color(0xFF2DD4BF).withValues(alpha: alpha);
+
       final cx = slotW * i + slotW / 2;
       final totalH = (p.total / maxVal) * chartH;
       final userH = (p.user / maxVal) * chartH;
@@ -1367,11 +1509,45 @@ class _StackedBarPainter extends CustomPainter {
         canvas.drawRRect(rect, userPaint);
       }
 
-      if (i % labelStep == 0 || i == points.length - 1) {
+      if (isSel && totalH > 0) {
+        final highlight = RRect.fromRectAndCorners(
+          Rect.fromLTWH(cx - barW / 2 - 1, bottom - totalH - 1, barW + 2, totalH + 1),
+          topLeft: const Radius.circular(4),
+          topRight: const Radius.circular(4),
+        );
+        canvas.drawRRect(
+          highlight,
+          Paint()
+            ..color = Colors.white.withValues(alpha: 0.85)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.2,
+        );
+        final valTp = TextPainter(
+          text: TextSpan(
+            text: _fmtShort(p.total),
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        final double vx = (cx - valTp.width / 2)
+            .clamp(0.0, math.max(0.0, size.width - valTp.width))
+            .toDouble();
+        valTp.paint(canvas, Offset(vx, math.max(0.0, bottom - totalH - valTp.height - 3)));
+      }
+
+      if (isSel || i % labelStep == 0 || i == points.length - 1) {
         final tp = TextPainter(
           text: TextSpan(
             text: p.label,
-            style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 9.5),
+            style: TextStyle(
+              color: isSel ? Colors.white : const Color(0xFF9CA3AF),
+              fontSize: 9.5,
+              fontWeight: isSel ? FontWeight.w700 : FontWeight.normal,
+            ),
           ),
           textDirection: TextDirection.ltr,
         )..layout();
@@ -1379,14 +1555,16 @@ class _StackedBarPainter extends CustomPainter {
       }
     }
 
-    final peakTp = TextPainter(
-      text: TextSpan(
-        text: '峰值 ${_fmtShort(maxVal)}',
-        style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 10),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    peakTp.paint(canvas, Offset(size.width - peakTp.width, 0));
+    if (!hasSelection) {
+      final peakTp = TextPainter(
+        text: TextSpan(
+          text: '峰值 ${_fmtShort(maxVal)}',
+          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 10),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      peakTp.paint(canvas, Offset(size.width - peakTp.width, 0));
+    }
   }
 
   static String _fmtShort(int n) {
@@ -1397,5 +1575,7 @@ class _StackedBarPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _StackedBarPainter old) =>
-      old.points != points || old.isHourly != isHourly;
+      old.points != points ||
+      old.isHourly != isHourly ||
+      old.selectedIndex != selectedIndex;
 }
