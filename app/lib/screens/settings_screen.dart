@@ -747,6 +747,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                           ballOpacity: double.parse(v.toStringAsFixed(2)),
                                         ),
                                       ),
+                                      Row(
+                                        children: [
+                                          const Text(
+                                            '悬浮仪表字体',
+                                            style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 12.5),
+                                          ),
+                                          const Spacer(),
+                                          Text(
+                                            '${fb.panelFontPercent}%',
+                                            style: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
+                                          ),
+                                        ],
+                                      ),
+                                      Semantics(
+                                        label: '悬浮仪表字体',
+                                        child: Slider(
+                                          value: fb.panelFontPercent.toDouble(),
+                                          min: 85,
+                                          max: 125,
+                                          divisions: 8,
+                                          activeColor: const Color(0xFF2DD4BF),
+                                          inactiveColor: const Color(0xFF2A2A32),
+                                          semanticFormatterCallback: (v) => '${v.round()}%',
+                                          onChanged: (v) => fb.updateSettings(panelFontPercent: v.round()),
+                                        ),
+                                      ),
                                     ],
                                   ),
                                 ),

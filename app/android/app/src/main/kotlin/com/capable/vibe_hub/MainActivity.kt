@@ -228,6 +228,7 @@ class MainActivity : FlutterActivity() {
                             "edgeSnapEnabled" to prefs.getBoolean("edgeSnapEnabled", true),
                             "ballSizeDp" to prefs.getInt("ballSizeDp", 60).coerceIn(48, 76),
                             "ballOpacity" to prefs.getFloat("ballOpacity", 0.92f).coerceIn(0.45f, 1.0f).toDouble(),
+                            "panelFontPercent" to prefs.getInt("panelFontPercent", 100).coerceIn(85, 125),
                             "jarvisWindowEnabled" to prefs.getBoolean("jarvisWindowEnabled", true),
                             "jarvisWindowPinned" to prefs.getBoolean("jarvisWindowPinned", false),
                         ),
@@ -243,6 +244,7 @@ class MainActivity : FlutterActivity() {
                         (map["edgeSnapEnabled"] as? Boolean)?.let { ed.putBoolean("edgeSnapEnabled", it) }
                         (map["ballSizeDp"] as? Number)?.let { ed.putInt("ballSizeDp", it.toInt().coerceIn(48, 76)) }
                         (map["ballOpacity"] as? Number)?.let { ed.putFloat("ballOpacity", it.toFloat().coerceIn(0.45f, 1.0f)) }
+                        (map["panelFontPercent"] as? Number)?.let { ed.putInt("panelFontPercent", it.toInt().coerceIn(85, 125)) }
                         (map["jarvisWindowEnabled"] as? Boolean)?.let { ed.putBoolean("jarvisWindowEnabled", it) }
                         (map["jarvisWindowPinned"] as? Boolean)?.let { ed.putBoolean("jarvisWindowPinned", it) }
                         ed.apply()

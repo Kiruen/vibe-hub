@@ -30,6 +30,7 @@ class FloatingBallService extends ChangeNotifier {
   bool edgeSnapEnabled = true;
   int ballSizeDp = 60;
   double ballOpacity = 0.92;
+  int panelFontPercent = 100;
   bool jarvisWindowEnabled = true;
   bool jarvisWindowPinned = false;
   Timer? _syncTimer;
@@ -108,6 +109,7 @@ class FloatingBallService extends ChangeNotifier {
         final nextSnap = cfg['edgeSnapEnabled'] as bool? ?? edgeSnapEnabled;
         final nextSize = (cfg['ballSizeDp'] as num?)?.toInt().clamp(48, 76) ?? ballSizeDp;
         final nextOpacity = (cfg['ballOpacity'] as num?)?.toDouble().clamp(0.45, 1.0) ?? ballOpacity;
+        final nextPanelFont = (cfg['panelFontPercent'] as num?)?.toInt().clamp(85, 125) ?? panelFontPercent;
         final nextJWin = cfg['jarvisWindowEnabled'] as bool? ?? jarvisWindowEnabled;
         final nextJPin = cfg['jarvisWindowPinned'] as bool? ?? jarvisWindowPinned;
         if (nextJarvis != jarvisHoldEnabled ||
@@ -116,6 +118,7 @@ class FloatingBallService extends ChangeNotifier {
             nextSnap != edgeSnapEnabled ||
             nextSize != ballSizeDp ||
             (nextOpacity - ballOpacity).abs() > 0.001 ||
+            nextPanelFont != panelFontPercent ||
             nextJWin != jarvisWindowEnabled ||
             nextJPin != jarvisWindowPinned) {
           jarvisHoldEnabled = nextJarvis;
@@ -124,6 +127,7 @@ class FloatingBallService extends ChangeNotifier {
           edgeSnapEnabled = nextSnap;
           ballSizeDp = nextSize;
           ballOpacity = nextOpacity;
+          panelFontPercent = nextPanelFont;
           jarvisWindowEnabled = nextJWin;
           jarvisWindowPinned = nextJPin;
           changed = true;
@@ -143,6 +147,7 @@ class FloatingBallService extends ChangeNotifier {
     bool? edgeSnapEnabled,
     int? ballSizeDp,
     double? ballOpacity,
+    int? panelFontPercent,
     bool? jarvisWindowEnabled,
     bool? jarvisWindowPinned,
   }) async {
@@ -170,6 +175,10 @@ class FloatingBallService extends ChangeNotifier {
     if (ballOpacity != null) {
       this.ballOpacity = ballOpacity.clamp(0.45, 1.0);
       payload['ballOpacity'] = this.ballOpacity;
+    }
+    if (panelFontPercent != null) {
+      this.panelFontPercent = panelFontPercent.clamp(85, 125);
+      payload['panelFontPercent'] = this.panelFontPercent;
     }
     if (jarvisWindowEnabled != null) {
       this.jarvisWindowEnabled = jarvisWindowEnabled;

@@ -66,6 +66,7 @@ class VibeFloatingBallOverlay(
     private var edgeSnapEnabled = true
     private var ballSizeDp = 60
     private var ballOpacity = 0.92f
+    private var panelFontScale = 1f
 
     private var ballSize = dp(60)
     private val panelWidth = dp(312)
@@ -194,6 +195,7 @@ class VibeFloatingBallOverlay(
         edgeSnapEnabled = prefs.getBoolean("edgeSnapEnabled", true)
         ballSizeDp = prefs.getInt("ballSizeDp", 60).coerceIn(48, 76)
         ballOpacity = prefs.getFloat("ballOpacity", 0.92f).coerceIn(0.45f, 1.0f)
+        panelFontScale = prefs.getInt("panelFontPercent", 100).coerceIn(85, 125) / 100f
         ballSize = dp(ballSizeDp)
         ringSize = dp(ballSizeDp + 14)
         ballParams.width = ballSize
@@ -526,7 +528,7 @@ class VibeFloatingBallOverlay(
     private fun positionPanel() {
         val (sw, sh) = screenSize()
         panelParams.width = panelWidth.coerceAtMost((sw - dp(24)).coerceAtLeast(1))
-        val estimatedH = dp(390).coerceAtMost((sh - dp(60)).coerceAtLeast(dp(100)))
+        val estimatedH = dp(390 + ((panelFontScale - 1f) * 175).toInt()).coerceAtMost((sh - dp(60)).coerceAtLeast(dp(100)))
         // Prefer placing horizontally centered, clamped strictly on screen even if ball is out-of-bounds
         panelParams.x = ((sw - panelParams.width) / 2).coerceAtLeast(0)
         val belowY = ballParams.y + ballSize + dp(10)
@@ -562,7 +564,7 @@ class VibeFloatingBallOverlay(
         }
         val title = TextView(context).apply {
             text = "VibeHub 仪表"
-            textSize = 14f
+            textSize = 14f * panelFontScale
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
         }
@@ -618,7 +620,7 @@ class VibeFloatingBallOverlay(
                 val hMode = h["mode"]?.toString().orEmpty()
                 val chip = TextView(context).apply {
                     text = if (hOnline) "$hName · ${hMode.ifEmpty { "在线" }}${hRtt?.let { " ${it}ms" } ?: ""}" else "$hName · 离线"
-                    textSize = 10.5f
+                    textSize = 10.5f * panelFontScale
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     minHeight = dp(30)
@@ -668,7 +670,7 @@ class VibeFloatingBallOverlay(
             }
             val hostLabel = hosts.firstOrNull { it["id"] == panelHost }?.get("label")
             text = if (hostLabel == null) section else "$hostLabel · $section"
-            textSize = 11f
+            textSize = 11f * panelFontScale
             setTextColor(Color.rgb(174, 174, 184))
             setPadding(0, dp(8), 0, dp(4))
         }
@@ -712,7 +714,7 @@ class VibeFloatingBallOverlay(
                     PanelFilter.ONLINE, PanelFilter.LATENCY -> "暂无主机数据"
                     else -> "暂无对话数据"
                 }
-                textSize = 12f
+                textSize = 12f * panelFontScale
                 setTextColor(Color.rgb(174, 174, 184))
                 setPadding(0, dp(6), 0, dp(6))
             })
@@ -755,7 +757,7 @@ class VibeFloatingBallOverlay(
                 row.addView(dot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(8) })
                 val titleTv = TextView(context).apply {
                     text = tTitle
-                    textSize = 12.5f
+                    textSize = 12.5f * panelFontScale
                     setTextColor(Color.WHITE)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -770,7 +772,7 @@ class VibeFloatingBallOverlay(
                 }
                 val metaTv = TextView(context).apply {
                     text = metaText
-                    textSize = 10.5f
+                    textSize = 10.5f * panelFontScale
                     setTextColor(if (tActive) Color.rgb(252, 211, 77) else Color.rgb(161, 161, 170))
                     setPadding(dp(8), 0, 0, 0)
                     maxLines = 1
@@ -807,7 +809,7 @@ class VibeFloatingBallOverlay(
                 jarvisStatus.isNotEmpty() -> "Jarvis · $jarvisStatus  ›"
                 else -> "Jarvis 语音待命  ›"
             }
-            textSize = 11.5f
+            textSize = 11.5f * panelFontScale
             setTextColor(Color.rgb(153, 246, 228))
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
@@ -822,7 +824,7 @@ class VibeFloatingBallOverlay(
             } else {
                 "已关闭长按 Jarvis 语音 · 可在设置中重新开启"
             }
-            textSize = 10f
+            textSize = 10f * panelFontScale
             setTextColor(Color.rgb(174, 174, 184))
             gravity = Gravity.CENTER
             setPadding(0, dp(7), 0, 0)
@@ -857,7 +859,7 @@ class VibeFloatingBallOverlay(
             }
             addView(TextView(context).apply {
                 text = value
-                textSize = 14f
+                textSize = 14f * panelFontScale
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(color)
                 maxLines = 1
@@ -865,7 +867,7 @@ class VibeFloatingBallOverlay(
             })
             addView(TextView(context).apply {
                 text = label
-                textSize = 9.5f
+                textSize = 9.5f * panelFontScale
                 setTextColor(Color.rgb(161, 161, 170))
                 maxLines = 1
                 gravity = Gravity.CENTER
@@ -876,7 +878,7 @@ class VibeFloatingBallOverlay(
     private fun pillButton(text: String, color: Int, onClick: () -> Unit): TextView {
         return TextView(context).apply {
             this.text = text
-            textSize = 11.5f
+            textSize = 11.5f * panelFontScale
             setTextColor(color)
             setPadding(dp(10), dp(4), dp(10), dp(4))
             background = GradientDrawable().apply {
