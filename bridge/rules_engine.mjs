@@ -2,13 +2,16 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { validateUploads } from './delivery.mjs';
 import { ACTION_MAP, getCatalogMeta, TRIGGER_MAP } from './rules_catalog.mjs';
 import {
@@ -29,6 +32,14 @@ const LOGS_FILE = 'automation-rule-logs.jsonl';
 const MAX_CHAIN_DEPTH = 3;
 const MAX_RULES = 200;
 const MAX_LOGS_RETURN = 200;
+const MAX_LOGS_BYTES = 2 * 1024 * 1024;
+const MAX_EVENT_CACHE = 500;
+const ATTACHMENT_ACTION_TYPES = new Set([
+  'chat.send',
+  'chat.send_draft',
+  'chat.new_thread',
+  'chat.queue_add',
+]);
 
 const DEFAULT_QUOTA_SOURCE = {
   mode: 'auto',
@@ -154,6 +165,7 @@ export function createRulesEngine({
 
   // Per-rule runtime tracking (ephemeral unless persisted inside rule.runtime)
   const lastEventCache = new Map(); // threadId -> { text, ts, itemCount, status, error, type }
+  const executingRuleIds = new Set(); // prevent concurrent TOCTOU double-fire for same rule
 
   function loadConfig() {
     try {
@@ -228,6 +240,11 @@ export function createRulesEngine({
     };
     try {
       mkdirSync(dirname(logsPath), { recursive: true });
+      try {
+        if (existsSync(logsPath) && statSync(logsPath).size >= MAX_LOGS_BYTES) {
+          renameSync(logsPath, `${logsPath}.1`);
+        }
+      } catch {}
       appendFileSync(logsPath, `${JSON.stringify(record)}\n`, 'utf8');
     } catch {}
     return record;
@@ -342,8 +359,16 @@ export function createRulesEngine({
     if (typeof patch.llmApiKey === 'string' && patch.llmApiKey !== '***') {
       config.llmApiKey = patch.llmApiKey.trim();
     }
+    let timerRestartNeeded = false;
     if (Number.isFinite(Number(patch.pollIntervalMs))) {
-      config.pollIntervalMs = Math.max(1000, Math.min(300_000, Math.floor(Number(patch.pollIntervalMs))));
+      const nextInterval = Math.max(1000, Math.min(300_000, Math.floor(Number(patch.pollIntervalMs))));
+      if (nextInterval !== config.pollIntervalMs) {
+        config.pollIntervalMs = nextInterval;
+        timerRestartNeeded = true;
+      }
+    }
+    if (Number.isFinite(Number(patch.quotaPollIntervalMs))) {
+      config.quotaPollIntervalMs = Math.max(10_000, Math.min(3_600_000, Math.floor(Number(patch.quotaPollIntervalMs))));
     }
     if (patch.quotaSources && typeof patch.quotaSources === 'object') {
       const nextQs = config.quotaSources && typeof config.quotaSources === 'object'
@@ -375,6 +400,10 @@ export function createRulesEngine({
       config.quotaSources = nextQs;
     }
     saveConfigFile();
+    if (timerRestartNeeded && timer) {
+      stop();
+      start();
+    }
     notifyChanged('config');
     return getConfig();
   }
@@ -419,7 +448,7 @@ export function createRulesEngine({
     const now = nowFn();
     const id = `rule-${randomUUID().slice(0, 8)}`;
     const scope = input.scope === 'thread' ? 'thread' : 'global';
-    const threadId = scope === 'thread' ? String(input.threadId || '').trim() : String(input.threadId || '').trim();
+    const threadId = String(input.threadId || '').trim();
     if (scope === 'thread' && !threadId) {
       throw new Error('对话级规则必须指定 threadId');
     }
@@ -529,8 +558,19 @@ export function createRulesEngine({
       };
     }
     if (Array.isArray(patch.attachments)) {
-      deleteRuleAttachmentsDir(id);
-      next.attachments = patch.attachments.length ? saveRuleAttachments(id, patch.attachments) : [];
+      if (patch.attachments.length) validateUploads(patch.attachments);
+      const nextAttachments = patch.attachments.length ? saveRuleAttachments(id, patch.attachments) : [];
+      // Remove stale files only after new uploads are validated & written
+      const oldDir = resolve(attachmentsRoot, basename(String(id || '')));
+      if (oldDir.startsWith(resolve(attachmentsRoot)) && existsSync(oldDir)) {
+        const keep = new Set(nextAttachments.map((a) => a.storedName));
+        try {
+          for (const f of readdirSync(oldDir)) {
+            if (!keep.has(f)) rmSync(join(oldDir, f), { force: true });
+          }
+        } catch {}
+      }
+      next.attachments = nextAttachments;
     }
     next.updatedAtMs = now;
     rules[idx] = next;
@@ -556,8 +596,13 @@ export function createRulesEngine({
   function cloneRule(id) {
     const prev = rules.find((x) => x.id === id);
     if (!prev) throw new Error('规则不存在');
+    const triggerCopy = prev.trigger ? { ...prev.trigger, config: { ...(prev.trigger.config || {}) } } : prev.trigger;
+    if (triggerCopy?.type === 'time.delay') {
+      delete triggerCopy.config.targetAtMs;
+    }
     const copy = createRule({
       ...prev,
+      trigger: triggerCopy,
       name: `${prev.name} (副本)`,
       enabled: false,
       attachments: [],
@@ -888,12 +933,6 @@ export function createRulesEngine({
             rt.quotaLimitedSeen = false;
             return { matched: true };
           }
-          if (resetMs > targetMs && rt.firedForResetPrimaryMs !== targetMs && now >= targetMs + bufferMs) {
-            rt.firedForResetPrimaryMs = targetMs;
-            rt.lastResetPrimaryMs = resetMs;
-            rt.quotaLimitedSeen = false;
-            return { matched: true };
-          }
           if (resetMs > targetMs && rt.firedForResetPrimaryMs === targetMs) {
             rt.lastResetPrimaryMs = resetMs;
           }
@@ -976,12 +1015,13 @@ export function createRulesEngine({
 
   function showDesktopToast(title, body) {
     if (!enableSystemCommands || process.platform !== 'win32') return { skipped: true, reason: 'non-windows' };
-    const safeTitle = String(title || 'VibeHub').replace(/'/g, "''").slice(0, 120);
-    const safeBody = String(body || '').replace(/'/g, "''").slice(0, 300);
-    const ps = `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode('${safeTitle}')) > $null; $x.Item(1).AppendChild($t.CreateTextNode('${safeBody}')) > $null; $n = [Windows.UI.Notifications.ToastNotification]::new($t); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('VibeHub').Show($n)`;
+    const safeTitle = String(title || 'VibeHub').slice(0, 120);
+    const safeBody = String(body || '').slice(0, 300);
+    const ps = `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode($env:VH_TOAST_TITLE)) > $null; $x.Item(1).AppendChild($t.CreateTextNode($env:VH_TOAST_BODY)) > $null; $n = [Windows.UI.Notifications.ToastNotification]::new($t); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('VibeHub').Show($n)`;
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
       windowsHide: true,
       stdio: 'ignore',
+      env: { ...process.env, VH_TOAST_TITLE: safeTitle, VH_TOAST_BODY: safeBody },
     });
     child.unref?.();
     return { ok: true };
@@ -1003,7 +1043,11 @@ export function createRulesEngine({
     const cfg = action.config || {};
     const targetThreadId = interpolateTemplate(cfg.threadId || '', ctx) || rule.threadId || ctx.thread.id || '';
     const render = (v) => interpolateTemplate(String(v ?? ''), ctx);
-    const atts = cfg.useRuleAttachments !== false ? readRuleAttachmentsAsUploads(rule) : [];
+    const needsAttachments = !dryRun && cfg.useRuleAttachments !== false && ATTACHMENT_ACTION_TYPES.has(action.type);
+    const atts = needsAttachments ? readRuleAttachmentsAsUploads(rule) : [];
+    const previewAttCount = cfg.useRuleAttachments !== false && ATTACHMENT_ACTION_TYPES.has(action.type)
+      ? (Array.isArray(rule?.attachments) ? rule.attachments.length : 0)
+      : 0;
 
     if (dryRun) {
       return {
@@ -1013,7 +1057,7 @@ export function createRulesEngine({
         preview: {
           threadId: targetThreadId,
           text: render(cfg.text || rule.draftText || cfg.title || ''),
-          attachmentCount: atts.length,
+          attachmentCount: previewAttCount,
         },
       };
     }
@@ -1113,15 +1157,20 @@ export function createRulesEngine({
         return playSystemSound(cfg.repeats || 1);
       }
       case 'notify.webhook': {
-        const url = render(cfg.url || '');
+        const url = render(cfg.url || '').trim();
         if (!url) throw new Error('notify.webhook 缺少 url');
+        let parsedUrl;
+        try { parsedUrl = new URL(url); } catch { throw new Error('notify.webhook url 无效'); }
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+          throw new Error(`notify.webhook 不支持的协议: ${parsedUrl.protocol}`);
+        }
         const method = String(cfg.method || 'POST').toUpperCase();
         const headers = { 'Content-Type': 'application/json; charset=utf-8' };
         if (cfg.secret) headers.Authorization = `Bearer ${cfg.secret}`;
         const body = cfg.bodyTemplate
           ? render(cfg.bodyTemplate)
           : JSON.stringify({ ruleId: rule.id, ruleName: rule.name, hostId, hostName, event: ctx.event, thread: ctx.thread, match: ctx.match, llm: ctx.llm, ts: nowFn() });
-        const resp = await fetchImpl(url, { method, headers, body, signal: AbortSignal.timeout(10_000) });
+        const resp = await fetchImpl(parsedUrl.toString(), { method, headers, body, redirect: 'error', signal: AbortSignal.timeout(10_000) });
         if (!resp.ok) throw new Error(`Webhook HTTP ${resp.status}`);
         return { ok: true, status: resp.status };
       }
@@ -1223,7 +1272,7 @@ export function createRulesEngine({
         if (depth >= MAX_CHAIN_DEPTH) throw new Error(`规则链式调用超过最大深度 (${MAX_CHAIN_DEPTH})`);
         const res = await executeRule(rid, { reason: `chain:${rule.id}`, event: { type: 'rule.chain', summary: ctx.event.summary }, depth: depth + 1 });
         if (!res.ok) {
-          throw new Error(res.log?.error || `链式规则执行失败: ${rid}`);
+          throw new Error(res.log?.error || res.reason || `链式规则执行失败: ${rid}`);
         }
         return { ok: true, chainedRuleId: rid };
       }
@@ -1242,14 +1291,19 @@ export function createRulesEngine({
         return { ok: true, backupId: res?.id || null };
       }
       case 'system.webhook_relay': {
-        const targetUrl = render(cfg.targetUrl || '');
+        const targetUrl = render(cfg.targetUrl || '').trim();
         if (!targetUrl) throw new Error('system.webhook_relay 缺少 targetUrl');
+        let parsedUrl;
+        try { parsedUrl = new URL(targetUrl); } catch { throw new Error('system.webhook_relay targetUrl 无效'); }
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+          throw new Error(`system.webhook_relay 不支持的协议: ${parsedUrl.protocol}`);
+        }
         const headers = { 'Content-Type': 'application/json; charset=utf-8' };
         if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
         const body = cfg.payloadTemplate
           ? render(cfg.payloadTemplate)
           : JSON.stringify({ fromHostId: hostId, fromRuleId: rule.id, event: ctx.event, ts: nowFn() });
-        const resp = await fetchImpl(targetUrl, { method: 'POST', headers, body, signal: AbortSignal.timeout(10_000) });
+        const resp = await fetchImpl(parsedUrl.toString(), { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(10_000) });
         if (!resp.ok) throw new Error(`Relay HTTP ${resp.status}`);
         return { ok: true, status: resp.status };
       }
@@ -1278,38 +1332,58 @@ export function createRulesEngine({
         if (!enableSystemCommands) {
           throw new Error('系统命令执行已禁用（需开启 enableSystemCommands）');
         }
-        const { execFile } = await import('node:child_process');
-        const runPs = (script) => new Promise((resolve, reject) => {
-          execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script], { timeout: 20000 }, (err, stdout, stderr) => {
-            if (err) reject(new Error(stderr?.trim() || err.message));
-            else resolve(String(stdout || '').trim());
+        const runPs = (script, extraEnv = null) => new Promise((resolvePs, rejectPs) => {
+          execFile(
+            'powershell.exe',
+            ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script],
+            { timeout: 20000, env: extraEnv ? { ...process.env, ...extraEnv } : process.env },
+            (err, stdout, stderr) => {
+              if (err) rejectPs(new Error(stderr?.trim() || err.message));
+              else resolvePs(String(stdout || '').trim());
+            },
+          );
+        });
+        const runExec = (bin, args, opts = {}) => new Promise((resolveEx, rejectEx) => {
+          execFile(bin, args, { timeout: 20000, windowsHide: true, ...opts }, (err, stdout, stderr) => {
+            if (err) rejectEx(new Error(stderr?.trim() || err.message));
+            else resolveEx(String(stdout || '').trim());
           });
         });
         const delay = Math.max(0, Math.min(86400, Number(cfg.delaySeconds) || 0));
         const cwd = render(cfg.cwd || rule.cwd || process.cwd());
         const t = action.type;
         if (t === 'system.sleep') {
-          await runPs(`Start-Sleep -Seconds ${delay}; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)`);
-          return { ok: true, action: 'sleep', delay };
+          const triggerSleep = () => runPs(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)`);
+          if (delay > 0) {
+            setTimeout(() => { triggerSleep().catch(() => {}); }, delay * 1000).unref?.();
+            return { ok: true, action: 'sleep', delay, scheduled: true };
+          }
+          await triggerSleep();
+          return { ok: true, action: 'sleep', delay: 0 };
         }
         if (t === 'system.hibernate') {
-          await runPs(`Start-Sleep -Seconds ${delay}; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Hibernate', $false, $false)`);
-          return { ok: true, action: 'hibernate', delay };
+          const triggerHibernate = () => runPs(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Hibernate', $false, $false)`);
+          if (delay > 0) {
+            setTimeout(() => { triggerHibernate().catch(() => {}); }, delay * 1000).unref?.();
+            return { ok: true, action: 'hibernate', delay, scheduled: true };
+          }
+          await triggerHibernate();
+          return { ok: true, action: 'hibernate', delay: 0 };
         }
         if (t === 'system.shutdown') {
-          await runPs(`shutdown /s /t ${delay || 60}`);
+          await runExec('shutdown', ['/s', '/t', String(Math.floor(delay || 60))]);
           return { ok: true, action: 'shutdown', delay: delay || 60 };
         }
         if (t === 'system.restart') {
-          await runPs(`shutdown /r /t ${delay || 60}`);
+          await runExec('shutdown', ['/r', '/t', String(Math.floor(delay || 60))]);
           return { ok: true, action: 'restart', delay: delay || 60 };
         }
         if (t === 'system.cancel_shutdown') {
-          await runPs('shutdown /a');
+          await runExec('shutdown', ['/a']);
           return { ok: true, action: 'cancel_shutdown' };
         }
         if (t === 'system.lock') {
-          await runPs('rundll32.exe user32.dll,LockWorkStation');
+          await runExec('rundll32.exe', ['user32.dll,LockWorkStation']);
           return { ok: true, action: 'lock' };
         }
         if (t === 'system.display_off') {
@@ -1337,20 +1411,25 @@ export function createRulesEngine({
           return { ok: true };
         }
         if (t === 'system.open_url') {
-          const url = render(cfg.url || '').replaceAll("'", "''");
-          if (!url) throw new Error('缺少 url');
-          await runPs(`Start-Process '${url}'`);
-          return { ok: true, url };
+          const rawUrl = render(cfg.url || '').trim();
+          if (!rawUrl) throw new Error('缺少 url');
+          let parsed;
+          try { parsed = new URL(rawUrl); } catch { throw new Error('无效的 URL'); }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error(`不允许的 URL 协议: ${parsed.protocol}`);
+          }
+          await runPs('Start-Process -FilePath $env:VH_ARG_URL', { VH_ARG_URL: parsed.toString() });
+          return { ok: true, url: parsed.toString() };
         }
         if (t === 'system.open_path') {
-          const p = render(cfg.path || '').replaceAll("'", "''");
+          const p = render(cfg.path || '').trim();
           if (!p) throw new Error('缺少 path');
-          await runPs(`Start-Process '${p}'`);
+          await runPs('Start-Process -FilePath $env:VH_ARG_PATH', { VH_ARG_PATH: p });
           return { ok: true, path: p };
         }
         if (t === 'system.clipboard_set') {
-          const txt = render(cfg.text || '{{event.summary}}').replaceAll("'", "''");
-          await runPs(`Set-Clipboard -Value '${txt}'`);
+          const txt = render(cfg.text || '{{event.summary}}');
+          await runPs('Set-Clipboard -Value $env:VH_ARG_TEXT', { VH_ARG_TEXT: txt });
           return { ok: true };
         }
         if (t === 'system.screenshot') {
@@ -1358,7 +1437,7 @@ export function createRulesEngine({
           return { ok: true, path: out };
         }
         if (t === 'system.flush_dns') {
-          const out = await runPs('ipconfig /flushdns');
+          const out = await runExec('ipconfig', ['/flushdns']);
           return { ok: true, output: out.slice(0, 300) };
         }
         if (t === 'system.empty_temp') {
@@ -1366,20 +1445,26 @@ export function createRulesEngine({
           return { ok: true };
         }
         if (t === 'dev.git_status') {
-          const out = await runPs(`Set-Location -LiteralPath '${cwd.replaceAll("'", "''")}'; git status -s`);
+          const out = await runExec('git', ['status', '-s'], { cwd });
           return { ok: true, output: out.slice(0, 600) };
         }
         if (t === 'dev.git_pull') {
-          const out = await runPs(`Set-Location -LiteralPath '${cwd.replaceAll("'", "''")}'; git pull --ff-only`);
+          const out = await runExec('git', ['pull', '--ff-only'], { cwd });
           return { ok: true, output: out.slice(0, 600) };
         }
         if (t === 'dev.npm_run') {
           const script = String(cfg.script || 'build').replace(/[^a-zA-Z0-9:_-]/g, '');
-          const out = await runPs(`Set-Location -LiteralPath '${cwd.replaceAll("'", "''")}'; npm run ${script}`);
+          if (!script) throw new Error('无效的 npm script');
+          const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+          const out = await runExec(npmBin, ['run', script], { cwd });
           return { ok: true, output: out.slice(0, 600) };
         }
         if (t === 'dev.open_terminal') {
-          await runPs(`Start-Process pwsh -ArgumentList '-NoExit','-Command','Set-Location -LiteralPath ''${cwd.replaceAll("'", "''")}'''`);
+          const child = spawn('pwsh', ['-NoExit', '-WorkingDirectory', cwd], {
+            detached: true,
+            stdio: 'ignore',
+          });
+          child.unref?.();
           return { ok: true, cwd };
         }
         return { ok: true };
@@ -1392,62 +1477,71 @@ export function createRulesEngine({
   async function executeRule(ruleId, { reason = 'trigger', event = {}, extras = {}, dryRun = null, depth = 0 } = {}) {
     const rule = rules.find((r) => r.id === ruleId);
     if (!rule) throw new Error('规则不存在');
-    const now = nowFn();
-    const effectiveDryRun = dryRun !== null ? Boolean(dryRun) : Boolean(rule.dryRun);
-    const ctx = buildTemplateContext(rule, event, extras);
-    const results = [];
-    let allOk = true;
-    let firstErr = '';
-
-    for (const action of rule.actions) {
-      try {
-        const res = await executeSingleAction(rule, action, ctx, { depth, dryRun: effectiveDryRun });
-        results.push({ actionId: action.id, type: action.type, ok: true, ...res });
-      } catch (err) {
-        allOk = false;
-        const msg = String(err?.message || err);
-        if (!firstErr) firstErr = msg;
-        results.push({ actionId: action.id, type: action.type, ok: false, error: msg });
-        if (!action.continueOnError) break;
-      }
+    const acquireLock = depth === 0;
+    if (acquireLock && executingRuleIds.has(ruleId)) {
+      return { ok: false, skipped: true, reason: '规则正在执行中', rule: publicRule(rule) };
     }
+    if (acquireLock) executingRuleIds.add(ruleId);
+    try {
+      const now = nowFn();
+      const effectiveDryRun = dryRun !== null ? Boolean(dryRun) : Boolean(rule.dryRun);
+      const ctx = buildTemplateContext(rule, event, extras);
+      const results = [];
+      let allOk = true;
+      let firstErr = '';
 
-    if (!effectiveDryRun) {
-      rule.lastTriggeredAtMs = now;
-      rule.updatedAtMs = now;
-      rule.runCount = (rule.runCount || 0) + 1;
-      rule.lastStatus = allOk ? 'ok' : 'error';
-      rule.lastError = firstErr;
-      if (rule.oneShot || (rule.maxRuns > 0 && rule.runCount >= rule.maxRuns)) {
-        rule.enabled = false;
+      for (const action of rule.actions) {
+        try {
+          const res = await executeSingleAction(rule, action, ctx, { depth, dryRun: effectiveDryRun });
+          results.push({ actionId: action.id, type: action.type, ok: true, ...res });
+        } catch (err) {
+          allOk = false;
+          const msg = String(err?.message || err);
+          if (!firstErr) firstErr = msg;
+          results.push({ actionId: action.id, type: action.type, ok: false, error: msg });
+          if (!action.continueOnError) break;
+        }
       }
-      saveRulesFile();
+
+      if (!effectiveDryRun) {
+        rule.lastTriggeredAtMs = now;
+        rule.updatedAtMs = now;
+        rule.runCount = (rule.runCount || 0) + 1;
+        rule.lastStatus = allOk ? 'ok' : 'error';
+        rule.lastError = firstErr;
+        if (rule.oneShot || (rule.maxRuns > 0 && rule.runCount >= rule.maxRuns)) {
+          rule.enabled = false;
+        }
+        saveRulesFile();
+      }
+
+      const logEntry = appendLog({
+        ruleId: rule.id,
+        ruleName: rule.name,
+        scope: rule.scope,
+        threadId: rule.threadId || event.threadId || '',
+        reason,
+        dryRun: effectiveDryRun,
+        ok: allOk,
+        error: firstErr,
+        actions: results,
+      });
+
+      eventBus?.emit?.(allOk ? 'rule.triggered' : 'rule.action_failed', {
+        ruleId: rule.id,
+        ruleName: rule.name,
+        threadId: rule.threadId || event.threadId || '',
+        reason,
+        ok: allOk,
+        error: firstErr,
+        summary: `${rule.name}: ${allOk ? '执行成功' : `执行失败 (${firstErr})`}`,
+      }, { force: false });
+
+      notifyChanged('triggered', rule.id);
+      return { ok: allOk, log: logEntry, results, rule: publicRule(rule) };
+    } finally {
+      if (acquireLock) executingRuleIds.delete(ruleId);
     }
-
-    const logEntry = appendLog({
-      ruleId: rule.id,
-      ruleName: rule.name,
-      scope: rule.scope,
-      threadId: rule.threadId || event.threadId || '',
-      reason,
-      dryRun: effectiveDryRun,
-      ok: allOk,
-      error: firstErr,
-      actions: results,
-    });
-
-    eventBus?.emit?.(allOk ? 'rule.triggered' : 'rule.action_failed', {
-      ruleId: rule.id,
-      ruleName: rule.name,
-      threadId: rule.threadId || event.threadId || '',
-      reason,
-      ok: allOk,
-      error: firstErr,
-      summary: `${rule.name}: ${allOk ? '执行成功' : `执行失败 (${firstErr})`}`,
-    }, { force: false });
-
-    notifyChanged('triggered', rule.id);
-    return { ok: allOk, log: logEntry, results, rule: publicRule(rule) };
   }
 
   function canRuleFireNow(rule, now) {
@@ -1507,7 +1601,11 @@ export function createRulesEngine({
     if (type.startsWith('rule.')) return [];
     const now = nowFn();
     if (event.threadId) {
+      if (lastEventCache.has(event.threadId)) lastEventCache.delete(event.threadId);
       lastEventCache.set(event.threadId, { ...event, ts: now });
+      if (lastEventCache.size > MAX_EVENT_CACHE) {
+        lastEventCache.delete(lastEventCache.keys().next().value);
+      }
     }
     const fired = [];
     for (const rule of [...rules]) {
@@ -1551,10 +1649,12 @@ export function createRulesEngine({
     try {
       const now = overrideNow ?? nowFn();
       const quota = await refreshQuotaIfNeeded(now);
+      let runtimeDirty = false;
       for (const rule of [...rules]) {
         if (!canRuleFireNow(rule, now)) continue;
         const allConds = [rule.trigger, ...(rule.conditions || [])];
         if (!allConds.some((c) => TRIGGER_MAP.get(c.type)?.mode === 'poll')) continue;
+        const rtBefore = JSON.stringify(rule.runtime || {});
         const evResult = await evaluateRuleWithContext(rule, { event: null, now, quota, mode: 'poll' });
         if (evResult.matched) {
           fired.push(await executeRule(rule.id, {
@@ -1562,8 +1662,11 @@ export function createRulesEngine({
             event: { type: rule.trigger.type, summary: `定时/状态条件触发（${rule.trigger.type}）` },
             extras: evResult.extras,
           }));
+        } else if (JSON.stringify(rule.runtime || {}) !== rtBefore) {
+          runtimeDirty = true;
         }
       }
+      if (runtimeDirty) saveRulesFile();
     } finally {
       ticking = false;
     }
@@ -1586,11 +1689,11 @@ export function createRulesEngine({
     return executeRule(ruleId, {
       reason: 'webhook',
       event: {
+        ...payload,
         type: 'webhook.received',
         source: String(payload?.source || ''),
         text: String(payload?.text || payload?.message || ''),
         summary: String(payload?.summary || payload?.text || payload?.message || '收到外部 Webhook 信号'),
-        ...payload,
       },
     });
   }

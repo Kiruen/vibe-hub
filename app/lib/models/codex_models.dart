@@ -33,6 +33,9 @@ enum ActiveTransport {
   relay,
 }
 
+int _safeFiniteInt(dynamic v, [int fallback = 0]) =>
+    (v is num && v.isFinite) ? v.toInt() : fallback;
+
 class CodexProject {
   final String id;
   final String name;
@@ -54,7 +57,7 @@ class CodexProject {
       name: (json['name'] ?? '').toString(),
       path: (json['path'] ?? '').toString(),
       pinned: json['pinned'] == true,
-      order: (json['order'] is num) ? (json['order'] as num).toInt() : 9999,
+      order: _safeFiniteInt(json['order'], 9999),
     );
   }
 
@@ -144,49 +147,59 @@ class CodexThread {
 
   CodexThread copyWith({
     String? id,
+    List<String>? nativeThreadIds,
     String? hostId,
     String? cwd,
     String? projectId,
+    bool clearProjectId = false,
     String? title,
+    String? preview,
     String? status,
     int? activeSince,
     bool clearActiveSince = false,
     int? updatedAt,
     bool? pinned,
+    String? provider,
+    BranchOrigin? forkedFrom,
   }) {
     return CodexThread(
       id: id ?? this.id,
-      nativeThreadIds: nativeThreadIds,
+      nativeThreadIds: nativeThreadIds ?? this.nativeThreadIds,
       hostId: hostId ?? this.hostId,
       title: title ?? this.title,
-      preview: preview,
+      preview: preview ?? this.preview,
       cwd: cwd ?? this.cwd,
-      projectId: projectId ?? this.projectId,
+      projectId: clearProjectId ? null : (projectId ?? this.projectId),
       pinned: pinned ?? this.pinned,
       status: status ?? this.status,
       activeSince: clearActiveSince ? null : (activeSince ?? this.activeSince),
       updatedAt: updatedAt ?? this.updatedAt,
       createdAt: createdAt,
-      provider: provider,
-      forkedFrom: forkedFrom,
+      provider: provider ?? this.provider,
+      forkedFrom: forkedFrom ?? this.forkedFrom,
     );
   }
 
   factory CodexThread.fromJson(Map<String, dynamic> json, [String fallbackHostId = '']) {
     final rawActiveSince = json['activeSince'];
+    final rawProjectId = json['projectId']?.toString().trim();
     return CodexThread(
       id: (json['id'] ?? '').toString(),
-      nativeThreadIds: (json['nativeThreadIds'] as List?)?.whereType<String>().toList() ?? const [],
+      nativeThreadIds: json['nativeThreadIds'] is List
+          ? (json['nativeThreadIds'] as List).whereType<String>().toList()
+          : const [],
       hostId: (json['hostId'] ?? fallbackHostId).toString(),
       title: (json['title'] ?? '未命名会话').toString(),
       preview: (json['preview'] ?? '').toString(),
       cwd: (json['cwd'] ?? '').toString(),
-      projectId: json['projectId']?.toString(),
+      projectId: (rawProjectId == null || rawProjectId.isEmpty) ? null : rawProjectId,
       pinned: json['pinned'] == true,
       status: (json['status'] ?? 'idle').toString(),
-      activeSince: (rawActiveSince is num && rawActiveSince > 0) ? rawActiveSince.toInt() : null,
-      updatedAt: (json['updatedAt'] is num) ? (json['updatedAt'] as num).toInt() : 0,
-      createdAt: (json['createdAt'] is num) ? (json['createdAt'] as num).toInt() : 0,
+      activeSince: (rawActiveSince is num && rawActiveSince.isFinite && rawActiveSince > 0)
+          ? rawActiveSince.toInt()
+          : null,
+      updatedAt: _safeFiniteInt(json['updatedAt']),
+      createdAt: _safeFiniteInt(json['createdAt']),
       provider: (json['provider'] ?? '').toString(),
       forkedFrom: BranchOrigin.fromJson(json['forkedFrom']),
     );
@@ -305,6 +318,14 @@ class ChatAttachment {
       mime: json['mime']?.toString(),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'kind': kind,
+        'name': name,
+        if (path != null) 'path': path,
+        if (url != null) 'url': url,
+        if (mime != null) 'mime': mime,
+      };
 }
 
 class PendingAttachment {
@@ -362,11 +383,16 @@ class FileDiffEntry {
 
   factory FileDiffEntry.fromJson(Map<String, dynamic> json) {
     final p = (json['path'] ?? '').toString();
+    final trimmedPath = p.replaceAll(RegExp(r'[\\/]+$'), '');
+    final fallbackName = trimmedPath.isEmpty
+        ? p
+        : trimmedPath.split(RegExp(r'[\\/]')).last;
+    final rawName = json['name']?.toString().trim() ?? '';
     return FileDiffEntry(
       path: p,
-      name: (json['name'] ?? p.split(RegExp(r'[\\/]')).last).toString(),
-      additions: (json['additions'] is num) ? (json['additions'] as num).toInt() : 0,
-      deletions: (json['deletions'] is num) ? (json['deletions'] as num).toInt() : 0,
+      name: rawName.isNotEmpty ? rawName : fallbackName,
+      additions: _safeFiniteInt(json['additions']),
+      deletions: _safeFiniteInt(json['deletions']),
       diff: (json['diff'] ?? '').toString(),
     );
   }
@@ -426,26 +452,31 @@ class ChatItem {
     );
   }
 
+  static final RegExp _quotedMessageRx =
+      RegExp(r'^\s*<quoted_message>\s*([\s\S]*?)\s*</quoted_message>\s*');
+
   factory ChatItem.fromJson(Map<String, dynamic> json) {
-    final atts = ((json['attachments'] as List?) ?? const [])
+    final atts = (json['attachments'] is List ? json['attachments'] as List : const [])
         .whereType<Map>()
         .map((e) => ChatAttachment.fromJson(Map<String, dynamic>.from(e)))
         .toList();
-    final anns = ((json['annotations'] as List?) ?? const [])
+    final anns = (json['annotations'] is List ? json['annotations'] as List : const [])
         .map((e) => e.toString())
         .where((s) => s.isNotEmpty)
         .toList();
     final kindStr = (json['kind'] ?? 'assistant').toString();
     var textStr = (json['text'] ?? '').toString();
-    if (kindStr == 'user' && textStr.contains('<quoted_message>')) {
-      final rx = RegExp(r'<quoted_message>\s*([\s\S]*?)\s*</quoted_message>\s*');
-      textStr = textStr.replaceAllMapped(rx, (m) {
+    if (kindStr == 'user' && textStr.trimLeft().startsWith('<quoted_message>')) {
+      while (true) {
+        final m = _quotedMessageRx.firstMatch(textStr);
+        if (m == null) break;
         final q = (m.group(1) ?? '').trim();
         if (q.isNotEmpty && !anns.contains(q)) anns.add(q);
-        return '';
-      }).trim();
+        textStr = textStr.substring(m.end);
+      }
+      textStr = textStr.trim();
     }
-    final chgs = ((json['changes'] as List?) ?? const [])
+    final chgs = (json['changes'] is List ? json['changes'] as List : const [])
         .whereType<Map>()
         .map((e) => FileDiffEntry.fromJson(Map<String, dynamic>.from(e)))
         .toList();
@@ -459,7 +490,7 @@ class ChatItem {
       attachments: atts,
       annotations: anns,
       changes: chgs,
-      createdAt: (json['createdAt'] is num) ? (json['createdAt'] as num).toInt() : 0,
+      createdAt: _safeFiniteInt(json['createdAt']),
       clientId: json['clientId']?.toString(),
     );
   }

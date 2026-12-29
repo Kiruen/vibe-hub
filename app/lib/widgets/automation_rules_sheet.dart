@@ -148,22 +148,26 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
     super.dispose();
   }
 
-  Future<void> _loadAll() async {
+  bool _configHydrated = false;
+  Future<void> _loadAll({bool hydrateConfig = false}) async {
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final metaJson = await widget.client.fetchRulesMeta(_hostId);
-      final listJson = await widget.client.fetchRules(
-        _hostId,
-        scope: widget.scope == 'thread' ? 'thread' : null,
-        threadId: widget.scope == 'thread' ? widget.threadId : null,
-      );
-      final logsJson = await widget.client.fetchRuleLogs(
-        _hostId,
-        limit: 40,
-      );
+      final results = await Future.wait([
+        widget.client.fetchRulesMeta(_hostId),
+        widget.client.fetchRules(
+          _hostId,
+          scope: widget.scope == 'thread' ? 'thread' : null,
+          threadId: widget.scope == 'thread' ? widget.threadId : null,
+        ),
+        widget.client.fetchRuleLogs(_hostId, limit: 40),
+      ]);
+      if (!mounted) return;
+      final metaJson = results[0];
+      final listJson = results[1];
+      final logsJson = results[2];
       final meta = RuleCatalogMeta.fromJson(metaJson);
       final rules = ((listJson['rules'] as List?) ?? const [])
           .whereType<Map>()
@@ -174,10 +178,13 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
           .map((e) => RuleLogEntry.fromJson(Map<String, dynamic>.from(e)))
           .toList();
       final cfg = meta.config;
-      _capclipWsCtrl.text = (cfg['capclipWsUrl'] ?? '').toString();
-      _capclipGroupCtrl.text = (cfg['capclipGroupId'] ?? '').toString();
-      _llmBaseCtrl.text = (cfg['llmBase'] ?? cfg['jarvisBase'] ?? '').toString();
-      _llmModelCtrl.text = (cfg['llmModel'] ?? cfg['jarvisModel'] ?? '').toString();
+      if (!_configHydrated || hydrateConfig) {
+        _configHydrated = true;
+        _capclipWsCtrl.text = (cfg['capclipWsUrl'] ?? '').toString();
+        _capclipGroupCtrl.text = (cfg['capclipGroupId'] ?? '').toString();
+        _llmBaseCtrl.text = (cfg['llmBase'] ?? cfg['jarvisBase'] ?? '').toString();
+        _llmModelCtrl.text = (cfg['llmModel'] ?? cfg['jarvisModel'] ?? '').toString();
+      }
       final qs = cfg['quotaSources'] is Map
           ? Map<String, dynamic>.from(cfg['quotaSources'] as Map)
           : const <String, dynamic>{};
@@ -989,8 +996,12 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
                     value: r.enabled,
                     activeColor: const Color(0xFF65DCBA),
                     onChanged: (v) async {
-                      await widget.client.toggleRule(_hostId, r.id, v);
-                      await _loadAll();
+                      try {
+                        await widget.client.toggleRule(_hostId, r.id, v);
+                        if (mounted) await _loadAll();
+                      } catch (e) {
+                        if (mounted) _toast('切换失败：$e');
+                      }
                     },
                   ),
                 ],
@@ -1026,17 +1037,26 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
                 children: [
                   TextButton.icon(
                     onPressed: () async {
-                      await widget.client.runRuleNow(_hostId, r.id);
-                      _toast('已立即执行「${r.name}」');
-                      await _loadAll();
+                      try {
+                        await widget.client.runRuleNow(_hostId, r.id);
+                        if (!mounted) return;
+                        _toast('已立即执行「${r.name}」');
+                        await _loadAll();
+                      } catch (e) {
+                        if (mounted) _toast('执行失败：$e');
+                      }
                     },
                     icon: const Icon(Icons.play_arrow_rounded, size: 16),
                     label: const Text('立即执行'),
                   ),
                   TextButton.icon(
                     onPressed: () async {
-                      await widget.client.cloneRule(_hostId, r.id);
-                      await _loadAll();
+                      try {
+                        await widget.client.cloneRule(_hostId, r.id);
+                        if (mounted) await _loadAll();
+                      } catch (e) {
+                        if (mounted) _toast('复制失败：$e');
+                      }
                     },
                     icon: const Icon(Icons.copy_rounded, size: 15),
                     label: const Text('复制'),
@@ -1047,8 +1067,32 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
                     icon: const Icon(Icons.delete_outline_rounded,
                         color: Color(0xFFF87171), size: 18),
                     onPressed: () async {
-                      await widget.client.deleteRule(_hostId, r.id);
-                      await _loadAll();
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (dctx) => AlertDialog(
+                          backgroundColor: const Color(0xFF1C1C1F),
+                          title: const Text('确认删除规则', style: TextStyle(color: Colors.white, fontSize: 16)),
+                          content: Text('确定删除「${r.name}」？删除后不可恢复。', style: const TextStyle(color: Color(0xFFD4D4D8))),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(dctx, false),
+                              child: const Text('取消'),
+                            ),
+                            FilledButton(
+                              style: FilledButton.styleFrom(backgroundColor: const Color(0xFFEF4444)),
+                              onPressed: () => Navigator.pop(dctx, true),
+                              child: const Text('删除'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed != true || !mounted) return;
+                      try {
+                        await widget.client.deleteRule(_hostId, r.id);
+                        if (mounted) await _loadAll();
+                      } catch (e) {
+                        if (mounted) _toast('删除失败：$e');
+                      }
                     },
                   ),
                 ],

@@ -17,9 +17,18 @@ class JarvisJournal {
   int _sequence = 0;
   Future<void> _writes = Future.value();
   bool _writeQueued = false;
+  Future<void>? _initializing;
   Timer? _retry;
 
-  Future<void> init(List<(String, String)> history) async {
+  void dispose() {
+    _retry?.cancel();
+    _retry = null;
+  }
+
+  Future<void> init(List<(String, String)> history) =>
+      _initializing ??= _load(history);
+
+  Future<void> _load(List<(String, String)> history) async {
     _prefs = await SharedPreferences.getInstance();
     _device =
         _prefs.getString('j.journalDevice') ??
@@ -60,11 +69,7 @@ class JarvisJournal {
     if (!_ready) return;
     final now = DateTime.now();
     _outbox.add({
-      'id':
-          '$_device-' +
-          now.microsecondsSinceEpoch.toString() +
-          '-' +
-          (_sequence++).toString(),
+      'id': '$_device-${now.microsecondsSinceEpoch}-${_sequence++}',
       'at': now.millisecondsSinceEpoch,
       'kind': kind,
       'request': request,
@@ -76,7 +81,9 @@ class JarvisJournal {
     });
     if (_outbox.length > 1000) _outbox.removeRange(0, _outbox.length - 1000);
     unawaited(_persist());
-    unawaited(flush());
+    if (client.hostList.any((h) => h.online)) {
+      unawaited(flush());
+    }
   }
 
   Future<void> _persist() {

@@ -31,6 +31,15 @@ class Gateway {
     ..contextWindow = contextWindow
     ..rememberKey = rememberKey
     ..temperature = temperature;
+  HttpClient? _client;
+  HttpClient _http() =>
+      _client ??= HttpClient()..connectionTimeout = const Duration(seconds: 5);
+
+  void dispose() {
+    _client?.close(force: true);
+    _client = null;
+  }
+
   Future<Map> post(String path, Map body) async {
     final target = path == 'embeddings' && embeddingBase.isNotEmpty
         ? embeddingBase
@@ -41,9 +50,10 @@ class Gateway {
     final uri = Uri.parse('${target.replaceFirst(RegExp(r'/+$'), '')}/$path');
     if (uri.userInfo.isNotEmpty ||
         uri.host.isEmpty ||
-        !['https', 'http'].contains(uri.scheme))
-      throw FormatException();
-    final http = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+        !['https', 'http'].contains(uri.scheme)) {
+      throw const FormatException('模型地址无效');
+    }
+    final http = _http();
     Future<Map> request() async {
       final req = await http.postUrl(uri);
       req.followRedirects = false;
@@ -58,11 +68,7 @@ class Gateway {
       return jsonDecode(await res.transform(utf8.decoder).join()) as Map;
     }
 
-    try {
-      return await request().timeout(Duration(seconds: timeoutSeconds));
-    } finally {
-      http.close(force: true);
-    }
+    return await request().timeout(Duration(seconds: timeoutSeconds));
   }
 
   Future<String> complete(
@@ -75,14 +81,15 @@ class Gateway {
       {'role': 'system', 'content': system},
       {'role': 'user', 'content': jsonEncode(data)},
     ];
-    // Conservative byte budget reserves space for chat template and output.
     final configuredLimit = min(maxTokens ?? outputTokens, outputTokens);
     final tokenLimit = provider == 'auto' && proxy != null && base == proxyBase
         ? min(configuredLimit, 512)
         : configuredLimit;
-    if (utf8.encode(jsonEncode(messages)).length >
-        contextWindow - tokenLimit - 1024)
-      throw FormatException();
+    // Estimate tokens conservatively (~1 token per 2 UTF-8 bytes for mixed ZH/EN).
+    final estTokens = (utf8.encode(jsonEncode(messages)).length / 2).ceil();
+    if (estTokens > contextWindow - tokenLimit - 512) {
+      throw const FormatException('请求内容超出模型上下文窗口');
+    }
     final res = await post('chat/completions', {
       'model': model,
       'messages': messages,
@@ -93,32 +100,42 @@ class Gateway {
     });
     final count = res['usage']?['prompt_tokens_details']?['cached_tokens'];
     if (count is int) cached = (cached ?? 0) + count;
-    return (res['choices'][0]['message']['content'] as String).trim();
+    final choices = res['choices'];
+    if (choices is! List || choices.isEmpty) {
+      throw const FormatException('模型返回为空');
+    }
+    final content = (choices.first as Map?)?['message']?['content'];
+    if (content is String) return content.trim();
+    if (content is List) {
+      final text = content
+          .whereType<Map>()
+          .map((part) => part['text']?.toString() ?? '')
+          .join()
+          .trim();
+      if (text.isNotEmpty) return text;
+    }
+    throw const FormatException('模型响应格式异常');
   }
 
   Future<List<String>> models() async {
     final uri = Uri.parse('${base.replaceFirst(RegExp(r'/+$'), '')}/models');
     if (uri.host.isEmpty ||
         uri.userInfo.isNotEmpty ||
-        !['http', 'https'].contains(uri.scheme))
-      throw FormatException();
-    final http = HttpClient()..connectionTimeout = const Duration(seconds: 5);
-    try {
-      return await (() async {
-        final req = await http.getUrl(uri);
-        req.followRedirects = false;
-        if (key.isNotEmpty) req.headers.set('Authorization', 'Bearer $key');
-        final response = await req.close();
-        if (response.statusCode != 200)
-          throw HttpException('HTTP ${response.statusCode}');
-        final data = jsonDecode(await response.transform(utf8.decoder).join());
-        return (data['data'] as List)
-            .map((row) => row['id'].toString())
-            .toList();
-      })().timeout(Duration(seconds: timeoutSeconds));
-    } finally {
-      http.close(force: true);
+        !['http', 'https'].contains(uri.scheme)) {
+      throw const FormatException('模型地址无效');
     }
+    final http = _http();
+    return await (() async {
+      final req = await http.getUrl(uri);
+      req.followRedirects = false;
+      if (key.isNotEmpty) req.headers.set('Authorization', 'Bearer $key');
+      final response = await req.close();
+      if (response.statusCode != 200) {
+        throw HttpException('HTTP ${response.statusCode}');
+      }
+      final data = jsonDecode(await response.transform(utf8.decoder).join());
+      return (data['data'] as List).map((row) => row['id'].toString()).toList();
+    })().timeout(Duration(seconds: timeoutSeconds));
   }
 
   Future<Map> plan(String text, List<Entry> hits, String context) async {
@@ -137,14 +154,20 @@ class Gateway {
         maxTokens: 160,
         randomness: 0,
       );
-      final clean = raw
+      var clean = raw
           .replaceFirst(RegExp(r'^\x60\x60\x60(?:json)?\s*'), '')
           .replaceFirst(RegExp(r'\s*\x60\x60\x60$'), '');
+      final start = clean.indexOf('{');
+      final end = clean.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        clean = clean.substring(start, end + 1);
+      }
       final data = jsonDecode(clean);
       if (data is! Map) return {};
       final index = data['index'];
-      if (index is! int || index < 0 || index > min(hits.length, 10))
+      if (index is! int || index < 0 || index > min(hits.length, 10)) {
         data['index'] = 0;
+      }
       return data;
     } catch (_) {
       degraded = true;
@@ -153,11 +176,15 @@ class Gateway {
   }
 
   Future<List<Entry>> rerank(String q, List<Entry> pool) async {
-    if (base.isEmpty || embedding.isEmpty || pool.length < 2) return pool;
+    if ((base.isEmpty && embeddingBase.isEmpty) ||
+        embedding.isEmpty ||
+        pool.length < 2) {
+      return pool;
+    }
     try {
       final inputs = [
         clip(q, 300),
-        for (final e in pool.take(18)) clip(e.label + ' ' + e.preview, 170),
+        for (final e in pool.take(18)) clip('${e.label} ${e.preview}', 170),
       ];
       final rows =
           (await post('embeddings', {
@@ -167,13 +194,20 @@ class Gateway {
               as List;
       rows.sort((a, b) => (a['index'] as int).compareTo(b['index']));
       List v(int i) => rows[i]['embedding'];
-      double dot(List a, List b) => List<double>.generate(
-        a.length,
-        (i) => (a[i] * b[i]).toDouble(),
-      ).reduce((x, y) => x + y);
+      double dot(List a, List b) {
+        final n = min(a.length, b.length);
+        var sum = 0.0;
+        for (var i = 0; i < n; i++) {
+          sum += (a[i] as num).toDouble() * (b[i] as num).toDouble();
+        }
+        return sum;
+      }
+
       double score(int i) {
         final a = v(0), b = v(i + 1);
-        return dot(a, b) / sqrt(dot(a, a) * dot(b, b)) + .16 / (1 + i);
+        final denom = sqrt(dot(a, a) * dot(b, b));
+        final cos = denom > 0 ? dot(a, b) / denom : 0.0;
+        return cos + .16 / (1 + i);
       }
 
       final order = List.generate(inputs.length - 1, (i) => i)

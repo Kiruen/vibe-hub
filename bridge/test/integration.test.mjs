@@ -83,7 +83,7 @@ test('HTTP: /admin returns dark HTML dashboard', async (t) => {
   const r = await fetch(`${BASE}/admin`);
   assert.equal(r.status, 200);
   const html = await r.text();
-  assert.ok(html.includes('Codex Bridge'));
+  assert.ok(html.includes('VibeHub Bridge'));
   assert.ok(html.includes('Accounts & Providers'));
 });
 

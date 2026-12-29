@@ -1,6 +1,12 @@
 import 'dart:convert';
 import 'codex_models.dart';
 
+int _safeRuleInt(dynamic v, [int fallback = 0]) =>
+    (v is num && v.isFinite) ? v.toInt() : fallback;
+
+int? _safeRuleNullableInt(dynamic v) =>
+    (v is num && v.isFinite) ? v.toInt() : null;
+
 class RuleCategoryDef {
   final String id;
   final String label;
@@ -46,7 +52,7 @@ class RuleTriggerDef {
         category: (json['category'] ?? '').toString(),
         label: (json['label'] ?? '').toString(),
         description: (json['description'] ?? '').toString(),
-        scopes: ((json['scopes'] as List?) ?? const [])
+        scopes: (json['scopes'] is List ? json['scopes'] as List : const [])
             .map((e) => e.toString())
             .toList(),
         mode: (json['mode'] ?? 'poll').toString(),
@@ -110,7 +116,7 @@ class RuleRecipe {
         trigger: json['trigger'] is Map
             ? Map<String, dynamic>.from(json['trigger'] as Map)
             : const {},
-        actions: ((json['actions'] as List?) ?? const [])
+        actions: (json['actions'] is List ? json['actions'] as List : const [])
             .whereType<Map>()
             .map((e) => Map<String, dynamic>.from(e))
             .toList(),
@@ -151,23 +157,27 @@ class RuleCatalogMeta {
       RuleCatalogMeta(
         hostId: (json['hostId'] ?? '').toString(),
         hostName: (json['hostName'] ?? '').toString(),
-        triggerCategories: ((json['triggerCategories'] as List?) ?? const [])
+        triggerCategories: (json['triggerCategories'] is List
+                ? json['triggerCategories'] as List
+                : const [])
             .whereType<Map>()
             .map((e) => RuleCategoryDef.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
-        actionCategories: ((json['actionCategories'] as List?) ?? const [])
+        actionCategories: (json['actionCategories'] is List
+                ? json['actionCategories'] as List
+                : const [])
             .whereType<Map>()
             .map((e) => RuleCategoryDef.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
-        triggers: ((json['triggers'] as List?) ?? const [])
+        triggers: (json['triggers'] is List ? json['triggers'] as List : const [])
             .whereType<Map>()
             .map((e) => RuleTriggerDef.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
-        actions: ((json['actions'] as List?) ?? const [])
+        actions: (json['actions'] is List ? json['actions'] as List : const [])
             .whereType<Map>()
             .map((e) => RuleActionDef.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
-        recipes: ((json['recipes'] as List?) ?? const [])
+        recipes: (json['recipes'] is List ? json['recipes'] as List : const [])
             .whereType<Map>()
             .map((e) => RuleRecipe.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
@@ -176,8 +186,8 @@ class RuleCatalogMeta {
             : const {},
         llmAvailable: json['llmAvailable'] == true,
         capclipConfigured: json['capclipConfigured'] == true,
-        ruleCount: (json['ruleCount'] as num?)?.toInt() ?? 0,
-        enabledCount: (json['enabledCount'] as num?)?.toInt() ?? 0,
+        ruleCount: _safeRuleInt(json['ruleCount']),
+        enabledCount: _safeRuleInt(json['enabledCount']),
       );
 
   RuleTriggerDef? findTrigger(String type) {
@@ -251,7 +261,7 @@ class AutomationRule {
         scope: (json['scope'] ?? 'global').toString(),
         threadId: (json['threadId'] ?? '').toString(),
         cwd: (json['cwd'] ?? '').toString(),
-        enabled: json['enabled'] != false,
+        enabled: json['enabled'] is bool ? json['enabled'] as bool : false,
         oneShot: json['oneShot'] == true,
         dryRun: json['dryRun'] == true,
         origin: (json['origin'] ?? '').toString(),
@@ -259,19 +269,19 @@ class AutomationRule {
         trigger: json['trigger'] is Map
             ? Map<String, dynamic>.from(json['trigger'] as Map)
             : const {},
-        actions: ((json['actions'] as List?) ?? const [])
+        actions: (json['actions'] is List ? json['actions'] as List : const [])
             .whereType<Map>()
             .map((e) => Map<String, dynamic>.from(e))
             .toList(),
         draftText: (json['draftText'] ?? '').toString(),
-        attachmentCount: (json['attachmentCount'] as num?)?.toInt() ?? 0,
-        cooldownSeconds: (json['cooldownSeconds'] as num?)?.toInt() ?? 0,
-        maxRuns: (json['maxRuns'] as num?)?.toInt() ?? 0,
-        runCount: (json['runCount'] as num?)?.toInt() ?? 0,
+        attachmentCount: _safeRuleInt(json['attachmentCount']),
+        cooldownSeconds: _safeRuleInt(json['cooldownSeconds']),
+        maxRuns: _safeRuleInt(json['maxRuns']),
+        runCount: _safeRuleInt(json['runCount']),
         lastStatus: (json['lastStatus'] ?? 'idle').toString(),
         lastError: (json['lastError'] ?? '').toString(),
-        lastTriggeredAtMs: (json['lastTriggeredAtMs'] as num?)?.toInt(),
-        createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
+        lastTriggeredAtMs: _safeRuleNullableInt(json['lastTriggeredAtMs']),
+        createdAtMs: _safeRuleInt(json['createdAtMs']),
       );
 
   String get triggerType => (trigger['type'] ?? '').toString();
@@ -308,7 +318,7 @@ class RuleLogEntry {
         dryRun: json['dryRun'] == true,
         ok: json['ok'] == true,
         error: (json['error'] ?? '').toString(),
-        ts: (json['ts'] as num?)?.toInt() ?? 0,
+        ts: _safeRuleInt(json['ts']),
         isoTime: (json['isoTime'] ?? '').toString(),
       );
 }
@@ -340,13 +350,15 @@ class QuotaResetOption {
       QuotaResetOption(
         id: (json['id'] ?? '').toString(),
         label: (json['label'] ?? '').toString(),
-        resetAtMs: (json['resetAtMs'] as num?)?.toInt() ?? 0,
+        resetAtMs: _safeRuleInt(json['resetAtMs']),
         resetIso: (json['resetIso'] ?? '').toString(),
-        suggestedAtMs: (json['suggestedAtMs'] as num?)?.toInt() ?? 0,
+        suggestedAtMs: _safeRuleInt(json['suggestedAtMs']),
         suggestedIso: (json['suggestedIso'] ?? '').toString(),
-        remainingSeconds: (json['remainingSeconds'] as num?)?.toInt() ?? 0,
-        bufferSeconds: (json['bufferSeconds'] as num?)?.toInt() ?? 0,
-        usedPct: json['usedPct'] as num?,
+        remainingSeconds: _safeRuleInt(json['remainingSeconds']),
+        bufferSeconds: _safeRuleInt(json['bufferSeconds']),
+        usedPct: (json['usedPct'] is num && (json['usedPct'] as num).isFinite)
+            ? json['usedPct'] as num
+            : null,
       );
 }
 

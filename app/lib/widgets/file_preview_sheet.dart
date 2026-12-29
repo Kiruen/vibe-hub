@@ -232,9 +232,15 @@ class _FilePreviewSheetState extends State<FilePreviewSheet> {
     }
     final uri = Uri.tryParse(url);
     if (uri != null) {
-      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
-      if (!ok && mounted) {
-        _copy(url, message: '无法调用外部应用，已复制链接');
+      try {
+        final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+        if (!ok && mounted) {
+          _copy(url, message: '无法调用外部应用，已复制链接');
+        }
+      } catch (_) {
+        if (mounted) {
+          _copy(url, message: '无法调用外部应用，已复制链接');
+        }
       }
     }
   }
@@ -711,10 +717,13 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
     if (!_disposed && mounted) setState(() {});
   }
 
+  int _initGen = 0;
+
   Future<void> _initPlayer({bool forceCache = false}) async {
+    final gen = ++_initGen;
     await _controller?.dispose();
     _controller = null;
-    if (_disposed) return;
+    if (_disposed || gen != _initGen) return;
     setState(() {
       _initializing = true;
       _downloading = false;
@@ -723,17 +732,23 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
 
     // 1. Try direct HTTP Range stream first (instant start + seek)
     if (!forceCache && widget.streamUrl != null) {
+      VideoPlayerController? ctrl;
       try {
-        final ctrl = VideoPlayerController.networkUrl(
+        ctrl = VideoPlayerController.networkUrl(
           Uri.parse(widget.streamUrl!),
         );
         await ctrl.initialize().timeout(const Duration(seconds: 12));
-        if (_disposed) {
+        if (_disposed || gen != _initGen) {
           await ctrl.dispose();
           return;
         }
         ctrl.addListener(_onTick);
         await ctrl.play();
+        if (_disposed || !mounted || gen != _initGen) {
+          ctrl.removeListener(_onTick);
+          await ctrl.dispose();
+          return;
+        }
         setState(() {
           _controller = ctrl;
           _sourceLabel = '直连流式';
@@ -741,39 +756,46 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
         });
         return;
       } catch (_) {
+        await ctrl?.dispose();
         // Fall through to relay chunk download cache
       }
     }
 
     // 2. Fallback: download via RPC chunks to temp cache file (works over relay)
-    if (_disposed) return;
+    if (_disposed || gen != _initGen) return;
     setState(() {
       _downloading = true;
       _downloaded = 0;
     });
+    VideoPlayerController? ctrl;
     try {
       final file = await widget.client.downloadFileToCache(
         widget.hostId,
         widget.path,
         fileName: widget.fileName,
-        isCancelled: () => _disposed,
+        isCancelled: () => _disposed || gen != _initGen,
         onProgress: (got, total) {
-          if (_disposed || !mounted) return;
+          if (_disposed || !mounted || gen != _initGen) return;
           setState(() {
             _downloaded = got;
             if (total > 0) _total = total;
           });
         },
       );
-      if (_disposed) return;
-      final ctrl = VideoPlayerController.file(file);
+      if (_disposed || gen != _initGen) return;
+      ctrl = VideoPlayerController.file(file);
       await ctrl.initialize();
-      if (_disposed) {
+      if (_disposed || gen != _initGen) {
         await ctrl.dispose();
         return;
       }
       ctrl.addListener(_onTick);
       await ctrl.play();
+      if (_disposed || !mounted || gen != _initGen) {
+        ctrl.removeListener(_onTick);
+        await ctrl.dispose();
+        return;
+      }
       setState(() {
         _controller = ctrl;
         _sourceLabel = '本地缓存';
@@ -781,7 +803,8 @@ class _RemoteVideoPlayerState extends State<_RemoteVideoPlayer> {
         _initializing = false;
       });
     } catch (e) {
-      if (_disposed || !mounted) return;
+      await ctrl?.dispose();
+      if (_disposed || !mounted || gen != _initGen) return;
       setState(() {
         _downloading = false;
         _initializing = false;
@@ -1544,6 +1567,7 @@ class _RemoteAudioPlayerState extends State<_RemoteAudioPlayer> {
         });
         return;
       } catch (_) {
+        await _player.stop();
         // Fall through to relay chunk download
       }
     }
@@ -1838,8 +1862,16 @@ class _RemoteAudioPlayerState extends State<_RemoteAudioPlayer> {
                       isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
                       color: Colors.black,
                     ),
-                    onPressed: () =>
-                        isPlaying ? _player.pause() : _player.resume(),
+                    onPressed: () async {
+                      if (isPlaying) {
+                        await _player.pause();
+                      } else if (_state == PlayerState.completed) {
+                        await _player.seek(Duration.zero);
+                        await _player.resume();
+                      } else {
+                        await _player.resume();
+                      }
+                    },
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -2046,9 +2078,19 @@ class _SvgPreview extends StatelessWidget {
           child: Padding(
             padding: const EdgeInsets.all(24),
             child: SvgPicture.string(
-              svgContent,
+              prepareSvgForDarkTheme(svgContent),
               placeholderBuilder: (_) =>
                   const CodexArcSpinner(size: 24, strokeWidth: 2.2),
+              errorBuilder: (_, _, _) => const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.broken_image_outlined, size: 32, color: Colors.white38),
+                    SizedBox(height: 8),
+                    Text('SVG 渲染失败', style: TextStyle(color: Colors.white54)),
+                  ],
+                ),
+              ),
             ),
           ),
         ),

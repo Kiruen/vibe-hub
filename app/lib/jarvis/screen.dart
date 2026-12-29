@@ -42,7 +42,11 @@ class _JarvisState extends State<JarvisScreen> {
     session.screenOpen = true;
     session.addListener(refresh);
     session.init().then((_) {
-      if (mounted && !session.active) session.start();
+      if (mounted &&
+          !session.active &&
+          (ModalRoute.of(context)?.isCurrent ?? true)) {
+        session.start();
+      }
     });
   }
 
@@ -226,12 +230,13 @@ class _JarvisState extends State<JarvisScreen> {
     Map source,
     Offset position,
   ) async {
-    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final renderObj = Overlay.of(context).context.findRenderObject();
+    if (renderObj is! RenderBox) return;
     final selected = await showMenu<String>(
       context: context,
       position: RelativeRect.fromRect(
         Rect.fromLTWH(position.dx, position.dy, 1, 1),
-        Offset.zero & overlay.size,
+        Offset.zero & renderObj.size,
       ),
       items: [
         const PopupMenuItem(value: 'jump', child: Text('跳转原文并高亮')),
@@ -538,7 +543,7 @@ class _JarvisState extends State<JarvisScreen> {
                           child: Text(
                             d.ai.enabled
                                 ? (d.ai.provider == 'auto'
-                                      ? 'LiteLLM'
+                                      ? 'Bridge'
                                       : d.ai.provider == 'custom'
                                       ? '自定义'
                                       : d.ai.provider)
@@ -653,7 +658,9 @@ class _JarvisState extends State<JarvisScreen> {
                               children: [
                                 Expanded(
                                   child: Text(
-                                    '${session.microphone} · ${session.feedback}',
+                                    session.feedback.isEmpty
+                                        ? session.microphone
+                                        : '${session.microphone} · ${session.feedback}',
                                     maxLines: 2,
                                     style: const TextStyle(
                                       color: Colors.white54,
@@ -734,8 +741,9 @@ class _JarvisState extends State<JarvisScreen> {
                                             .clamp(0, text.length);
                                     if (i > 0 &&
                                         i < text.length &&
-                                        (text.codeUnitAt(i) & 0xfc00) == 0xdc00)
+                                        (text.codeUnitAt(i) & 0xfc00) == 0xdc00) {
                                       i--;
+                                    }
                                     return SingleChildScrollView(
                                       padding: const EdgeInsets.all(22),
                                       child: Column(
@@ -855,16 +863,27 @@ class _JarvisState extends State<JarvisScreen> {
                             onSubmitted: (_) => submit(),
                           ),
                         ),
-                        ValueListenableBuilder<TextEditingValue>(
-                          valueListenable: input,
-                          builder: (_, value, _) => IconButton(
-                            tooltip: '提交',
-                            onPressed: !ready || busy || value.text.trim().isEmpty
-                                ? null
-                                : submit,
-                            icon: const Icon(Icons.arrow_upward),
+                        if (busy)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 12),
+                            child: SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          )
+                        else
+                          ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: input,
+                            builder: (_, value, _) => IconButton(
+                              tooltip: '提交',
+                              onPressed:
+                                  !ready || busy || value.text.trim().isEmpty
+                                  ? null
+                                  : submit,
+                              icon: const Icon(Icons.arrow_upward),
+                            ),
                           ),
-                        ),
                       ],
                     )
                   else

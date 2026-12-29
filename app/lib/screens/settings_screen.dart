@@ -30,11 +30,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _autoCompactHookInstalled = false;
   bool _autoCompactLoading = false;
   bool _autoCompactSaving = false;
+  bool _savingConnection = false;
   String? _autoCompactHostId;
   String? _autoCompactError;
   bool _autoCheckUpdates = true;
   int _checkIntervalMinutes = AppUpdater.defaultCheckIntervalMinutes;
   bool _checkingUpdate = false;
+  int _lastRelayFileMb = 0;
+  int? _relayFileMbPreview;
 
   @override
   void initState() {
@@ -44,94 +47,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     _relayCtrl = TextEditingController(text: widget.client.relayUrl);
     _tokenCtrl = TextEditingController(text: widget.client.token);
+    _lastRelayFileMb = widget.client.maxRelayFileMb;
+    widget.client.addListener(_onClientChanged);
     _loadAutoCompactGuard();
-    AppUpdater.isAutoCheckEnabled().then((v) {
-      if (mounted) setState(() => _autoCheckUpdates = v);
-    });
-    AppUpdater.getCheckIntervalMinutes().then((v) {
-      if (mounted) setState(() => _checkIntervalMinutes = v);
-    });
+    AppUpdater.isAutoCheckEnabled()
+        .then((v) {
+          if (mounted) setState(() => _autoCheckUpdates = v);
+        })
+        .catchError((_) {});
+    AppUpdater.getCheckIntervalMinutes()
+        .then((v) {
+          if (mounted) setState(() => _checkIntervalMinutes = v);
+        })
+        .catchError((_) {});
+  }
+
+  void _onClientChanged() {
+    if (!mounted) return;
+    if (_autoCompactHostId == null || _autoCompactHostId!.isEmpty) {
+      final hid = widget.client.defaultHostId ?? '';
+      if (hid.isNotEmpty) {
+        _loadAutoCompactGuard(hostIdOverride: hid);
+      }
+    }
+    if (widget.client.maxRelayFileMb != _lastRelayFileMb) {
+      _lastRelayFileMb = widget.client.maxRelayFileMb;
+      _relayFileMbPreview = null;
+    }
   }
 
   Future<void> _pickCheckIntervalMinutes() async {
-    final ctrl = TextEditingController(text: '$_checkIntervalMinutes');
     final result = await showDialog<int>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('自定义检查频率'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '输入自动检查 GitHub Releases 更新的间隔（分钟，1 - 10080）：',
-              style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: ctrl,
-              keyboardType: TextInputType.number,
-              autofocus: true,
-              style: const TextStyle(color: Colors.white, fontSize: 15),
-              decoration: InputDecoration(
-                suffixText: '分钟',
-                suffixStyle: const TextStyle(color: Color(0xFFA1A1AA)),
-                filled: true,
-                fillColor: const Color(0xFF23232A),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: const BorderSide(color: Color(0xFF3F3F46)),
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [30, 60, 120, 240, 720]
-                  .map(
-                    (m) => ActionChip(
-                      label: Text('$m 分钟', style: const TextStyle(color: Colors.white, fontSize: 11.5)),
-                      backgroundColor: _checkIntervalMinutes == m
-                          ? const Color(0xFF134E4A)
-                          : const Color(0xFF23232A),
-                      side: BorderSide(
-                        color: _checkIntervalMinutes == m
-                            ? const Color(0xFF2DD4BF)
-                            : const Color(0xFF3F3F46),
-                      ),
-                      onPressed: () => Navigator.of(ctx).pop(m),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFF2DD4BF),
-              foregroundColor: const Color(0xFF0A1414),
-            ),
-            onPressed: () {
-              final parsed = int.tryParse(ctrl.text.trim());
-              if (parsed == null || parsed < 1) return;
-              Navigator.of(ctx).pop(parsed.clamp(1, 10080));
-            },
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+      builder: (_) => _CheckIntervalDialog(initialMinutes: _checkIntervalMinutes),
     );
-    ctrl.dispose();
     if (result != null && mounted) {
-      setState(() => _checkIntervalMinutes = result);
-      await AppUpdater.setCheckIntervalMinutes(result);
-      _toast('已设为每 $result 分钟检查一次');
+      try {
+        await AppUpdater.setCheckIntervalMinutes(result);
+        if (!mounted) return;
+        setState(() => _checkIntervalMinutes = result);
+        _toast('已设为每 $result 分钟检查一次');
+      } catch (e) {
+        if (mounted) _toast('保存失败：$e');
+      }
     }
   }
 
@@ -207,8 +165,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _loadAutoCompactGuard() async {
-    final hostId = widget.client.defaultHostId ?? '';
+  Future<void> _loadAutoCompactGuard({String? hostIdOverride}) async {
+    final hostId = hostIdOverride ??
+        (_autoCompactHostId?.isNotEmpty == true
+            ? _autoCompactHostId!
+            : (widget.client.defaultHostId ?? ''));
     if (hostId.isEmpty) return;
     setState(() {
       _autoCompactLoading = true;
@@ -233,7 +194,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _toggleAutoCompactGuard(bool enabled) async {
-    final hostId = widget.client.defaultHostId ?? '';
+    final hostId = _autoCompactHostId?.isNotEmpty == true
+        ? _autoCompactHostId!
+        : (widget.client.defaultHostId ?? '');
     if (hostId.isEmpty || _autoCompactSaving) return;
     setState(() {
       _autoCompactSaving = true;
@@ -249,8 +212,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       });
       _toast(
         enabled
-            ? '已拦截当前主机 Codex 自动压缩（手动 /compact 仍可用）'
-            : '已允许当前主机 Codex 自动压缩',
+            ? '已拦截当前主机自动压缩（手动 /compact 仍可用）'
+            : '已允许当前主机自动压缩',
       );
     } catch (e) {
       if (!mounted) return;
@@ -264,6 +227,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    widget.client.removeListener(_onClientChanged);
     _directUrlsCtrl.dispose();
     _relayCtrl.dispose();
     _tokenCtrl.dispose();
@@ -282,76 +246,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _saveConnection() async {
+    if (_savingConnection) return;
     final urls = _directUrlsCtrl.text
         .split(RegExp(r'[\n,]'))
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toList();
-    await widget.client.updateSettings(
-      newDirectUrls: urls.isNotEmpty ? urls : null,
-      newRelayUrl: _relayCtrl.text,
-      newToken: _tokenCtrl.text,
-    );
-    if (mounted) _toast('连接配置已保存并重新连接');
+    final relay = _relayCtrl.text.trim();
+    if (urls.isEmpty && relay.isEmpty) {
+      _toast('请至少填写一个直连地址或中转服务地址');
+      return;
+    }
+    setState(() => _savingConnection = true);
+    try {
+      await widget.client.updateSettings(
+        newDirectUrls: urls,
+        newRelayUrl: relay,
+        newToken: _tokenCtrl.text.trim(),
+      );
+      if (mounted) _toast('连接配置已保存并重新连接');
+    } catch (e) {
+      if (mounted) _toast('保存连接配置失败：$e');
+    } finally {
+      if (mounted) setState(() => _savingConnection = false);
+    }
   }
 
   void _showImportDialog() {
-    final ctrl = TextEditingController();
-    showDialog(
+    showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF18181B),
-        title: const Text(
-          '导入配置 JSON',
-          style: TextStyle(color: Colors.white, fontSize: 16),
-        ),
-        content: TextField(
-          controller: ctrl,
-          maxLines: 7,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 12,
-            fontFamily: 'monospace',
-          ),
-          decoration: InputDecoration(
-            hintText: '粘贴导出的 JSON 配置…',
-            hintStyle: const TextStyle(color: Color(0xFF8E8E93)),
-            filled: true,
-            fillColor: const Color(0xFF111114),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(10),
-              borderSide: BorderSide.none,
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.white,
-              foregroundColor: Colors.black,
-            ),
-            onPressed: () async {
-              try {
-                await widget.client.importConfigJson(ctrl.text.trim());
-                _directUrlsCtrl.text = widget.client.directUrls.join('\n');
-                _relayCtrl.text = widget.client.relayUrl;
-                if (ctx.mounted) Navigator.pop(ctx);
-                if (mounted) _toast('配置与元数据已导入并同步云端');
-              } catch (e) {
-                if (mounted) {
-                  _toast(
-                    '导入失败: ${e.toString().replaceFirst("Exception: ", "")}',
-                  );
-                }
-              }
-            },
-            child: const Text('导入'),
-          ),
-        ],
+      builder: (_) => _ImportConfigDialog(
+        client: widget.client,
+        onImported: () {
+          if (!mounted) return;
+          _directUrlsCtrl.text = widget.client.directUrls.join('\n');
+          _relayCtrl.text = widget.client.relayUrl;
+          _toast('配置与元数据已导入并同步云端');
+        },
+        onError: (msg) {
+          if (mounted) _toast('导入失败: $msg');
+        },
       ),
     );
   }
@@ -376,11 +310,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               centerTitle: true,
               bottom: const TabBar(
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
                 labelColor: Colors.white,
                 unselectedLabelColor: Color(0xFF8E8E93),
                 indicatorColor: Color(0xFFA5B4FC),
                 indicatorSize: TabBarIndicatorSize.label,
-                labelPadding: EdgeInsets.zero,
+                labelPadding: EdgeInsets.symmetric(horizontal: 14),
                 labelStyle: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
@@ -453,7 +389,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             SizedBox(
                               width: double.infinity,
                               child: ElevatedButton(
-                                onPressed: _saveConnection,
+                                onPressed: _savingConnection ? null : _saveConnection,
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: Colors.white,
                                   foregroundColor: Colors.black,
@@ -464,9 +400,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     borderRadius: BorderRadius.circular(12),
                                   ),
                                 ),
-                                child: const Text(
-                                  '保存连接配置并重连',
-                                  style: TextStyle(fontWeight: FontWeight.w600),
+                                child: Text(
+                                  _savingConnection ? '正在保存…' : '保存连接配置并重连',
+                                  style: const TextStyle(fontWeight: FontWeight.w600),
                                 ),
                               ),
                             ),
@@ -480,7 +416,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _sectionTitle('显示与交互'),
                   _card(
                     children: [
-                      const Divider(color: Color(0xFF232328), height: 1),
                       ListTile(
                         leading: const Icon(Icons.bolt_rounded,
                             color: Color(0xFFFBBF24), size: 21),
@@ -804,123 +739,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     ],
                                   ),
                                 ),
-                                const Divider(color: Color(0xFF232328), height: 1),
-                                SwitchListTile(
-                                  dense: true,
-                                  contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-                                  title: const Text(
-                                    '后台自动查询额度',
-                                    style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 13),
-                                  ),
-                                  subtitle: const Text(
-                                    '按缓存周期自动更新在线主机额度，打开模型面板即看',
-                                    style: TextStyle(color: Color(0xFF71717A), fontSize: 11),
-                                  ),
-                                  value: widget.client.quotaAutoRefresh,
-                                  activeColor: const Color(0xFF2DD4BF),
-                                  onChanged: (v) async {
-                                    await widget.client.setQuotaAutoRefresh(v);
-                                    if (mounted) setState(() {});
-                                  },
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                                  child: Wrap(
-                                    spacing: 6,
-                                    runSpacing: 6,
-                                    crossAxisAlignment: WrapCrossAlignment.center,
-                                    children: [
-                                      const Text(
-                                        '额度缓存时间',
-                                        style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                                      ),
-                                      for (final entry in const <int, String>{
-                                        30: '30秒',
-                                        60: '1分钟',
-                                        120: '2分钟',
-                                        300: '5分钟',
-                                        600: '10分钟',
-                                      }.entries)
-                                        ChoiceChip(
-                                          label: Text(entry.value, style: const TextStyle(fontSize: 11)),
-                                          visualDensity: VisualDensity.compact,
-                                          selected: widget.client.quotaCacheSeconds == entry.key,
-                                          selectedColor: const Color(0xFF2DD4BF).withValues(alpha: 0.2),
-                                          onSelected: (_) async {
-                                            await widget.client.setQuotaCacheSeconds(entry.key);
-                                            if (mounted) setState(() {});
-                                          },
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Wrap(
-                                        spacing: 6,
-                                        runSpacing: 6,
-                                        crossAxisAlignment: WrapCrossAlignment.center,
-                                        children: [
-                                          const Text(
-                                            'Handoff 阈值（Token）',
-                                            style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                                          ),
-                                          for (final entry in const <int, String>{
-                                            0: '关闭',
-                                            60000: '60k',
-                                            100000: '100k',
-                                            120000: '120k',
-                                            160000: '160k',
-                                            200000: '200k',
-                                          }.entries)
-                                            ChoiceChip(
-                                              label: Text(entry.value, style: const TextStyle(fontSize: 11)),
-                                              visualDensity: VisualDensity.compact,
-                                              selected: widget.client.contextThresholdTokens == entry.key,
-                                              selectedColor: const Color(0xFFF59E0B).withValues(alpha: 0.24),
-                                              onSelected: (_) async {
-                                                await widget.client.setContextThreshold(tokens: entry.key);
-                                                if (mounted) setState(() {});
-                                              },
-                                            ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 8),
-                                      Wrap(
-                                        spacing: 6,
-                                        runSpacing: 6,
-                                        crossAxisAlignment: WrapCrossAlignment.center,
-                                        children: [
-                                          const Text(
-                                            'Handoff 阈值（百分比）',
-                                            style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                                          ),
-                                          for (final entry in const <int, String>{
-                                            0: '关闭',
-                                            50: '50%',
-                                            60: '60%',
-                                            70: '70%',
-                                            80: '80%',
-                                            85: '85%',
-                                          }.entries)
-                                            ChoiceChip(
-                                              label: Text(entry.value, style: const TextStyle(fontSize: 11)),
-                                              visualDensity: VisualDensity.compact,
-                                              selected: widget.client.contextThresholdPercent == entry.key,
-                                              selectedColor: const Color(0xFFF59E0B).withValues(alpha: 0.24),
-                                              onSelected: (_) async {
-                                                await widget.client.setContextThreshold(percent: entry.key);
-                                                if (mounted) setState(() {});
-                                              },
-                                            ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
                                 Padding(
                                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                                   child: Wrap(
@@ -960,6 +778,150 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ),
                   const SizedBox(height: 16),
+                  _sectionTitle('额度与上下文 Handoff'),
+                  _card(
+                    children: [
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                        title: const Text(
+                          '后台自动查询额度',
+                          style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 13.5),
+                        ),
+                        subtitle: const Text(
+                          '按缓存周期自动更新在线主机额度，打开模型面板即看',
+                          style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                        ),
+                        value: c.quotaAutoRefresh,
+                        activeColor: const Color(0xFF2DD4BF),
+                        onChanged: (v) async {
+                          HapticFeedback.selectionClick();
+                          try {
+                            await c.setQuotaAutoRefresh(v);
+                            if (mounted) {
+                              setState(() {});
+                              _toast(v ? '已开启后台自动查询额度' : '已关闭后台自动查询额度');
+                            }
+                          } catch (e) {
+                            if (mounted) _toast('设置失败：$e');
+                          }
+                        },
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                const Text(
+                                  '额度缓存时间',
+                                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                ),
+                                for (final entry in const <int, String>{
+                                  30: '30秒',
+                                  60: '1分钟',
+                                  120: '2分钟',
+                                  300: '5分钟',
+                                  600: '10分钟',
+                                }.entries)
+                                  ChoiceChip(
+                                    label: Text(entry.value, style: const TextStyle(fontSize: 11)),
+                                    visualDensity: VisualDensity.compact,
+                                    selected: c.quotaCacheSeconds == entry.key,
+                                    selectedColor: const Color(0xFF2DD4BF).withValues(alpha: 0.2),
+                                    onSelected: (_) async {
+                                      HapticFeedback.selectionClick();
+                                      try {
+                                        await c.setQuotaCacheSeconds(entry.key);
+                                        if (mounted) setState(() {});
+                                      } catch (e) {
+                                        if (mounted) _toast('设置失败：$e');
+                                      }
+                                    },
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                const Text(
+                                  'Handoff 阈值（Token）',
+                                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                ),
+                                for (final entry in const <int, String>{
+                                  0: '关闭',
+                                  60000: '60k',
+                                  100000: '100k',
+                                  120000: '120k',
+                                  160000: '160k',
+                                  200000: '200k',
+                                }.entries)
+                                  ChoiceChip(
+                                    label: Text(entry.value, style: const TextStyle(fontSize: 11)),
+                                    visualDensity: VisualDensity.compact,
+                                    selected: c.contextThresholdTokens == entry.key,
+                                    selectedColor: const Color(0xFFF59E0B).withValues(alpha: 0.24),
+                                    onSelected: (_) async {
+                                      HapticFeedback.selectionClick();
+                                      try {
+                                        await c.setContextThreshold(tokens: entry.key);
+                                        if (mounted) setState(() {});
+                                      } catch (e) {
+                                        if (mounted) _toast('设置失败：$e');
+                                      }
+                                    },
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                const Text(
+                                  'Handoff 阈值（百分比）',
+                                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                ),
+                                for (final entry in const <int, String>{
+                                  0: '关闭',
+                                  50: '50%',
+                                  60: '60%',
+                                  70: '70%',
+                                  80: '80%',
+                                  85: '85%',
+                                }.entries)
+                                  ChoiceChip(
+                                    label: Text(entry.value, style: const TextStyle(fontSize: 11)),
+                                    visualDensity: VisualDensity.compact,
+                                    selected: c.contextThresholdPercent == entry.key,
+                                    selectedColor: const Color(0xFFF59E0B).withValues(alpha: 0.24),
+                                    onSelected: (_) async {
+                                      HapticFeedback.selectionClick();
+                                      try {
+                                        await c.setContextThreshold(percent: entry.key);
+                                        if (mounted) setState(() {});
+                                      } catch (e) {
+                                        if (mounted) _toast('设置失败：$e');
+                                      }
+                                    },
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
                   _sectionTitle('独立缩放控制（50%–150% 自由连续调节）'),
                   _card(
                     children: [
@@ -992,9 +954,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           child: MediaQuery(
                             data: MediaQuery.of(context).copyWith(
                               textScaler: TextScaler.linear(
-                                View.of(context)
-                                        .platformDispatcher
-                                        .textScaleFactor *
+                                MediaQuery.textScalerOf(context).scale(1) *
                                     c.listScale,
                               ),
                             ),
@@ -1036,9 +996,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ),
                   const SizedBox(height: 16),
-                  _sectionTitle('Codex 自动上下文压缩'),
+                  _sectionTitle('自动上下文压缩守卫'),
                   _card(
                     children: [
+                      if (c.hostList.length > 1)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                for (final h in c.hostList)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 6),
+                                    child: ChoiceChip(
+                                      label: Text(
+                                        c.hostShortLabel(h.id),
+                                        style: const TextStyle(fontSize: 11.5),
+                                      ),
+                                      visualDensity: VisualDensity.compact,
+                                      selected: h.id == (_autoCompactHostId ?? c.defaultHostId),
+                                      onSelected: (_) => _loadAutoCompactGuard(hostIdOverride: h.id),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
                       SwitchListTile.adaptive(
                         activeColor: const Color(0xFFA5B4FC),
                         title: const Text(
@@ -1050,9 +1034,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ? '正在读取当前主机状态…'
                               : _autoCompactError != null
                                   ? '读取失败：$_autoCompactError'
-                                  : _autoCompactHookInstalled
-                                      ? '触发自动压缩时停止当前回合；手动 /compact 仍可用'
-                                      : '开启后自动安装 PreCompact 守卫（首次需在 Codex 中信任钩子）',
+                                  : (_autoCompactHostId ?? '').isEmpty
+                                      ? '等待主机连接后自动读取'
+                                      : _autoCompactHookInstalled
+                                          ? '触发自动压缩时停止当前回合；手动 /compact 仍可用'
+                                          : '开启后自动安装 PreCompact 守卫（首次需在主机中信任钩子）',
                           style: TextStyle(
                             color: _autoCompactError != null
                                 ? const Color(0xFFF87171)
@@ -1061,13 +1047,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                         ),
                         value: _blockAutoCompact ?? false,
-                        onChanged: (_autoCompactLoading || _autoCompactSaving)
+                        onChanged: (_autoCompactLoading || _autoCompactSaving || (_autoCompactHostId ?? '').isEmpty)
                             ? null
                             : (v) {
                                 HapticFeedback.selectionClick();
                                 _toggleAutoCompactGuard(v);
                               },
                       ),
+                      if (_autoCompactError != null || (_autoCompactHostId ?? '').isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: OutlinedButton.icon(
+                              onPressed: _autoCompactLoading ? null : () => _loadAutoCompactGuard(),
+                              icon: const Icon(Icons.refresh_rounded, size: 15),
+                              label: const Text('重试读取', style: TextStyle(fontSize: 12)),
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ]),
@@ -1094,7 +1092,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                         onTap: () {
                           final ok = c.backupToCloud();
-                          _toast(ok ? '已一键备份到云端' : '中转未连接，无法备份');
+                          _toast(ok ? '已发送备份请求，请稍候云端确认' : '中转未连接，无法备份');
                         },
                       ),
                       const Divider(color: Color(0xFF232328), height: 1),
@@ -1117,7 +1115,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                         onTap: () {
                           final ok = c.restoreFromCloud();
-                          _toast(ok ? '已从云端恢复最新数据' : '中转未连接，无法恢复');
+                          _toast(ok ? '已发送恢复请求，请稍候云端同步' : '中转未连接，无法恢复');
                         },
                       ),
                       const Divider(color: Color(0xFF232328), height: 1),
@@ -1207,7 +1205,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                   child: Text(
-                                    '${c.maxRelayFileMb} MB',
+                                    '${_relayFileMbPreview ?? c.maxRelayFileMb} MB',
                                     style: const TextStyle(
                                       color: Color(0xFF93C5FD),
                                       fontSize: 12.5,
@@ -1236,13 +1234,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 trackHeight: 3,
                               ),
                               child: Slider(
-                                value: c.maxRelayFileMb.toDouble().clamp(2, 50),
+                                value: (_relayFileMbPreview ?? c.maxRelayFileMb).toDouble().clamp(2, 50),
                                 min: 2,
                                 max: 50,
                                 divisions: 24,
-                                label: '${c.maxRelayFileMb} MB',
+                                label: '${_relayFileMbPreview ?? c.maxRelayFileMb} MB',
                                 onChanged: (v) {
-                                  c.setMaxRelayFileMb(v.round());
+                                  setState(() => _relayFileMbPreview = v.round());
+                                },
+                                onChangeEnd: (v) {
+                                  final rounded = v.round();
+                                  _lastRelayFileMb = rounded;
+                                  setState(() => _relayFileMbPreview = null);
+                                  c.setMaxRelayFileMb(rounded);
                                 },
                               ),
                             ),
@@ -1261,7 +1265,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           style: TextStyle(color: Colors.white, fontSize: 14.5),
                         ),
                         subtitle: const Text(
-                          '查看或清理 ~/.codex/context-bundles/ 中落盘的跨主机附件（7 天自动过期）',
+                          '查看或清理各主机上下文缓存目录中落盘的跨主机附件（7 天自动过期）',
                           style: TextStyle(
                             color: Color(0xFF71717A),
                             fontSize: 12,
@@ -1417,10 +1421,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 11.5),
                         ),
                         value: _autoCheckUpdates,
-                        onChanged: (v) {
+                        onChanged: (v) async {
                           HapticFeedback.selectionClick();
                           setState(() => _autoCheckUpdates = v);
-                          AppUpdater.setAutoCheckEnabled(v);
+                          try {
+                            await AppUpdater.setAutoCheckEnabled(v);
+                          } catch (e) {
+                            if (mounted) {
+                              setState(() => _autoCheckUpdates = !v);
+                              _toast('保存失败：$e');
+                            }
+                          }
                         },
                       ),
                       if (_autoCheckUpdates)
@@ -1504,349 +1515,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _toast('暂无可用主机');
       return;
     }
-    String selectedHostId = hosts
-        .firstWhere((h) => h.online, orElse: () => hosts.first)
-        .id;
-
-    await showModalBottomSheet(
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF141417),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
-      builder: (ctx) {
-        bool loading = true;
-        String? errorText;
-        String baseDir = '';
-        int totalBytes = 0;
-        List<Map<String, dynamic>> bundles = const [];
-        bool initialized = false;
-
-        String formatBytes(int bytes) {
-          if (bytes < 1024) return '$bytes B';
-          if (bytes < 1024 * 1024) {
-            return '${(bytes / 1024).toStringAsFixed(1)} KB';
-          }
-          return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
-        }
-
-        String formatTime(int ms) {
-          if (ms <= 0) return '';
-          final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
-          String two(int v) => v.toString().padLeft(2, '0');
-          return '${dt.month}-${dt.day} ${two(dt.hour)}:${two(dt.minute)}';
-        }
-
-        return StatefulBuilder(
-          builder: (sheetCtx, setSheetState) {
-            Future<void> loadBundles(String hid) async {
-              setSheetState(() {
-                loading = true;
-                errorText = null;
-              });
-              try {
-                final res = await c.listHostBundles(hid);
-                final rawList = (res['bundles'] as List?) ?? const [];
-                setSheetState(() {
-                  baseDir = (res['baseDir'] ?? '').toString();
-                  totalBytes = (res['totalBytes'] as num?)?.toInt() ?? 0;
-                  bundles = rawList
-                      .whereType<Map>()
-                      .map((e) => Map<String, dynamic>.from(e))
-                      .toList();
-                  loading = false;
-                });
-              } catch (e) {
-                setSheetState(() {
-                  loading = false;
-                  errorText = '$e';
-                });
-              }
-            }
-
-            if (!initialized) {
-              initialized = true;
-              Future.microtask(() => loadBundles(selectedHostId));
-            }
-
-            return SafeArea(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.of(sheetCtx).size.height * 0.82,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(height: 10),
-                    Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF3F3F46),
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 14, 14, 8),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.folder_zip_outlined,
-                            color: Color(0xFF34D399),
-                            size: 20,
-                          ),
-                          const SizedBox(width: 8),
-                          const Expanded(
-                            child: Text(
-                              '上下文缓存文件管理',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                          if (bundles.isNotEmpty && !loading)
-                            TextButton.icon(
-                              onPressed: () async {
-                                final ok = await showDialog<bool>(
-                                  context: sheetCtx,
-                                  builder: (dCtx) => AlertDialog(
-                                    backgroundColor: const Color(0xFF1C1C20),
-                                    title: const Text(
-                                      '清空全部缓存？',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 16,
-                                      ),
-                                    ),
-                                    content: Text(
-                                      '将删除该主机上全部 ${bundles.length} 个上下文目录（共 ${formatBytes(totalBytes)}）。不影响原聊天记录。',
-                                      style: const TextStyle(
-                                        color: Color(0xFFA1A1AA),
-                                        fontSize: 13.5,
-                                      ),
-                                    ),
-                                    actions: [
-                                      TextButton(
-                                        onPressed: () =>
-                                            Navigator.pop(dCtx, false),
-                                        child: const Text('取消'),
-                                      ),
-                                      TextButton(
-                                        onPressed: () =>
-                                            Navigator.pop(dCtx, true),
-                                        child: const Text(
-                                          '全部清空',
-                                          style: TextStyle(
-                                            color: Color(0xFFF87171),
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                                if (ok == true) {
-                                  await c.deleteHostBundle(
-                                    selectedHostId,
-                                    all: true,
-                                  );
-                                  _toast('已清空该主机上下文缓存');
-                                  await loadBundles(selectedHostId);
-                                }
-                              },
-                              icon: const Icon(
-                                Icons.delete_sweep_outlined,
-                                size: 16,
-                                color: Color(0xFFF87171),
-                              ),
-                              label: const Text(
-                                '清空全部',
-                                style: TextStyle(
-                                  color: Color(0xFFF87171),
-                                  fontSize: 12.5,
-                                ),
-                              ),
-                            ),
-                          IconButton(
-                            onPressed: () => loadBundles(selectedHostId),
-                            icon: const Icon(
-                              Icons.refresh_rounded,
-                              color: Color(0xFFA1A1AA),
-                              size: 19,
-                            ),
-                            tooltip: '刷新',
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (hosts.length > 1)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: hosts.map((h) {
-                              final sel = h.id == selectedHostId;
-                              return Padding(
-                                padding: const EdgeInsets.only(right: 8),
-                                child: ChoiceChip(
-                                  label: Text(
-                                    '${c.hostShortLabel(h.id)}${h.online ? '' : ' (离线)'}',
-                                    style: TextStyle(
-                                      color: sel
-                                          ? Colors.white
-                                          : const Color(0xFFA1A1AA),
-                                      fontSize: 12.5,
-                                    ),
-                                  ),
-                                  selected: sel,
-                                  selectedColor: const Color(0xFF2563EB),
-                                  backgroundColor: const Color(0xFF1F1F24),
-                                  side: BorderSide.none,
-                                  onSelected: (_) {
-                                    selectedHostId = h.id;
-                                    loadBundles(h.id);
-                                  },
-                                ),
-                              );
-                            }).toList(),
-                          ),
-                        ),
-                      ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              baseDir.isEmpty
-                                  ? '~/.codex/context-bundles'
-                                  : baseDir,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Color(0xFF71717A),
-                                fontSize: 11.5,
-                                fontFamily: 'monospace',
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            '${bundles.length} 项 · ${formatBytes(totalBytes)}',
-                            style: const TextStyle(
-                              color: Color(0xFF93C5FD),
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Divider(color: Color(0xFF232328), height: 1),
-                    Flexible(
-                      child: loading
-                          ? const Padding(
-                              padding: EdgeInsets.all(36),
-                              child: Center(
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Color(0xFF60A5FA),
-                                ),
-                              ),
-                            )
-                          : errorText != null
-                          ? Padding(
-                              padding: const EdgeInsets.all(24),
-                              child: Text(
-                                '读取失败：$errorText',
-                                style: const TextStyle(
-                                  color: Color(0xFFF87171),
-                                  fontSize: 13,
-                                ),
-                              ),
-                            )
-                          : bundles.isEmpty
-                          ? const Padding(
-                              padding: EdgeInsets.all(36),
-                              child: Text(
-                                '当前主机暂无落盘的上下文缓存文件',
-                                style: TextStyle(
-                                  color: Color(0xFF71717A),
-                                  fontSize: 13.5,
-                                ),
-                              ),
-                            )
-                          : ListView.separated(
-                              shrinkWrap: true,
-                              padding: const EdgeInsets.symmetric(vertical: 6),
-                              itemCount: bundles.length,
-                              separatorBuilder: (_, __) => const Divider(
-                                color: Color(0xFF232328),
-                                height: 1,
-                              ),
-                              itemBuilder: (_, idx) {
-                                final b = bundles[idx];
-                                final id = (b['id'] ?? '').toString();
-                                final bytes =
-                                    (b['totalBytes'] as num?)?.toInt() ?? 0;
-                                final fileCount =
-                                    (b['fileCount'] as num?)?.toInt() ?? 0;
-                                final updatedAt =
-                                    (b['updatedAt'] as num?)?.toInt() ?? 0;
-                                final files =
-                                    ((b['files'] as List?) ?? const [])
-                                        .map((e) => e.toString())
-                                        .toList();
-                                return ListTile(
-                                  dense: true,
-                                  title: Text(
-                                    id,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13.5,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  subtitle: Text(
-                                    '$fileCount 个文件 · ${formatBytes(bytes)} · ${formatTime(updatedAt)}'
-                                    '${files.isNotEmpty ? '\n${files.take(4).join(', ')}${files.length > 4 ? ' …' : ''}' : ''}',
-                                    style: const TextStyle(
-                                      color: Color(0xFF8E8E93),
-                                      fontSize: 11.5,
-                                    ),
-                                  ),
-                                  trailing: IconButton(
-                                    icon: const Icon(
-                                      Icons.delete_outline_rounded,
-                                      color: Color(0xFFF87171),
-                                      size: 19,
-                                    ),
-                                    tooltip: '删除此缓存',
-                                    onPressed: () async {
-                                      await c.deleteHostBundle(
-                                        selectedHostId,
-                                        id: id,
-                                      );
-                                      _toast('已删除 $id');
-                                      await loadBundles(selectedHostId);
-                                    },
-                                  ),
-                                );
-                              },
-                            ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
+      builder: (_) => _BundleManagerSheet(client: c, onToast: _toast),
     );
   }
 
@@ -2033,6 +1709,561 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _CheckIntervalDialog extends StatefulWidget {
+  final int initialMinutes;
+  const _CheckIntervalDialog({required this.initialMinutes});
+
+  @override
+  State<_CheckIntervalDialog> createState() => _CheckIntervalDialogState();
+}
+
+class _CheckIntervalDialogState extends State<_CheckIntervalDialog> {
+  late final TextEditingController _ctrl =
+      TextEditingController(text: '${widget.initialMinutes}');
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final parsed = int.tryParse(_ctrl.text.trim());
+    if (parsed == null || parsed < 1 || parsed > 10080) {
+      setState(() => _errorText = '请输入 1 至 10080 之间的整数');
+      return;
+    }
+    Navigator.of(context).pop(parsed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('自定义检查频率'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '输入自动检查 GitHub Releases 更新的间隔（分钟，1 - 10080）：',
+            style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _ctrl,
+            keyboardType: TextInputType.number,
+            autofocus: true,
+            style: const TextStyle(color: Colors.white, fontSize: 15),
+            onChanged: (_) {
+              if (_errorText != null) setState(() => _errorText = null);
+            },
+            onSubmitted: (_) => _submit(),
+            decoration: InputDecoration(
+              suffixText: '分钟',
+              suffixStyle: const TextStyle(color: Color(0xFFA1A1AA)),
+              errorText: _errorText,
+              filled: true,
+              fillColor: const Color(0xFF23232A),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: const BorderSide(color: Color(0xFF3F3F46)),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [30, 60, 120, 240, 720]
+                .map(
+                  (m) => ActionChip(
+                    label: Text('$m 分钟',
+                        style: const TextStyle(color: Colors.white, fontSize: 11.5)),
+                    backgroundColor: widget.initialMinutes == m
+                        ? const Color(0xFF134E4A)
+                        : const Color(0xFF23232A),
+                    side: BorderSide(
+                      color: widget.initialMinutes == m
+                          ? const Color(0xFF2DD4BF)
+                          : const Color(0xFF3F3F46),
+                    ),
+                    onPressed: () => Navigator.of(context).pop(m),
+                  ),
+                )
+                .toList(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF2DD4BF),
+            foregroundColor: const Color(0xFF0A1414),
+          ),
+          onPressed: _submit,
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ImportConfigDialog extends StatefulWidget {
+  final CodexClient client;
+  final VoidCallback onImported;
+  final ValueChanged<String> onError;
+
+  const _ImportConfigDialog({
+    required this.client,
+    required this.onImported,
+    required this.onError,
+  });
+
+  @override
+  State<_ImportConfigDialog> createState() => _ImportConfigDialogState();
+}
+
+class _ImportConfigDialogState extends State<_ImportConfigDialog> {
+  final _ctrl = TextEditingController();
+  bool _importing = false;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_importing) return;
+    setState(() => _importing = true);
+    try {
+      await widget.client.importConfigJson(_ctrl.text.trim());
+      if (mounted) Navigator.pop(context);
+      widget.onImported();
+    } catch (e) {
+      if (mounted) setState(() => _importing = false);
+      widget.onError(e.toString().replaceFirst('Exception: ', ''));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: const Color(0xFF18181B),
+      title: const Text(
+        '导入配置 JSON',
+        style: TextStyle(color: Colors.white, fontSize: 16),
+      ),
+      content: TextField(
+        controller: _ctrl,
+        maxLines: 7,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 12,
+          fontFamily: 'monospace',
+        ),
+        decoration: InputDecoration(
+          hintText: '粘贴导出的 JSON 配置…',
+          hintStyle: const TextStyle(color: Color(0xFF8E8E93)),
+          filled: true,
+          fillColor: const Color(0xFF111114),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: BorderSide.none,
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _importing ? null : () => Navigator.pop(context),
+          child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
+        ),
+        ElevatedButton(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.white,
+            foregroundColor: Colors.black,
+          ),
+          onPressed: _importing ? null : _submit,
+          child: Text(_importing ? '导入中…' : '导入'),
+        ),
+      ],
+    );
+  }
+}
+
+class _BundleManagerSheet extends StatefulWidget {
+  final CodexClient client;
+  final ValueChanged<String> onToast;
+
+  const _BundleManagerSheet({required this.client, required this.onToast});
+
+  @override
+  State<_BundleManagerSheet> createState() => _BundleManagerSheetState();
+}
+
+class _BundleManagerSheetState extends State<_BundleManagerSheet> {
+  late String _selectedHostId;
+  bool _loading = true;
+  bool _busy = false;
+  int _loadSeq = 0;
+  String? _errorText;
+  String _baseDir = '';
+  int _totalBytes = 0;
+  List<Map<String, dynamic>> _bundles = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    final hosts = widget.client.hostList;
+    _selectedHostId = hosts
+        .firstWhere((h) => h.online, orElse: () => hosts.first)
+        .id;
+    _loadBundles(_selectedHostId);
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+
+  String _formatTime(int ms) {
+    if (ms <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${dt.month}-${dt.day} ${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  Future<void> _loadBundles(String hid) async {
+    final seq = ++_loadSeq;
+    setState(() {
+      _loading = true;
+      _errorText = null;
+    });
+    try {
+      final res = await widget.client.listHostBundles(hid);
+      if (!mounted || seq != _loadSeq || hid != _selectedHostId) return;
+      final rawList = (res['bundles'] as List?) ?? const [];
+      setState(() {
+        _baseDir = (res['baseDir'] ?? '').toString();
+        _totalBytes = (res['totalBytes'] as num?)?.toInt() ?? 0;
+        _bundles = rawList
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || seq != _loadSeq || hid != _selectedHostId) return;
+      setState(() {
+        _loading = false;
+        _errorText = '$e';
+      });
+    }
+  }
+
+  Future<void> _confirmClearAll() async {
+    if (_busy) return;
+    final hid = _selectedHostId;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        backgroundColor: const Color(0xFF1C1C20),
+        title: const Text('清空全部缓存？',
+            style: TextStyle(color: Colors.white, fontSize: 16)),
+        content: Text(
+          '将删除该主机上全部 ${_bundles.length} 个上下文目录（共 ${_formatBytes(_totalBytes)}）。不影响原聊天记录。',
+          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: const Text('全部清空',
+                style: TextStyle(color: Color(0xFFF87171))),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted || _busy) return;
+    setState(() => _busy = true);
+    try {
+      await widget.client.deleteHostBundle(hid, all: true);
+      if (!mounted) return;
+      widget.onToast('已清空该主机上下文缓存');
+      await _loadBundles(hid);
+    } catch (e) {
+      if (mounted) widget.onToast('清空失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _confirmDeleteOne(String id) async {
+    if (_busy) return;
+    final hid = _selectedHostId;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        backgroundColor: const Color(0xFF1C1C20),
+        title: const Text('删除此缓存？',
+            style: TextStyle(color: Colors.white, fontSize: 16)),
+        content: Text(
+          '将删除缓存目录 $id，不影响原聊天记录。',
+          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, true),
+            child:
+                const Text('删除', style: TextStyle(color: Color(0xFFF87171))),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted || _busy) return;
+    setState(() => _busy = true);
+    try {
+      await widget.client.deleteHostBundle(hid, id: id);
+      if (!mounted) return;
+      widget.onToast('已删除 $id');
+      await _loadBundles(hid);
+    } catch (e) {
+      if (mounted) widget.onToast('删除失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.client;
+    final hosts = c.hostList;
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.82,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: const Color(0xFF3F3F46),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 14, 14, 8),
+              child: Row(
+                children: [
+                  const Icon(Icons.folder_zip_outlined,
+                      color: Color(0xFF34D399), size: 20),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      '上下文缓存文件管理',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (_bundles.isNotEmpty && !_loading)
+                    TextButton.icon(
+                      onPressed: _busy ? null : _confirmClearAll,
+                      icon: const Icon(Icons.delete_sweep_outlined,
+                          size: 16, color: Color(0xFFF87171)),
+                      label: const Text('清空全部',
+                          style: TextStyle(
+                              color: Color(0xFFF87171), fontSize: 12.5)),
+                    ),
+                  IconButton(
+                    onPressed: (_loading || _busy)
+                        ? null
+                        : () => _loadBundles(_selectedHostId),
+                    icon: const Icon(Icons.refresh_rounded,
+                        color: Color(0xFFA1A1AA), size: 19),
+                    tooltip: '刷新',
+                  ),
+                ],
+              ),
+            ),
+            if (hosts.length > 1)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: hosts.map((h) {
+                      final sel = h.id == _selectedHostId;
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(
+                            '${c.hostShortLabel(h.id)}${h.online ? '' : ' (离线)'}',
+                            style: TextStyle(
+                              color: sel
+                                  ? Colors.white
+                                  : const Color(0xFFA1A1AA),
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          selected: sel,
+                          selectedColor: const Color(0xFF2563EB),
+                          backgroundColor: const Color(0xFF1F1F24),
+                          side: BorderSide.none,
+                          onSelected: (_) {
+                            setState(() => _selectedHostId = h.id);
+                            _loadBundles(h.id);
+                          },
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _baseDir.isEmpty ? '主机上下文缓存目录' : _baseDir,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Color(0xFF71717A),
+                        fontSize: 11.5,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '${_bundles.length} 项 · ${_formatBytes(_totalBytes)}',
+                    style: const TextStyle(
+                      color: Color(0xFF93C5FD),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(color: Color(0xFF232328), height: 1),
+            Flexible(
+              child: _loading
+                  ? const Padding(
+                      padding: EdgeInsets.all(36),
+                      child: Center(
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Color(0xFF60A5FA),
+                        ),
+                      ),
+                    )
+                  : _errorText != null
+                      ? Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Text(
+                            '读取失败：$_errorText',
+                            style: const TextStyle(
+                              color: Color(0xFFF87171),
+                              fontSize: 13,
+                            ),
+                          ),
+                        )
+                      : _bundles.isEmpty
+                          ? const Padding(
+                              padding: EdgeInsets.all(36),
+                              child: Text(
+                                '当前主机暂无落盘的上下文缓存文件',
+                                style: TextStyle(
+                                  color: Color(0xFF71717A),
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            )
+                          : ListView.separated(
+                              shrinkWrap: true,
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              itemCount: _bundles.length,
+                              separatorBuilder: (_, __) => const Divider(
+                                color: Color(0xFF232328),
+                                height: 1,
+                              ),
+                              itemBuilder: (_, idx) {
+                                final b = _bundles[idx];
+                                final id = (b['id'] ?? '').toString();
+                                final bytes =
+                                    (b['totalBytes'] as num?)?.toInt() ?? 0;
+                                final fileCount =
+                                    (b['fileCount'] as num?)?.toInt() ?? 0;
+                                final updatedAt =
+                                    (b['updatedAt'] as num?)?.toInt() ?? 0;
+                                final files =
+                                    ((b['files'] as List?) ?? const [])
+                                        .map((e) => e.toString())
+                                        .toList();
+                                return ListTile(
+                                  dense: true,
+                                  title: Text(
+                                    id,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  subtitle: Text(
+                                    '$fileCount 个文件 · ${_formatBytes(bytes)} · ${_formatTime(updatedAt)}'
+                                    '${files.isNotEmpty ? '\n${files.take(4).join(', ')}${files.length > 4 ? ' …' : ''}' : ''}',
+                                    style: const TextStyle(
+                                      color: Color(0xFF8E8E93),
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                  trailing: IconButton(
+                                    icon: const Icon(
+                                      Icons.delete_outline_rounded,
+                                      color: Color(0xFFF87171),
+                                      size: 19,
+                                    ),
+                                    tooltip: '删除此缓存',
+                                    onPressed: _busy
+                                        ? null
+                                        : () => _confirmDeleteOne(id),
+                                  ),
+                                );
+                              },
+                            ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

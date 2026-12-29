@@ -10,7 +10,7 @@ Future<void> showUpdateDialog(
 ) {
   return showDialog<void>(
     context: context,
-    barrierDismissible: true,
+    barrierDismissible: false,
     builder: (_) => _UpdateDialog(info: info),
   );
 }
@@ -25,11 +25,16 @@ class _UpdateDialog extends StatefulWidget {
 
 class _UpdateDialogState extends State<_UpdateDialog> {
   bool _downloading = false;
+  bool _ignoring = false;
   double _progress = 0;
   int _received = 0;
   int _total = 0;
   String? _error;
   File? _downloadedFile;
+  static final _changelogLineRe = RegExp(
+    r'^\s*\*{0,2}Full Changelog\*{0,2}\s*:',
+    caseSensitive: false,
+  );
 
   @override
   void initState() {
@@ -38,7 +43,24 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       if (file != null && mounted) {
         setState(() => _downloadedFile = file);
       }
-    });
+    }).catchError((_) {});
+  }
+
+  Future<void> _openExternalUrl(String raw) async {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null || !const {'http', 'https'}.contains(uri.scheme)) {
+      if (mounted) {
+        setState(() => _error = '无效的链接地址');
+      }
+      return;
+    }
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = '无法打开浏览器');
+      }
+    }
   }
 
   String _fmtBytes(int bytes) {
@@ -101,7 +123,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   String _cleanReleaseNotes(String raw) {
     final lines = raw
         .split('\n')
-        .where((l) => !RegExp(r'^\s*\*{0,2}Full Changelog\*{0,2}\s*:', caseSensitive: false).hasMatch(l))
+        .where((l) => !_changelogLineRe.hasMatch(l))
         .toList();
     final cleaned = lines.join('\n').trim();
     return cleaned.isEmpty ? '日常修复与体验优化。' : cleaned;
@@ -112,7 +134,10 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     final info = widget.info;
     final sizeLabel = _fmtBytes(_total > 0 ? _total : info.assetSize);
     final notes = info.body.isNotEmpty ? _cleanReleaseNotes(info.body) : '';
-    return AlertDialog(
+    return PopScope(
+      canPop: !_downloading,
+      child: AlertDialog(
+      scrollable: true,
       backgroundColor: const Color(0xFF16181F),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       title: Row(
@@ -165,9 +190,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                           listBullet: const TextStyle(color: Color(0xFF2DD4BF), fontSize: 12.5),
                           code: const TextStyle(color: Color(0xFF7DD3FC), backgroundColor: Color(0xFF111318), fontSize: 11.5),
                         ),
-                        onTapLink: (_, href, __) {
+                        onTapLink: (_, href, _) {
                           if (href != null && href.isNotEmpty) {
-                            launchUrl(Uri.parse(href), mode: LaunchMode.externalApplication);
+                            _openExternalUrl(href);
                           }
                         },
                       ),
@@ -207,17 +232,26 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       actions: [
         if (!_downloading) ...[
           TextButton(
-            onPressed: () async {
-              await AppUpdater.ignoreVersion(info.version);
-              if (context.mounted) Navigator.of(context).pop();
-            },
+            onPressed: _ignoring
+                ? null
+                : () async {
+                    setState(() => _ignoring = true);
+                    try {
+                      await AppUpdater.ignoreVersion(info.version);
+                      if (context.mounted) Navigator.of(context).pop();
+                    } catch (_) {
+                      if (mounted) {
+                        setState(() {
+                          _ignoring = false;
+                          _error = '忽略版本失败，请重试';
+                        });
+                      }
+                    }
+                  },
             child: const Text('忽略此版本', style: TextStyle(color: Color(0xFFA1A1AA))),
           ),
           TextButton(
-            onPressed: () => launchUrl(
-              Uri.parse(info.htmlUrl),
-              mode: LaunchMode.externalApplication,
-            ),
+            onPressed: () => _openExternalUrl(info.htmlUrl),
             child: const Text('浏览器打开', style: TextStyle(color: Color(0xFFA1A1AA))),
           ),
           FilledButton(
@@ -230,6 +264,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           ),
         ],
       ],
+    ),
     );
   }
 }

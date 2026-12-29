@@ -73,7 +73,6 @@ class VibeFloatingBallOverlay(
     private var panelExpanded = false
     private var jarvisRecording = false
     private var jarvisStateLabel = ""
-    private var downAtMs = 0L
     private var screenInteractive = true
     private var lastOrbitFrameMs = 0L
 
@@ -144,7 +143,7 @@ class VibeFloatingBallOverlay(
             if (gesture.state != FloatingBallPressGesture.State.RING_VISIBLE) return
             val p = gesture.ringProgress(SystemClock.uptimeMillis())
             ringView?.update(progress = p, active = false, cancelling = false)
-            handler.postDelayed(this, 16L)
+            handler.postDelayed(this, 33L)
         }
     }
 
@@ -188,10 +187,26 @@ class VibeFloatingBallOverlay(
             v.alpha = ballOpacity
             if (oldSize != ballSize) {
                 val (sw, sh) = screenSize()
-                ballParams.x = ballParams.x.coerceIn(0, (sw - ballSize).coerceAtLeast(0))
-                ballParams.y = ballParams.y.coerceIn(dp(28), (sh - ballSize - dp(28)).coerceAtLeast(dp(28)))
+                val minX = -ballSize + dp(14)
+                val maxX = sw - dp(14)
+                val minY = -ballSize + dp(14)
+                val maxY = sh - dp(14)
+                val isTucked = ballParams.x < 0 || ballParams.x + oldSize > sw ||
+                    ballParams.y < 0 || ballParams.y + oldSize > sh
+                if (isTucked) {
+                    ballParams.x = ballParams.x.coerceIn(minX, maxX)
+                    ballParams.y = ballParams.y.coerceIn(minY, maxY)
+                } else {
+                    ballParams.x = ballParams.x.coerceIn(0, (sw - ballSize).coerceAtLeast(0))
+                    ballParams.y = ballParams.y.coerceIn(dp(28), (sh - ballSize - dp(28)).coerceAtLeast(dp(28)))
+                }
             }
             runCatching { wm.updateViewLayout(v, ballParams) }
+        }
+        ringView?.let { rv ->
+            ringParams.x = ballParams.x + ballSize / 2 - ringSize / 2
+            ringParams.y = ballParams.y + ballSize / 2 - ringSize / 2
+            runCatching { wm.updateViewLayout(rv, ringParams) }
         }
         renderBall()
         if (panelExpanded) {
@@ -261,6 +276,16 @@ class VibeFloatingBallOverlay(
         screenInteractive = interactive
         if (!interactive) {
             orbitAnimator.cancel()
+            snapAnimator?.cancel()
+            cancelTimers()
+            val wasHold = gesture.state == FloatingBallPressGesture.State.HOLD_ACTIVE || jarvisRecording
+            gesture.reset()
+            dismissRing()
+            if (wasHold) {
+                jarvisRecording = false
+                holdCancelledBySlide = false
+                onEvent("onJarvisHoldCancel", null)
+            }
             return
         }
         if (ballView == null) return
@@ -291,6 +316,7 @@ class VibeFloatingBallOverlay(
             jarvisRecording = false
             dismissRing()
         }
+        if (ballView == null || !screenInteractive) return
         renderBall()
         if (panelExpanded && labelChanged) {
             renderPanelContent()
@@ -358,7 +384,6 @@ class VibeFloatingBallOverlay(
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
-                    downAtMs = now
                     downRawX = e.rawX
                     downRawY = e.rawY
                     startWinX = ballParams.x
@@ -413,6 +438,9 @@ class VibeFloatingBallOverlay(
                         gesture.reset()
                         if (wasHold) FloatingBallPressGesture.ReleaseAction.HOLD_CANCEL
                         else FloatingBallPressGesture.ReleaseAction.NONE
+                    } else if (!jarvisHoldEnabled && gesture.state == FloatingBallPressGesture.State.WAITING) {
+                        gesture.reset()
+                        FloatingBallPressGesture.ReleaseAction.TAP
                     } else {
                         gesture.onUp(now, cancelledBySlide = holdCancelledBySlide)
                     }
@@ -522,7 +550,7 @@ class VibeFloatingBallOverlay(
     // ────────────────────────── Progress Ring ──────────────────────────
 
     private fun showRing(progress: Float, holding: Boolean, cancelling: Boolean) {
-        val ball = ballView ?: return
+        if (ballView == null) return
         dismissRing()
         val view = ProgressRingView(context).apply {
             update(progress, holding, cancelling)
@@ -545,7 +573,6 @@ class VibeFloatingBallOverlay(
 
     private fun expandPanel() {
         if (panelExpanded) return
-        panelExpanded = true
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -556,12 +583,19 @@ class VibeFloatingBallOverlay(
             }
             elevation = dp(16).toFloat()
         }
-        panelView = panel
         panel.foreground = TaskOrbit(dp(18).toFloat()).also { panelOrbit = it }
-        renderBall()
-        renderPanelContent()
         positionPanel()
-        runCatching { wm.addView(panel, panelParams) }
+        runCatching {
+            wm.addView(panel, panelParams)
+        }.onSuccess {
+            panelExpanded = true
+            panelView = panel
+            renderBall()
+            renderPanelContent()
+            positionPanel()
+        }.onFailure {
+            panelOrbit = null
+        }
     }
 
     private fun collapsePanel() {
@@ -751,9 +785,10 @@ class VibeFloatingBallOverlay(
                 val name = h["name"]?.toString().orEmpty()
                 val label = h["label"]?.toString().orEmpty()
                 val rtt = (h["rttMs"] as? Number)?.toInt()?.takeIf { it >= 0 && h["online"] == true }
-                val detail = listOfNotNull(h["mode"]?.toString(), rtt?.let { "${it}ms" }).joinToString(" · ")
+                val detail = listOfNotNull(h["mode"]?.toString(), rtt?.let { "${it}ms" }).filter { it.isNotBlank() }.joinToString(" · ")
                 val title = if (label == name || name.isBlank()) label else "$label · $name"
-                rows.addView(pillButton("$title\n$detail  ›", Color.rgb(209, 250, 229)) {
+                val pillText = if (detail.isNotEmpty()) "$title\n$detail  ›" else "$title  ›"
+                rows.addView(pillButton(pillText, Color.rgb(209, 250, 229)) {
                     panelFilter = PanelFilter.ALL
                     selectHost(id)
                 }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(5) })
@@ -1071,7 +1106,13 @@ class VibeFloatingBallOverlay(
     private fun performHaptic(weak: Boolean) {
         if (!hapticEnabled) return
         try {
-            val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+            val vib = if (Build.VERSION.SDK_INT >= 31) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+            if (!vib.hasVibrator()) return
             if (Build.VERSION.SDK_INT >= 26) {
                 vib.vibrate(
                     VibrationEffect.createOneShot(

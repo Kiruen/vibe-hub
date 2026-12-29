@@ -91,7 +91,9 @@ void showChangedFilesSheet(BuildContext context, List<FileDiffEntry> files) {
       builder: (ctx, scrollCtrl) {
         final totalAdd = files.fold<int>(0, (s, f) => s + f.additions);
         final totalDel = files.fold<int>(0, (s, f) => s + f.deletions);
-        return Column(
+        return SafeArea(
+          top: false,
+          child: Column(
           children: [
             const SizedBox(height: 10),
             Container(
@@ -199,6 +201,7 @@ void showChangedFilesSheet(BuildContext context, List<FileDiffEntry> files) {
               ),
             ),
           ],
+        ),
         );
       },
     ),
@@ -225,11 +228,29 @@ class _DiffDetailScreenState extends State<DiffDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _index = widget.initialIndex.clamp(0, widget.files.length - 1);
+    _index = widget.files.isEmpty
+        ? 0
+        : widget.initialIndex.clamp(0, widget.files.length - 1);
   }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.files.isEmpty) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(
+          backgroundColor: Colors.black,
+          foregroundColor: Colors.white,
+          title: const Text('文件变更'),
+        ),
+        body: const Center(
+          child: Text(
+            '暂无可展示的 Diff 内容',
+            style: TextStyle(color: Color(0xFF8E8E93), fontSize: 14),
+          ),
+        ),
+      );
+    }
     final current = widget.files[_index];
     final lines = current.diff.isEmpty
         ? const <String>[]
@@ -338,50 +359,47 @@ class _DiffDetailScreenState extends State<DiffDetailScreen> {
                       style: TextStyle(color: Color(0xFF8E8E93), fontSize: 14),
                     ),
                   )
-                : SingleChildScrollView(
-                    physics: const BouncingScrollPhysics(),
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          minWidth: MediaQuery.of(context).size.width,
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: lines.map((line) {
-                            Color bg = Colors.transparent;
-                            Color fg = const Color(0xFFD4D4D8);
-                            if (line.startsWith('+') && !line.startsWith('+++')) {
-                              bg = const Color(0xFF0D2818);
-                              fg = const Color(0xFF4ADE80);
-                            } else if (line.startsWith('-') &&
-                                !line.startsWith('---')) {
-                              bg = const Color(0xFF2D1215);
-                              fg = const Color(0xFFF87171);
-                            } else if (line.startsWith('@@')) {
-                              bg = const Color(0xFF141B2D);
-                              fg = const Color(0xFF93C5FD);
-                            } else if (line.startsWith('+++') ||
-                                line.startsWith('---')) {
-                              fg = const Color(0xFF71717A);
-                            }
-                            return Container(
-                              color: bg,
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 2),
-                              child: SelectableText(
-                                line.isEmpty ? ' ' : line,
-                                style: TextStyle(
-                                  color: fg,
-                                  fontFamily: 'monospace',
-                                  fontSize: 12.5,
-                                  height: 1.45,
-                                ),
-                              ),
-                            );
-                          }).toList(),
-                        ),
-                      ),
+                : SelectionArea(
+                    child: ListView.builder(
+                      physics: const BouncingScrollPhysics(),
+                      itemCount: lines.length,
+                      itemBuilder: (_, idx) {
+                        final line = lines[idx];
+                        Color bg = Colors.transparent;
+                        Color fg = const Color(0xFFD4D4D8);
+                        if (line.startsWith('+') && !line.startsWith('+++')) {
+                          bg = const Color(0xFF0D2818);
+                          fg = const Color(0xFF4ADE80);
+                        } else if (line.startsWith('-') &&
+                            !line.startsWith('---')) {
+                          bg = const Color(0xFF2D1215);
+                          fg = const Color(0xFFF87171);
+                        } else if (line.startsWith('@@')) {
+                          bg = const Color(0xFF141B2D);
+                          fg = const Color(0xFF93C5FD);
+                        } else if (line.startsWith('+++') ||
+                            line.startsWith('---')) {
+                          fg = const Color(0xFF71717A);
+                        }
+                        return Container(
+                          width: double.infinity,
+                          color: bg,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 1.5,
+                          ),
+                          child: Text(
+                            line.isEmpty ? ' ' : line,
+                            softWrap: true,
+                            style: TextStyle(
+                              color: fg,
+                              fontFamily: 'monospace',
+                              fontSize: 12.5,
+                              height: 1.45,
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
           ),

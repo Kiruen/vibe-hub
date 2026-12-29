@@ -3,6 +3,7 @@ package com.capable.vibe_hub
 import android.app.*
 import android.content.*
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.os.*
 import android.net.Uri
 import android.provider.Settings
@@ -12,25 +13,31 @@ import android.speech.*
 import android.speech.tts.*
 import io.flutter.plugin.common.*
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class JarvisService : Service() {
     companion object {
-        var onStop: (() -> Unit)? = null
-        var instance: JarvisService? = null
-        var onAction: ((String) -> Unit)? = null
-        var onReady: (() -> Unit)? = null
+        @Volatile var onStop: (() -> Unit)? = null
+        @Volatile var instance: JarvisService? = null
+        @Volatile var onAction: ((String) -> Unit)? = null
+        @Volatile var onReady: (() -> Unit)? = null
+        @Volatile var activeSessionToken: Long = 0L
     }
     private var wake: PowerManager.WakeLock? = null
     private var overlay: JarvisOverlay? = null
-    var intentionalStop = false
+    private var sessionToken: Long = 0L
+    @Volatile var intentionalStop = false
     override fun onCreate() {
         super.onCreate()
         instance = this
+        sessionToken = activeSessionToken
         overlay = JarvisOverlay(this) { command ->
             if (command == "open") {
-                startActivity(Intent(this, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    .putExtra("jarvis_open", true))
+                runCatching {
+                    startActivity(Intent(this, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        .putExtra("jarvis_open", true))
+                }
             } else if (command == "stop") onStop?.invoke()
             else onAction?.invoke(command)
         }
@@ -40,39 +47,51 @@ class JarvisService : Service() {
     }
     override fun onDestroy() {
         overlay?.hide()
-        if (wake?.isHeld == true) wake?.release()
-        instance = null
-        if (!intentionalStop) onStop?.invoke()
+        overlay = null
+        if (wake?.isHeld == true) runCatching { wake?.release() }
+        wake = null
+        val isCurrent = instance === this
+        if (isCurrent) instance = null
+        if (!intentionalStop && sessionToken == activeSessionToken && isCurrent) onStop?.invoke()
         super.onDestroy()
     }
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") {
+            intentionalStop = true
             onStop?.invoke()
             stopSelf()
             return START_NOT_STICKY
         }
+        val incomingToken = intent?.getLongExtra("session_token", activeSessionToken) ?: activeSessionToken
+        if (incomingToken != 0L) sessionToken = incomingToken
         val id = "jarvis"
         if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(id, "Jarvis", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 0, Intent(this, JarvisService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
-        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, id) else Notification.Builder(this)
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, id) else @Suppress("DEPRECATION") Notification.Builder(this)
         val open = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             .putExtra("jarvis_open",true), PendingIntent.FLAG_IMMUTABLE)
-        try {
-        startForeground(531, builder.setSmallIcon(android.R.drawable.ic_btn_speak_now)
+        val notif = builder.setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Jarvis 语音待命中").setOngoing(true).setContentIntent(open)
-            .addAction(android.R.drawable.ic_media_pause, "停止", stop).build())
-        if (wake?.isHeld != true) {
-            wake = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VibeHub:Jarvis")
-                .apply { setReferenceCounted(false) }
-            wake?.acquire()
-        }
-        onReady?.invoke()
+            .addAction(android.R.drawable.ic_media_pause, "停止", stop).build()
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(531, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(531, notif)
+            }
+            if (wake?.isHeld != true) {
+                wake = getSystemService(PowerManager::class.java)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VibeHub:Jarvis")
+                    .apply { setReferenceCounted(false) }
+                wake?.acquire(15L * 60L * 1000L)
+            }
+            onReady?.invoke()
         } catch (e: Exception) {
             Log.w("Jarvis","Foreground service failed: "+e.javaClass.simpleName)
+            intentionalStop = true
             onStop?.invoke()
             stopSelf()
         }
@@ -83,8 +102,11 @@ class JarvisService : Service() {
 class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
     private val ch = MethodChannel(messenger, "vibe/jarvis")
     private val main = Handler(Looper.getMainLooper())
+    private val keyWorker = Executors.newSingleThreadExecutor()
     private var rec: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
+    private var listenTimeoutRunnable: Runnable? = null
+    private var speechTimeoutRunnable: Runnable? = null
     private var permission: MethodChannel.Result? = null
     private var active = false
     private var foreground = true
@@ -124,6 +146,7 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
     }
     private var generation = 0
     private var speechGeneration = 0
+    private var closed = false
     private val service = Intent(a, JarvisService::class.java)
     private val mic = android.Manifest.permission.RECORD_AUDIO
     private val keyStore = JarvisKeyStore(a.applicationContext)
@@ -131,10 +154,24 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
         ch.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
-                    "readModelKey" -> result.success(runCatching { keyStore.read() }.getOrDefault(""))
+                    "readModelKey" -> {
+                        if (closed || keyWorker.isShutdown) { result.success(""); return@setMethodCallHandler }
+                        runCatching {
+                            keyWorker.execute {
+                                val value = runCatching { keyStore.read() }.getOrDefault("")
+                                main.post { if (!closed) result.success(value) }
+                            }
+                        }.onFailure { result.success("") }
+                    }
                     "saveModelKey" -> {
-                        try { keyStore.save(call.arguments as? String ?: ""); result.success(true) }
-                        catch (_: Exception) { result.success(false) }
+                        if (closed || keyWorker.isShutdown) { result.success(false); return@setMethodCallHandler }
+                        val secret = call.arguments as? String ?: ""
+                        runCatching {
+                            keyWorker.execute {
+                                val ok = runCatching { keyStore.save(secret); true }.getOrDefault(false)
+                                main.post { if (!closed) result.success(ok) }
+                            }
+                        }.onFailure { result.success(false) }
                     }
                     "engines" -> {
                         fun engines(action: String) = a.packageManager.queryIntentServices(Intent(action), 0)
@@ -144,11 +181,18 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
                     }
                     "overlayAllowed" -> result.success(Settings.canDrawOverlays(a))
                     "requestOverlay" -> {
-                        a.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+a.packageName)))
+                        runCatching {
+                            a.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+a.packageName)))
+                        }
                         result.success(null)
                     }
                     "display" -> {
-                        display=call.arguments as Map<*, *>
+                        val map = call.arguments as? Map<*, *>
+                        if (map == null) {
+                            result.error("bad_args", "display expects a Map", null)
+                            return@setMethodCallHandler
+                        }
+                        display = map
                         render()
                         result.success(null)
                     }
@@ -183,7 +227,7 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
                     "stop" -> { stop(); result.success(null) }
                     else -> result.notImplemented()
                 }
-            } catch (e: Exception) { stop(); result.error("voice", e.javaClass.simpleName, null) }
+            } catch (e: Exception) { result.error("voice", e.javaClass.simpleName, null) }
         }
     }
     fun permissionResult() {
@@ -191,8 +235,11 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
         permission = null
         active = a.checkSelfPermission(mic) == PackageManager.PERMISSION_GRANTED
         if (active) try {
-            JarvisService.onStop = { stop(); ch.invokeMethod("stopped", null) }
-            JarvisService.onAction = { ch.invokeMethod(it,null) }
+            val token = SystemClock.elapsedRealtimeNanos()
+            JarvisService.activeSessionToken = token
+            service.putExtra("session_token", token)
+            JarvisService.onStop = { stop(); if (!closed) ch.invokeMethod("stopped", null) }
+            JarvisService.onAction = { if (!closed) ch.invokeMethod(it,null) }
             JarvisService.onReady = { render() }
             if (Build.VERSION.SDK_INT >= 26) a.startForegroundService(service) else a.startService(service)
             route.start()
@@ -201,28 +248,39 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
     }
     private fun quiet() {
         generation++
-        main.removeCallbacksAndMessages(null)
+        listenTimeoutRunnable?.let { main.removeCallbacks(it) }
+        listenTimeoutRunnable = null
         pcm.stop()
         rec?.destroy(); rec = null
         stopSpeech()
     }
     private fun stopSpeech() {
         speechGeneration++
+        speechTimeoutRunnable?.let { main.removeCallbacks(it) }
+        speechTimeoutRunnable = null
         tts?.stop(); tts?.shutdown(); tts = null
     }
     private fun stop() {
         active = false
-        permission?.success(false); permission = null
+        val pendingPerm = permission
+        permission = null
+        runCatching { pendingPerm?.success(false) }
         quiet()
         route.stop()
+        JarvisService.activeSessionToken++
         JarvisService.onStop = null
         JarvisService.onReady = null
         JarvisService.onAction = null
         JarvisService.instance?.display(display,false)
         JarvisService.instance?.intentionalStop = true
-        a.stopService(service)
+        runCatching { a.stopService(service) }
     }
-    fun close() { stop(); ch.setMethodCallHandler(null) }
+    fun close() {
+        closed = true
+        stop()
+        keyWorker.shutdown()
+        ch.setMethodCallHandler(null)
+    }
     private fun listen(engine: String) {
         quiet()
         val g = generation
@@ -230,34 +288,45 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
             if (generation != g) return
             Log.i("Jarvis","recognition finished error=$error chars=${text.length} confidence=$confidence")
             quiet()
-            ch.invokeMethod("heard", mapOf("text" to text, "error" to error, "confidence" to confidence))
+            if (!closed) ch.invokeMethod("heard", mapOf("text" to text, "error" to error, "confidence" to confidence))
         }
-        rec = if (engine.isEmpty()) SpeechRecognizer.createSpeechRecognizer(a.applicationContext)
-            else SpeechRecognizer.createSpeechRecognizer(a.applicationContext, ComponentName.unflattenFromString(engine)!!)
+        if (!SpeechRecognizer.isRecognitionAvailable(a.applicationContext)) {
+            finish("", SpeechRecognizer.ERROR_CLIENT)
+            return
+        }
+        val component = if (engine.isEmpty()) null else ComponentName.unflattenFromString(engine)
+        if (engine.isNotEmpty() && component == null) {
+            finish("", SpeechRecognizer.ERROR_CLIENT)
+            return
+        }
+        rec = if (component == null) SpeechRecognizer.createSpeechRecognizer(a.applicationContext)
+            else SpeechRecognizer.createSpeechRecognizer(a.applicationContext, component)
         rec!!.setRecognitionListener(object : RecognitionListener {
             private var lastRms=0L
             override fun onReadyForSpeech(params: Bundle?) {
-                if (generation==g) { Log.i("Jarvis","recognizer ready"); ch.invokeMethod("ready",null) }
+                if (generation==g) { Log.i("Jarvis","recognizer ready"); if (!closed) ch.invokeMethod("ready",null) }
             }
             override fun onBeginningOfSpeech() {
-                if (generation==g) { Log.i("Jarvis","speech detected"); ch.invokeMethod("speech",null) }
+                if (generation==g) { Log.i("Jarvis","speech detected"); if (!closed) ch.invokeMethod("speech",null) }
             }
             override fun onRmsChanged(rmsdB: Float) {
                 val now=SystemClock.elapsedRealtime()
                 if (generation==g && now-lastRms>=180) {
-                    lastRms=now; ch.invokeMethod("rms",rmsdB.toDouble())
+                    lastRms=now; if (!closed) ch.invokeMethod("rms",rmsdB.toDouble())
                 }
             }
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() { if(generation==g) ch.invokeMethod("speech",null) }
+            override fun onEndOfSpeech() { if(generation==g && !closed) ch.invokeMethod("speech",null) }
             override fun onEvent(eventType: Int, params: Bundle?) {}
             override fun onError(error: Int) = finish("", error)
             fun text(b: Bundle?) = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-            override fun onPartialResults(b: Bundle?) { if (generation == g) ch.invokeMethod("partial", text(b)) }
+            override fun onPartialResults(b: Bundle?) { if (generation == g && !closed) ch.invokeMethod("partial", text(b)) }
             override fun onResults(b: Bundle?) = finish(text(b), 0,
                 b?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)?.firstOrNull()?.toDouble() ?: -1.0)
         })
-        main.postDelayed({ finish("", 2) }, 45000)
+        val timeout = Runnable { finish("", SpeechRecognizer.ERROR_SPEECH_TIMEOUT) }
+        listenTimeoutRunnable = timeout
+        main.postDelayed(timeout, 45000)
         rec!!.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
@@ -266,10 +335,13 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
     private fun speak(call: MethodCall) {
         if(call.argument<Boolean>("duplex") != true) quiet() else stopSpeech()
         val g = ++speechGeneration
+        val rate = (call.argument<Number>("rate")?.toFloat() ?: 1.0f).coerceIn(0.5f, 2.0f)
         fun finish(ok: Boolean) { main.post {
-            if (speechGeneration == g) { stopSpeech(); ch.invokeMethod("spoken", ok) }
+            if (speechGeneration == g) { stopSpeech(); if (!closed) ch.invokeMethod("spoken", ok) }
         } }
-        main.postDelayed({ finish(false) }, 90000)
+        val timeout = Runnable { finish(false) }
+        speechTimeoutRunnable = timeout
+        main.postDelayed(timeout, 90000)
         val engine = call.argument<String>("tts")?.substringBefore('/')?.takeIf { it.isNotEmpty() }
         tts = TextToSpeech(a.applicationContext, { status -> main.post {
             if (speechGeneration != g) return@post
@@ -277,14 +349,16 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
             if (status != TextToSpeech.SUCCESS || voice.setLanguage(Locale.SIMPLIFIED_CHINESE) < 0) {
                 finish(false); return@post
             }
-            voice.setSpeechRate(call.argument<Double>("rate")!!.toFloat())
+            voice.setSpeechRate(rate)
             voice.setAudioAttributes(AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             voice.setOnUtteranceProgressListener(object: UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
                 override fun onDone(id: String?) = finish(true)
+                @Deprecated("Deprecated in Java")
                 override fun onError(id: String?) = finish(false)
+                override fun onError(id: String?, errorCode: Int) = finish(false)
             })
             if (voice.speak(call.argument<String>("text").orEmpty(), TextToSpeech.QUEUE_FLUSH, null, "reply") == TextToSpeech.ERROR) finish(false)
         } }, engine)

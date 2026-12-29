@@ -219,8 +219,9 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
 
     if (incomingGpt.isNotEmpty) {
       final merged = <String, MentionItem>{
-        for (final g in _remoteChatGpt) g.id: g,
-        for (final g in incomingGpt) g.id: g,
+        for (final g in _remoteChatGpt)
+          if (g.hostId != hostId) '${g.hostId}\u0000${g.id}': g,
+        for (final g in incomingGpt) '${g.hostId}\u0000${g.id}': g,
       };
       final list = merged.values.toList()
         ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));

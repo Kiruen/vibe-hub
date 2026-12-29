@@ -220,7 +220,8 @@ class _DesktopDraftDialogState extends State<_DesktopDraftDialog> {
   Widget build(BuildContext context) => FutureBuilder<String?>(
         future: _request,
         builder: (context, snapshot) {
-          final text = snapshot.data;
+          final raw = snapshot.data;
+          final text = raw != null && raw.trim().isNotEmpty ? raw : null;
           return AlertDialog(
             scrollable: true,
             title: const Text('电脑草稿'),
@@ -352,11 +353,16 @@ class _NoteEditorState extends State<_NoteEditor> {
     _mediaChanged = true;
     setState(() {
       _files.removeAt(index);
-      _text.text = _text.text.replaceAllMapped(_noteAttachmentMarker, (m) {
+      final updated = _text.text.replaceAllMapped(_noteAttachmentMarker, (m) {
         final n = int.parse(m[1]!);
         if (n == index + 1) return '';
         return n > index + 1 ? '[[附件:${n - 1}]]' : m[0]!;
       });
+      final clamped = _text.selection.baseOffset.clamp(0, updated.length);
+      _text.value = TextEditingValue(
+        text: updated,
+        selection: TextSelection.collapsed(offset: clamped),
+      );
     });
   }
 
@@ -367,7 +373,8 @@ class _NoteEditorState extends State<_NoteEditor> {
       return;
     }
     try {
-      await FilePicker.platform.saveFile(fileName: file.name, bytes: bytes);
+      final path = await FilePicker.platform.saveFile(fileName: file.name, bytes: bytes);
+      if (mounted && path != null) _message(context, '已保存附件');
     } catch (_) {
       if (mounted) _message(context, '无法保存附件');
     }
@@ -397,7 +404,12 @@ class _NoteEditorState extends State<_NoteEditor> {
       if (file.isImage) {
         children.add(GestureDetector(
           onTap: () => _open(file),
-          child: Image.memory(Uint8List.fromList(file.bytes), height: 130, fit: BoxFit.contain),
+          child: Image.memory(
+            file.bytes is Uint8List ? file.bytes as Uint8List : Uint8List.fromList(file.bytes),
+            height: 130,
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => const Icon(Icons.broken_image_outlined, size: 28, color: Colors.white38),
+          ),
         ));
       } else {
         children.add(_chip(index));
@@ -784,9 +796,11 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     final hosts = _machines.keys.toList()
       ..sort((a, b) => (a ?? '').compareTo(b ?? ''));
     final showSearch = scope.isGlobal || allItems.length > 3;
-    return FractionallySizedBox(
-      heightFactor: .8,
-      child: SafeArea(
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: FractionallySizedBox(
+        heightFactor: .8,
+        child: SafeArea(
         top: false,
         child: Column(
           children: [
@@ -872,6 +886,7 @@ class _NotebookSheetState extends State<_NotebookSheet> {
           ],
         ),
       ),
+    ),
     );
   }
 }

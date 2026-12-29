@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../models/harness_spec.dart';
 import '../models/meta_models.dart';
+import '../models/rule_models.dart';
 
 const String kDefaultDirectUrl = String.fromEnvironment(
   'CODEX_DIRECT_URL',
@@ -39,10 +40,18 @@ List<String> get kDefaultDirectEndpoints {
 typedef ThreadEventHandler = void Function(
     String hostId, String threadId, Map<String, dynamic> event);
 
+class _RpcException implements Exception {
+  final String message;
+  _RpcException(this.message);
+  @override
+  String toString() => 'Exception: $message';
+}
+
 class _SocketLink {
   final String key; // direct url or 'relay'
   final bool isDirect;
   WebSocket? ws;
+  HttpClient? httpClient;
   StreamSubscription? sub;
   Timer? reconnectTimer;
   Timer? pingTimer;
@@ -138,13 +147,24 @@ class CodexClient extends ChangeNotifier {
   }
   final Set<ThreadEventHandler> _eventListeners = {};
   final Map<String, Uint8List?> _mediaCache = {};
+  int _mediaCacheBytes = 0;
+  static const int _kMaxMediaCacheBytes = 24 * 1024 * 1024;
   final Map<String, Future<Uint8List?>> _mediaInFlight = {};
   final Map<String, Map<String, dynamic>> _mentionCatalogCache = {};
   final Map<String, List<Map<String, dynamic>>> _hostModelsCache = {};
+  final Map<String, Future<List<Map<String, dynamic>>>> _hostModelsInFlight = {};
   final Map<String, List<Map<String, dynamic>>> _hostProvidersCache = {};
+  final Map<String, Future<List<Map<String, dynamic>>>> _hostProvidersInFlight = {};
+  final Map<String, Future<List<Map<String, dynamic>>>> _chatGptModelsInFlight = {};
   final Map<String, Map<String, dynamic>> _hostQuotaCache = {};
   final Map<String, DateTime> _hostQuotaCachedAt = {};
   final Map<String, Future<Map<String, dynamic>>> _hostQuotaInFlight = {};
+  final Map<String, Future<Map<String, dynamic>>> _hostQuotaForcedInFlight = {};
+  Map<String, CodexHost>? _realHostsBackup;
+  Map<String, ThreadMeta>? _realThreadMetaBackup;
+  Map<String, HostMeta>? _realHostMetaBackup;
+  Future<void>? _initInFlight;
+  bool _lastHasActiveThread = false;
   Timer? _quotaAutoRefreshTimer;
   Timer? _persistCacheTimer;
   Timer? _persistMetaTimer;
@@ -190,7 +210,7 @@ class CodexClient extends ChangeNotifier {
     }
     _rescheduleAllPings(sendNowIfStale: wokeUp);
 
-    if (wokeUp) {
+    if (wokeUp && !demoMode) {
       if (!isConnected) {
         unawaited(reconnectNow());
       } else {
@@ -207,13 +227,60 @@ class CodexClient extends ChangeNotifier {
     for (final h in hosts.values) {
       if (!h.online) continue;
       final at = _hostQuotaCachedAt[h.id];
-      if (at == null || now.difference(at).inSeconds >= quotaCacheSeconds) {
+      final diff = at == null ? -1 : now.difference(at).inSeconds;
+      if (at == null || diff < 0 || diff >= quotaCacheSeconds) {
         unawaited(fetchHostQuota(h.id).catchError((_) => <String, dynamic>{}));
       }
     }
   }
 
+  void _syncActiveThreadPings() {
+    final nextActive = _hasActiveThread;
+    if (nextActive != _lastHasActiveThread) {
+      _lastHasActiveThread = nextActive;
+      if (!_screenInteractive) {
+        _rescheduleAllPings();
+      }
+    }
+  }
+
+  void _invalidateHostCaches(String hostId) {
+    _hostQuotaCache.remove(hostId);
+    _hostQuotaCachedAt.remove(hostId);
+    _hostProvidersCache.remove(hostId);
+    _hostModelsCache.remove(hostId);
+    _chatGptListCache.remove(hostId);
+    _chatGptModelsCache.remove(hostId);
+    _geminiListCache.remove(hostId);
+    final prefix = '$hostId::';
+    _mentionCatalogCache.removeWhere((k, _) => k.startsWith(prefix));
+    _snapshotCache.removeWhere((k, _) => k.startsWith(prefix));
+    _mediaCache.removeWhere((k, v) {
+      if (k.startsWith(prefix)) {
+        if (v != null) _mediaCacheBytes -= v.length;
+        return true;
+      }
+      return false;
+    });
+    if (_mediaCacheBytes < 0) _mediaCacheBytes = 0;
+  }
+
+  void _invalidateAllHostCaches() {
+    _hostQuotaCache.clear();
+    _hostQuotaCachedAt.clear();
+    _hostProvidersCache.clear();
+    _hostModelsCache.clear();
+    _chatGptListCache.clear();
+    _chatGptModelsCache.clear();
+    _geminiListCache.clear();
+    _mentionCatalogCache.clear();
+    _snapshotCache.clear();
+    _mediaCache.clear();
+    _mediaCacheBytes = 0;
+  }
+
   void _rescheduleAllPings({bool sendNowIfStale = false}) {
+    _lastHasActiveThread = _hasActiveThread;
     for (final link in _directLinks.values) {
       _scheduleLinkPing(link, sendNowIfStale: sendNowIfStale);
     }
@@ -227,7 +294,9 @@ class CodexClient extends ChangeNotifier {
     if (_disposed || !link.connected || ws == null) return;
     final interval = _heartbeatInterval(isDirect: link.isDirect);
     if (interval == null) return;
-    if (sendNowIfStale && link.pingSentAt == null) {
+    final stalePing = link.pingSentAt != null &&
+        DateTime.now().difference(link.pingSentAt!) >= const Duration(seconds: 3);
+    if (sendNowIfStale && (link.pingSentAt == null || stalePing)) {
       _sendPing(link);
     }
     link.pingTimer = Timer(interval, () {
@@ -238,7 +307,11 @@ class CodexClient extends ChangeNotifier {
       final maxAge = Duration(seconds: currentInterval.inSeconds * 2);
       if (pendingPing != null &&
           DateTime.now().difference(pendingPing) >= maxAge) {
-        unawaited(ws.close());
+        unawaited(ws.close().catchError((_) {}));
+        try {
+          link.httpClient?.close(force: true);
+        } catch (_) {}
+        link.httpClient = null;
         return;
       }
       if (pendingPing == null) _sendPing(link);
@@ -347,13 +420,43 @@ class CodexClient extends ChangeNotifier {
     if (demoMode == enabled) return;
     demoMode = enabled;
     if (demoMode) {
+      _realHostsBackup = Map<String, CodexHost>.from(hosts);
+      _realThreadMetaBackup = Map<String, ThreadMeta>.from(threadMeta);
+      _realHostMetaBackup = Map<String, HostMeta>.from(hostMeta);
+      _quotaAutoRefreshTimer?.cancel();
+      _quotaAutoRefreshTimer = null;
+      _persistCacheTimer?.cancel();
+      _persistCacheTimer = null;
+      _persistMetaTimer?.cancel();
+      _persistMetaTimer = null;
+      _cacheDirty = false;
+      _metaDirty = false;
+      lastError = null;
+      _invalidateAllHostCaches();
       _closeAll();
       _loadDemoData();
       notifyListeners();
     } else {
       hosts.clear();
+      threadMeta.clear();
+      hostMeta.clear();
+      if (_realHostsBackup != null) {
+        hosts.addAll(_realHostsBackup!);
+        _realHostsBackup = null;
+      }
+      if (_realThreadMetaBackup != null) {
+        threadMeta.addAll(_realThreadMetaBackup!);
+        _realThreadMetaBackup = null;
+      }
+      if (_realHostMetaBackup != null) {
+        hostMeta.addAll(_realHostMetaBackup!);
+        _realHostMetaBackup = null;
+      }
+      lastError = null;
+      _invalidateAllHostCaches();
+      _restartQuotaAutoRefreshTimer();
       notifyListeners();
-      unawaited(init());
+      unawaited(connect());
     }
   }
 
@@ -540,20 +643,29 @@ class CodexClient extends ChangeNotifier {
 
   List<HostProjectRef> get allHostProjects {
     final list = <HostProjectRef>[];
+    final pinnedMap = <String, bool>{};
+    final scoreMap = <String, double>{};
+    final tsMap = <String, int>{};
     for (final h in hosts.values) {
       for (final p in h.projects) {
+        final realKey = '${h.id}::${p.id}';
+        pinnedMap[realKey] = getProjectMeta(h.id, p.id).pinned ?? p.pinned;
+        scoreMap[realKey] = projectUsageScore(h.id, p.id);
+        tsMap[realKey] = _latestThreadTsForProject(h.id, p.id);
         list.add(HostProjectRef(hostId: h.id, hostName: h.name, project: p));
       }
     }
     list.sort((a, b) {
-      final pa = getProjectMeta(a.hostId, a.project.id).pinned ?? a.project.pinned;
-      final pb = getProjectMeta(b.hostId, b.project.id).pinned ?? b.project.pinned;
+      final ka = a.key;
+      final kb = b.key;
+      final pa = pinnedMap[ka] ?? false;
+      final pb = pinnedMap[kb] ?? false;
       if (pa != pb) return pb ? 1 : -1;
-      final sa = projectUsageScore(a.hostId, a.project.id);
-      final sb = projectUsageScore(b.hostId, b.project.id);
+      final sa = scoreMap[ka] ?? 0;
+      final sb = scoreMap[kb] ?? 0;
       if (sa != sb) return sb.compareTo(sa);
-      final ta = _latestThreadTsForProject(a.hostId, a.project.id);
-      final tb = _latestThreadTsForProject(b.hostId, b.project.id);
+      final ta = tsMap[ka] ?? 0;
+      final tb = tsMap[kb] ?? 0;
       if (ta != tb) return tb.compareTo(ta);
       return a.project.order.compareTo(b.project.order);
     });
@@ -571,12 +683,11 @@ class CodexClient extends ChangeNotifier {
   CodexProject? findProjectForHost(String hostId, String? projectId) {
     if (projectId == null) return null;
     final h = hosts[hostId];
-    if (h != null) {
-      for (final p in h.projects) {
-        if (p.id == projectId) return p;
-      }
+    if (h == null) return null;
+    for (final p in h.projects) {
+      if (p.id == projectId) return p;
     }
-    return findProject(projectId);
+    return null;
   }
 
   String hostShortLabel(String hostId) {
@@ -653,7 +764,7 @@ class CodexClient extends ChangeNotifier {
       };
 
   bool backupToCloud() {
-    if (!_relayLink.connected) return false;
+    if (demoMode || !_relayLink.connected) return false;
     _sendRaw(_relayLink, {
       'type': 'meta.replace',
       'meta': buildMetaPayload(),
@@ -662,7 +773,7 @@ class CodexClient extends ChangeNotifier {
   }
 
   bool restoreFromCloud() {
-    if (!_relayLink.connected) return false;
+    if (demoMode || !_relayLink.connected) return false;
     _sendRaw(_relayLink, {'type': 'meta.get'});
     return true;
   }
@@ -680,6 +791,11 @@ class CodexClient extends ChangeNotifier {
         'listScale': listScale,
         'chatScale': chatScale,
         'maxRelayFileMb': maxRelayFileMb,
+        'quotaCacheSeconds': quotaCacheSeconds,
+        'quotaAutoRefresh': quotaAutoRefresh,
+        'contextThresholdTokens': contextThresholdTokens,
+        'contextThresholdPercent': contextThresholdPercent,
+        'customTags': customTags,
       },
       'meta': buildMetaPayload(),
     };
@@ -690,6 +806,10 @@ class CodexClient extends ChangeNotifier {
     final decoded = jsonDecode(raw);
     if (decoded is! Map) throw Exception('配置格式无效');
     final data = Map<String, dynamic>.from(decoded);
+    final prevUrls = List<String>.from(directUrls);
+    final prevRelay = relayUrl;
+    final prevMode = mode;
+    var endpointChanged = false;
     final settings = data['settings'];
     if (settings is Map) {
       final dUrls = settings['directUrls'];
@@ -705,17 +825,40 @@ class CodexClient extends ChangeNotifier {
       if (settings['exactTime'] is bool) {
         exactTime = settings['exactTime'] as bool;
       }
-      if (settings['uiScale'] is num) {
+      if (settings['uiScale'] is num && (settings['uiScale'] as num).isFinite) {
         uiScale = (settings['uiScale'] as num).toDouble().clamp(0.5, 1.5);
       }
-      if (settings['listScale'] is num) {
+      if (settings['listScale'] is num && (settings['listScale'] as num).isFinite) {
         listScale = (settings['listScale'] as num).toDouble().clamp(0.5, 1.5);
       }
-      if (settings['chatScale'] is num) {
+      if (settings['chatScale'] is num && (settings['chatScale'] as num).isFinite) {
         chatScale = (settings['chatScale'] as num).toDouble().clamp(0.5, 1.5);
       }
-      if (settings['maxRelayFileMb'] is num) {
+      if (settings['maxRelayFileMb'] is num && (settings['maxRelayFileMb'] as num).isFinite) {
         maxRelayFileMb = (settings['maxRelayFileMb'] as num).toInt().clamp(1, 50);
+      }
+      if (settings['quotaCacheSeconds'] is num && (settings['quotaCacheSeconds'] as num).isFinite) {
+        quotaCacheSeconds = (settings['quotaCacheSeconds'] as num).toInt().clamp(15, 3600);
+      }
+      if (settings['quotaAutoRefresh'] is bool) {
+        quotaAutoRefresh = settings['quotaAutoRefresh'] as bool;
+      }
+      if (settings['contextThresholdTokens'] is num &&
+          (settings['contextThresholdTokens'] as num).isFinite) {
+        contextThresholdTokens =
+            (settings['contextThresholdTokens'] as num).toInt().clamp(0, 2000000);
+      }
+      if (settings['contextThresholdPercent'] is num &&
+          (settings['contextThresholdPercent'] as num).isFinite) {
+        contextThresholdPercent =
+            (settings['contextThresholdPercent'] as num).toInt().clamp(0, 100);
+      }
+      if (settings['customTags'] is List) {
+        customTags
+          ..clear()
+          ..addAll((settings['customTags'] as List)
+              .map((e) => e.toString().trim())
+              .where((s) => s.isNotEmpty));
       }
       final prefs = await SharedPreferences.getInstance();
       await prefs.setStringList(_kDirectUrls, directUrls);
@@ -726,14 +869,26 @@ class CodexClient extends ChangeNotifier {
       await prefs.setDouble(_kListScale, listScale);
       await prefs.setDouble(_kChatScale, chatScale);
       await prefs.setInt(_kMaxRelayFileMb, maxRelayFileMb);
+      await prefs.setInt(_kQuotaCacheSeconds, quotaCacheSeconds);
+      await prefs.setBool(_kQuotaAutoRefresh, quotaAutoRefresh);
+      await prefs.setInt(_kContextThresholdTokens, contextThresholdTokens);
+      await prefs.setInt(_kContextThresholdPercent, contextThresholdPercent);
+      await prefs.setStringList(_kCustomTags, customTags);
+      _restartQuotaAutoRefreshTimer();
+      endpointChanged = prevRelay != relayUrl ||
+          prevMode != mode ||
+          prevUrls.join('|') != directUrls.join('|');
     }
     final meta = data['meta'];
     if (meta is Map) {
       _applyMetaSnapshot(Map<String, dynamic>.from(meta));
-      await _persistMeta();
-      backupToCloud();
+      await _writeMetaNow();
     }
     notifyListeners();
+    if (endpointChanged && !demoMode) {
+      _invalidateAllHostCaches();
+      await reconnectNow();
+    }
   }
 
   Future<void> _persistMeta() async {
@@ -903,8 +1058,18 @@ class CodexClient extends ChangeNotifier {
     _eventListeners.remove(handler);
   }
 
-  Future<void> init() async {
+  Future<void> init() {
+    if (_disposed) return Future.value();
+    final inFlight = _initInFlight;
+    if (inFlight != null) return inFlight;
+    final fut = _initInternal().whenComplete(() => _initInFlight = null);
+    _initInFlight = fut;
+    return fut;
+  }
+
+  Future<void> _initInternal() async {
     final prefs = await SharedPreferences.getInstance();
+    if (_disposed) return;
     final savedUrls = prefs.getStringList(_kDirectUrls);
     if (savedUrls != null && savedUrls.isNotEmpty) {
       directUrls = savedUrls;
@@ -1012,8 +1177,14 @@ class CodexClient extends ChangeNotifier {
       } catch (_) {}
     }
 
+    if (_disposed) return;
     initialized = true;
     notifyListeners();
+    if (demoMode) {
+      _loadDemoData();
+      notifyListeners();
+      return;
+    }
     unawaited(connect());
   }
 
@@ -1055,30 +1226,40 @@ class CodexClient extends ChangeNotifier {
     ConnectionMode? newMode,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    if (newDirectUrls != null && newDirectUrls.isNotEmpty) {
-      directUrls = newDirectUrls.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    var endpointChanged = false;
+    if (newDirectUrls != null) {
+      final nextUrls = newDirectUrls.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+      endpointChanged = endpointChanged || nextUrls.join('|') != directUrls.join('|');
+      directUrls = nextUrls;
       await prefs.setStringList(_kDirectUrls, directUrls);
     } else if (newDirectUrl != null && newDirectUrl.trim().isNotEmpty) {
       final trimmed = newDirectUrl.trim();
       if (!directUrls.contains(trimmed)) {
         directUrls = [trimmed, ...directUrls];
+        endpointChanged = true;
       }
       await prefs.setStringList(_kDirectUrls, directUrls);
     }
     if (newRelayUrl != null && newRelayUrl.trim().isNotEmpty) {
-      relayUrl = newRelayUrl.trim();
+      final trimmed = newRelayUrl.trim();
+      if (trimmed != relayUrl) endpointChanged = true;
+      relayUrl = trimmed;
       await prefs.setString(_kRelayUrl, relayUrl);
     }
     if (newToken != null && newToken.trim().isNotEmpty) {
-      token = newToken.trim();
+      final trimmed = newToken.trim();
+      if (trimmed != token) endpointChanged = true;
+      token = trimmed;
       await prefs.setString(_kToken, token);
     }
     if (newMode != null) {
+      if (newMode != mode) endpointChanged = true;
       mode = newMode;
       await prefs.setString(_kMode, mode.name);
     }
+    if (endpointChanged) _invalidateAllHostCaches();
     notifyListeners();
-    await reconnectNow();
+    if (!demoMode) await reconnectNow();
   }
 
   Future<void> setMode(ConnectionMode newMode) async {
@@ -1087,6 +1268,7 @@ class CodexClient extends ChangeNotifier {
   }
 
   Future<void> reconnectNow() async {
+    if (demoMode) return;
     _closeAll();
     await connect();
   }
@@ -1097,10 +1279,15 @@ class CodexClient extends ChangeNotifier {
     link.pingSentAt = null;
     link.sub?.cancel();
     link.sub = null;
-    try {
-      link.ws?.close();
-    } catch (_) {}
+    final ws = link.ws;
     link.ws = null;
+    if (ws != null) {
+      unawaited(ws.close().catchError((_) {}));
+    }
+    try {
+      link.httpClient?.close(force: true);
+    } catch (_) {}
+    link.httpClient = null;
     link.connected = false;
     link.connecting = false;
     link.rttMs = null;
@@ -1121,20 +1308,42 @@ class CodexClient extends ChangeNotifier {
     _pendingMethods.clear();
   }
 
-  Future<WebSocket> _dial(String url, Duration timeout, {required bool isDirect}) async {
+  Future<(WebSocket, HttpClient)> _dial(
+    String url,
+    Duration timeout, {
+    required bool isDirect,
+  }) async {
     final client = HttpClient()..connectionTimeout = timeout;
+    var timedOut = false;
     try {
-      final ws = await WebSocket.connect(
+      final connectFuture = WebSocket.connect(
         url,
         headers: {'Authorization': 'Bearer $token'},
         customClient: client,
         compression: CompressionOptions.compressionDefault,
-      ).timeout(timeout);
+      );
+      final ws = await connectFuture.timeout(
+        timeout,
+        onTimeout: () {
+          timedOut = true;
+          connectFuture.then(
+            (lateWs) => unawaited(lateWs.close().catchError((_) {})),
+            onError: (_) {},
+          );
+          throw TimeoutException('连接超时');
+        },
+      );
       // Rely on adaptive app-layer JSON ping/pong instead of dual RFC-6455 pings
       // so outdoor cellular radios can enter RRC_IDLE during background/screen-off.
-      return ws;
+      return (ws, client);
     } catch (e) {
-      client.close(force: true);
+      if (timedOut) {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+      } else {
+        client.close(force: true);
+      }
       rethrow;
     }
   }
@@ -1175,13 +1384,17 @@ class CodexClient extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final ws = await _dial(url, timeout, isDirect: link.isDirect);
+      final (ws, httpClient) =
+          await _dial(url, timeout, isDirect: link.isDirect);
       if (_disposed || gen != _gen) {
+        link.connecting = false;
+        unawaited(ws.close().catchError((_) {}));
         try {
-          ws.close();
+          httpClient.close(force: true);
         } catch (_) {}
         return;
       }
+      link.httpClient = httpClient;
       link.ws = ws;
       link.connected = true;
       link.connecting = false;
@@ -1234,11 +1447,20 @@ class CodexClient extends ChangeNotifier {
     }
     link.pingTimer?.cancel();
     link.pingSentAt = null;
+    final ws = link.ws;
     link.ws = null;
+    if (ws != null) {
+      unawaited(ws.close().catchError((_) {}));
+    }
+    try {
+      link.httpClient?.close(force: true);
+    } catch (_) {}
+    link.httpClient = null;
     link.sub = null;
     link.connected = false;
     link.connecting = false;
     link.rttMs = null;
+    if (_disposed) return;
     notifyListeners();
     _scheduleLinkReconnect(link, url, gen, timeout);
   }
@@ -1410,7 +1632,8 @@ class CodexClient extends ChangeNotifier {
     }
 
     if (type == 'snapshot') {
-      final incoming = (msg['hosts'] as List?) ?? const [];
+      final incoming = (msg['hosts'] is List ? msg['hosts'] as List : const []);
+      final seenHostIds = <String>{};
       for (final h in incoming) {
         if (h is Map) {
           final hMap = Map<String, dynamic>.from(h);
@@ -1418,6 +1641,7 @@ class CodexClient extends ChangeNotifier {
             HarnessRegistry.registerDynamic(hMap['harnesses'] as List);
           }
           final parsed = CodexHost.fromJson(hMap);
+          seenHostIds.add(parsed.id);
           if (link.isDirect) link.hostId = parsed.id;
           // Direct link is authoritative; relay fills in any host not currently on direct
           final hasDirect = _directLinks.values
@@ -1431,17 +1655,48 @@ class CodexClient extends ChangeNotifier {
           }
         }
       }
+      if (!link.isDirect) {
+        for (final entry in hosts.entries.toList()) {
+          if (seenHostIds.contains(entry.key)) continue;
+          final hasDirect = _directLinks.values
+              .any((l) => l.connected && l.hostId == entry.key);
+          if (!hasDirect && entry.value.online) {
+            final existing = entry.value;
+            hosts[entry.key] = CodexHost(
+              id: existing.id,
+              name: existing.name,
+              online: false,
+              chatgptLoggedIn: existing.chatgptLoggedIn,
+              geminiConfigured: existing.geminiConfigured,
+              defaultModel: existing.defaultModel,
+              defaultReasoningEffort: existing.defaultReasoningEffort,
+              messageCount: existing.messageCount,
+              projects: existing.projects,
+              threads: existing.threads,
+            );
+          }
+        }
+      }
+      _syncActiveThreadPings();
       _persistCache();
       notifyListeners();
 
-      if (_activeSubHostId != null &&
-          _activeSubThreadId != null &&
-          (link.isDirect ? link.hostId == _activeSubHostId : true)) {
-        final subHost = _activeSubHostId!;
-        final subThread = _activeSubThreadId!;
+      final subHost = _activeSubHostId;
+      final subThread = _activeSubThreadId;
+      final hasDirectForSub = subHost != null &&
+          _directLinks.values.any((l) => l.connected && l.hostId == subHost);
+      final shouldResync = subHost != null &&
+          subThread != null &&
+          (link.isDirect ? link.hostId == subHost : !hasDirectForSub);
+      if (shouldResync) {
         unawaited(
           request(subHost, 'thread.subscribe', {'threadId': subThread})
               .then((res) {
+            if (_disposed ||
+                _activeSubHostId != subHost ||
+                _activeSubThreadId != subThread) {
+              return;
+            }
             if (res['thread'] is Map) {
               final ev = <String, dynamic>{
                 'kind': 'resync',
@@ -1464,10 +1719,11 @@ class CodexClient extends ChangeNotifier {
       if (!link.isDirect && hasDirect) return; // direct link still alive
       final existing = hosts[hostId];
       if (existing != null) {
+        final nextOnline = msg['online'] == true;
         hosts[hostId] = CodexHost(
           id: existing.id,
           name: (msg['hostName'] ?? existing.name).toString(),
-          online: msg['online'] == true,
+          online: nextOnline,
           chatgptLoggedIn: existing.chatgptLoggedIn,
           geminiConfigured: existing.geminiConfigured,
           defaultModel: existing.defaultModel,
@@ -1476,6 +1732,11 @@ class CodexClient extends ChangeNotifier {
           projects: existing.projects,
           threads: existing.threads,
         );
+        if (!nextOnline && existing.online) {
+          _invalidateHostCaches(hostId);
+        }
+        _syncActiveThreadPings();
+        _persistCache();
         notifyListeners();
       }
       return;
@@ -1539,6 +1800,7 @@ class CodexClient extends ChangeNotifier {
         projects: projects,
         threads: threads,
       );
+      _syncActiveThreadPings();
       _persistCache();
       notifyListeners();
       return;
@@ -1551,7 +1813,7 @@ class CodexClient extends ChangeNotifier {
       final completer = id != null ? _pending.remove(id) : null;
       if (completer != null && !completer.isCompleted) {
         if (msg['error'] != null) {
-          completer.completeError(Exception(msg['error'].toString()));
+          completer.completeError(_RpcException(msg['error'].toString()));
         } else {
           final res = msg['result'];
           completer.complete(
@@ -1564,7 +1826,9 @@ class CodexClient extends ChangeNotifier {
     if (type == 'event') {
       final hostId = (msg['hostId'] ?? link.hostId ?? defaultHostId ?? '').toString();
       if (!link.isDirect && _directLinks.values.any(
-          (l) => l.connected && l.hostId == hostId)) return;
+          (l) => l.connected && l.hostId == hostId)) {
+        return;
+      }
       final threadId = (msg['threadId'] ?? '').toString();
       final event = msg['event'];
       if (event is Map) {
@@ -1580,6 +1844,7 @@ class CodexClient extends ChangeNotifier {
                 activeSince: nextSince,
                 clearActiveSince: nextStatus != null && nextStatus != 'active',
               );
+          _syncActiveThreadPings();
           notifyListeners();
         }
         for (final listener in List<ThreadEventHandler>.from(_eventListeners)) {
@@ -1620,13 +1885,25 @@ class CodexClient extends ChangeNotifier {
       throw Exception('目标主机当前未连接');
     }
     final alternate = readOnly ? _pickLinkForHost(hostId, exclude: first) : null;
+    final heavyRead = const {
+      'file.read',
+      'file.readChunk',
+      'file.readBase64',
+      'media.read',
+      'chatgpt.read',
+      'gemini.read',
+      'quota.get',
+      'thread.subscribe',
+      'thread.older',
+    }.contains(method);
+    final cap = Duration(seconds: heavyRead ? 12 : 5);
     final firstTimeout =
-        (alternate != null && timeout > const Duration(seconds: 3))
-            ? const Duration(seconds: 3)
-            : timeout;
+        (alternate != null && timeout > cap) ? cap : timeout;
 
     try {
       return await _requestOnLink(first, hostId, method, params, firstTimeout);
+    } on _RpcException {
+      rethrow;
     } catch (_) {
       if (!readOnly) rethrow;
       final fallback = _pickLinkForHost(hostId, exclude: first);
@@ -1707,14 +1984,19 @@ class CodexClient extends ChangeNotifier {
         ],
       );
     }
+    final res = await request(hostId, 'thread.subscribe', {'threadId': threadId});
+    final snap = decodeSnapshot(hostId, threadId, res);
     _activeSubHostId = hostId;
     _activeSubThreadId = threadId;
-    final res = await request(hostId, 'thread.subscribe', {'threadId': threadId});
-    return decodeSnapshot(hostId,threadId,res);
+    return snap;
   }
 
-  ThreadSnapshotData decodeSnapshot(String hostId,String threadId,Map<String,dynamic> res){
-    final t = Map<String, dynamic>.from(res['thread'] as Map);
+  ThreadSnapshotData decodeSnapshot(String hostId, String threadId, Map<String, dynamic> res) {
+    final rawThread = res['thread'];
+    if (rawThread is! Map) {
+      throw FormatException('会话快照格式无效 ($hostId/$threadId)');
+    }
+    final t = Map<String, dynamic>.from(rawThread);
     final items = ((t['items'] as List?) ?? const [])
         .whereType<Map>()
         .map((e) => ChatItem.fromJson(Map<String, dynamic>.from(e)))
@@ -1770,20 +2052,35 @@ class CodexClient extends ChangeNotifier {
 
   Future<Uint8List?> readMedia(String hostId, String path) {
     final key = '$hostId::$path';
-    if (_mediaCache.containsKey(key)) return Future.value(_mediaCache[key]);
+    if (_mediaCache.containsKey(key)) {
+      final hit = _mediaCache.remove(key);
+      _mediaCache[key] = hit; // refresh LRU position
+      return Future.value(hit);
+    }
     if (_mediaInFlight.containsKey(key)) return _mediaInFlight[key]!;
     final fut = () async {
       try {
         final res = await request(hostId, 'media.read', {'path': path},
             timeout: const Duration(seconds: 20));
         if (res['missing'] == true || res['dataBase64'] == null) {
+          if (res['missing'] == true) {
+            _mediaCache.remove(key);
+            _mediaCache[key] = null;
+          }
           return null;
         }
         final bytes = base64Decode(res['dataBase64'].toString());
-        if (_mediaCache.length > 80) {
-          _mediaCache.remove(_mediaCache.keys.first);
-        }
+        final old = _mediaCache.remove(key);
+        if (old != null) _mediaCacheBytes -= old.length;
         _mediaCache[key] = bytes;
+        _mediaCacheBytes += bytes.length;
+        while ((_mediaCache.length > 80 || _mediaCacheBytes > _kMaxMediaCacheBytes) &&
+            _mediaCache.isNotEmpty) {
+          final evictedKey = _mediaCache.keys.first;
+          final evicted = _mediaCache.remove(evictedKey);
+          if (evicted != null) _mediaCacheBytes -= evicted.length;
+        }
+        if (_mediaCacheBytes < 0) _mediaCacheBytes = 0;
         return bytes;
       } catch (_) {
         return null;
@@ -1796,16 +2093,8 @@ class CodexClient extends ChangeNotifier {
   }
 
   List<Map<String, dynamic>> _encodeAttachments(
-      List<PendingAttachment> attachments) {
-    return attachments
-        .map((a) => {
-              'kind': a.kind,
-              'name': a.name,
-              'mime': a.mime,
-              'dataBase64': base64Encode(a.bytes),
-            })
-        .toList();
-  }
+      List<PendingAttachment> attachments) =>
+      encodePendingAttachmentsForRule(attachments);
 
   Future<void> recordMentionUsage(String kind, String id) async {
     if (kind.isEmpty || id.isEmpty) return;
@@ -1814,8 +2103,11 @@ class CodexClient extends ChangeNotifier {
     entry['count'] = ((entry['count'] as num?)?.toInt() ?? 0) + 1;
     entry['lastUsedAt'] = DateTime.now().millisecondsSinceEpoch;
     mentionUsage[key] = entry;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kMentionUsage, jsonEncode(mentionUsage));
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kMentionUsage, jsonEncode(mentionUsage));
+    } catch (_) {}
   }
 
   int getMentionUsageCount(String kind, String id) {
@@ -1845,8 +2137,11 @@ class CodexClient extends ChangeNotifier {
       entry['efforts'] = efforts;
     }
     modelUsage[key] = entry;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kModelUsage, jsonEncode(modelUsage));
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kModelUsage, jsonEncode(modelUsage));
+    } catch (_) {}
   }
 
   int getModelUsageCount(String provider, String modelSlug) {
@@ -1876,13 +2171,15 @@ class CodexClient extends ChangeNotifier {
   ) {
     final indexed = models.asMap().entries.toList();
     indexed.sort((a, b) {
-      final ka = '$provider::${a.value['slug']}';
-      final kb = '$provider::${b.value['slug']}';
-      final ca = (modelUsage[ka]?['count'] as num?)?.toInt() ?? 0;
-      final cb = (modelUsage[kb]?['count'] as num?)?.toInt() ?? 0;
+      final sa = a.value['slug']?.toString() ?? '';
+      final sb = b.value['slug']?.toString() ?? '';
+      final ka = sa.isEmpty ? '' : '$provider::$sa';
+      final kb = sb.isEmpty ? '' : '$provider::$sb';
+      final ca = ka.isEmpty ? 0 : ((modelUsage[ka]?['count'] as num?)?.toInt() ?? 0);
+      final cb = kb.isEmpty ? 0 : ((modelUsage[kb]?['count'] as num?)?.toInt() ?? 0);
       if (ca != cb) return cb.compareTo(ca);
-      final ta = (modelUsage[ka]?['lastUsedAt'] as num?)?.toInt() ?? 0;
-      final tb = (modelUsage[kb]?['lastUsedAt'] as num?)?.toInt() ?? 0;
+      final ta = ka.isEmpty ? 0 : ((modelUsage[ka]?['lastUsedAt'] as num?)?.toInt() ?? 0);
+      final tb = kb.isEmpty ? 0 : ((modelUsage[kb]?['lastUsedAt'] as num?)?.toInt() ?? 0);
       if (ta != tb) return tb.compareTo(ta);
       return a.key.compareTo(b.key);
     });
@@ -1898,7 +2195,8 @@ class CodexClient extends ChangeNotifier {
   int? getCachedHostQuotaAgeSeconds(String hostId) {
     final at = _hostQuotaCachedAt[hostId];
     if (at == null) return null;
-    return DateTime.now().difference(at).inSeconds.clamp(0, 86400);
+    final diff = DateTime.now().difference(at).inSeconds;
+    return diff < 0 ? 0 : diff;
   }
 
   Future<void> setQuotaCacheSeconds(int seconds) async {
@@ -1961,14 +2259,19 @@ class CodexClient extends ChangeNotifier {
     if (!force) {
       final cached = _hostQuotaCache[hostId];
       final cachedAt = _hostQuotaCachedAt[hostId];
-      if (cached != null &&
-          cachedAt != null &&
-          DateTime.now().difference(cachedAt).inSeconds < quotaCacheSeconds) {
-        return Future.value(cached);
+      if (cached != null && cachedAt != null) {
+        final diff = DateTime.now().difference(cachedAt).inSeconds;
+        if (diff >= 0 && diff < quotaCacheSeconds) {
+          return Future.value(cached);
+        }
       }
+      final inFlight = _hostQuotaInFlight[hostId];
+      if (inFlight != null) return inFlight;
+    } else {
+      final forcedInFlight = _hostQuotaForcedInFlight[hostId];
+      if (forcedInFlight != null) return forcedInFlight;
     }
-    final inFlight = _hostQuotaInFlight[hostId];
-    if (inFlight != null) return inFlight;
+    final targetMap = force ? _hostQuotaForcedInFlight : _hostQuotaInFlight;
     final future = () async {
       try {
         final res = await request(
@@ -1979,35 +2282,53 @@ class CodexClient extends ChangeNotifier {
         );
         _hostQuotaCache[hostId] = res;
         _hostQuotaCachedAt[hostId] = DateTime.now();
-        notifyListeners();
+        if (!_disposed) notifyListeners();
         return res;
       } finally {
-        _hostQuotaInFlight.remove(hostId);
+        targetMap.remove(hostId);
       }
     }();
-    _hostQuotaInFlight[hostId] = future;
+    targetMap[hostId] = future;
     return future;
   }
 
   Future<List<Map<String, dynamic>>> fetchHostProviders(
     String hostId, {
     bool force = false,
-  }) async {
-    if (!force && _hostProvidersCache.containsKey(hostId)) {
-      return _hostProvidersCache[hostId]!;
+  }) {
+    if (demoMode) {
+      return Future.value(const [
+        {'id': 'codex', 'name': 'Codex', 'available': true},
+        {'id': 'chatgpt', 'name': 'ChatGPT', 'available': true},
+        {'id': 'gemini', 'name': 'Gemini', 'available': true},
+      ]);
     }
-    final res = await request(
-      hostId,
-      'providers.list',
-      {'force': force},
-      timeout: const Duration(seconds: 12),
-    );
-    final list = ((res['providers'] as List?) ?? const [])
-        .whereType<Map>()
-        .map((e) => Map<String, dynamic>.from(e))
-        .toList();
-    if (list.isNotEmpty) _hostProvidersCache[hostId] = list;
-    return list;
+    if (!force && _hostProvidersCache.containsKey(hostId)) {
+      return Future.value(_hostProvidersCache[hostId]!);
+    }
+    if (!force && _hostProvidersInFlight.containsKey(hostId)) {
+      return _hostProvidersInFlight[hostId]!;
+    }
+    final fut = () async {
+      try {
+        final res = await request(
+          hostId,
+          'providers.list',
+          {'force': force},
+          timeout: const Duration(seconds: 12),
+        );
+        final list = (res['providers'] is List ? res['providers'] as List : const [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        _hostProvidersCache[hostId] = list;
+        return list;
+      } finally {
+        _hostProvidersInFlight.remove(hostId);
+      }
+    }();
+    _hostProvidersInFlight[hostId] = fut;
+    return fut;
   }
 
   Future<Map<String, dynamic>> sendMessage(
@@ -2312,22 +2633,39 @@ class CodexClient extends ChangeNotifier {
   Future<List<Map<String, dynamic>>> fetchChatGptModels(
     String hostId, {
     bool force = false,
-  }) async {
-    if (!force && _chatGptModelsCache.containsKey(hostId)) {
-      return _chatGptModelsCache[hostId]!;
+  }) {
+    if (demoMode) {
+      return Future.value(const [
+        {'slug': 'gpt-5', 'name': 'GPT-5', 'efforts': ['low', 'medium', 'high']},
+        {'slug': 'gpt-5-mini', 'name': 'GPT-5 Mini', 'efforts': ['low', 'medium']},
+      ]);
     }
-    final res = await request(
-      hostId,
-      'chatgpt.models',
-      {'force': force},
-      timeout: const Duration(seconds: 12),
-    );
-    final list = ((res['models'] as List?) ?? const [])
-        .whereType<Map>()
-        .map((e) => Map<String, dynamic>.from(e))
-        .toList();
-    if (list.isNotEmpty) _chatGptModelsCache[hostId] = list;
-    return list;
+    if (!force && _chatGptModelsCache.containsKey(hostId)) {
+      return Future.value(_chatGptModelsCache[hostId]!);
+    }
+    if (!force && _chatGptModelsInFlight.containsKey(hostId)) {
+      return _chatGptModelsInFlight[hostId]!;
+    }
+    final fut = () async {
+      try {
+        final res = await request(
+          hostId,
+          'chatgpt.models',
+          {'force': force},
+          timeout: const Duration(seconds: 12),
+        );
+        final list = (res['models'] is List ? res['models'] as List : const [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        _chatGptModelsCache[hostId] = list;
+        return list;
+      } finally {
+        _chatGptModelsInFlight.remove(hostId);
+      }
+    }();
+    _chatGptModelsInFlight[hostId] = fut;
+    return fut;
   }
 
   String? preferredChatGptHostId({String? currentHostId}) {
@@ -2403,17 +2741,26 @@ class CodexClient extends ChangeNotifier {
     required List<ChatItem> history,
     required bool more,
     required int? before,
+    bool Function()? isCancelled,
   }) async {
     final seen = <String>{};
     final pages = <List<Map<String, String>>>[];
     var bytes = 0;
     final cursors = <int>{};
     while (true) {
+      if (isCancelled?.call() == true) {
+        throw Exception('已取消导入分支');
+      }
       final messages = <Map<String, String>>[];
       for (final item in history) {
         if ((item.kind != 'user' && item.kind != 'assistant') ||
-            item.status == 'queued' || item.text.trim().isEmpty ||
-            !seen.add(item.id)) continue;
+            item.status == 'queued' ||
+            item.status == 'failed' ||
+            item.id.startsWith('local-') ||
+            item.text.trim().isEmpty ||
+            !seen.add(item.id)) {
+          continue;
+        }
         bytes += utf8.encode(item.text).length;
         if (bytes > 512 * 1024 || seen.length > 1000) {
           throw Exception('对话文字过长，请选择更早的回复或留在原机器');
@@ -2426,7 +2773,11 @@ class CodexClient extends ChangeNotifier {
         throw Exception('无法读取完整历史，请重新打开原会话');
       }
       final page = await loadOlder(sourceId, threadId, before);
-      history = (page['items'] as List).whereType<Map>()
+      final rawItems = page['items'];
+      if (rawItems is! List) {
+        throw FormatException('历史分页格式无效 ($sourceId/$threadId)');
+      }
+      history = rawItems.whereType<Map>()
           .map((m) => ChatItem.fromJson(Map<String, dynamic>.from(m))).toList();
       more = page['more'] == true;
       before = (page['before'] as num?)?.toInt();
@@ -2467,6 +2818,12 @@ class CodexClient extends ChangeNotifier {
     String hostId, {
     bool force = false,
   }) async {
+    if (demoMode) {
+      return [
+        {'id': 'cg-1', 'title': 'Distributed WebSocket Design Notes', 'updatedAt': DateTime.now().millisecondsSinceEpoch ~/ 1000 - 1200},
+        {'id': 'cg-2', 'title': 'Flutter Performance Tuning Checklist', 'updatedAt': DateTime.now().millisecondsSinceEpoch ~/ 1000 - 86400},
+      ];
+    }
     if (!force && _chatGptListCache.containsKey(hostId)) {
       return _chatGptListCache[hostId]!;
     }
@@ -2820,21 +3177,32 @@ class CodexClient extends ChangeNotifier {
   List<Map<String, dynamic>>? getCachedHostModels(String hostId) =>
       _hostModelsCache[hostId];
 
-  Future<List<Map<String, dynamic>>> fetchHostModels(String hostId) async {
+  Future<List<Map<String, dynamic>>> fetchHostModels(String hostId) {
     if (demoMode) {
-      return [
+      return Future.value([
         {'slug': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']},
         {'slug': 'gpt-6.2-sol', 'name': 'GPT-6.2-Sol', 'efforts': ['low', 'medium', 'high', 'xhigh', 'max']},
-      ];
+      ]);
     }
-    final res = await request(hostId, 'models.list', const {},
-        timeout: const Duration(seconds: 8));
-    final list = ((res['models'] as List?) ?? const [])
-        .whereType<Map>()
-        .map((e) => Map<String, dynamic>.from(e))
-        .toList();
-    if (list.isNotEmpty) _hostModelsCache[hostId] = list;
-    return list;
+    if (_hostModelsInFlight.containsKey(hostId)) {
+      return _hostModelsInFlight[hostId]!;
+    }
+    final fut = () async {
+      try {
+        final res = await request(hostId, 'models.list', const {},
+            timeout: const Duration(seconds: 8));
+        final list = (res['models'] is List ? res['models'] as List : const [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        _hostModelsCache[hostId] = list;
+        return list;
+      } finally {
+        _hostModelsInFlight.remove(hostId);
+      }
+    }();
+    _hostModelsInFlight[hostId] = fut;
+    return fut;
   }
 
   Future<Map<String, dynamic>> readTextFile(String hostId, String path) async {

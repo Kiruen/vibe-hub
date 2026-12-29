@@ -65,6 +65,21 @@ class JarvisSession extends ChangeNotifier {
   Future<void>? _initializing;
   VoidCallback? openScreen;
 
+  bool _disposed = false;
+  Future<void> _logWrites = Future.value();
+  bool _logWriteQueued = false;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    _utteranceTimer?.cancel();
+    nls.stop();
+    journal.dispose();
+    voice.setMethodCallHandler(null);
+    super.dispose();
+  }
+
   Future<void> init() => _initializing ??= _load();
   Future<void> _load() async {
     final p = await SharedPreferences.getInstance();
@@ -167,11 +182,16 @@ class JarvisSession extends ChangeNotifier {
     await p.setInt('j.timeoutSeconds', d.ai.timeoutSeconds);
     await p.setBool('j.rememberKey', d.ai.rememberKey);
     try {
-      await voice.invokeMethod(
+      final ok = await voice.invokeMethod<bool>(
         'saveModelKey',
         d.ai.rememberKey ? d.ai.key : '',
       );
-    } catch (_) {}
+      if (ok == false) {
+        feedback = '密钥加密保存失败';
+      }
+    } catch (_) {
+      feedback = '密钥加密保存失败';
+    }
     await p.setInt('j.length', d.length);
     await p.setInt('j.count', d.count);
     await saveRange();
@@ -186,14 +206,16 @@ class JarvisSession extends ChangeNotifier {
   }
 
   void changed({bool publish = true}) {
+    if (_disposed) return;
     notifyListeners();
     if (publish && active) {
+      final fb = feedback.isEmpty ? microphone : '$microphone · $feedback';
       unawaited(
         voice
             .invokeMethod('display', {
               'status': status,
               'heard': partial.isNotEmpty ? partial : heard,
-              'feedback': '$microphone · $feedback',
+              'feedback': fb,
               'reply': reply,
               'pending': d.pending && !busy,
               'overlay': overlay,
@@ -288,8 +310,9 @@ class JarvisSession extends ChangeNotifier {
     _pttDispatching = false;
     _pttStopAfterReply = false;
     _pttBuffer = '';
-    _pttTailCompleter?.complete();
+    final tail = _pttTailCompleter;
     _pttTailCompleter = null;
+    if (tail != null && !tail.isCompleted) tail.complete();
     attention.lastReply = null;
     attention.wakeAt = null;
     _timer?.cancel();
@@ -336,7 +359,7 @@ class JarvisSession extends ChangeNotifier {
         unawaited(
           nls.start(
             ready: () async {
-              if (!active || !_usingNls) return;
+              if (!active || !_usingNls || epoch != _epoch) return;
               try {
                 final ok = await voice.invokeMethod('pcmStart');
                 if (!active || !_usingNls || epoch != _epoch) return;
@@ -356,10 +379,11 @@ class JarvisSession extends ChangeNotifier {
               if (_usingNls && active) _partial(value, streaming: true);
             },
             sentence: (value) {
-              if (_usingNls && active)
+              if (_usingNls && active) {
                 unawaited(
                   recognized(value, nls.sentenceConfidence, streaming: true),
                 );
+              }
             },
             error: nlsFailed,
           ),
@@ -401,8 +425,9 @@ class JarvisSession extends ChangeNotifier {
   bool _echo(String text, DateTime now) {
     if (!speaking &&
         (_speechEndedAt == null ||
-            now.difference(_speechEndedAt!).inMilliseconds > 1200))
+            now.difference(_speechEndedAt!).inMilliseconds > 1200)) {
       return false;
+    }
     // ASR may use another configured wake alias when it hears our own prompt.
     if (d.pending &&
         reply.contains('确认执行') &&
@@ -457,8 +482,9 @@ class JarvisSession extends ChangeNotifier {
   /// Starts a push-to-talk capture from the floating ball (reuses full Jarvis session).
   Future<void> startPushToTalk() async {
     final mySeq = ++_pttSeq;
-    _pttTailCompleter?.complete();
+    final tail = _pttTailCompleter;
     _pttTailCompleter = null;
+    if (tail != null && !tail.isCompleted) tail.complete();
     _pttFinalizing = false;
     _pttMode = true;
     final resumeCapture = _pttDispatching;
@@ -554,6 +580,17 @@ class JarvisSession extends ChangeNotifier {
 
   /// Cancels an active push-to-talk capture without sending anything to Jarvis.
   void cancelPushToTalk() {
+    if (_pttDispatching) {
+      ++_pttSeq;
+      ++_requestSerial;
+      _pttDispatching = false;
+      _pttStopAfterReply = false;
+      busy = false;
+      status = active ? '聆听中' : '已取消语音';
+      feedback = '已取消语音';
+      changed();
+      return;
+    }
     if (!_pttMode && !_pttFinalizing) return;
     ++_pttSeq;
     final c = _pttTailCompleter;
@@ -718,10 +755,11 @@ class JarvisSession extends ChangeNotifier {
         confidence: confidence,
       );
       feedback = attention.lastReason;
-      if (!streaming)
+      if (!streaming) {
         listen();
-      else
+      } else {
         status = 'NLS 聆听中';
+      }
       changed();
       return;
     }
@@ -795,8 +833,9 @@ class JarvisSession extends ChangeNotifier {
         status = '检测到说话';
         changed();
       case 'rms':
-        if (_meterDue())
+        if (_meterDue()) {
           _meter(((call.arguments as num).toDouble() + 2).clamp(0, 12) / 12);
+        }
       case 'partial':
         _partial(call.arguments as String);
       case 'spoken':
@@ -848,7 +887,7 @@ class JarvisSession extends ChangeNotifier {
   void _meter(double next) {
     if ((level - next).abs() < .02 && (next != 0 || level == 0)) return;
     level = next;
-    changed();
+    changed(publish: false);
   }
 
   Future<void> ask(String s, {bool voiceInput = false}) async {
@@ -948,6 +987,7 @@ class JarvisSession extends ChangeNotifier {
     if (result.isEmpty && _queuedAsk != null) {
       final next = _queuedAsk!;
       _queuedAsk = null;
+      _pttDispatching = false;
       await ask(next, voiceInput: _queuedVoice);
       return;
     }
@@ -1006,13 +1046,19 @@ class JarvisSession extends ChangeNotifier {
     }
   }
 
-  Future<void> _persistRecentLog() async {
-    try {
-      final p = await SharedPreferences.getInstance();
-      await p.setString(
-        'j.recentLog',
-        jsonEncode(log.map((row) => [row.$1, row.$2]).toList()),
-      );
-    } catch (_) {}
+  Future<void> _persistRecentLog() {
+    if (_logWriteQueued) return _logWrites;
+    _logWriteQueued = true;
+    _logWrites = _logWrites.catchError((_) {}).then((_) async {
+      _logWriteQueued = false;
+      try {
+        final p = await SharedPreferences.getInstance();
+        await p.setString(
+          'j.recentLog',
+          jsonEncode(log.map((row) => [row.$1, row.$2]).toList()),
+        );
+      } catch (_) {}
+    });
+    return _logWrites;
   }
 }

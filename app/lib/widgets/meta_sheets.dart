@@ -162,9 +162,6 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
         clearAlias: alias.isEmpty,
         note: note.isEmpty ? null : note,
         clearNote: note.isEmpty,
-        tags: _tags,
-        pinned: _pinned,
-        hidden: _hidden,
       ),
     );
     Navigator.pop(context);
@@ -305,10 +302,20 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                 _actionChip(
                   icon: Icons.copy_rounded,
                   label: '复制标题',
-                  onTap: () {
-                    Clipboard.setData(ClipboardData(text: t.title));
+                  onTap: () async {
+                    await Clipboard.setData(ClipboardData(text: t.title));
                     HapticFeedback.selectionClick();
+                    if (!context.mounted) return;
                     Navigator.pop(context);
+                    ScaffoldMessenger.of(context)
+                      ..hideCurrentSnackBar()
+                      ..showSnackBar(
+                        const SnackBar(
+                          content: Text('已复制标题', style: TextStyle(color: Colors.white)),
+                          duration: Duration(seconds: 1),
+                          backgroundColor: Color(0xFF27272E),
+                        ),
+                      );
                   },
                 ),
               ],
@@ -426,6 +433,26 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                               },
                               onLongPress: () async {
                                 HapticFeedback.mediumImpact();
+                                final confirmed = await showDialog<bool>(
+                                  context: context,
+                                  builder: (dctx) => AlertDialog(
+                                    backgroundColor: const Color(0xFF1C1C1F),
+                                    title: const Text('删除自定义标签', style: TextStyle(color: Colors.white, fontSize: 16)),
+                                    content: Text('确认永久删除标签「#$tag」？', style: const TextStyle(color: Color(0xFFD4D4D8))),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () => Navigator.pop(dctx, false),
+                                        child: const Text('取消'),
+                                      ),
+                                      FilledButton(
+                                        style: FilledButton.styleFrom(backgroundColor: const Color(0xFFEF4444)),
+                                        onPressed: () => Navigator.pop(dctx, true),
+                                        child: const Text('删除'),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                if (confirmed != true) return;
                                 await widget.client.removeCustomTag(tag);
                                 if (mounted) setState(() {});
                               },
@@ -700,7 +727,6 @@ class _ProjectActionSheetState extends State<ProjectActionSheet> {
         clearAlias: alias.isEmpty,
         note: note.isEmpty ? null : note,
         clearNote: note.isEmpty,
-        pinned: _pinned,
       ),
     );
     Navigator.pop(context);

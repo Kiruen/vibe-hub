@@ -28,6 +28,11 @@ class JarvisOverlay(private val context: Context, private val action: (String) -
     private val background = Color.rgb(24, 25, 27)
     private val accent = Color.rgb(101, 220, 186)
     private fun dp(n: Int) = (n * context.resources.displayMetrics.density).toInt()
+    private fun statusBarHeight(): Int {
+        val id = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id > 0) context.resources.getDimensionPixelSize(id) else dp(24)
+    }
+    @Suppress("DEPRECATION")
     private val params = WindowManager.LayoutParams(
         dp(284), WindowManager.LayoutParams.WRAP_CONTENT,
         if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
@@ -65,17 +70,31 @@ class JarvisOverlay(private val context: Context, private val action: (String) -
             }
             title = text(14f, accent, 2).apply { setTypeface(null, Typeface.BOLD); minimumHeight = dp(32) }
             panel.addView(title)
-            var x = 0f; var y = 0f; var px = 0; var py = 0
-            title!!.setOnTouchListener { _, e ->
+            var x = 0f; var y = 0f; var px = 0; var py = 0; var dragging = false
+            val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+            title!!.setOnTouchListener { v, e ->
                 when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> { x=e.rawX; y=e.rawY; px=params.x; py=params.y; true }
+                    MotionEvent.ACTION_DOWN -> { x=e.rawX; y=e.rawY; px=params.x; py=params.y; dragging=false; true }
                     MotionEvent.ACTION_MOVE -> {
-                        params.x=(px+e.rawX-x).toInt().coerceIn(0, (context.resources.displayMetrics.widthPixels-panel.width).coerceAtLeast(0))
-                        params.y=(py+e.rawY-y).toInt().coerceIn(0, (context.resources.displayMetrics.heightPixels-panel.height).coerceAtLeast(0))
-                        runCatching { manager.updateViewLayout(panel,params) }; true
+                        val dx = e.rawX - x
+                        val dy = e.rawY - y
+                        if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) dragging = true
+                        if (dragging) {
+                            val minY = statusBarHeight()
+                            val dm = context.resources.displayMetrics
+                            params.x=(px+dx).toInt().coerceIn(0, (dm.widthPixels-panel.width).coerceAtLeast(0))
+                            params.y=(py+dy).toInt().coerceIn(minY, (dm.heightPixels-panel.height).coerceAtLeast(minY))
+                            runCatching { manager.updateViewLayout(panel,params) }
+                        }
+                        true
                     }
                     MotionEvent.ACTION_UP -> {
-                        if (abs(e.rawX-x)+abs(e.rawY-y)<dp(8)) { expanded=!expanded; render() }
+                        if (!dragging) { v.performClick(); expanded=!expanded; render() }
+                        dragging = false
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        dragging = false
                         true
                     }
                     else -> true
@@ -104,23 +123,37 @@ class JarvisOverlay(private val context: Context, private val action: (String) -
         val p=root ?: return
         val status=last["status"]?.toString().orEmpty()
         title?.text = "Jarvis · $status"
-        meter?.progress = (((last["level"] as? Number)?.toDouble() ?: 0.0)*100).toInt()
+        meter?.progress = (((last["level"] as? Number)?.toDouble() ?: 0.0)*100).toInt().coerceIn(0, 100)
         transcript?.text = last["heard"]?.toString().orEmpty()
         details?.text = last["feedback"]?.toString().orEmpty()
         answer?.text = last["reply"]?.toString().orEmpty()
         val pending = last["pending"] == true
+        val bodyVis = if (expanded || pending) View.VISIBLE else View.GONE
+        val actionVis = if (pending) View.VISIBLE else View.GONE
         for (view in listOf(meter,transcript,details,answer,controls)) {
-            view?.visibility = if (expanded || pending) View.VISIBLE else View.GONE
+            if (view != null && view.visibility != bodyVis) view.visibility = bodyVis
         }
-        confirm?.visibility=if(pending) View.VISIBLE else View.GONE
-        cancel?.visibility=if(pending) View.VISIBLE else View.GONE
-        params.width=if(expanded||pending)dp(284) else dp(176)
-        params.x=params.x.coerceIn(0,(context.resources.displayMetrics.widthPixels-params.width).coerceAtLeast(0))
-        runCatching { manager.updateViewLayout(p,params) }
+        if (confirm != null && confirm!!.visibility != actionVis) confirm!!.visibility = actionVis
+        if (cancel != null && cancel!!.visibility != actionVis) cancel!!.visibility = actionVis
+        val newWidth = if(expanded||pending)dp(284) else dp(176)
+        val newX = params.x.coerceIn(0,(context.resources.displayMetrics.widthPixels-newWidth).coerceAtLeast(0))
+        if (params.width != newWidth || params.x != newX) {
+            params.width = newWidth
+            params.x = newX
+            runCatching { manager.updateViewLayout(p,params) }
+        }
     }
 
     fun hide() {
-        root?.let { runCatching { manager.removeView(it) } }
+        root?.let { runCatching { manager.removeViewImmediate(it) } }
         root=null
+        title=null
+        transcript=null
+        details=null
+        answer=null
+        controls=null
+        confirm=null
+        cancel=null
+        meter=null
     }
 }

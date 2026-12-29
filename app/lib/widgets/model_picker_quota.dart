@@ -49,7 +49,15 @@ class _ModelPickerQuotaState extends State<ModelPickerQuota> {
   @override
   void didUpdateWidget(covariant ModelPickerQuota oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.provider != oldWidget.provider) _expanded = false;
+    if (widget.hostId != oldWidget.hostId) {
+      _quota = widget.client.getCachedHostQuota(widget.hostId);
+      _failed = false;
+      _expanded = false;
+      _loading = false;
+      unawaited(_load());
+    } else if (widget.provider != oldWidget.provider) {
+      _expanded = false;
+    }
   }
 
   Future<void> _load({bool force = false}) async {
@@ -116,9 +124,13 @@ class _ModelPickerQuotaState extends State<ModelPickerQuota> {
                   ),
                 ),
                 if (_failed && windows.isNotEmpty)
-                  const Text(
-                    '更新失败 · 上次数据',
-                    style: TextStyle(color: Color(0xFFFBBF24), fontSize: 10),
+                  const Flexible(
+                    child: Text(
+                      '更新失败 · 上次数据',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: Color(0xFFFBBF24), fontSize: 10),
+                    ),
                   )
                 else if (widget.client.getCachedHostQuotaAgeSeconds(widget.hostId) != null)
                   Padding(
@@ -200,6 +212,8 @@ class _ModelPickerQuotaState extends State<ModelPickerQuota> {
 
 typedef _QuotaWindow = ({String label, double remaining, DateTime? reset});
 
+final _pctPattern = RegExp(r'(\d+(?:\.\d+)?)%');
+
 List<_QuotaWindow> _quotaWindows(Map data, String provider) {
   DateTime? resetTime(Object? value) {
     if (value is num && value.isFinite && value > 0) {
@@ -229,7 +243,7 @@ List<_QuotaWindow> _quotaWindows(Map data, String provider) {
   for (final line in lines.whereType<String>()) {
     final parts = line.split('\t').map((part) => part.trim()).toList();
     if (parts.length < 3) continue;
-    final pct = RegExp(r'(\d+(?:\.\d+)?)%').firstMatch(parts[2]);
+    final pct = _pctPattern.firstMatch(parts[2]);
     final remaining = double.tryParse(pct?.group(1) ?? '');
     if (remaining == null) continue;
     final window = parts[1].toLowerCase();
@@ -293,12 +307,15 @@ class _QuotaTile extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 5),
-            LinearProgressIndicator(
-              value: window.remaining / 100,
-              minHeight: 2,
-              borderRadius: BorderRadius.circular(2),
-              backgroundColor: const Color(0xFF34363C),
-              color: color,
+            Semantics(
+              label: '${window.label} 剩余 ${window.remaining.toStringAsFixed(0)}%',
+              child: LinearProgressIndicator(
+                value: window.remaining / 100,
+                minHeight: 2,
+                borderRadius: BorderRadius.circular(2),
+                backgroundColor: const Color(0xFF34363C),
+                color: color,
+              ),
             ),
             if (reset != null) ...[
               const SizedBox(height: 4),

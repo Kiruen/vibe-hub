@@ -21,9 +21,13 @@ class NlsStream {
   ).join();
 
   Future<Map> _token() async {
-    if ((_credentials?['expiresAt'] as num? ?? 0) >
-        DateTime.now().millisecondsSinceEpoch + 120000)
+    final rawExpires = (_credentials?['expiresAt'] as num?) ?? 0;
+    final expiresMs = rawExpires > 0 && rawExpires < 1000000000000
+        ? rawExpires * 1000
+        : rawExpires;
+    if (expiresMs > DateTime.now().millisecondsSinceEpoch + 120000) {
       return _credentials!;
+    }
     for (final h in client.hostList.where((h) => h.online).toList()) {
       try {
         final value = await client.request(
@@ -62,17 +66,21 @@ class NlsStream {
         'token': cfg['token'],
       });
       final http = HttpClient()..connectionTimeout = const Duration(seconds: 5);
-      final socket =
-          await WebSocket.connect(
-            uri.replace(scheme: 'wss').toString(),
-            customClient: http,
-          ).timeout(
-            const Duration(seconds: 8),
-            onTimeout: () {
-              http.close(force: true);
-              throw TimeoutException('NLS');
-            },
-          );
+      WebSocket socket;
+      try {
+        socket =
+            await WebSocket.connect(
+              uri.replace(scheme: 'wss').toString(),
+              customClient: http,
+            ).timeout(
+              const Duration(seconds: 8),
+              onTimeout: () {
+                throw TimeoutException('NLS');
+              },
+            );
+      } finally {
+        http.close(force: true);
+      }
       if (generation != _generation) {
         await socket.close();
         return;
@@ -160,7 +168,8 @@ class NlsStream {
     _watchdog?.cancel();
     final socket = _socket;
     _socket = null;
-    if (socket != null)
+    if (socket != null) {
       unawaited(socket.close().then<void>((_) {}, onError: (_) {}));
+    }
   }
 }

@@ -31,7 +31,7 @@ Future<BranchTarget?> showBranchTargetSheet(
             final current = source?.projects.where((p) =>
                 thread.projectId != null ? p.id == thread.projectId : p.path == thread.cwd).firstOrNull;
             final projectName = current?.name ?? (thread.cwd.isEmpty ? '原项目' : thread.cwd);
-            final online = source?.online ?? true;
+            final online = source?.online ?? false;
             return ListView(
               shrinkWrap: true,
               children: [

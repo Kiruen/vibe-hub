@@ -6,9 +6,17 @@ class Attention {
   bool guardIncomplete = true;
   double min = .65, confirmMin = .85;
   int seconds = 12;
+  static final _sepRe = RegExp('[,，、]');
+  static final _alphaEndRe = RegExp(r'[a-zA-Z]$');
+  static final _trailPunctRe = RegExp(r'[。！？!?]+$');
+  static final _rangeOrScopeRe = RegExp(r'^(讨论范围|检索范围|范围|只看|仅看|恢复默认范围|重置范围)');
+  static final _followUpRe = RegExp(
+    r'^(再详细点|第[一二三四五六七八九1-9]个|还有呢|还有哪些|下一批|继续列出|继续列|更多任务|昨天|今天|前天|有哪些|列出来|展开|对不对|再说一遍|说重点|简短点|详细点)(呢|吗|吧)?$|^(那|那么|它|他|她|这个|刚才|再看|换成|近|最近|过去|为什么|怎么|还差|现在|做完|完成|继续|接着|只说|直接|你看一下|我问的是|我问的|帮我看|看一下|具体).{0,100}$',
+  );
+
   List<String> get names {
     final list = words
-        .split(RegExp('[,，、]'))
+        .split(_sepRe)
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
         .toList();
@@ -23,11 +31,11 @@ class Attention {
     final tokens = sorted.map(
       (word) =>
           RegExp.escape(word) +
-          (RegExp(r'[a-zA-Z]$').hasMatch(word) ? r'(?![a-zA-Z])' : ''),
+          (_alphaEndRe.hasMatch(word) ? r'(?![a-zA-Z])' : ''),
     );
     _cachedWords = words;
     return _wake = RegExp(
-      '^(?:' + tokens.join('|') + r')[\s，,。:：！!？?]*',
+      '^(?:${tokens.join('|')})[\\s，,。:：！!？?]*',
       caseSensitive: false,
     );
   }
@@ -51,6 +59,9 @@ class Attention {
     final woken = lastReason == '已唤醒，请继续说';
     wakeAt = previous;
     lastReason = reason;
+    if (accepted == '确认执行' && (confidence < 0 || confidence < confirmMin)) {
+      return false;
+    }
     return accepted != null || woken;
   }
 
@@ -65,7 +76,7 @@ class Attention {
     required bool pending,
     bool continuing = false,
   }) {
-    final s = raw.trim().replaceFirst(RegExp(r'[。！？!?]+$'), '');
+    final s = raw.trim().replaceFirst(_trailPunctRe, '');
     final addressed = wake.hasMatch(s);
     final q = s.replaceFirst(wake, '').trim();
     lastReason = '';
@@ -106,15 +117,14 @@ class Attention {
       return null;
     }
     if (continuing && !pending) return q;
-    if (RegExp(r'^(讨论范围|检索范围|范围|只看|仅看|恢复默认范围|重置范围)').hasMatch(q) ||
-        Utterance.cancels(q))
+    if (_rangeOrScopeRe.hasMatch(q) || Utterance.cancels(q)) {
       return q;
+    }
+    if (pending) {
+      lastReason = '待确认操作，请说确认执行或取消';
+      return null;
+    }
     lastReason = '未匹配追问';
-    if (pending) return null;
-    return RegExp(
-          r'^(再详细点|第[一二三四五六七八九1-9]个|还有呢|还有哪些|下一批|继续列出|继续列|更多任务|昨天|今天|前天|有哪些|列出来|展开|对不对|再说一遍|说重点|简短点|详细点)(呢|吗|吧)?$|^(那|那么|它|他|她|这个|刚才|再看|换成|近|最近|过去|为什么|怎么|还差|现在|做完|完成|继续|接着|只说|直接|你看一下|我问的是|我问的|帮我看|看一下|具体).{0,100}$',
-        ).hasMatch(q)
-        ? q
-        : null;
+    return _followUpRe.hasMatch(q) ? q : null;
   }
 }

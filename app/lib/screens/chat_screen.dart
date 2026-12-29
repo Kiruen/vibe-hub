@@ -30,8 +30,15 @@ import '../widgets/model_picker_quota.dart';
 import '../widgets/rich_markdown.dart';
 
 class ChatScreen extends StatefulWidget {
-  static String draftKey(String hostId, String threadId, String cwd, {bool chatGpt = false}) {
-    final tid = threadId.isEmpty ? '${chatGpt ? "chatgpt" : "new"}_${hostId}_$cwd' : threadId;
+  static String draftKey(
+    String hostId,
+    String threadId,
+    String cwd, {
+    bool chatGpt = false,
+    bool gemini = false,
+  }) {
+    final prefix = chatGpt ? 'chatgpt' : (gemini ? 'gemini' : 'new');
+    final tid = threadId.isEmpty ? '${prefix}_${hostId}_$cwd' : threadId;
     return 'vibe_draft_${hostId}_$tid';
   }
 
@@ -80,17 +87,25 @@ class _ClipTargetDialogState extends State<_ClipTargetDialog> {
     final threads = widget.threads.where((thread) =>
       '${thread.title} ${thread.hostId} ${thread.cwd}'.toLowerCase().contains(_query)).toList();
     return AlertDialog(
+      backgroundColor: const Color(0xFF1C1C1F),
       title: const Text('投送到对话', style: TextStyle(fontSize: 16)),
-      content: SizedBox(width: 320, height: 300, child: Column(children: [
-        TextField(decoration: const InputDecoration(hintText: '搜索对话', isDense: true, prefixIcon: Icon(Icons.search, size: 18)), onChanged: (value) => setState(() => _query = value.trim().toLowerCase())),
-        Expanded(child: threads.isEmpty ? const Center(child: Text('暂无匹配会话')) : ListView.builder(
-          itemCount: threads.length,
-          itemBuilder: (_, index) {
-            final thread = threads[index];
-            return ListTile(dense: true, title: Text(thread.title, maxLines: 1, overflow: TextOverflow.ellipsis), subtitle: Text(thread.hostId, maxLines: 1), onTap: () => Navigator.pop(context, thread));
-          },
-        )),
-      ])),
+      content: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: 320,
+          maxHeight: MediaQuery.sizeOf(context).height * 0.45,
+        ),
+        child: SizedBox(width: 320, child: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(decoration: const InputDecoration(hintText: '搜索对话', isDense: true, prefixIcon: Icon(Icons.search, size: 18)), onChanged: (value) => setState(() => _query = value.trim().toLowerCase())),
+          Flexible(child: threads.isEmpty ? const Center(child: Text('暂无匹配会话')) : ListView.builder(
+            shrinkWrap: true,
+            itemCount: threads.length,
+            itemBuilder: (_, index) {
+              final thread = threads[index];
+              return ListTile(dense: true, title: Text(thread.title, maxLines: 1, overflow: TextOverflow.ellipsis), subtitle: Text(thread.hostId, maxLines: 1), onTap: () => Navigator.pop(context, thread));
+            },
+          )),
+        ])),
+      ),
     );
   }
 }
@@ -108,26 +123,33 @@ class _ClipListDialogState extends State<_ClipListDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    backgroundColor: const Color(0xFF1C1C1F),
     title: const Text('剪贴板', style: TextStyle(fontSize: 16)),
-    content: SizedBox(width: 320, height: 280, child: _clips.isEmpty
-      ? const Center(child: Text('暂无保存的内容'))
-      : ListView.builder(itemCount: _clips.length, itemBuilder: (_, index) {
-          final clip = _clips[index];
-          return ListTile(
-            dense: true,
-            title: Text(clip.text.trim().isEmpty ? '附件' : clip.text, maxLines: 2, overflow: TextOverflow.ellipsis),
-            subtitle: Text([if (clip.source.isNotEmpty) clip.source, if (clip.attachments.isNotEmpty) '${clip.attachments.length} 个附件'].join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis),
-            onTap: () => Navigator.pop(context, clip),
-            trailing: IconButton(icon: const Icon(Icons.close, size: 16), tooltip: '删除', onPressed: () async {
-              try {
-                await DraftClipboard.shared.remove(clip.id);
-                if (mounted) setState(() => _clips.remove(clip));
-              } catch (error) {
-                if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败: $error')));
-              }
-            }),
-          );
-        })),
+    content: ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: 320,
+        maxHeight: MediaQuery.sizeOf(context).height * 0.42,
+      ),
+      child: SizedBox(width: 320, child: _clips.isEmpty
+        ? const Center(child: Text('暂无保存的内容'))
+        : ListView.builder(shrinkWrap: true, itemCount: _clips.length, itemBuilder: (_, index) {
+            final clip = _clips[index];
+            return ListTile(
+              dense: true,
+              title: Text(clip.text.trim().isEmpty ? '附件' : clip.text, maxLines: 2, overflow: TextOverflow.ellipsis),
+              subtitle: Text([if (clip.source.isNotEmpty) clip.source, if (clip.attachments.isNotEmpty) '${clip.attachments.length} 个附件'].join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis),
+              onTap: () => Navigator.pop(context, clip),
+              trailing: IconButton(icon: const Icon(Icons.close, size: 16), tooltip: '删除', onPressed: () async {
+                try {
+                  await DraftClipboard.shared.remove(clip.id);
+                  if (mounted) setState(() => _clips.remove(clip));
+                } catch (error) {
+                  if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败: $error')));
+                }
+              }),
+            );
+          })),
+    ),
   );
 }
 
@@ -145,8 +167,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String? _highlightedItemId;
 
   String get _draftStorageKey => ChatScreen.draftKey(
-    _activeHostId, _threadId, _isChatGptDraft ? widget.thread.cwd : _codexThread.cwd,
+    _activeHostId,
+    _threadId,
+    (_isChatGptDraft || _isGeminiDraft) ? widget.thread.cwd : _codexThread.cwd,
     chatGpt: _isChatGptDraft,
+    gemini: _isGeminiDraft,
   );
 
   Future<void> _restoreDraft() async {
@@ -158,8 +183,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (!mounted || generation != _draftGeneration || key != _draftStorageKey) return;
       final saved = prefs.getString(key);
       if (saved != null && saved.isNotEmpty && mounted && _inputCtrl.text.isEmpty) {
+        _inputCtrl.removeListener(_onDraftChanged);
         _inputCtrl.text = saved;
         _inputCtrl.selection = TextSelection.collapsed(offset: saved.length);
+        _inputCtrl.addListener(_onDraftChanged);
       }
       if (Platform.isAndroid) {
         final restored = await AttachmentDrafts.shared.load(key);
@@ -298,9 +325,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Future<void> _capture(String type) async {
     Navigator.pop(context);
     try {
-      final data = await mediaChannel.invokeMapMethod<String,dynamic>('capture', type);
-      if (data != null) _addFiles([PendingAttachment(kind: 'file',
-          name: data['name'], mime: data['mime'], bytes: data['bytes'])]);
+      final data = await mediaChannel.invokeMapMethod<String, dynamic>('capture', type);
+      final name = data?['name'];
+      final mime = data?['mime'];
+      final bytes = data?['bytes'];
+      if (name is String && mime is String && bytes is List<int>) {
+        _addFiles([PendingAttachment(kind: 'file', name: name, mime: mime, bytes: bytes)]);
+      } else if (data != null && mounted) {
+        setState(() => _error = '录制附件返回数据格式无效');
+      }
     } catch (e) {
       if (mounted) setState(() => _error = '录制附件失败: $e');
     }
@@ -315,9 +348,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (photos == null) return;
       final files = <PendingAttachment>[];
       for (final photo in photos) {
-        final bytes = await mediaChannel.invokeMethod<Uint8List>('imageBytes', photo['id']);
-        if (bytes != null) files.add(PendingAttachment(kind: 'image',
-          name: photo['name'], mime: photo['mime'], bytes: bytes));
+        final id = photo['id'];
+        final name = photo['name'];
+        final mime = photo['mime'];
+        if (id == null || name is! String || mime is! String) continue;
+        final bytes = await mediaChannel.invokeMethod<Uint8List>('imageBytes', id);
+        if (bytes != null) {
+          files.add(PendingAttachment(kind: 'image', name: name, mime: mime, bytes: bytes));
+        }
       }
       _addFiles(files);
     } catch (e) {
@@ -415,8 +453,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String? _selectedEffort; // null = host default
   String? _quotedReplyText;
   String? _quotedReplyAuthor;
-  int? _editingMessageIndex;
-
+  bool _isRouteCurrent = true;
+  int _emptyResyncTicks = 0;
 
   late String _threadId;
   late String _activeHostId;
@@ -424,7 +462,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   late bool _isChatGptDraft;
   late bool _isGeminiDraft;
   String? _chatGptConvId;
-  String? _chatGptParentMsgId;
   String? _geminiConvId;
   String? _geminiResponseId;
   String? _geminiChoiceId;
@@ -470,11 +507,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _livenessTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       if (!mounted || _threadId.isEmpty) return;
       if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
-          ModalRoute.of(context)?.isCurrent != true) {
+          !_isRouteCurrent) {
         return;
       }
       unawaited(_refreshQueue());
       if (_status == 'active') {
+        _emptyResyncTicks = 0;
         // Auto-resync silently if no event arrived for >6s while active (eliminates freeze/missed WS packets)
         if (DateTime.now().difference(_lastEventAt).inSeconds >= 6) {
           unawaited(_silentResync());
@@ -488,7 +526,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             !_isDraft &&
             widget.client.transportForHost(_activeHostId) !=
                 ActiveTransport.disconnected) {
-          unawaited(_silentResync());
+          _emptyResyncTicks++;
+          // Back off after initial checks so idle empty threads don't hammer the bridge forever.
+          if (_emptyResyncTicks <= 3 || _emptyResyncTicks % 15 == 0) {
+            unawaited(_silentResync());
+          }
         }
       }
     });
@@ -574,7 +616,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final canCancel = result['canCancel'] == true;
       final canWait = result['canWait'] == true;
       if (next.isEmpty && _queuedItems.isEmpty && _waitingQueueId == null &&
-          canStart == _queueCanStart && canSteer == _queueCanSteer && canCancel == _queueCanCancel) return;
+          canStart == _queueCanStart && canSteer == _queueCanSteer && canCancel == _queueCanCancel) {
+        return;
+      }
       setState(() {
         _queuedItems = next;
         _queueCanStart = canStart;
@@ -1003,10 +1047,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _loadingOlder = false;
       });
     } catch (e) {
-      if (mounted) setState(() {
-        _loadingOlder = false;
-        _error = '加载历史消息失败，请重试: $e';
-      });
+      if (mounted) {
+        setState(() {
+          _loadingOlder = false;
+          _error = '加载历史消息失败，请重试: $e';
+        });
+      }
     }
   }
 
@@ -1141,10 +1187,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Future<void> _pickFromGallery() async {
     Navigator.pop(context);
     try {
+      final remaining = 10 - _pendingAttachments.length;
+      if (remaining <= 0) {
+        if (mounted) setState(() => _error = '最多添加 10 个附件');
+        return;
+      }
       final files = await _imagePicker.pickMultiImage(imageQuality: 88);
       if (files.isEmpty || !mounted) return;
       final added = <PendingAttachment>[];
-      for (final f in files.take(10 - _pendingAttachments.length)) {
+      int skipped = 0;
+      for (final f in files.take(remaining)) {
+        final len = await f.length();
+        if (len <= 0 || len > 15 * 1024 * 1024) {
+          skipped++;
+          continue;
+        }
         final bytes = await f.readAsBytes();
         added.add(PendingAttachment(
           kind: 'image',
@@ -1153,8 +1210,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           bytes: bytes,
         ));
       }
-      _addFiles(added);
-      if (mounted && added.length < files.length) setState(() => _error = '最多添加 10 个附件，已添加 ${added.length} 张图片');
+      if (added.isNotEmpty) _addFiles(added);
+      if (mounted && (skipped > 0 || files.length > remaining)) {
+        setState(() => _error = '已添加 ${added.length} 张图片，其余超过数量或 15MB 限制');
+      }
     } catch (e) {
       if (mounted) setState(() => _error = '选择图片失败: $e');
     }
@@ -1163,9 +1222,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Future<void> _takePhoto() async {
     Navigator.pop(context);
     try {
+      if (_pendingAttachments.length >= 10) {
+        if (mounted) setState(() => _error = '最多添加 10 个附件');
+        return;
+      }
       final f = await _imagePicker.pickImage(
           source: ImageSource.camera, imageQuality: 88);
       if (f == null || !mounted) return;
+      final len = await f.length();
+      if (len <= 0 || len > 15 * 1024 * 1024) {
+        if (mounted) setState(() => _error = '照片为空或超过 15MB 限制');
+        return;
+      }
       final bytes = await f.readAsBytes();
       _addFiles([PendingAttachment(kind: 'image', name: f.name,
           mime: _guessMime(f.name), bytes: bytes)]);
@@ -1177,22 +1245,32 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Future<void> _pickFiles() async {
     Navigator.pop(context);
     try {
+      final remaining = 10 - _pendingAttachments.length;
+      if (remaining <= 0) {
+        if (mounted) setState(() => _error = '最多添加 10 个附件');
+        return;
+      }
       final res = await FilePicker.platform.pickFiles(
         allowMultiple: true,
         withData: false,
       );
       if (res == null || res.files.isEmpty || !mounted) return;
       final added = <PendingAttachment>[];
-      for (final f in res.files.take(10 - _pendingAttachments.length)) {
+      for (final f in res.files.take(remaining)) {
         if (f.size > 15 * 1024 * 1024) {
           if (mounted) setState(() => _error = '文件 ${f.name} 超过 15MB 限制');
           continue;
         }
         List<int>? bytes = f.bytes;
         if (bytes == null && f.path != null) {
-          bytes = await File(f.path!).readAsBytes();
+          final file = File(f.path!);
+          if (await file.length() > 15 * 1024 * 1024) {
+            if (mounted) setState(() => _error = '文件 ${f.name} 超过 15MB 限制');
+            continue;
+          }
+          bytes = await file.readAsBytes();
         }
-        if (bytes == null) continue;
+        if (bytes == null || bytes.isEmpty) continue;
         if (bytes.length > 15 * 1024 * 1024) {
           if (mounted) setState(() => _error = '文件 ${f.name} 超过 15MB 限制');
           continue;
@@ -1206,7 +1284,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           bytes: bytes,
         ));
       }
-      _addFiles(added);
+      if (added.isNotEmpty) _addFiles(added);
       if (mounted && added.length < res.files.length) setState(() => _error = '已添加 ${added.length} 个附件，其余超过数量或大小限制，或无法读取');
     } catch (e) {
       if (mounted) setState(() => _error = '选择文件失败: $e');
@@ -1641,6 +1719,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         final newId = (res['threadId'] ?? '').toString();
         final targetHost = _activeHostId;
         if (newId.isEmpty) throw Exception('未收到新会话 ID，请检查连接');
+        var snapshotApplied = false;
         if (newId.isNotEmpty) {
           _threadId = newId;
           if (newId.startsWith('t3:')) {
@@ -1651,16 +1730,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           }
           try {
             final snap = await widget.client.subscribeThread(targetHost, newId);
-            if (mounted) _applyResyncSnapshot(snap);
+            if (mounted) {
+              _applyResyncSnapshot(snap);
+              snapshotApplied = snap.status.isNotEmpty;
+            }
           } catch (_) {}
         }
         if (mounted) {
           setState(() {
-            _status = 'active';
-            if ((_title.isEmpty || _title == '新对话' || _title == '新 ChatGPT 对话') &&
+            if (!snapshotApplied) _status = 'active';
+            if ((_title.isEmpty ||
+                    _title == '新对话' ||
+                    _title == '新 ChatGPT 对话' ||
+                    _title == '新 Gemini 对话') &&
                 rawText.isNotEmpty) {
-              _title = rawText.length > 36
-                  ? '${rawText.substring(0, 36)}…'
+              _title = rawText.runes.length > 36
+                  ? '${String.fromCharCodes(rawText.runes.take(36))}…'
                   : rawText;
             }
           });
@@ -1714,7 +1799,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             _pendingMentions.clear();
             _quotedReplyText = null;
             _quotedReplyAuthor = null;
-            _editingMessageIndex = null;
           });
         }
       }
@@ -1773,18 +1857,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         final qs = (p.params['questions'] as List?) ?? const [];
         if (qs.isNotEmpty && qs.first is Map) {
           final index = _answers[p.id]?.length ?? 0;
-          final q0 = Map<String, dynamic>.from(qs[index] as Map);
-          final qText = (q0['question'] ?? q0['prompt'] ?? '请选择或回复').toString();
-          final opts = ((q0['options'] as List?) ?? const [])
-              .map((o) => o is Map ? (o['label'] ?? o['text'] ?? '').toString() : o.toString())
-              .where((s) => s.isNotEmpty)
-              .toList();
-          return QuickQuestionData(
-            id: p.id,
-            question: qText,
-            options: opts,
-            rpcPrompt: p,
-          );
+          if (index < qs.length && qs[index] is Map) {
+            final q0 = Map<String, dynamic>.from(qs[index] as Map);
+            final qText = (q0['question'] ?? q0['prompt'] ?? '请选择或回复').toString();
+            final opts = ((q0['options'] as List?) ?? const [])
+                .map((o) => o is Map ? (o['label'] ?? o['text'] ?? '').toString() : o.toString())
+                .where((s) => s.isNotEmpty)
+                .toList();
+            return QuickQuestionData(
+              id: p.id,
+              question: qText,
+              options: opts,
+              rpcPrompt: p,
+            );
+          }
         }
       } else if (p.method == 'item/commandExecution/requestApproval' ||
           p.method == 'item/fileChange/requestApproval') {
@@ -1792,9 +1878,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         final decisions = p.params['availableDecisions'];
         final canAccept = decisions == null ||
             (decisions is List && decisions.contains('accept'));
+        final provLabel = switch (_selectedProvider.toLowerCase()) {
+          'antigravity' => 'Antigravity',
+          't3' => 'T3',
+          'gemini' => 'Gemini',
+          _ => 'Codex',
+        };
         return QuickQuestionData(
           id: p.id,
-          question: 'Codex 请求授权：$cmd',
+          question: '$provLabel 请求授权：$cmd',
           options: [
             if (canAccept) '允许本次操作',
             if (canAccept && p.method == 'item/commandExecution/requestApproval')
@@ -1872,7 +1964,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (p.method == 'item/tool/requestUserInput') {
         final qs = (p.params['questions'] as List?) ?? const [];
         final responses = _answers.putIfAbsent(p.id, () => {});
-        final qid = (qs[responses.length] as Map)['id'].toString();
+        if (responses.length >= qs.length || qs[responses.length] is! Map) {
+          if (mounted) {
+            setState(() {
+              _dismissedQuestionIds.remove(q.id);
+              _error = '问题索引无效，请刷新会话后重试';
+            });
+          }
+          return;
+        }
+        final qid = (qs[responses.length] as Map)['id']?.toString() ?? '';
+        if (qid.isEmpty) {
+          if (mounted) {
+            setState(() {
+              _dismissedQuestionIds.remove(q.id);
+              _error = '问题缺少标识，请刷新会话后重试';
+            });
+          }
+          return;
+        }
         if (responses.length + 1 < qs.length) {
           setState(() {
             responses[qid] = answer;
@@ -1953,14 +2063,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (ModalRoute.isCurrentOf(context) == true) {
+    final isCurrent = ModalRoute.isCurrentOf(context) == true;
+    _isRouteCurrent = isCurrent;
+    if (isCurrent) {
       final fb = FloatingBallService.of(widget.client);
       final key = _isDraft || _threadId.isEmpty
           ? null
           : FloatingBallService.threadKey(_activeHostId, _threadId);
       if (fb.activeChatKey != key) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          if (mounted && _isRouteCurrent) {
             fb.activeChatKey = key;
           }
         });
@@ -2190,7 +2302,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final nextKey = ChatScreen.draftKey(next.hostId, '', next.cwd);
     final prefs = await SharedPreferences.getInstance();
     if (!mounted || !_isDraft || _isChatGptDraft || _sending || _restoringDraft ||
-        oldKey != _draftStorageKey) return;
+        oldKey != _draftStorageKey) {
+      return;
+    }
     void select() {
       if (_activeHostId != next.hostId) {
         _selectedModel = null;
@@ -2372,7 +2486,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             const SizedBox(width: 6),
                             Builder(builder: (_) {
                               final h = c.hosts[_activeHostId];
-                              final loggedIn = h?.chatgptLoggedIn == true;
+                              final online = h?.online == true;
+                              final loggedIn = online && h?.chatgptLoggedIn == true;
+                              final statusText = !online
+                                  ? '离线'
+                                  : (loggedIn ? '已登录' : '未登录');
                               return GestureDetector(
                                 onTap: _openChatGptHostPicker,
                                 child: Container(
@@ -2385,7 +2503,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                   child: Text(
-                                    '${c.hostShortLabel(_activeHostId)} · ${loggedIn ? "已登录" : "未登录"} ▾',
+                                    '${c.hostShortLabel(_activeHostId)} · $statusText ▾',
                                     style: TextStyle(
                                       color: loggedIn
                                           ? const Color(0xFF34D399)
@@ -2521,8 +2639,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     // Align(topCenter) + shrinkWrap: true + reverse: true:
     // Short threads stack naturally top-down like ChatGPT, while long threads still land at offset 0 (latest) in 0ms!
     final total = timeline.length + (hasTopHeader ? 1 : 0);
+    final indexById = <String, int>{
+      for (var i = 0; i < timeline.length; i++) timeline[i].id: i,
+    };
     final chatScale = widget.client.chatScale.clamp(0.5, 1.5);
-    final sysScale = View.of(context).platformDispatcher.textScaleFactor;
+    final sysScale = MediaQuery.textScalerOf(context).scale(1);
     return MediaQuery(
       data: MediaQuery.of(context).copyWith(
         textScaler: TextScaler.linear(sysScale * chatScale),
@@ -2539,8 +2660,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
         itemCount: total,
         findChildIndexCallback: (key) {
-          final index = timeline.indexWhere((e) => ValueKey(e.id) == key);
-          return index < 0 ? null : timeline.length - 1 - index;
+          if (key is! ValueKey<String>) return null;
+          final index = indexById[key.value];
+          return index == null ? null : timeline.length - 1 - index;
         },
         itemBuilder: (context, revIndex) {
         if (hasTopHeader && revIndex == total - 1) {
@@ -2929,12 +3051,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       ),
                     ),
                     if (isReasoning && item.text.trim().isNotEmpty)
-                      GestureDetector(
-                        onTap: () => _openToolDetailSheet(item, header),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 4),
-                          child: Icon(Icons.open_in_full_rounded,
-                              size: 12, color: Color(0xFF71717A)),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minWidth: 32, minHeight: 28),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(6),
+                          onTap: () => _openToolDetailSheet(item, header),
+                          child: const Center(
+                            child: Icon(Icons.open_in_full_rounded,
+                                size: 12, color: Color(0xFF71717A)),
+                          ),
                         ),
                       ),
                     if (hasBody)
@@ -3053,6 +3178,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               selectable: true,
               onTapLink: (text, href, title) => _handleMarkdownLink(text, href),
               onQuoteSelection: (picked) {
+                if (_isReadOnlyDuplicate) {
+                  _notifyReadOnly();
+                  return;
+                }
                 HapticFeedback.selectionClick();
                 setState(() {
                   _quotedReplyAuthor = '引用片段';
@@ -3140,12 +3269,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       icon: Icons.refresh_rounded,
                       tooltip: '重试上一条提问',
                       onTap: () {
-                        final idx = _items.indexOf(item);
+                        if (_isReadOnlyDuplicate) {
+                          _notifyReadOnly();
+                          return;
+                        }
+                        final source = _reading ?? _items;
+                        final idx = source.indexWhere((e) => e.id == item.id);
                         String? lastPrompt;
                         for (var i = idx - 1; i >= 0; i--) {
-                          if (_items[i].kind == 'user' &&
-                              _items[i].text.trim().isNotEmpty) {
-                            lastPrompt = _items[i].text.trim();
+                          if (source[i].kind == 'user' &&
+                              source[i].text.trim().isNotEmpty) {
+                            lastPrompt = source[i].text.trim();
                             break;
                           }
                         }
@@ -3179,8 +3313,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  String _formatItemTime(int unixSec) {
-    final dt = DateTime.fromMillisecondsSinceEpoch(unixSec * 1000).toLocal();
+  String _formatItemTime(int unixTs) {
+    final ms = unixTs > 1000000000000 ? unixTs : unixTs * 1000;
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
     final now = DateTime.now();
     final hh = dt.hour.toString().padLeft(2, '0');
     final mm = dt.minute.toString().padLeft(2, '0');
@@ -3201,12 +3336,98 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }) {
     return Tooltip(
       message: tooltip,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
         onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-          child: Icon(icon, size: 13.5, color: const Color(0xFF71717A)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 34, minHeight: 30),
+          child: Center(
+            child: Icon(icon, size: 14, color: const Color(0xFF71717A)),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showTextSelectionSheet(String text, {bool allowQuote = false}) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF141417),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (sctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(sctx).height * 0.78,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
+            child: SelectableText(
+              text,
+              contextMenuBuilder: (tctx, editableState) {
+                final value = editableState.textEditingValue;
+                final selected = value.selection.isCollapsed
+                    ? ''
+                    : value.selection.textInside(value.text).trim();
+                final buttons = List<ContextMenuButtonItem>.from(
+                    editableState.contextMenuButtonItems);
+                if (selected.isNotEmpty) {
+                  buttons.insert(
+                    0,
+                    ContextMenuButtonItem(
+                      label: '存为快捷指令',
+                      onPressed: () {
+                        ContextMenuController.removeAny();
+                        _saveQuickCommand(selected);
+                      },
+                    ),
+                  );
+                  buttons.insert(
+                    0,
+                    ContextMenuButtonItem(
+                      label: '加入笔记本',
+                      onPressed: () {
+                        ContextMenuController.removeAny();
+                        _addThreadNote(selected);
+                      },
+                    ),
+                  );
+                  if (allowQuote) {
+                    buttons.insert(
+                      0,
+                      ContextMenuButtonItem(
+                        label: '引用',
+                        onPressed: () {
+                          ContextMenuController.removeAny();
+                          Navigator.pop(sctx);
+                          if (_isReadOnlyDuplicate) {
+                            _notifyReadOnly();
+                            return;
+                          }
+                          setState(() {
+                            _quotedReplyAuthor = '引用片段';
+                            _quotedReplyText = selected;
+                          });
+                          _focusNode.requestFocus();
+                        },
+                      ),
+                    );
+                  }
+                }
+                return AdaptiveTextSelectionToolbar.buttonItems(
+                  anchors: editableState.contextMenuAnchors,
+                  buttonItems: buttons,
+                );
+              },
+              style: const TextStyle(
+                color: Color(0xFFF4F4F5),
+                fontSize: 15,
+                height: 1.55,
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -3253,79 +3474,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   style: TextStyle(color: Colors.white, fontSize: 15)),
               onTap: () {
                 Navigator.pop(ctx);
-                showModalBottomSheet(
-                  context: context,
-                  isScrollControlled: true,
-                  backgroundColor: const Color(0xFF141417),
-                  shape: const RoundedRectangleBorder(
-                    borderRadius:
-                        BorderRadius.vertical(top: Radius.circular(22)),
-                  ),
-                  builder: (sctx) => SafeArea(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxHeight: MediaQuery.of(sctx).size.height * 0.78,
-                      ),
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
-                        child: SelectableText(
-                          item.text,
-                          contextMenuBuilder: (tctx, editableState) {
-                            final value = editableState.textEditingValue;
-                            final selected = value.selection.isCollapsed
-                                ? ''
-                                : value.selection.textInside(value.text).trim();
-                            final buttons = List<ContextMenuButtonItem>.from(
-                                editableState.contextMenuButtonItems);
-                            if (selected.isNotEmpty) {
-                              buttons.insert(
-                                0,
-                                ContextMenuButtonItem(
-                                  label: '存为快捷指令',
-                                  onPressed: () {
-                                    ContextMenuController.removeAny();
-                                    _saveQuickCommand(selected);
-                                  },
-                                ),
-                              );
-                              buttons.insert(
-                                0,
-                                ContextMenuButtonItem(
-                                  label: '加入笔记本',
-                                  onPressed: () {
-                                    ContextMenuController.removeAny();
-                                    _addThreadNote(selected);
-                                  },
-                                ),
-                              );
-                            }
-                            return AdaptiveTextSelectionToolbar.buttonItems(
-                              anchors: editableState.contextMenuAnchors,
-                              buttonItems: buttons,
-                            );
-                          },
-                          style: const TextStyle(
-                            color: Color(0xFFF4F4F5),
-                            fontSize: 15.5,
-                            height: 1.55,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                );
+                _showTextSelectionSheet(item.text);
               },
             ),
-            ListTile(
-              leading: const Icon(Icons.edit_outlined,
-                  color: Colors.white, size: 20),
-              title: const Text('从此处编辑回退',
-                  style: TextStyle(color: Colors.white, fontSize: 15)),
-              onTap: () {
-                Navigator.pop(ctx);
-                _confirmEditRollback(item);
-              },
-            ),
+            if (!_isReadOnlyDuplicate &&
+                !_sending &&
+                !_threadId.startsWith('t3:'))
+              ListTile(
+                leading: const Icon(Icons.edit_outlined,
+                    color: Colors.white, size: 20),
+                title: const Text('从此处编辑回退',
+                    style: TextStyle(color: Colors.white, fontSize: 15)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _confirmEditRollback(item);
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.bookmark_add_outlined,
                   color: Color(0xFFF59E0B), size: 20),
@@ -3368,12 +3532,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _confirmEditRollback(ChatItem item) async {
-    final idx = _items.indexOf(item);
+    final source = _reading ?? _items;
+    final idx = source.indexWhere((e) => e.id == item.id);
     if (idx < 0) return;
     // Count how many user turns from this item to the end of the chat
     int numTurns = 0;
-    for (var i = idx; i < _items.length; i++) {
-      if (_items[i].kind == 'user') numTurns++;
+    for (var i = idx; i < source.length; i++) {
+      if (source[i].kind == 'user') numTurns++;
     }
     if (numTurns <= 0) numTurns = 1;
 
@@ -3428,10 +3593,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
       if (!mounted) return;
       setState(() {
-        final curIdx = _items.indexOf(item);
+        final curIdx = _items.indexWhere((e) => e.id == item.id);
         if (curIdx >= 0) {
           _items.removeRange(curIdx, _items.length);
         }
+        _reading = null;
         _status = 'idle';
       });
       _inputCtrl.text = item.text;
@@ -3455,7 +3621,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final source = widget.client.hosts[sourceId]?.threads[threadId] ?? _codexThread;
     final target = await showBranchTargetSheet(context, widget.client, sourceId, source);
     if (!mounted || target == null || _forking ||
-        _threadId != threadId || _activeHostId != sourceId) return;
+        _threadId != threadId || _activeHostId != sourceId) {
+      return;
+    }
     final items = _reading ?? _items;
     final idx = items.indexWhere((m) => m.id == item.id);
     if (idx < 0) {
@@ -3625,7 +3793,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         id: newId,
         hostId: _activeHostId,
         title: '[T3] ${_title.isEmpty ? "新对话" : _title}',
-        preview: draftText.isNotEmpty ? draftText : content.substring(0, content.length > 120 ? 120 : content.length),
+        preview: draftText.isNotEmpty
+            ? draftText
+            : (content.runes.length > 120
+                ? String.fromCharCodes(content.runes.take(120))
+                : content),
         cwd: _codexThread.cwd,
         projectId: _codexThread.projectId,
         pinned: false,
@@ -3675,7 +3847,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     latestBranchTarget ??= items.isNotEmpty ? items.last : null;
     final hasThread = _threadId.isNotEmpty && !_isDraft;
-    final hasTranscript = _buildTranscriptText().isNotEmpty;
+    final hasTranscript = items.any(
+      (m) => (m.kind == 'user' || m.kind == 'assistant') && m.text.trim().isNotEmpty,
+    );
     final hasComposerContent = _inputCtrl.text.trim().isNotEmpty ||
         _pendingAttachments.isNotEmpty ||
         _pendingMentions.isNotEmpty ||
@@ -3793,6 +3967,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       _quotedReplyText = null;
                       _quotedReplyAuthor = null;
                     });
+                    _saveAttachments();
+                    _flushDraft();
                   },
                 ),
             ],
@@ -3833,12 +4009,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   style: TextStyle(color: Colors.white, fontSize: 15)),
               onTap: () {
                 Navigator.pop(ctx);
-                final idx = _items.indexOf(item);
+                if (_isReadOnlyDuplicate) {
+                  _notifyReadOnly();
+                  return;
+                }
+                final source = _reading ?? _items;
+                final idx = source.indexWhere((e) => e.id == item.id);
                 String? lastPrompt;
                 for (var i = idx - 1; i >= 0; i--) {
-                  if (_items[i].kind == 'user' &&
-                      _items[i].text.trim().isNotEmpty) {
-                    lastPrompt = _items[i].text.trim();
+                  if (source[i].kind == 'user' &&
+                      source[i].text.trim().isNotEmpty) {
+                    lastPrompt = source[i].text.trim();
                     break;
                   }
                 }
@@ -3902,82 +4083,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   style: TextStyle(color: Colors.white, fontSize: 14.5)),
               onTap: () {
                 Navigator.pop(ctx);
-                showModalBottomSheet(
-                  context: context,
-                  isScrollControlled: true,
-                  backgroundColor: const Color(0xFF141417),
-                  shape: const RoundedRectangleBorder(
-                    borderRadius:
-                        BorderRadius.vertical(top: Radius.circular(22)),
-                  ),
-                  builder: (sctx) => SafeArea(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxHeight: MediaQuery.of(sctx).size.height * 0.78,
-                      ),
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
-                        child: SelectableText(
-                          item.text,
-                          contextMenuBuilder: (tctx, editableState) {
-                            final value = editableState.textEditingValue;
-                            final selected = value.selection.isCollapsed
-                                ? ''
-                                : value.selection.textInside(value.text).trim();
-                            final buttons = List<ContextMenuButtonItem>.from(
-                                editableState.contextMenuButtonItems);
-                            if (selected.isNotEmpty) {
-                              buttons.insert(
-                                0,
-                                ContextMenuButtonItem(
-                                  label: '存为快捷指令',
-                                  onPressed: () {
-                                    ContextMenuController.removeAny();
-                                    _saveQuickCommand(selected);
-                                  },
-                                ),
-                              );
-                              buttons.insert(
-                                0,
-                                ContextMenuButtonItem(
-                                  label: '加入笔记本',
-                                  onPressed: () {
-                                    ContextMenuController.removeAny();
-                                    _addThreadNote(selected);
-                                  },
-                                ),
-                              );
-                              buttons.insert(
-                                0,
-                                ContextMenuButtonItem(
-                                  label: '引用',
-                                  onPressed: () {
-                                    ContextMenuController.removeAny();
-                                    Navigator.pop(sctx);
-                                    setState(() {
-                                      _quotedReplyAuthor = '引用片段';
-                                      _quotedReplyText = selected;
-                                    });
-                                    _focusNode.requestFocus();
-                                  },
-                                ),
-                              );
-                            }
-                            return AdaptiveTextSelectionToolbar.buttonItems(
-                              anchors: editableState.contextMenuAnchors,
-                              buttonItems: buttons,
-                            );
-                          },
-                          style: const TextStyle(
-                            color: Color(0xFFF4F4F5),
-                            fontSize: 15,
-                            height: 1.55,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                );
+                _showTextSelectionSheet(item.text, allowQuote: true);
               },
             ),
             const SizedBox(height: 6),
@@ -4007,7 +4113,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final uri = Uri.parse(
         '$base/t3-html?id=${Uri.encodeQueryComponent(attId)}&token=${Uri.encodeQueryComponent(widget.client.token)}',
       );
-      await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
+      try {
+        final launched = await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
+        if (!launched && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('无法打开交互式 HTML 图表')),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('打开 HTML 图表失败：$e')),
+          );
+        }
+      }
       return;
     }
 
@@ -4017,10 +4136,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         link.startsWith('mailto:')) {
       final uri = Uri.tryParse(link);
       if (uri != null) {
-        final launched =
-            await launchUrl(uri, mode: LaunchMode.externalApplication);
-        if (!launched && mounted) {
-          _copyText(link);
+        try {
+          final launched =
+              await launchUrl(uri, mode: LaunchMode.externalApplication);
+          if (!launched && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('无法打开链接，已复制到剪贴板')),
+            );
+            _copyText(link);
+          }
+        } catch (_) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('打开链接失败，已复制到剪贴板')),
+            );
+            _copyText(link);
+          }
         }
       }
       return;
@@ -4032,9 +4163,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final targetId = uri?.host.isNotEmpty == true
           ? uri!.host
           : link.replaceFirst('thread://', '').split('?').first;
-      final target = widget.client.allThreads
-          .where((t) => t.id == targetId)
+      final hostMatches = widget.client.allThreads
+          .where((t) => t.id == targetId && t.hostId == _activeHostId)
           .firstOrNull;
+      final target = hostMatches ??
+          widget.client.allThreads.where((t) => t.id == targetId).firstOrNull;
       if (target != null && mounted) {
         Navigator.of(context).push(
           MaterialPageRoute(
@@ -4263,16 +4396,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  int _quotaBannerSnoozedUntilMs = 0;
+  final Map<String, int> _quotaBannerSnoozedByHost = {};
 
   Widget _buildQuotaLimitBanner() {
     final q = widget.client.getCachedHostQuota(_activeHostId);
     if (q == null) return const SizedBox.shrink();
-    final codex = q['codex'];
-    if (codex is! Map) return const SizedBox.shrink();
+    final provKey = _selectedProvider == 'antigravity'
+        ? 'antigravity'
+        : (_selectedProvider == 'gemini' ? 'gemini' : 'codex');
+    final provQuota = q[provKey] ?? q['codex'];
+    if (provQuota is! Map) return const SizedBox.shrink();
     Map? hit;
     for (final key in ['primary', 'secondary']) {
-      final w = codex[key];
+      final w = provQuota[key];
       if (w is Map) {
         final pct = (w['usedPercent'] is num)
             ? (w['usedPercent'] as num).toDouble()
@@ -4292,15 +4428,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       resetMs = DateTime.tryParse(rawReset)?.millisecondsSinceEpoch ?? 0;
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (_quotaBannerSnoozedUntilMs > nowMs &&
-        (resetMs == 0 || _quotaBannerSnoozedUntilMs >= resetMs - 60000)) {
+    final snoozedUntil = _quotaBannerSnoozedByHost[_activeHostId] ?? 0;
+    if (snoozedUntil > nowMs &&
+        (resetMs == 0 || snoozedUntil >= resetMs - 60000)) {
       return const SizedBox.shrink();
     }
     String resetLabel = '即将重置';
     if (resetMs > 0) {
       final dt = DateTime.fromMillisecondsSinceEpoch(resetMs).toLocal();
-      resetLabel =
-          '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')} 重置';
+      final now = DateTime.now();
+      final hhmm =
+          '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+      final sameDay =
+          dt.year == now.year && dt.month == now.month && dt.day == now.day;
+      resetLabel = sameDay
+          ? '$hhmm 重置'
+          : '${dt.month}-${dt.day.toString().padLeft(2, '0')} $hhmm 重置';
     }
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 4, 16, 2),
@@ -4354,7 +4497,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           ),
           GestureDetector(
             onTap: () => setState(() {
-              _quotaBannerSnoozedUntilMs =
+              _quotaBannerSnoozedByHost[_activeHostId] =
                   resetMs > nowMs ? resetMs : nowMs + 3600000;
             }),
             child: const Padding(
@@ -4376,10 +4519,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Widget _buildPendingAttachmentsBar() {
     if (_pendingAttachments.isEmpty) return const SizedBox.shrink();
     return Container(
-      height: 70,
+      height: 78,
       margin: const EdgeInsets.fromLTRB(14, 0, 14, 6),
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.only(top: 6, right: 6),
         itemCount: _pendingAttachments.length,
         separatorBuilder: (_, __) => const SizedBox(width: 8),
         itemBuilder: (_, idx) {
@@ -4687,10 +4831,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (it.kind == 'tool') runningTools.add(it);
       if (latestReasoning == null &&
           it.kind == 'reasoning' &&
-          !_isHandoffReasoning(it))
+          !_isHandoffReasoning(it)) {
         latestReasoning = it;
-      if (latestAssistant == null && it.kind == 'assistant')
+      }
+      if (latestAssistant == null && it.kind == 'assistant') {
         latestAssistant = it;
+      }
     }
     int completedTools = 0;
     int userMsgCnt = 0;
@@ -5362,8 +5508,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
 
     bool showModelList = true;
-    String activeTab = _selectedProvider == 'antigravity' ? 'antigravity' : 'codex';
+    String activeTab = _selectedProvider == 'antigravity'
+        ? 'antigravity'
+        : (_isChatGptDraft ? 'codex' : 'codex');
     String modelQuery = '';
+    bool providersFailed = false;
+    bool fetchingProviders = false;
 
     showModalBottomSheet(
       context: context,
@@ -5374,15 +5524,26 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ),
       builder: (_) => StatefulBuilder(
         builder: (ctx, setModalState) {
-          if (loadingProviders) {
-            loadingProviders = false;
-            widget.client
-                .fetchHostProviders(hostId)
-                .then((fetched) {
+          void fetchNow() {
+            if (fetchingProviders) return;
+            fetchingProviders = true;
+            providersFailed = false;
+            widget.client.fetchHostProviders(hostId).then((fetched) {
+              fetchingProviders = false;
               if (ctx.mounted) {
                 setModalState(() => providers = fetched);
               }
-            }).catchError((_) {});
+            }).catchError((_) {
+              fetchingProviders = false;
+              if (ctx.mounted) {
+                setModalState(() => providersFailed = true);
+              }
+            });
+          }
+
+          if (loadingProviders) {
+            loadingProviders = false;
+            fetchNow();
           }
 
           Map<String, dynamic>? findProvider(String id) =>
@@ -5570,11 +5731,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           onPressed: () {
                             HapticFeedback.selectionClick();
                             setState(() {
-                              _selectedProvider = 'codex';
                               _selectedModel = null;
                               _selectedEffort = null;
                             });
-                            setModalState(() => activeTab = 'codex');
+                            setModalState(() => activeTab =
+                                _selectedProvider == 'antigravity'
+                                    ? 'antigravity'
+                                    : 'codex');
                           },
                           icon: const Icon(Icons.restart_alt_rounded),
                         ),
@@ -5703,7 +5866,41 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         child: ListView(
                           shrinkWrap: true,
                           children: [
-                            if (activeTab == 'codex' && modelQuery.isEmpty)
+                            if (providersFailed && displayModels.isEmpty)
+                              Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 16),
+                                child: Column(
+                                  children: [
+                                    const Text(
+                                      '拉取主机模型列表失败',
+                                      style: TextStyle(
+                                          color: Color(0xFFFCA5A5),
+                                          fontSize: 13),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    TextButton.icon(
+                                      onPressed: () {
+                                        setModalState(() => fetchNow());
+                                      },
+                                      icon: const Icon(Icons.refresh_rounded,
+                                          size: 16),
+                                      label: const Text('重试'),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            else if (fetchingProviders &&
+                                displayModels.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.symmetric(vertical: 20),
+                                child: Center(
+                                  child: CodexArcSpinner(size: 20),
+                                ),
+                              ),
+                            if ((activeTab == 'codex' ||
+                                    activeTab == 'antigravity') &&
+                                modelQuery.isEmpty)
                               ListTile(
                                 dense: true,
                                 contentPadding: const EdgeInsets.symmetric(
@@ -5713,7 +5910,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   style: TextStyle(
                                       color: Colors.white, fontSize: 14.5),
                                 ),
-                                trailing: _selectedProvider == 'codex' &&
+                                trailing: _selectedProvider == activeTab &&
                                         _selectedModel == null
                                     ? const Icon(Icons.check_rounded,
                                         color: Color(0xFF38BDF8), size: 18)
@@ -5721,9 +5918,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 onTap: () {
                                   HapticFeedback.selectionClick();
                                   setState(() {
-                                    _selectedProvider = 'codex';
+                                    _selectedProvider = activeTab;
                                     _selectedModel = null;
                                     _selectedEffort = null;
+                                    if (activeTab == 'antigravity') {
+                                      _isChatGptDraft = false;
+                                      _isGeminiDraft = false;
+                                    }
                                   });
                                   Navigator.pop(ctx);
                                 },
@@ -5810,6 +6011,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   setState(() {
                                     _selectedProvider = pid;
                                     _selectedModel = slug;
+                                    if (pid == 'antigravity' && _isChatGptDraft) {
+                                      _isChatGptDraft = false;
+                                    }
                                     // Auto-apply this model's most-used reasoning effort!
                                     if (prefEffort != null &&
                                         mEfforts.contains(prefEffort)) {
@@ -5833,37 +6037,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
           );
         },
-      ),
-    );
-  }
-
-  Widget _choiceChip({
-    required String label,
-    required bool selected,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          color: selected ? const Color(0xFF2B2B34) : const Color(0xFF1C1C20),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: selected
-                ? const Color(0xFFA5B4FC)
-                : const Color(0xFF2D2D33),
-            width: 0.9,
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: selected ? Colors.white : const Color(0xFFA1A1AA),
-            fontSize: 13,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
-          ),
-        ),
       ),
     );
   }
@@ -5919,6 +6092,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 heightFactor: 1,
                 child: Text(
                   label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     color: onTap == null ? ink.withValues(alpha: 0.55) : ink,
@@ -6116,46 +6291,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             ),
           ),
-        if (_editingMessageIndex != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
-              decoration: BoxDecoration(
-                color: const Color(0xFF2D210E),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: const Color(0xFFF59E0B), width: 0.7),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.history_rounded,
-                      size: 16, color: Color(0xFFFBBF24)),
-                  const SizedBox(width: 8),
-                  const Expanded(
-                    child: Text(
-                      '正在编辑消息 · 发送后将回退该节点之后的回复',
-                      style: TextStyle(
-                        color: Color(0xFFFDE68A),
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                  GestureDetector(
-                    onTap: () {
-                      setState(() => _editingMessageIndex = null);
-                      _inputCtrl.clear();
-                    },
-                    child: const Padding(
-                      padding: EdgeInsets.all(4),
-                      child: Icon(Icons.close_rounded,
-                          size: 16, color: Color(0xFFFBBF24)),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
         if (_quotedReplyText != null && _quotedReplyText!.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
@@ -6243,7 +6378,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: TextField(
                     controller: _inputCtrl,
-                    readOnly: _sending || _restoringDraft || readOnlyDup,
+                    readOnly: _sending || _restoringDraft || _releasingWriter || readOnlyDup,
                     focusNode: _focusNode,
                     minLines: 1,
                     maxLines: 6,
@@ -6253,7 +6388,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       isDense: true,
                       hintText: readOnlyDup
                           ? '已由 T3 接管，仅可查看'
-                          : (_status == 'active' ? '补充指令' : '回复 Codex'),
+                          : (_status == 'active'
+                              ? '补充指令'
+                              : _isGeminiDraft || _geminiConvId != null
+                                  ? '回复 Gemini'
+                                  : _isChatGptDraft || _chatGptConvId != null
+                                      ? '回复 ChatGPT'
+                                      : _threadId.startsWith('t3:') ||
+                                              _selectedProvider == 't3'
+                                          ? '回复 T3'
+                                          : _selectedProvider == 'antigravity'
+                                              ? '回复 Antigravity'
+                                              : '回复 Codex'),
                       hintStyle: const TextStyle(
                         color: Color(0xFF8E8E93),
                         fontSize: 15,

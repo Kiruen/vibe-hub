@@ -4,13 +4,20 @@ class Utterance {
   double _confidence = -1;
   double get confidence => _confidence;
   static final _end = RegExp(r'[，。！？；,.!? ]+$');
+  static final _incompleteRe = RegExp(
+    r'(我记得有一个任务是|有个任务是|有一个任务是|我想问|我想说|我想知道|我想看|帮我|请帮我看一下|那个|就是|然后|还有一个|是关于|关于|因为|比如|以及|(?<!饱)和|被|手机上|电脑上|机器上|服务器上)$',
+  );
+  static final _noisePunctRe = RegExp(r'[\s，,。！？、.!?；;：:…]');
+  static final _repeatNoiseRe = RegExp(r'^(.{1,5})\1{2,}$');
+  static final _digitsOnlyRe = RegExp(r'^\d+$');
+  static final _cancelsRe = RegExp(r'^(?:(?:请|帮我)?取消|算了|不用了|不要)$');
+  static final _echoNormRe = RegExp(r'[^a-z0-9\u3400-\u9fff]');
 
   String get text => _text;
   bool get isEmpty => _text.isEmpty;
   bool get incomplete => isIncomplete(_text);
-  static bool isIncomplete(String text) => RegExp(
-    r'(我记得有一个任务是|有个任务是|有一个任务是|我想问|我想说|我想知道|我想看|帮我|请帮我看一下|那个|就是|然后|还有一个|是关于|关于|因为|比如|以及|(?<!饱)和|被|手机上|电脑上|机器上|服务器上)$',
-  ).hasMatch(text.replaceFirst(_end, ''));
+  static bool isIncomplete(String text) =>
+      _incompleteRe.hasMatch(text.replaceFirst(_end, ''));
 
   void add(String value, {double confidence = -1}) {
     final next = value.trim();
@@ -38,9 +45,10 @@ class Utterance {
   );
 
   static bool noise(String text) {
-    final value = text.replaceAll(RegExp(r'[\s，,。！？、.!?；;：:…]'), '');
+    final value = text.replaceAll(_noisePunctRe, '');
     if (value.isEmpty || _nonTask.hasMatch(value)) return true;
-    return RegExp(r'^(.{1,5})\1{2,}$').hasMatch(value);
+    if (_digitsOnlyRe.hasMatch(value)) return false;
+    return _repeatNoiseRe.hasMatch(value);
   }
 
   static String _append(String previous, String next) {
@@ -53,23 +61,23 @@ class Utterance {
     return '$first，$next';
   }
 
-  static bool cancels(String text) => RegExp(
-    r'^(?:(?:请|帮我)?取消|算了|不用了|不要)$',
-  ).hasMatch(text.replaceFirst(_end, ''));
+  static bool cancels(String text) =>
+      _cancelsRe.hasMatch(text.replaceFirst(_end, ''));
 
   static String mergeRequest(String previous, String next) {
     if (previous.isEmpty ||
         cancels(next) ||
         next.startsWith('我问的是') ||
         next.startsWith('不是这个') ||
-        next.startsWith('换一个'))
+        next.startsWith('换一个')) {
       return next;
+    }
     return _append(previous, next);
   }
 
   static bool echoes(String recognized, String reply) {
     String normalize(String value) =>
-        value.toLowerCase().replaceAll(RegExp(r'[^a-z0-9\u3400-\u9fff]'), '');
+        value.toLowerCase().replaceAll(_echoNormRe, '');
     final input = normalize(recognized), output = normalize(reply);
     if (input.isEmpty) return true;
     if (input.length < 3) return output.contains(input);

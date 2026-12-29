@@ -32,6 +32,17 @@ class _CodexArcSpinnerState extends State<CodexArcSpinner>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final disable = MediaQuery.disableAnimationsOf(context);
+    if (disable && _controller.isAnimating) {
+      _controller.stop();
+    } else if (!disable && !_controller.isAnimating) {
+      _controller.repeat();
+    }
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     super.dispose();
@@ -39,22 +50,32 @@ class _CodexArcSpinnerState extends State<CodexArcSpinner>
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: widget.size,
-      height: widget.size,
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (_, __) {
-          return Transform.rotate(
-            angle: _controller.value * 2 * math.pi,
-            child: CustomPaint(
-              painter: _ArcPainter(
-                color: widget.color,
-                strokeWidth: widget.strokeWidth,
-              ),
-            ),
-          );
-        },
+    final disable = MediaQuery.disableAnimationsOf(context);
+    final paint = CustomPaint(
+      painter: _ArcPainter(
+        color: widget.color,
+        strokeWidth: widget.strokeWidth,
+      ),
+    );
+    return Semantics(
+      label: '加载中',
+      child: RepaintBoundary(
+        child: SizedBox(
+          width: widget.size,
+          height: widget.size,
+          child: disable
+              ? paint
+              : AnimatedBuilder(
+                  animation: _controller,
+                  builder: (_, child) {
+                    return Transform.rotate(
+                      angle: _controller.value * 2 * math.pi,
+                      child: child,
+                    );
+                  },
+                  child: paint,
+                ),
+        ),
       ),
     );
   }

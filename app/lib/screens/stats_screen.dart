@@ -176,7 +176,8 @@ class _StatsScreenState extends State<StatsScreen> {
         final hu = _toInt(totals['userMessages']);
         final ha = _toInt(totals['assistantMessages']);
         final ht = _toInt(totals['threads'], fallback: localThreads.length);
-        final hact = localThreads.isEmpty ? _toInt(totals['activeThreads'])
+        final hact = totals.containsKey('activeThreads') && totals['activeThreads'] != null
+            ? _toInt(totals['activeThreads'])
             : localThreads.where((t) => t.isActive).length;
         final hpin = _toInt(totals['pinnedThreads'],
             fallback: localThreads.where((t) => t.pinned).length);
@@ -322,6 +323,7 @@ class _StatsScreenState extends State<StatsScreen> {
           threads: localThreads.length,
           messages: h.messageCount,
           tokens: 0,
+          isFallback: true,
         ));
       }
     }
@@ -546,7 +548,7 @@ class _StatsScreenState extends State<StatsScreen> {
       if (_tokenThreads > 0 && _detailedThreads > 0) '明细覆盖 ${_fmtNum(_detailedThreads)}/${_fmtNum(_tokenThreads)} 个会话',
       if (_cacheRateInput > 0) '缓存命中率 ${(_cacheRateRead * 100 / _cacheRateInput).toStringAsFixed(1)}%',
     ];
-    return parts.isEmpty ? '已读取的 Codex 用量记录' : parts.join(' · ');
+    return parts.isEmpty ? '已读取的各引擎用量记录' : parts.join(' · ');
   }
 
   List<({String key, String name, int tokens, Color color, String note})> get _tokenStages => [
@@ -657,7 +659,53 @@ class _StatsScreenState extends State<StatsScreen> {
     );
   }
 
-  Widget _buildOverviewTab(String avgPerThread, String replyRatio) {
+  Widget _buildStatusBanner() {
+    if (_error == null) return const SizedBox.shrink();
+    final isWarning = _hostSummaries.isEmpty || _hostsResponded > 0;
+    final bgColor = isWarning ? const Color(0xFF2B2412) : const Color(0xFF3B1A1F);
+    final borderColor = isWarning
+        ? const Color(0xFFFBBF24).withValues(alpha: 0.35)
+        : const Color(0xFFF87171).withValues(alpha: 0.35);
+    final textColor = isWarning ? const Color(0xFFFDE68A) : const Color(0xFFFEE2E2);
+    final iconColor = isWarning ? const Color(0xFFFBBF24) : const Color(0xFFF87171);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor, width: 0.8),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            isWarning ? Icons.info_outline_rounded : Icons.error_outline_rounded,
+            size: 16,
+            color: iconColor,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _error!,
+              style: TextStyle(color: textColor, fontSize: 12.5),
+            ),
+          ),
+          TextButton(
+            onPressed: _loading ? null : _loadStats,
+            style: TextButton.styleFrom(
+              foregroundColor: iconColor,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              minimumSize: const Size(0, 32),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: const Text('重试', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRefreshableList(List<Widget> children) {
     return RefreshIndicator(
       color: const Color(0xFF2DD4BF),
       backgroundColor: const Color(0xFF18181C),
@@ -665,132 +713,157 @@ class _StatsScreenState extends State<StatsScreen> {
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
-        children: [
-          if (_error != null)
-            Container(
-              margin: const EdgeInsets.only(bottom: 12),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: const Color(0xFF3B1A1F),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Text(_error!, style: const TextStyle(color: Color(0xFFFEE2E2), fontSize: 12.5)),
-            ),
-          Row(
-            children: [
-              _heroCard(
-                title: '累计消息',
-                value: _totalMessages > 0 ? _fmtNum(_totalMessages) : '—',
-                sub: _userMessages + _assistantMessages > 0
-                    ? '问 ${_fmtNum(_userMessages)} · 答 ${_fmtNum(_assistantMessages)}'
-                    : '实时聚合',
-                accent: const Color(0xFF2DD4BF),
-                icon: Icons.chat_bubble_outline_rounded,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: GestureDetector(
-                  onTap: _showTokenBreakdownSheet,
-                  child: Row(
-                    children: [
-                      _heroCard(
-                        title: 'Token 总消耗',
-                        value: _tokensUsed > 0 ? _fmtTokens(_tokensUsed) : '—',
-                        sub: _tokensUsed > 0 ? '点击查看阶段明细 ›' : '等待 Bridge 统计',
-                        accent: const Color(0xFFFBBF24),
-                        icon: Icons.bolt_rounded,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              _miniKpi('对话', _fmtNum(_totalThreads), const Color(0xFFA5B4FC)),
-              const SizedBox(width: 8),
-              _miniKpi('运行中', '$_activeThreads', const Color(0xFF34D399)),
-              const SizedBox(width: 8),
-              _miniKpi('项目', _fmtNum(_totalProjects), const Color(0xFF60A5FA)),
-              const SizedBox(width: 8),
-              _miniKpi('均句/会话', avgPerThread, const Color(0xFFF472B6)),
-            ],
-          ),
-          if (_hasTokenDetail) ...[
-            const SizedBox(height: 14),
-            _sectionCard(
-              title: 'Token 阶段明细',
-              subtitle: _tokenCoverage,
-              child: _buildTokenStages(),
-            ),
-          ],
-          const SizedBox(height: 14),
-          if (_providers.isNotEmpty) ...[
-            _sectionCard(
-              title: 'Provider 分布',
-              subtitle: '问答比 $replyRatio · 共 ${_providers.length} 种 Provider',
-              child: _buildRankBars(_providers, const [
-                Color(0xFF2DD4BF),
-                Color(0xFF60A5FA),
-                Color(0xFFA5B4FC),
-                Color(0xFFFBBF24),
-                Color(0xFFF472B6),
-              ]),
-            ),
-            const SizedBox(height: 14),
-          ],
-          _sectionCard(
-            title: '主机明细',
-            subtitle: '在线 $_onlineHosts/${_hostSummaries.length} · 实时统计已接入 $_hostsResponded 台 · 置顶 $_pinnedThreads',
-            child: Column(
-              children: _hostSummaries.map((h) {
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 6),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 8,
-                        height: 8,
-                        decoration: BoxDecoration(
-                          color: h.online ? const Color(0xFF34D399) : const Color(0xFF71717A),
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          h.name,
-                          style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w500),
-                        ),
-                      ),
-                      Text(
-                        '${h.projects}项目 · ${h.threads}对话'
-                        '${h.messages > 0 ? ' · ${_fmtNum(h.messages)}句' : ''}'
-                        '${h.tokens > 0 ? ' · ${_fmtTokens(h.tokens)}' : ''}',
-                        style: const TextStyle(
-                          color: Color(0xFFA1A1AA),
-                          fontSize: 11.5,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              }).toList(),
-            ),
-          ),
-        ],
+        children: children,
       ),
     );
   }
 
+  Widget _buildOverviewTab(String avgPerThread, String replyRatio) {
+    return _buildRefreshableList([
+      _buildStatusBanner(),
+      Row(
+        children: [
+          _heroCard(
+            title: '累计消息',
+            value: _totalMessages > 0 ? _fmtNum(_totalMessages) : '—',
+            sub: _userMessages + _assistantMessages > 0
+                ? '问 ${_fmtNum(_userMessages)} · 答 ${_fmtNum(_assistantMessages)}'
+                : '实时聚合',
+            accent: const Color(0xFF2DD4BF),
+            icon: Icons.chat_bubble_outline_rounded,
+          ),
+          const SizedBox(width: 10),
+          _heroCard(
+            title: 'Token 总消耗',
+            value: _tokensUsed > 0 ? _fmtTokens(_tokensUsed) : '—',
+            sub: _tokensUsed > 0 ? '点击查看阶段明细 ›' : '等待 Bridge 统计',
+            accent: const Color(0xFFFBBF24),
+            icon: Icons.bolt_rounded,
+            onTap: _showTokenBreakdownSheet,
+          ),
+        ],
+      ),
+      const SizedBox(height: 10),
+      Row(
+        children: [
+          _miniKpi('对话', _fmtNum(_totalThreads), const Color(0xFFA5B4FC)),
+          const SizedBox(width: 8),
+          _miniKpi('运行中', '$_activeThreads', const Color(0xFF34D399)),
+          const SizedBox(width: 8),
+          _miniKpi('项目', _fmtNum(_totalProjects), const Color(0xFF60A5FA)),
+          const SizedBox(width: 8),
+          _miniKpi('均句/会话', avgPerThread, const Color(0xFFF472B6)),
+        ],
+      ),
+      if (_hasTokenDetail) ...[
+        const SizedBox(height: 14),
+        _sectionCard(
+          title: 'Token 阶段明细',
+          subtitle: _tokenCoverage,
+          child: _buildTokenStages(),
+        ),
+      ],
+      const SizedBox(height: 14),
+      if (_providers.isNotEmpty) ...[
+        _sectionCard(
+          title: 'Provider 分布',
+          subtitle: '问答比 $replyRatio · 共 ${_providers.length} 种 Provider',
+          child: _buildRankBars(_providers, const [
+            Color(0xFF2DD4BF),
+            Color(0xFF60A5FA),
+            Color(0xFFA5B4FC),
+            Color(0xFFFBBF24),
+            Color(0xFFF472B6),
+          ]),
+        ),
+        const SizedBox(height: 14),
+      ],
+      _sectionCard(
+        title: '主机明细',
+        subtitle: '在线 $_onlineHosts/${_hostSummaries.length} · 实时统计已接入 $_hostsResponded 台 · 置顶 $_pinnedThreads',
+        child: Column(
+          children: _hostSummaries.map((h) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 5),
+                    child: Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: h.online ? const Color(0xFF34D399) : const Color(0xFF71717A),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                h.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w500),
+                              ),
+                            ),
+                            if (h.isFallback) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF2B2412),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: const Color(0xFFFBBF24).withValues(alpha: 0.4),
+                                    width: 0.7,
+                                  ),
+                                ),
+                                child: const Text(
+                                  '缓存',
+                                  style: TextStyle(color: Color(0xFFFDE68A), fontSize: 9.5, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${h.projects}项目 · ${h.threads}对话'
+                          '${h.messages > 0 ? ' · ${_fmtNum(h.messages)}句' : ''}'
+                          '${h.tokens > 0 ? ' · ${_fmtTokens(h.tokens)}' : ''}'
+                          '${!h.online ? ' · 离线未计入运行中/趋势' : ''}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xFFA1A1AA),
+                            fontSize: 11.5,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }).toList(),
+        ),
+      ),
+    ]);
+  }
+
   Widget _buildTrendsTab(int peakHourIdx, int peakHourVal) {
     final weekdayPoints = const ['一', '二', '三', '四', '五', '六', '日'];
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
-      children: [
+    return _buildRefreshableList([
+        _buildStatusBanner(),
         _sectionCard(
           title: '活动时间分布',
           subtitle: _granularity == _Granularity.hour && peakHourVal > 0
@@ -836,9 +909,8 @@ class _StatsScreenState extends State<StatsScreen> {
   }
 
   Widget _buildRankingTab() {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
-      children: [
+    return _buildRefreshableList([
+        _buildStatusBanner(),
         if (!_loading && _models.isEmpty && _efforts.isEmpty && _topProjects.isEmpty && _topThreads.isEmpty)
           const Center(child: Text('暂无排行数据', style: TextStyle(color: Color(0xFFA1A1AA)))),
         if (_models.isNotEmpty) ...[
@@ -960,9 +1032,8 @@ class _StatsScreenState extends State<StatsScreen> {
         ? _fmtTokens(_tokensUsed ~/ _tokenThreads)
         : '—';
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
-      children: [
+    return _buildRefreshableList([
+        _buildStatusBanner(),
         Row(
           children: [
             _heroCard(
@@ -1006,24 +1077,37 @@ class _StatsScreenState extends State<StatsScreen> {
         _sectionCard(
           title: '工作日 vs 周末',
           subtitle: '工作日 $wdPct%（${_fmtNum(_weekdayTotal)}） · 周末 $wePct%（${_fmtNum(_weekendTotal)}）',
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(99),
-            child: SizedBox(
-              height: 14,
-              child: Row(
-                children: [
-                  if (_weekdayTotal > 0) Expanded(
-                    flex: _weekdayTotal,
-                    child: Container(color: const Color(0xFF60A5FA)),
+          child: totalWeek == 0
+              ? Container(
+                  height: 18,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF23232B),
+                    borderRadius: BorderRadius.circular(99),
                   ),
-                  if (_weekendTotal > 0) Expanded(
-                    flex: _weekendTotal,
-                    child: Container(color: const Color(0xFFF472B6)),
+                  child: const Text(
+                    '暂无数据',
+                    style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 10.5),
                   ),
-                ],
-              ),
-            ),
-          ),
+                )
+              : ClipRRect(
+                  borderRadius: BorderRadius.circular(99),
+                  child: SizedBox(
+                    height: 14,
+                    child: Row(
+                      children: [
+                        if (_weekdayTotal > 0) Expanded(
+                          flex: _weekdayTotal,
+                          child: Container(color: const Color(0xFF60A5FA)),
+                        ),
+                        if (_weekendTotal > 0) Expanded(
+                          flex: _weekendTotal,
+                          child: Container(color: const Color(0xFFF472B6)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
         ),
         const SizedBox(height: 14),
         _sectionCard(
@@ -1121,54 +1205,73 @@ class _StatsScreenState extends State<StatsScreen> {
     required String sub,
     required Color accent,
     required IconData icon,
+    VoidCallback? onTap,
   }) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              accent.withValues(alpha: 0.14),
-              const Color(0xFF141418),
-            ],
-          ),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: accent.withValues(alpha: 0.3), width: 0.9),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(icon, size: 15, color: accent),
-                const SizedBox(width: 6),
-                Text(title, style: const TextStyle(color: Color(0xFFE4E4E7), fontSize: 12)),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 22,
-                fontWeight: FontWeight.w800,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
-            const SizedBox(height: 3),
-            Text(
-              sub,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 11),
-            ),
+    final radius = BorderRadius.circular(16);
+    final body = Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            accent.withValues(alpha: 0.14),
+            const Color(0xFF141418),
           ],
         ),
+        borderRadius: radius,
+        border: Border.all(color: accent.withValues(alpha: 0.3), width: 0.9),
       ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 15, color: accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Color(0xFFE4E4E7), fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            sub,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 11),
+          ),
+        ],
+      ),
+    );
+    return Expanded(
+      child: onTap == null
+          ? body
+          : Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: radius,
+                onTap: onTap,
+                child: body,
+              ),
+            ),
     );
   }
 
@@ -1185,6 +1288,8 @@ class _StatsScreenState extends State<StatsScreen> {
           children: [
             Text(
               value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: accent,
                 fontSize: 14.5,
@@ -1193,7 +1298,12 @@ class _StatsScreenState extends State<StatsScreen> {
               ),
             ),
             const SizedBox(height: 2),
-            Text(label, style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 10.5)),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 10.5),
+            ),
           ],
         ),
       ),
@@ -1353,6 +1463,7 @@ class _HostSummary {
   final int threads;
   final int messages;
   final int tokens;
+  final bool isFallback;
   const _HostSummary({
     required this.name,
     required this.online,
@@ -1360,6 +1471,7 @@ class _HostSummary {
     required this.threads,
     required this.messages,
     required this.tokens,
+    this.isFallback = false,
   });
 }
 
@@ -1566,6 +1678,7 @@ class _StackedBarPainter extends CustomPainter {
                 ? 4
                 : 5;
 
+    final pendingLabels = <({double x, TextPainter tp, bool isSel})>[];
     for (var i = 0; i < points.length; i++) {
       final p = points[i];
       final isSel = hasSelection && i == selectedIndex;
@@ -1640,8 +1753,24 @@ class _StackedBarPainter extends CustomPainter {
           ),
           textDirection: TextDirection.ltr,
         )..layout();
-        tp.paint(canvas, Offset(cx - tp.width / 2, bottom + 5));
+        pendingLabels.add((x: cx - tp.width / 2, tp: tp, isSel: isSel));
       }
+    }
+
+    final bottom = topPad + chartH;
+    final drawnRanges = <({double left, double right})>[];
+    const minLabelGap = 4.0;
+    // Draw selected label first so adjacent ticks yield cleanly.
+    pendingLabels.sort((a, b) => (b.isSel ? 1 : 0) - (a.isSel ? 1 : 0));
+    for (final entry in pendingLabels) {
+      final left = entry.x;
+      final right = entry.x + entry.tp.width;
+      final overlaps = drawnRanges.any(
+        (r) => left < r.right + minLabelGap && right > r.left - minLabelGap,
+      );
+      if (overlaps && !entry.isSel) continue;
+      entry.tp.paint(canvas, Offset(left, bottom + 5));
+      drawnRanges.add((left: left, right: right));
     }
 
     if (!hasSelection) {

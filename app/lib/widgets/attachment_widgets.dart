@@ -32,6 +32,20 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
     _load();
   }
 
+  @override
+  void didUpdateWidget(covariant RemoteImageThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hostId != oldWidget.hostId ||
+        widget.attachment.path != oldWidget.attachment.path ||
+        widget.attachment.url != oldWidget.attachment.url ||
+        widget.attachment.localBytes != oldWidget.attachment.localBytes) {
+      _bytes = null;
+      _loading = true;
+      _missing = false;
+      _load();
+    }
+  }
+
   Future<void> _load() async {
     final att = widget.attachment;
     if (att.localBytes != null && att.localBytes!.isNotEmpty) {
@@ -59,13 +73,21 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
       } catch (_) {}
     }
     if (att.path != null && att.path!.isNotEmpty) {
-      final data = await widget.client.readMedia(widget.hostId, att.path!);
-      if (!mounted) return;
-      setState(() {
-        _bytes = data;
-        _missing = data == null;
-        _loading = false;
-      });
+      try {
+        final data = await widget.client.readMedia(widget.hostId, att.path!);
+        if (!mounted) return;
+        setState(() {
+          _bytes = data;
+          _missing = data == null;
+          _loading = false;
+        });
+      } catch (_) {
+        if (!mounted) return;
+        setState(() {
+          _missing = true;
+          _loading = false;
+        });
+      }
       return;
     }
     if (mounted) {
@@ -92,10 +114,7 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      SizedBox(width: 200, height: 180, child: _thumbnail());
-
-  Widget _thumbnail() {
+  Widget build(BuildContext context) {
     final att = widget.attachment;
     if (att.url != null &&
         (att.url!.startsWith('http://') || att.url!.startsWith('https://'))) {
@@ -104,10 +123,13 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
         onSecondaryTap: _openThumbMenu,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(14),
-          child: Image.network(
-            att.url!,
-            fit: BoxFit.contain,
-            errorBuilder: (_, __, ___) => _expiredCard(att.name),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 240, maxHeight: 280),
+            child: Image.network(
+              att.url!,
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => _expiredCard(att.name),
+            ),
           ),
         ),
       );
@@ -150,7 +172,7 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
           child: Image.memory(
             _bytes!,
             fit: BoxFit.contain,
-            errorBuilder: (_, __, ___) => _expiredCard(att.name),
+            errorBuilder: (_, _, _) => _expiredCard(att.name),
             gaplessPlayback: true,
           ),
         ),
@@ -314,16 +336,19 @@ void _showImageContextMenu({
                 const Icon(Icons.copy_rounded, color: Colors.white, size: 20),
             title: const Text('复制图片文件名',
                 style: TextStyle(color: Colors.white, fontSize: 14.5)),
-            onTap: () {
+            onTap: () async {
               Navigator.pop(ctx);
-              Clipboard.setData(ClipboardData(text: title));
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('已复制文件名', style: TextStyle(color: Colors.white)),
-                  duration: Duration(seconds: 1),
-                  backgroundColor: Color(0xFF27272E),
-                ),
-              );
+              await Clipboard.setData(ClipboardData(text: title));
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context)
+                ..hideCurrentSnackBar()
+                ..showSnackBar(
+                  const SnackBar(
+                    content: Text('已复制文件名', style: TextStyle(color: Colors.white)),
+                    duration: Duration(seconds: 1),
+                    backgroundColor: Color(0xFF27272E),
+                  ),
+                );
             },
           ),
           if (remotePath != null && remotePath.isNotEmpty)
@@ -339,16 +364,19 @@ void _showImageContextMenu({
                 style: const TextStyle(
                     color: Color(0xFF71717A), fontSize: 11.5),
               ),
-              onTap: () {
+              onTap: () async {
                 Navigator.pop(ctx);
-                Clipboard.setData(ClipboardData(text: remotePath));
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('已复制路径', style: TextStyle(color: Colors.white)),
-                    duration: Duration(seconds: 1),
-                    backgroundColor: Color(0xFF27272E),
-                  ),
-                );
+                await Clipboard.setData(ClipboardData(text: remotePath));
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context)
+                  ..hideCurrentSnackBar()
+                  ..showSnackBar(
+                    const SnackBar(
+                      content: Text('已复制路径', style: TextStyle(color: Colors.white)),
+                      duration: Duration(seconds: 1),
+                      backgroundColor: Color(0xFF27272E),
+                    ),
+                  );
               },
             ),
           const SizedBox(height: 8),
@@ -415,7 +443,20 @@ class _ImageLightbox extends StatelessWidget {
           child: InteractiveViewer(
             minScale: 0.6,
             maxScale: 5.0,
-            child: Image.memory(bytes, fit: BoxFit.contain),
+            child: Image.memory(
+              bytes,
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.broken_image_outlined, size: 40, color: Colors.white38),
+                    SizedBox(height: 8),
+                    Text('图片解码失败', style: TextStyle(color: Colors.white54)),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),
@@ -472,12 +513,13 @@ class AnnotationPill extends StatefulWidget {
 }
 
 class _AnnotationPillState extends State<AnnotationPill> {
+  static final _wsRe = RegExp(r'\s+');
   bool _expanded = false;
 
   @override
   Widget build(BuildContext context) {
     if (widget.annotations.isEmpty) return const SizedBox.shrink();
-    final preview = widget.annotations.first.replaceAll(RegExp(r'\s+'), ' ');
+    final preview = widget.annotations.first.replaceAll(_wsRe, ' ');
     return GestureDetector(
       onTap: () {
         HapticFeedback.selectionClick();
@@ -602,6 +644,15 @@ class _InteractiveQuestionCardState extends State<InteractiveQuestionCard> {
   final TextEditingController _customCtrl = TextEditingController();
 
   @override
+  void didUpdateWidget(covariant InteractiveQuestionCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.data.id != oldWidget.data.id) {
+      _selectedIndex = null;
+      _customCtrl.clear();
+    }
+  }
+
+  @override
   void dispose() {
     _customCtrl.dispose();
     super.dispose();
@@ -653,9 +704,13 @@ class _InteractiveQuestionCardState extends State<InteractiveQuestionCard> {
                 ),
               ),
               const Spacer(),
-              GestureDetector(
-                onTap: widget.onSkip,
-                child: const Icon(Icons.close_rounded,
+              IconButton(
+                tooltip: '关闭',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                padding: EdgeInsets.zero,
+                onPressed: widget.onSkip,
+                icon: const Icon(Icons.close_rounded,
                     size: 18, color: Color(0xFF8E8E93)),
               ),
             ],

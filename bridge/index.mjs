@@ -342,20 +342,40 @@ rulesEngine = createRulesEngine({
       autoApproveCommands,
     }, 'rules-engine', null),
   queueAdd: async ({ threadId, text, attachments }) => {
-    await app.ensure();
-    const saved = saveUploadedAttachments(attachments || []);
-    return app.call('thread/queue/add', {
-      threadId,
-      clientUserMessageId: randomUUID(),
-      input: userInput({ text }, saved),
-    });
+    if (!threadId || String(threadId).startsWith('t3:')) {
+      throw new Error('当前会话不支持队列追加');
+    }
+    getRow(threadId);
+    if (busyOperation.has(threadId)) throw new Error('上一条消息正在送达，请稍后重试');
+    busyOperation.add(threadId);
+    try {
+      await app.ensure();
+      const saved = saveUploadedAttachments(attachments || []);
+      return await app.call('thread/queue/add', {
+        threadId,
+        clientUserMessageId: randomUUID(),
+        input: userInput({ text }, saved),
+      });
+    } finally {
+      busyOperation.delete(threadId);
+    }
   },
   queueStart: async ({ threadId, queueId }) => {
-    await app.ensure();
-    const list = await listQueuedItems(app, threadId, allowMediaPath);
-    const id = queueId || list[0]?.id?.replace(/^queue-/, '');
-    if (!id) throw new Error('队列为空');
-    return startQueuedItem(app, threadId, id);
+    if (!threadId || String(threadId).startsWith('t3:')) {
+      throw new Error('当前会话不支持启动队列');
+    }
+    getRow(threadId);
+    if (busyOperation.has(threadId)) throw new Error('上一条消息正在送达，请稍后重试');
+    busyOperation.add(threadId);
+    try {
+      await app.ensure();
+      const list = await listQueuedItems(app, threadId, allowMediaPath);
+      const id = queueId || list[0]?.id?.replace(/^queue-/, '');
+      if (!id) throw new Error('队列为空');
+      return await startQueuedItem(app, threadId, id);
+    } finally {
+      busyOperation.delete(threadId);
+    }
   },
   interruptThread: (tid) => handleRequest('thread.interrupt', { threadId: tid }, 'rules-engine', null),
   branchThread: async ({ threadId, title, text }) => {
@@ -1042,10 +1062,29 @@ function buildDirectSnapshot() {
   };
 }
 
+function threadEntryEqual(a, b) {
+  if (!a || !b) return false;
+  return a.id === b.id
+    && a.title === b.title
+    && a.preview === b.preview
+    && a.cwd === b.cwd
+    && a.projectId === b.projectId
+    && a.pinned === b.pinned
+    && a.status === b.status
+    && a.activeSince === b.activeSince
+    && a.updatedAt === b.updatedAt
+    && a.createdAt === b.createdAt
+    && a.provider === b.provider
+    && a.forkedFrom?.threadId === b.forkedFrom?.threadId
+    && a.forkedFrom?.itemId === b.forkedFrom?.itemId
+    && a.nativeThreadIds?.codex === b.nativeThreadIds?.codex
+    && a.nativeThreadIds?.antigravity === b.nativeThreadIds?.antigravity;
+}
+
 function publishCatalog() {
   const { projects, all } = buildCatalog();
   const upsert = [...all.values()].filter(
-    (entry) => JSON.stringify(latestThreads.get(entry.id)) !== JSON.stringify(entry),
+    (entry) => !threadEntryEqual(latestThreads.get(entry.id), entry),
   );
   const remove = [...latestThreads.keys()].filter((id) => !all.has(id));
   const projectsJson = JSON.stringify(projects);
@@ -1309,6 +1348,11 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
   };
 }
 
+function itemSig(item) {
+  if (!item) return '';
+  return `${item.id}|${item.kind || ''}|${item.status || ''}|${item.role || ''}|${item.title || ''}|${(item.text || '').length}|${(item.text || '').slice(-48)}|${(item.thinking || '').length}|${(item.detail || '').length}|${(item.attachments || []).length}|${(item.changes || []).length}|${(item.annotations || []).length}|${item.command || ''}|${item.error || ''}`;
+}
+
 function syncOpenThreads() {
   const now = Date.now();
   for (const [threadId, sub] of subscriptions) {
@@ -1340,7 +1384,7 @@ function syncOpenThreads() {
         sub.status = thread.status;
         const visible = new Map();
         for (const item of thread.items) {
-          const key = JSON.stringify(item);
+          const key = itemSig(item);
           visible.set(item.id, key);
           if (sub.items.get(item.id) !== key) {
             emitThreadEvent(threadId, { kind: 'item', item });
@@ -1361,7 +1405,7 @@ function bufferItem(threadId, item) {
   buf.set(item.id, item);
   if (buf.size > 50) buf.delete(buf.keys().next().value);
   const sub = subscriptions.get(threadId);
-  if (sub) sub.items.set(item.id, JSON.stringify(item));
+  if (sub) sub.items.set(item.id, itemSig(item));
 }
 
 let catalogTimer;
@@ -1571,9 +1615,47 @@ app.on('disconnect', () => {
   pendingPrompts.clear();
 });
 
+let lastMobilePruneAt = 0;
+function pruneOldDirFiles(dir, maxAgeMs, maxBytes) {
+  try {
+    if (!existsSync(dir)) return;
+    const now = Date.now();
+    const entries = [];
+    let total = 0;
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      try {
+        const st = statSync(p);
+        if (!st.isFile()) continue;
+        if (maxAgeMs > 0 && now - st.mtimeMs > maxAgeMs) {
+          rmSync(p, { force: true });
+          continue;
+        }
+        total += st.size;
+        entries.push({ p, mtimeMs: st.mtimeMs, size: st.size });
+      } catch {}
+    }
+    if (maxBytes > 0 && total > maxBytes) {
+      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const e of entries) {
+        if (total <= maxBytes) break;
+        try {
+          rmSync(e.p, { force: true });
+          total -= e.size;
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
 function saveUploadedAttachments(attachments) {
   if (!validateUploads(attachments).length) return [];
   mkdirSync(mobileAttachmentsDir, { recursive: true });
+  const now = Date.now();
+  if (now - lastMobilePruneAt > 3600_000) {
+    lastMobilePruneAt = now;
+    pruneOldDirFiles(mobileAttachmentsDir, 14 * 86400_000, 512 * 1024 * 1024);
+  }
   const saved = [];
   for (const att of attachments) {
     const rawName = String(att.name || (att.kind === 'image' ? 'image.png' : 'file.bin'));
@@ -2258,8 +2340,10 @@ async function handleRequest(method, params, source, clientWs) {
       ? origOverlays.findIndex((x) => x.id === itemId)
       : -1;
 
+    let forkedHistoryTruncated = false;
     if (isT3Fork) {
       const t3 = t3Store.readThread(threadId);
+      forkedHistoryTruncated = Boolean(t3?.more);
       const combined = [...(t3?.items || []), ...(origOverlays || [])];
       const cutIdx = itemId ? combined.findIndex((x) => x.id === itemId) : combined.length - 1;
       const cloned = (cutIdx >= 0 ? combined.slice(0, cutIdx + 1) : combined).map((x) => ({ ...x }));
@@ -2272,6 +2356,7 @@ async function handleRequest(method, params, source, clientWs) {
         createdAt: Math.floor(Date.now() / 1000),
         updatedAt: Math.floor(Date.now() / 1000),
         provider: 'antigravity',
+        ...(forkedHistoryTruncated ? { historyTruncated: true } : {}),
       });
       persistOverlaysSoon();
     } else if (inOverlayIdx >= 0) {
@@ -2341,6 +2426,7 @@ async function handleRequest(method, params, source, clientWs) {
       cwd,
       projectId: project?.id ?? origMeta?.projectId ?? null,
       forkedFrom,
+      ...(forkedHistoryTruncated ? { historyTruncated: true } : {}),
     };
   }
   if (method === 'thread.rollback') {

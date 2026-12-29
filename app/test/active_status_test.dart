@@ -203,7 +203,7 @@ void main() {
       await tester.tap(find.text('继续队列'));
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.textContaining('等待空闲 · 取消'), findsOneWidget);
-      if (cancel) await tester.tap(find.textContaining('取消自动继续'));
+      if (cancel) await tester.tap(find.textContaining('等待空闲 · 取消'));
       client.writerBusy = false;
       await tester.pump(const Duration(seconds: 11));
       await tester.pump(const Duration(milliseconds: 300));
@@ -318,11 +318,16 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     final match = find.byWidgetPredicate(
-      (w) => w is Text && (w.data ?? '').startsWith('运行中 ') && (w.data ?? '').endsWith('s'),
+      (w) =>
+          w is Text &&
+          RegExp(r'^(?:\d+m \d+s|\d+s)$').hasMatch((w.data ?? '').trim()),
     );
     expect(match, findsOneWidget);
-    final label = (tester.widget(match) as Text).data!;
-    final seconds = int.parse(RegExp(r'(\d+)s').firstMatch(label)!.group(1)!);
+    final label = (tester.widget(match) as Text).data!.trim();
+    final minMatch = RegExp(r'^(\d+)m (\d+)s$').firstMatch(label);
+    final seconds = minMatch != null
+        ? int.parse(minMatch.group(1)!) * 60 + int.parse(minMatch.group(2)!)
+        : int.parse(RegExp(r'^(\d+)s$').firstMatch(label)!.group(1)!);
     expect(seconds, greaterThanOrEqualTo(120));
   });
 

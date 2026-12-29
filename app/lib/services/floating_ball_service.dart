@@ -37,6 +37,10 @@ class FloatingBallService extends ChangeNotifier {
   bool _screenInteractive = true;
   String _lastSnapshotSig = '';
   Timer? _syncTimer;
+  Timer? _jarvisStateTimer;
+  bool _pushInFlight = false;
+  bool _pushPending = false;
+  bool _pushPendingForce = false;
 
   void Function(String hostId, String threadId)? onOpenThread;
   VoidCallback? onOpenJarvis;
@@ -90,6 +94,7 @@ class FloatingBallService extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _syncTimer?.cancel();
+    _jarvisStateTimer?.cancel();
     if (_attached) {
       client.removeListener(_scheduleSync);
       jarvis.removeListener(_onJarvisChanged);
@@ -107,21 +112,33 @@ class FloatingBallService extends ChangeNotifier {
       final e = await _channel.invokeMethod<bool>('isEnabled') ?? false;
       final interactive = await _channel.invokeMethod<bool>('isScreenInteractive') ?? true;
       _screenInteractive = interactive;
-      client.setPowerState(screenInteractive: interactive);
+      if (_attached && !_disposed) {
+        client.setPowerState(screenInteractive: interactive);
+      }
       var changed = (a != allowed || e != enabled);
       allowed = a;
       enabled = e;
       final cfg = await _channel.invokeMethod<Map<Object?, Object?>>('getSettings');
       if (cfg != null) {
-        final nextJarvis = cfg['jarvisHoldEnabled'] as bool? ?? jarvisHoldEnabled;
+        final nextJarvis = cfg['jarvisHoldEnabled'] is bool
+            ? cfg['jarvisHoldEnabled'] as bool
+            : jarvisHoldEnabled;
         final nextHold = (cfg['holdActivationMs'] as num?)?.toInt().clamp(350, 900) ?? holdActivationMs;
-        final nextHaptic = cfg['hapticEnabled'] as bool? ?? hapticEnabled;
-        final nextSnap = cfg['edgeSnapEnabled'] as bool? ?? edgeSnapEnabled;
+        final nextHaptic = cfg['hapticEnabled'] is bool
+            ? cfg['hapticEnabled'] as bool
+            : hapticEnabled;
+        final nextSnap = cfg['edgeSnapEnabled'] is bool
+            ? cfg['edgeSnapEnabled'] as bool
+            : edgeSnapEnabled;
         final nextSize = (cfg['ballSizeDp'] as num?)?.toInt().clamp(48, 76) ?? ballSizeDp;
         final nextOpacity = (cfg['ballOpacity'] as num?)?.toDouble().clamp(0.45, 1.0) ?? ballOpacity;
         final nextPanelFont = (cfg['panelFontPercent'] as num?)?.toInt().clamp(85, 125) ?? panelFontPercent;
-        final nextJWin = cfg['jarvisWindowEnabled'] as bool? ?? jarvisWindowEnabled;
-        final nextJPin = cfg['jarvisWindowPinned'] as bool? ?? jarvisWindowPinned;
+        final nextJWin = cfg['jarvisWindowEnabled'] is bool
+            ? cfg['jarvisWindowEnabled'] as bool
+            : jarvisWindowEnabled;
+        final nextJPin = cfg['jarvisWindowPinned'] is bool
+            ? cfg['jarvisWindowPinned'] as bool
+            : jarvisWindowPinned;
         if (nextJarvis != jarvisHoldEnabled ||
             nextHold != holdActivationMs ||
             nextHaptic != hapticEnabled ||
@@ -144,7 +161,7 @@ class FloatingBallService extends ChangeNotifier {
         }
       }
       if (changed) notifyListeners();
-      if (enabled) await pushSnapshotNow();
+      if (enabled) await pushSnapshotNow(force: true);
     } catch (_) {
       // Non-Android or platform channel unavailable (e.g. unit tests)
     }
@@ -161,6 +178,15 @@ class FloatingBallService extends ChangeNotifier {
     bool? jarvisWindowEnabled,
     bool? jarvisWindowPinned,
   }) async {
+    final prevJarvisHold = this.jarvisHoldEnabled;
+    final prevHoldMs = this.holdActivationMs;
+    final prevHaptic = this.hapticEnabled;
+    final prevSnap = this.edgeSnapEnabled;
+    final prevSize = this.ballSizeDp;
+    final prevOpacity = this.ballOpacity;
+    final prevPanelFont = this.panelFontPercent;
+    final prevJWin = this.jarvisWindowEnabled;
+    final prevJPin = this.jarvisWindowPinned;
     final payload = <String, dynamic>{};
     if (jarvisHoldEnabled != null) {
       this.jarvisHoldEnabled = jarvisHoldEnabled;
@@ -202,7 +228,18 @@ class FloatingBallService extends ChangeNotifier {
     notifyListeners();
     try {
       await _channel.invokeMethod<void>('updateSettings', payload);
-    } catch (_) {}
+    } catch (_) {
+      this.jarvisHoldEnabled = prevJarvisHold;
+      this.holdActivationMs = prevHoldMs;
+      this.hapticEnabled = prevHaptic;
+      this.edgeSnapEnabled = prevSnap;
+      this.ballSizeDp = prevSize;
+      this.ballOpacity = prevOpacity;
+      this.panelFontPercent = prevPanelFont;
+      this.jarvisWindowEnabled = prevJWin;
+      this.jarvisWindowPinned = prevJPin;
+      if (!_disposed) notifyListeners();
+    }
   }
 
   Future<void> resetPosition() async {
@@ -253,6 +290,19 @@ class FloatingBallService extends ChangeNotifier {
 
   void _onJarvisChanged() {
     if (!enabled || !_screenInteractive) return;
+    if (_jarvisStateTimer?.isActive != true) {
+      _pushJarvisState();
+      _jarvisStateTimer = Timer(const Duration(milliseconds: 120), () {
+        _jarvisStateTimer = null;
+        if (!_disposed && enabled && _screenInteractive) {
+          _pushJarvisState();
+        }
+      });
+    }
+    _scheduleSync();
+  }
+
+  void _pushJarvisState() {
     unawaited(
       _channel
           .invokeMethod<void>('setJarvisState', {
@@ -267,7 +317,6 @@ class FloatingBallService extends ChangeNotifier {
           })
           .catchError((_) => null),
     );
-    _scheduleSync();
   }
 
   Map<String, dynamic> buildSnapshot() {
@@ -327,8 +376,17 @@ class FloatingBallService extends ChangeNotifier {
           .map((start) => start > 1000000000000 ? start ~/ 1000 : start)
           .where((start) => start > 0 && start <= now);
       final elapsed = starts.isEmpty ? '' : _elapsedLabel(now - starts.reduce((a, b) => a < b ? a : b));
-      final alias = client.getThreadMeta(t.hostId, t.id).alias?.trim() ?? '';
-      final title = [alias, t.title.trim(), t.preview.trim(), '未命名对话']
+      var alias = client.getThreadMeta(t.hostId, t.id).alias?.trim() ?? '';
+      if (alias.isEmpty) {
+        for (final row in rows) {
+          final rowAlias = client.getThreadMeta(row.hostId, row.id).alias?.trim() ?? '';
+          if (rowAlias.isNotEmpty) {
+            alias = rowAlias;
+            break;
+          }
+        }
+      }
+      final title = [alias, t.title.trim(), t.preview.trim(), '未命名会话']
           .firstWhere((value) => value.isNotEmpty);
       final updated = rows.map((row) => row.updatedDateTime.millisecondsSinceEpoch)
           .reduce((a, b) => a > b ? a : b);
@@ -372,13 +430,20 @@ class FloatingBallService extends ChangeNotifier {
     if (seconds >= 86400) return '${seconds ~/ 86400}天${seconds ~/ 3600 % 24}小时';
     if (seconds >= 3600) return '${seconds ~/ 3600}小时${seconds ~/ 60 % 60}分';
     if (seconds >= 60) return '${seconds ~/ 60}分${seconds % 60}秒';
-    return '${seconds}秒';
+    return '$seconds秒';
   }
 
   Future<void> pushSnapshotNow({bool force = false}) async {
-    if (!enabled || !_screenInteractive) return;
+    if (_disposed || !enabled || !_screenInteractive) return;
+    if (_pushInFlight) {
+      _pushPending = true;
+      if (force) _pushPendingForce = true;
+      return;
+    }
+    _pushInFlight = true;
     try {
       final snap = buildSnapshot();
+      final hosts = (snap['hosts'] as List?) ?? const [];
       final threads = (snap['threads'] as List?) ?? const [];
       final sig = StringBuffer()
         ..write(snap['onlineHosts'])..write('|')
@@ -387,11 +452,21 @@ class FloatingBallService extends ChangeNotifier {
         ..write(snap['unreadCount'])..write('|')
         ..write(snap['bestRttMs'])..write('|')
         ..write(snap['jarvisStatus'])..write('|')
+        ..write(snap['jarvisReply'])..write('|')
         ..write(snap['jarvisActive'])..write('|')
+        ..write(hosts.length)..write('|')
         ..write(threads.length);
-      for (final item in threads.take(24)) {
+      for (final h in hosts) {
+        if (h is Map) {
+          sig..write('|H:')..write(h['id'])..write(':')..write(h['online'])
+             ..write(':')..write(h['mode'])..write(':')..write(h['rttMs'])
+             ..write(':')..write(h['label']);
+        }
+      }
+      for (final item in threads) {
         if (item is Map) {
           sig..write('|')..write(item['hostId'])..write(':')..write(item['threadId'])
+             ..write(':')..write(item['title'])..write(':')..write(item['hostLabel'])
              ..write(':')..write(item['active'])..write(':')..write(item['unread'])
              ..write(':')..write(item['current'])..write(':')..write(item['elapsed']);
         }
@@ -400,7 +475,19 @@ class FloatingBallService extends ChangeNotifier {
       if (!force && nextSig == _lastSnapshotSig) return;
       await _channel.invokeMethod<void>('updateSnapshot', snap);
       _lastSnapshotSig = nextSig;
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _pushInFlight = false;
+      if (_pushPending && !_disposed && enabled && _screenInteractive) {
+        final nextForce = _pushPendingForce;
+        _pushPending = false;
+        _pushPendingForce = false;
+        unawaited(pushSnapshotNow(force: nextForce));
+      } else {
+        _pushPending = false;
+        _pushPendingForce = false;
+      }
+    }
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
@@ -414,23 +501,38 @@ class FloatingBallService extends ChangeNotifier {
           client.setPowerState(screenInteractive: interactive);
           if (!interactive) {
             _syncTimer?.cancel();
+    _jarvisStateTimer?.cancel();
           } else if (enabled) {
             await pushSnapshotNow(force: true);
           }
         }
       case 'onPermissionChanged':
         final ok = call.arguments == true;
+        var changed = false;
         if (ok != allowed) {
           allowed = ok;
-          notifyListeners();
+          changed = true;
         }
+        if (!ok && enabled) {
+          enabled = false;
+          _syncTimer?.cancel();
+          _jarvisStateTimer?.cancel();
+          changed = true;
+        }
+        if (changed) notifyListeners();
         await refreshStatus();
       case 'onJarvisHoldStart':
-        await jarvis.startPushToTalk();
+        try {
+          await jarvis.startPushToTalk();
+        } catch (_) {}
       case 'onJarvisHoldRelease':
-        await jarvis.finishPushToTalk();
+        try {
+          await jarvis.finishPushToTalk();
+        } catch (_) {}
       case 'onJarvisHoldCancel':
-        jarvis.cancelPushToTalk();
+        try {
+          jarvis.cancelPushToTalk();
+        } catch (_) {}
       case 'onOpenJarvis':
         onOpenJarvis?.call();
       case 'onOpenThread':

@@ -26,6 +26,10 @@ class MainActivity : FlutterActivity() {
     private val APP_CHANNEL = "com.capable.vibe_hub/app"
     private val FLOATING_BALL_CHANNEL = "vibe/floating_ball"
     private val REQ_VOICE = 10912
+    private val REQ_PHOTO_PERM = 10913
+    private val REQ_JARVIS_PERM = 10914
+    private val REQ_CAPTURE = 10915
+    private val screenshotPattern = Regex("screen[ _-]?(shot|capture)|截图|截屏|螢幕截圖|屏幕快照", RegexOption.IGNORE_CASE)
     private var pendingVoiceResult: MethodChannel.Result? = null
     private var permissionResult: MethodChannel.Result? = null
     private var captureResult: MethodChannel.Result? = null
@@ -41,13 +45,25 @@ class MainActivity : FlutterActivity() {
         permissions.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
     private fun background(result: MethodChannel.Result, work: () -> Any?) {
-        mediaWorker.execute {
-            try {
-                val value = work()
-                runOnUiThread { result.success(value) }
-            } catch (e: Exception) {
-                runOnUiThread { result.error("MEDIA", e.message, null) }
+        if (mediaWorker.isShutdown || isDestroyed || isFinishing) {
+            runCatching { result.error("CANCELLED", "Activity unavailable", null) }
+            return
+        }
+        try {
+            mediaWorker.execute {
+                try {
+                    val value = work()
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) runCatching { result.success(value) }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) runCatching { result.error("MEDIA", e.message, null) }
+                    }
+                }
             }
+        } catch (_: Exception) {
+            runCatching { result.error("CANCELLED", "Worker unavailable", null) }
         }
     }
 
@@ -60,8 +76,8 @@ class MainActivity : FlutterActivity() {
             arrayOf(since.toString()), "date_added DESC, _id DESC")?.use { c ->
             while (c.moveToNext() && rows.size < 90) {
                 val name = c.getString(1) ?: continue
-                val shot = Regex("screen[ _-]?(shot|capture)|截图|截屏|螢幕截圖|屏幕快照", RegexOption.IGNORE_CASE)
-                    .containsMatchIn(name + " " + c.getString(3))
+                val bucket = c.getString(3).orEmpty()
+                val shot = screenshotPattern.containsMatchIn("$name $bucket")
                 if (onlyScreenshots && !shot) continue
                 rows.add(mapOf("id" to c.getLong(0), "name" to name, "time" to c.getLong(2),
                     "mime" to (c.getString(4) ?: "image/jpeg"), "shot" to shot))
@@ -72,11 +88,12 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun readBytes(uri: Uri): ByteArray {
+        val input = contentResolver.openInputStream(uri) ?: error("无法读取附件")
         val out = ByteArrayOutputStream()
-        contentResolver.openInputStream(uri)!!.use { input ->
+        input.use { stream ->
             val buffer = ByteArray(65536)
             while (true) {
-                val n = input.read(buffer)
+                val n = stream.read(buffer)
                 if (n < 0) break
                 require(out.size() + n <= 15 * 1024 * 1024) { "附件超过 15MB" }
                 out.write(buffer, 0, n)
@@ -87,14 +104,20 @@ class MainActivity : FlutterActivity() {
 
     override fun onRequestPermissionsResult(code: Int, names: Array<out String>, grants: IntArray) {
         super.onRequestPermissionsResult(code, names, grants)
-        if (code == 10914) voice?.permissionResult()
-        if (code == 10913) {
+        if (code == REQ_JARVIS_PERM) voice?.permissionResult()
+        if (code == REQ_PHOTO_PERM) {
             permissionResult?.success(allowed())
             permissionResult = null
         }
     }
 
     override fun onDestroy() {
+        runCatching { permissionResult?.success(false) }
+        permissionResult = null
+        runCatching { pendingVoiceResult?.success("") }
+        pendingVoiceResult = null
+        runCatching { captureResult?.success(null) }
+        captureResult = null
         FloatingBallService.onEvent = null
         floatingBallChannel = null
         voice?.close()
@@ -159,7 +182,8 @@ class MainActivity : FlutterActivity() {
             runOnUiThread {
                 if (event == "onJarvisHoldStart" || event == "onJarvisHoldRelease" ||
                     event == "onJarvisHoldCancel" || event == "onOpenJarvis" ||
-                    event == "onOpenThread" || event == "onScreenInteractive"
+                    event == "onOpenThread" || event == "onScreenInteractive" ||
+                    event == "onFloatingBallStopped"
                 ) {
                     fbChannel.invokeMethod(event, args)
                 }
@@ -173,12 +197,14 @@ class MainActivity : FlutterActivity() {
                     getSystemService(android.os.PowerManager::class.java)?.isInteractive != false,
                 )
                 "requestPermission" -> {
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:$packageName"),
-                        ),
-                    )
+                    runCatching {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName"),
+                            ),
+                        )
+                    }
                     result.success(null)
                 }
                 "isEnabled" -> result.success(
@@ -192,11 +218,13 @@ class MainActivity : FlutterActivity() {
                     }
                     prefs.edit().putBoolean("enabled", enable).apply()
                     if (enable) {
-                        startFloatingBall()
+                        val started = runCatching { startFloatingBall() }.isSuccess
+                        if (!started) prefs.edit().putBoolean("enabled", false).apply()
+                        result.success(started)
                     } else {
-                        stopService(Intent(this, FloatingBallService::class.java))
+                        runCatching { stopService(Intent(this, FloatingBallService::class.java)) }
+                        result.success(false)
                     }
-                    result.success(enable)
                 }
                 "updateSnapshot" -> {
                     val data = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
@@ -319,7 +347,7 @@ class MainActivity : FlutterActivity() {
                     else if (permissionResult != null) result.success(false)
                     else {
                         permissionResult = result
-                        requestPermissions(permissions, 10913)
+                        requestPermissions(permissions, REQ_PHOTO_PERM)
                     }
                 } else if (call.method == "recent") {
                     background(result) { recent(call.arguments == true) }
@@ -330,11 +358,15 @@ class MainActivity : FlutterActivity() {
                         if (call.method == "imageBytes") readBytes(uri) else {
                             val bmp = if (Build.VERSION.SDK_INT >= 29)
                                 contentResolver.loadThumbnail(uri, android.util.Size(240,240), null)
-                            else MediaStore.Images.Thumbnails.getThumbnail(contentResolver, id, 1, null)
-                            val out = ByteArrayOutputStream()
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
-                            bmp.recycle()
-                            out.toByteArray()
+                            else @Suppress("DEPRECATION") MediaStore.Images.Thumbnails.getThumbnail(contentResolver, id, 1, null)
+                            if (bmp == null) error("无法生成缩略图")
+                            try {
+                                val out = ByteArrayOutputStream()
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                                out.toByteArray()
+                            } finally {
+                                bmp.recycle()
+                            }
                         }
                     }
                 } else if (call.method == "capture") {
@@ -345,7 +377,7 @@ class MainActivity : FlutterActivity() {
                         .putExtra(MediaStore.EXTRA_VIDEO_QUALITY, 0)
                     try {
                         captureResult = result
-                        startActivityForResult(intent, 10914)
+                        startActivityForResult(intent, REQ_CAPTURE)
                     } catch (e: Exception) {
                         captureResult = null
                         result.error("UNAVAILABLE", "未安装对应录制应用", null)
@@ -387,7 +419,7 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == 10914) {
+        if (requestCode == REQ_CAPTURE) {
             val cb = captureResult ?: return
             captureResult = null
             val uri = data?.data

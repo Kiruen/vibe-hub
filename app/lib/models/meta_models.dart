@@ -29,30 +29,33 @@ class ThreadMeta {
     bool? forceUnread,
     bool clearAlias = false,
     bool clearNote = false,
+    bool clearPinned = false,
+    bool clearLastReadAt = false,
   }) {
     return ThreadMeta(
       alias: clearAlias ? null : (alias ?? this.alias),
       note: clearNote ? null : (note ?? this.note),
       tags: tags ?? this.tags,
-      pinned: pinned ?? this.pinned,
+      pinned: clearPinned ? null : (pinned ?? this.pinned),
       hidden: hidden ?? this.hidden,
-      lastReadAt: lastReadAt ?? this.lastReadAt,
+      lastReadAt: clearLastReadAt ? null : (lastReadAt ?? this.lastReadAt),
       forceUnread: forceUnread ?? this.forceUnread,
     );
   }
 
   factory ThreadMeta.fromJson(Map<String, dynamic> json) {
+    final rawLastRead = json['lastReadAt'];
     return ThreadMeta(
       alias: json['alias']?.toString(),
       note: json['note']?.toString(),
-      tags: ((json['tags'] as List?) ?? const [])
+      tags: (json['tags'] is List ? json['tags'] as List : const [])
           .map((e) => e.toString())
           .where((s) => s.isNotEmpty)
           .toList(),
       pinned: json['pinned'] is bool ? json['pinned'] as bool : null,
       hidden: json['hidden'] == true,
-      lastReadAt: (json['lastReadAt'] is num)
-          ? (json['lastReadAt'] as num).toInt()
+      lastReadAt: (rawLastRead is num && rawLastRead.isFinite)
+          ? rawLastRead.toInt()
           : null,
       forceUnread: json['forceUnread'] == true,
     );
@@ -89,12 +92,13 @@ class ProjectMeta {
     bool? pinned,
     bool clearAlias = false,
     bool clearNote = false,
+    bool clearPinned = false,
   }) {
     return ProjectMeta(
       alias: clearAlias ? null : (alias ?? this.alias),
       note: clearNote ? null : (note ?? this.note),
       tags: tags ?? this.tags,
-      pinned: pinned ?? this.pinned,
+      pinned: clearPinned ? null : (pinned ?? this.pinned),
     );
   }
 
@@ -102,7 +106,7 @@ class ProjectMeta {
     return ProjectMeta(
       alias: json['alias']?.toString(),
       note: json['note']?.toString(),
-      tags: ((json['tags'] as List?) ?? const [])
+      tags: (json['tags'] is List ? json['tags'] as List : const [])
           .map((e) => e.toString())
           .where((s) => s.isNotEmpty)
           .toList(),
@@ -162,5 +166,6 @@ String defaultHostShortName(String hostId, String hostName) {
   final lower = hostId.toLowerCase();
   if (lower.contains('siubtc')) return '126';
   if (lower.contains('kiruen')) return '168';
-  return hostName.length > 10 ? '${hostName.substring(0, 9)}…' : hostName;
+  final runes = hostName.runes;
+  return runes.length > 10 ? '${String.fromCharCodes(runes.take(9))}…' : hostName;
 }

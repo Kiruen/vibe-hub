@@ -117,7 +117,7 @@ void main() {
       ..active = true
       ..busy = true;
     await tester.pumpWidget(MaterialApp(home: JarvisScreen(client)));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
     await tester.enterText(find.byType(TextField), '未发送的补充');
     await tester.testTextInput.receiveAction(TextInputAction.send);
     await tester.pump();

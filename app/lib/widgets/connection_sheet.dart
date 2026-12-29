@@ -17,6 +17,7 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
   bool _showAdvanced = false;
   bool _loadingQuotas = false;
   final Map<String, Map<String, dynamic>> _quotas = {};
+  static final _quotaPctRe = RegExp(r'(\d+(?:\.\d+)?)%');
   late final TextEditingController _directCtrl;
   late final TextEditingController _relayCtrl;
   late final TextEditingController _tokenCtrl;
@@ -37,20 +38,22 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
   Future<void> _refreshQuotas({bool force = false}) async {
     if (_loadingQuotas) return;
     setState(() => _loadingQuotas = true);
-    for (final h in widget.client.hostList.where((h) => h.online)) {
+    final hosts = widget.client.hostList.where((h) => h.online).toList();
+    await Future.wait(hosts.map((h) async {
       try {
         final q = await widget.client.fetchHostQuota(h.id, force: force);
         if (mounted) {
           setState(() => _quotas[h.id] = q);
         }
       } catch (_) {}
-    }
+    }));
     if (mounted) setState(() => _loadingQuotas = false);
   }
 
   String _formatResetTime(dynamic ts) {
-    if (ts is! num || ts <= 0) return '';
-    final dt = DateTime.fromMillisecondsSinceEpoch(ts.toInt() * 1000).toLocal();
+    if (ts is! num || !ts.isFinite || ts <= 0) return '';
+    final ms = (ts < 1e12 ? ts * 1000 : ts).toInt();
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
     final mm = dt.month.toString().padLeft(2, '0');
     final dd = dt.day.toString().padLeft(2, '0');
     final hh = dt.hour.toString().padLeft(2, '0');
@@ -119,8 +122,13 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
               ),
             ),
             const Spacer(),
-            GestureDetector(
-              onTap: _loadingQuotas ? null : () => _refreshQuotas(force: true),
+            TextButton(
+              onPressed: _loadingQuotas ? null : () => _refreshQuotas(force: true),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 32),
+              ),
               child: Text(
                 _loadingQuotas ? '刷新中…' : '刷新额度',
                 style: const TextStyle(
@@ -231,7 +239,7 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                       if (parts.length >= 3) {
                         final rawGroup = parts[0];
                         final rawWin = parts[1];
-                        final pctMatch = RegExp(r'(\d+(?:\.\d+)?)%').firstMatch(parts[2]);
+                        final pctMatch = _quotaPctRe.firstMatch(parts[2]);
                         if (pctMatch != null) {
                           final rem = double.tryParse(pctMatch.group(1)!) ?? 0.0;
                           final used = (100.0 - rem).clamp(0.0, 100.0);
@@ -665,47 +673,6 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
     );
   }
 
-  Widget _presetHostChip(CodexClient c, {required String label, required String url}) {
-    final active = c.directUrl == url;
-    return GestureDetector(
-      onTap: () {
-        HapticFeedback.selectionClick();
-        _directCtrl.text = url;
-        c.updateSettings(newDirectUrl: url, newMode: ConnectionMode.auto);
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          color: active ? const Color(0xFF2C2C34) : const Color(0xFF1C1C1E),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: active ? const Color(0xFFA5B4FC) : const Color(0xFF2D2D32),
-            width: 0.9,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.bolt_rounded,
-              size: 14,
-              color: active ? const Color(0xFF34D399) : const Color(0xFF8E8E93),
-            ),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: TextStyle(
-                color: active ? Colors.white : const Color(0xFFD4D4D8),
-                fontSize: 12.5,
-                fontWeight: active ? FontWeight.w600 : FontWeight.normal,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   void _toast(BuildContext context, String msg) {
     HapticFeedback.lightImpact();
     ScaffoldMessenger.of(context).showSnackBar(
@@ -748,54 +715,64 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
 
   void _showImportDialog(BuildContext context, CodexClient c) {
     final ctrl = TextEditingController();
+    var busy = false;
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF18181B),
-        title: const Text('导入配置 JSON',
-            style: TextStyle(color: Colors.white, fontSize: 16)),
-        content: TextField(
-          controller: ctrl,
-          maxLines: 6,
-          style: const TextStyle(
-              color: Colors.white, fontSize: 12, fontFamily: 'monospace'),
-          decoration: InputDecoration(
-            hintText: '粘贴导出的 JSON 配置…',
-            hintStyle: const TextStyle(color: Color(0xFF71717A)),
-            filled: true,
-            fillColor: const Color(0xFF111114),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(10),
-              borderSide: BorderSide.none,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF18181B),
+          title: const Text('导入配置 JSON',
+              style: TextStyle(color: Colors.white, fontSize: 16)),
+          content: TextField(
+            controller: ctrl,
+            maxLines: 6,
+            style: const TextStyle(
+                color: Colors.white, fontSize: 12, fontFamily: 'monospace'),
+            decoration: InputDecoration(
+              hintText: '粘贴导出的 JSON 配置…',
+              hintStyle: const TextStyle(color: Color(0xFF71717A)),
+              filled: true,
+              fillColor: const Color(0xFF111114),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: BorderSide.none,
+              ),
             ),
           ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.pop(ctx),
+              child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: Colors.black,
+              ),
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setDialogState(() => busy = true);
+                      try {
+                        await c.importConfigJson(ctrl.text.trim());
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (context.mounted) _toast(context, '配置与元数据已导入并同步');
+                      } catch (e) {
+                        if (ctx.mounted) setDialogState(() => busy = false);
+                        if (context.mounted) {
+                          _toast(
+                            context,
+                            '导入失败: ${e.toString().replaceFirst("Exception: ", "")}',
+                          );
+                        }
+                      }
+                    },
+              child: Text(busy ? '导入中…' : '导入'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.white,
-              foregroundColor: Colors.black,
-            ),
-            onPressed: () async {
-              try {
-                await c.importConfigJson(ctrl.text.trim());
-                if (ctx.mounted) Navigator.pop(ctx);
-                if (context.mounted) _toast(context, '配置与元数据已导入并同步');
-              } catch (e) {
-                if (context.mounted) {
-                  _toast(context, '导入失败: ${e.toString().replaceFirst("Exception: ", "")}');
-                }
-              }
-            },
-            child: const Text('导入'),
-          ),
-        ],
       ),
-    );
+    ).whenComplete(ctrl.dispose);
   }
 
   Widget _modeBtn(CodexClient c, ConnectionMode m, String label) {

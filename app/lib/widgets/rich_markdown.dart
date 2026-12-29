@@ -383,8 +383,11 @@ String prepareSvgForDarkTheme(String svg) {
   var out = svg.trim();
   // Replace CSS currentColor with bright off-white for dark canvas
   out = out.replaceAll('currentColor', '#F4F4F5');
-  // Strip any script tags defensively
+  // Strip script/foreignObject tags and inline event handlers defensively
   out = out.replaceAll(RegExp(r'<script[\s\S]*?</script>', caseSensitive: false), '');
+  out = out.replaceAll(RegExp(r'<script[^>]*/>', caseSensitive: false), '');
+  out = out.replaceAll(RegExp(r'<foreignObject[\s\S]*?</foreignObject>', caseSensitive: false), '');
+  out = out.replaceAll(RegExp(r'\s+on[a-z]+\s*=\s*(?:"[^"]*"|\x27[^\x27]*\x27|[^\s>]+)', caseSensitive: false), '');
   return out;
 }
 
@@ -1042,7 +1045,11 @@ class _LineBarChartPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _LineBarChartPainter oldDelegate) =>
-      oldDelegate.data != data || oldDelegate.series != series;
+      oldDelegate.data != data ||
+      oldDelegate.series != series ||
+      oldDelegate.chartType != chartType ||
+      oldDelegate.xKey != xKey ||
+      oldDelegate.palette != palette;
 }
 
 // ============================================================

@@ -246,7 +246,6 @@ class _QuickCommandFilterBar extends StatelessWidget {
     required this.selectedCategory,
     required this.onCategorySelected,
     required this.hintText,
-    this.horizontalPadding = 16,
     this.showBorder = false,
   });
 
@@ -255,11 +254,11 @@ class _QuickCommandFilterBar extends StatelessWidget {
   final String selectedCategory;
   final ValueChanged<String> onCategorySelected;
   final String hintText;
-  final double horizontalPadding;
   final bool showBorder;
 
   @override
   Widget build(BuildContext context) {
+    const double horizontalPadding = 16;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [

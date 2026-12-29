@@ -109,11 +109,14 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
                 timeout: const Duration(seconds: 3),
               );
               if (!mounted) return;
-              if (config['base'] is! String || config['model'] is! String)
+              if (config['base'] is! String || config['model'] is! String) {
                 continue;
-              gateway.base = config['base'];
-              gateway.model = config['model'] ?? '';
-              gateway.embedding = config['embedding'] ?? '';
+              }
+              gateway.base = config['base'] as String;
+              gateway.model = config['model'] as String;
+              gateway.embedding = config['embedding'] is String
+                  ? config['embedding'] as String
+                  : '';
               gateway.proxyBase = gateway.base;
               gateway.proxy = (path, body) => widget.session.d.c.request(
                 h.id,
@@ -229,6 +232,7 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
   Future<void> save() async {
     if (!validate()) return;
     setState(() => saving = true);
+    final previous = current.copy();
     try {
       applyTo(current);
       current.proxy = null;
@@ -239,6 +243,22 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
       await widget.session.save();
       if (mounted) Navigator.pop(context);
     } catch (_) {
+      current
+        ..proxy = previous.proxy
+        ..proxyBase = previous.proxyBase
+        ..base = previous.base
+        ..model = previous.model
+        ..key = previous.key
+        ..embedding = previous.embedding
+        ..provider = previous.provider
+        ..embeddingBase = previous.embeddingBase
+        ..embeddingKey = previous.embeddingKey
+        ..topP = previous.topP
+        ..outputTokens = previous.outputTokens
+        ..timeoutSeconds = previous.timeoutSeconds
+        ..contextWindow = previous.contextWindow
+        ..rememberKey = previous.rememberKey
+        ..temperature = previous.temperature;
       if (mounted) {
         setState(() => saving = false);
         ScaffoldMessenger.of(
@@ -265,8 +285,9 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
 
   String? validateField(TextEditingController controller, String text) {
     if (provider == 'auto' || (listing && controller != base)) return null;
-    if ((controller == base || controller == model) && text.isEmpty)
+    if ((controller == base || controller == model) && text.isEmpty) {
       return '必填';
+    }
     if (controller == embeddingBase &&
         text.isEmpty &&
         embeddingKey.text.trim().isNotEmpty) {
@@ -382,13 +403,13 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
         ],
       ),
       body: SafeArea(
-        child: AbsorbPointer(
-          absorbing: testing || saving,
-          child: Form(
-            key: _form,
-            child: SingleChildScrollView(
-              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        child: Form(
+          key: _form,
+          child: SingleChildScrollView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            child: AbsorbPointer(
+              absorbing: saving,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -440,7 +461,7 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
                   field('Embedding 模型（可选）', embedding),
                   if (provider != 'auto') ...[
                     field('独立 Embedding API 地址（可选）', embeddingBase),
-                    field('Embedding API Key（本次）', embeddingKey, secret: true),
+                    field('Embedding API Key（仅本次会话）', embeddingKey, secret: true),
                   ],
                   const Divider(),
                   const Text('推理参数', style: TextStyle(fontSize: 17)),
@@ -452,7 +473,7 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
                       DropdownButton<int>(
                         value: tokens,
                         items: [
-                          for (final n in {
+                          for (final n in ({
                             64,
                             128,
                             256,
@@ -460,7 +481,7 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
                             1024,
                             2048,
                             tokens,
-                          })
+                          }.toList()..sort()))
                             DropdownMenuItem(value: n, child: Text('$n')),
                         ],
                         onChanged: (v) => setState(() => tokens = v!),
@@ -473,14 +494,14 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
                       DropdownButton<int>(
                         value: contextWindow,
                         items: [
-                          for (final n in {
+                          for (final n in ({
                             4096,
                             8192,
                             16384,
                             32768,
                             65536,
                             contextWindow,
-                          })
+                          }.toList()..sort()))
                             DropdownMenuItem(value: n, child: Text('$n')),
                         ],
                         onChanged: (v) => setState(() => contextWindow = v!),
@@ -493,7 +514,7 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
                       DropdownButton<int>(
                         value: timeout,
                         items: [
-                          for (final n in {5, 10, 15, 25, 40, 60, 90, timeout})
+                          for (final n in ({5, 10, 15, 25, 40, 60, 90, timeout}.toList()..sort()))
                             DropdownMenuItem(value: n, child: Text('${n}s')),
                         ],
                         onChanged: (v) => setState(() => timeout = v!),

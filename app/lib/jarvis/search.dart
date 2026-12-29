@@ -4,6 +4,18 @@ String clip(String s, int n) =>
     s.length <= n ? s : String.fromCharCodes(s.runes.take(n));
 final _wide = RegExp(r'[Ａ-Ｚａ-ｚ０-９]');
 final _punctuation = RegExp(r'[^a-z0-9\u3400-\u9fff]');
+final _topicTail1 = RegExp(
+  r'[，,]\s*(?:你|请|帮我)?(?:再)?(?:看一下|看看|看下|说一下|告诉我|具体说说).*$',
+);
+final _topicFiller = RegExp(r'[，,、]\s*(那个|呃|嗯)(?=[，,、])');
+final _topicWrap = RegExp(
+  r'^(?:贾维斯|请|帮我|我问的是|我问的|我记得)*(?:你?(?:查一下|看一下|看看|查看|找一下|搜索|告诉我|汇报一下|查询)|那个|关于|一下)?|(?:[啊呀吧呢吗了？?。！!]+)$',
+);
+final _topicStatus = RegExp(
+  r'的?(?:现在|目前|最新)?(?:有(?:什么|没有|新的?)?)?(?:(?:进展|进度|情况|结果)(?:如何|得?怎么样)?|新的进展|怎么样|(?:进行|进展|处理|做|跑)?到哪(?:一?步|里|儿)?|还在(?:查|处理|运行|做)|(?:查|处理|做)得怎样|(?:做|跑|处理)完|完成|结论)$',
+);
+final _topicSuffix = RegExp(r'的(?:问题|对话|会话|任务)$');
+final _storageWord = RegExp(r'固态硬盘|硬盘|磁盘');
 
 String norm(String s) {
   if (_wide.hasMatch(s)) {
@@ -16,24 +28,11 @@ String norm(String s) {
 }
 
 String topic(String s) => s
-    .replaceFirst(
-      RegExp(r'[，,]\s*(?:你|请|帮我)?(?:再)?(?:看一下|看看|看下|说一下|告诉我|具体说说).*$'),
-      '',
-    )
-    .replaceAll(RegExp(r'[，,、]\s*(那个|呃|嗯)(?=[，,、])'), '')
-    .replaceAll(
-      RegExp(
-        r'^(?:贾维斯|请|帮我|我问的是|我问的|我记得)*(?:你?(?:查一下|看一下|看看|查看|找一下|搜索|告诉我|汇报一下|查询)|那个|关于|一下)?|(?:[啊呀吧呢吗了？?。！!]+)$',
-      ),
-      '',
-    )
-    .replaceAll(
-      RegExp(
-        r'的?(?:现在|目前|最新)?(?:有(?:什么|没有|新的?)?)?(?:(?:进展|进度|情况|结果)(?:如何|得?怎么样)?|新的进展|怎么样|(?:进行|进展|处理|做|跑)?到哪(?:一?步|里|儿)?|还在(?:查|处理|运行|做)|(?:查|处理|做)得怎样|(?:做|跑|处理)完|完成|结论)$',
-      ),
-      '',
-    )
-    .replaceFirst(RegExp(r'的(?:问题|对话|会话|任务)$'), '')
+    .replaceFirst(_topicTail1, '')
+    .replaceAll(_topicFiller, '')
+    .replaceAll(_topicWrap, '')
+    .replaceAll(_topicStatus, '')
+    .replaceFirst(_topicSuffix, '')
     .trim();
 
 class Entry {
@@ -141,7 +140,7 @@ class SearchIndex {
     final literal = norm(raw);
     final q = norm(topic(raw));
     if (limit <= 0 || data.isEmpty || (q.isEmpty && literal.isEmpty)) return [];
-    final storageQuery = q.replaceAll(RegExp(r'固态硬盘|硬盘|磁盘'), 'ssd');
+    final storageQuery = q.replaceAll(_storageWord, 'ssd');
     final sums = List<double>.filled(data.length, 0);
     var total = 0.0;
     for (final gram in _grams(q)) {
@@ -171,12 +170,14 @@ class SearchIndex {
         score = 16 + storageQuery.length / e.name.length;
       } else if (_nearTitle(q, e.name)) {
         score = 18;
-      } else if (q.contains(e.name) && e.name.length >= 3) {
+      } else if (q.contains(e.name) &&
+          e.name.length >= 3 &&
+          e.name.length / q.length >= 0.4) {
         score = 9 + e.name.length / q.length;
       } else {
         final sum = sums[i];
         if (total > 0 && sum / total >= .24) score = sum / total * 7;
-        if (q.isNotEmpty && e.body.contains(q)) score += 4;
+        if (q.length >= 2 && e.body.contains(q)) score += 4;
       }
       if (score > 0) ranked.add((i, score));
     }
@@ -222,8 +223,9 @@ List<Entry> fuseCandidates(
   add(semantic, 1.5, fromHistory: true);
   final boosted = <String>{};
   for (final (entry, score) in titles) {
-    if (score >= 9 && boosted.add(entry.id))
+    if (score >= 9 && boosted.add(entry.id)) {
       scores[entry.id] = scores[entry.id]! + 3;
+    }
   }
   final result = entries.values.toList()
     ..sort((a, b) {

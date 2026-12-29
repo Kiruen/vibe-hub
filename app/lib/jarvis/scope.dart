@@ -77,16 +77,12 @@ class Scope {
     caseSensitive: false,
   );
   static const _interval =
-      '(' +
-      _number +
-      r')\s*(?:个\s*)?(半\s*)?(分钟|分|小时|钟头|天|日|周|星期)'
-          r'(?:\s*(半)|\s*(' +
-      _number +
-      r')\s*(分钟|分|小时|钟头|天|日))?';
+      '($_number)\\s*(?:个\\s*)?(半\\s*)?(分钟|分|小时|钟头|天|日|周|星期)'
+      '(?:\\s*(半)|\\s*($_number)\\s*(分钟|分|小时|钟头|天|日))?';
   static final _relative = RegExp(
-    r'(?:最近|过去|近|这)\s*(?:大约|约)?\s*' + _interval + r'(?:\s*(?:以内|之内|内|以来))?',
+    '(?:最近|过去|近|这)\\s*(?:大约|约)?\\s*$_interval(?:\\s*(?:以内|之内|内|以来))?',
   );
-  static final _within = RegExp(_interval + r'\s*(?:以内|之内|内|以来)');
+  static final _within = RegExp('$_interval\\s*(?:以内|之内|内|以来)');
   static int _minutesPer(String unit) => switch (unit) {
     '小时' || '钟头' => 60,
     '天' || '日' => 1440,
@@ -172,6 +168,7 @@ class Scope {
         if (quantity == null ||
             tail == null ||
             (duration[2] != null && duration[4] != null) ||
+            (half && smaller > 0) ||
             smaller >= multiplier ||
             !minutes.isFinite ||
             minutes < 1 / 60 ||
@@ -228,10 +225,10 @@ class DiscussionRange {
   String get timeLabel => minutes == 0
       ? '全部历史'
       : minutes % 1440 == 0
-      ? '近' + (minutes ~/ 1440).toString() + '天'
+      ? '近${minutes ~/ 1440}天'
       : minutes % 60 == 0
-      ? '近' + (minutes ~/ 60).toString() + '小时'
-      : '近' + minutes.toString() + '分钟';
+      ? '近${minutes ~/ 60}小时'
+      : '近$minutes分钟';
   String get label => [
     timeLabel,
     hosts.isEmpty ? '所有机器' : hosts.join('、'),
@@ -252,8 +249,9 @@ class DiscussionRange {
     final text = Scope._halfWidth(raw).trim();
     if (!RegExp(
       r'^(?:请|帮我|把|将)*(?:讨论范围|检索范围|搜索范围|范围|只看|仅看|限定|限制|恢复默认范围|重置范围)',
-    ).hasMatch(text))
+    ).hasMatch(text)) {
       return null;
+    }
     if (RegExp(r'恢复默认范围|重置范围').hasMatch(text)) return const DiscussionRange();
     var nextMinutes = minutes;
     var nextHosts = hosts;
@@ -280,13 +278,13 @@ class DiscussionRange {
           (host) =>
               host.isNotEmpty &&
               RegExp(
-                r'(?<![a-z0-9])' + RegExp.escape(host) + r'(?![0-9])',
+                r'(?<![a-z0-9])' + RegExp.escape(host) + r'(?![a-z0-9])',
                 caseSensitive: false,
               ).hasMatch(dimensions),
         )
         .toSet();
     for (final id in RegExp(
-      r'(?<![a-zA-Z0-9])\d{2,4}(?!\d)',
+      r'(?<![a-zA-Z0-9])\d{2,4}(?![a-zA-Z0-9])',
     ).allMatches(dimensions)) {
       if (!knownHosts.contains(id[0])) return null;
     }

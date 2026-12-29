@@ -12,13 +12,43 @@ class PhotoThumb extends StatefulWidget {
 }
 
 class _PhotoThumbState extends State<PhotoThumb> {
-  late final image = mediaChannel.invokeMethod<Uint8List>('thumb', widget.id);
+  late Future<Uint8List?> image =
+      mediaChannel.invokeMethod<Uint8List>('thumb', widget.id);
+
   @override
-  Widget build(BuildContext context) => FutureBuilder(
+  void didUpdateWidget(covariant PhotoThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.id != oldWidget.id) {
+      image = mediaChannel.invokeMethod<Uint8List>('thumb', widget.id);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<Uint8List?>(
     future: image,
-    builder: (_, snap) => snap.hasData
-        ? Image.memory(snap.data!, fit: BoxFit.cover)
-        : const ColoredBox(color: Color(0xff29292b)),
+    builder: (_, snap) {
+      if (snap.hasError) {
+        return const ColoredBox(
+          color: Color(0xff29292b),
+          child: Center(
+            child: Icon(Icons.broken_image_outlined, size: 18, color: Colors.white38),
+          ),
+        );
+      }
+      if (snap.hasData && snap.data != null) {
+        return Image.memory(
+          snap.data!,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => const ColoredBox(
+            color: Color(0xff29292b),
+            child: Center(
+              child: Icon(Icons.broken_image_outlined, size: 18, color: Colors.white38),
+            ),
+          ),
+        );
+      }
+      return const ColoredBox(color: Color(0xff29292b));
+    },
   );
 }
 
@@ -72,16 +102,19 @@ class _ScreenshotSuggestionState extends State<ScreenshotSuggestion>
     if (!mounted ||
         busy ||
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
-        ModalRoute.of(context)?.isCurrent != true)
+        ModalRoute.of(context)?.isCurrent != true) {
       return;
+    }
     busy = true;
     try {
       final rows = await mediaChannel.invokeListMethod<Map>('recent', true);
       final latest = rows?.firstOrNull;
       final next = latest?['id'] == dismissed ? null : latest;
-      if (mounted && next?['id'] != current?['id'])
+      if (mounted && next?['id'] != current?['id']) {
         setState(() => current = next);
+      }
     } on PlatformException {
+      _stopPolling();
       if (mounted && current != null) setState(() => current = null);
     } finally {
       busy = false;
@@ -132,6 +165,7 @@ class _ScreenshotSuggestionState extends State<ScreenshotSuggestion>
               ),
             ),
             IconButton(
+              tooltip: '关闭截图提示',
               onPressed: hide,
               icon: const Icon(Icons.close, size: 18),
             ),

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/codex_models.dart';
@@ -23,9 +24,14 @@ class NoteScope {
     if (key.startsWith('vibe_notes_scope:')) {
       final parts = key.split(':');
       try {
-        if (parts.length == 3 && parts[1] == 'm') return NoteScope.machine(Uri.decodeComponent(parts[2]));
+        if (parts.length == 3 && parts[1] == 'm') {
+          final hid = Uri.decodeComponent(parts[2]);
+          if (hid.isNotEmpty) return NoteScope.machine(hid);
+        }
         if (parts.length == 4 && parts[1] == 'p') {
-          return NoteScope.project(Uri.decodeComponent(parts[2]), Uri.decodeComponent(parts[3]));
+          final hid = Uri.decodeComponent(parts[2]);
+          final pid = Uri.decodeComponent(parts[3]);
+          if (hid.isNotEmpty && pid.isNotEmpty) return NoteScope.project(hid, pid);
         }
       } on FormatException {
         // Retain the original key for rows from older clients.
@@ -89,7 +95,7 @@ class ThreadNote {
     createdAt: _timestamp(json['createdAt']),
     updatedAt: _timestamp(json['updatedAt']),
     mediaKey: json['mediaKey'] is String ? json['mediaKey'] as String : null,
-    attachmentCount: _timestamp(json['attachmentCount']),
+    attachmentCount: max(0, _timestamp(json['attachmentCount'])),
   );
 
   static int _timestamp(Object? value) =>
@@ -180,7 +186,10 @@ class ThreadNotesStore {
       final decoded = _decode(raw);
       if (decoded == null) continue;
       final n = ThreadNote.fromJson(decoded);
-      if (n.id.isNotEmpty && (n.text.trim().isNotEmpty || n.attachmentCount > 0)) notes.add(n);
+      if (n.id.isNotEmpty &&
+          (n.text.trim().isNotEmpty || n.attachmentCount > 0 || n.mediaKey != null)) {
+        notes.add(n);
+      }
     }
     return notes;
   }
@@ -200,7 +209,11 @@ class ThreadNotesStore {
 
   Future<void> _removeMedia(String? key) async {
     if (key == null) return;
-    try { await media.save(key, []); } catch (_) {}
+    try {
+      await media.save(key, []);
+    } catch (e) {
+      debugPrint('ThreadNotesStore._removeMedia($key) failed: $e');
+    }
   }
 
   Future<ThreadNote?> add(String key, String text, {List<PendingAttachment> attachments = const []}) async {
@@ -231,7 +244,12 @@ class ThreadNotesStore {
         final row = _decode(rows[i]);
         if (row == null || row['id']?.toString() != id) continue;
         final current = ThreadNote.fromJson(row);
-        if (trimmed.isEmpty && (attachments?.length ?? current.attachmentCount) == 0) return;
+        if (trimmed.isEmpty && (attachments?.length ?? current.attachmentCount) == 0) {
+          rows.removeAt(i);
+          await _save(prefs, key, rows);
+          await _removeMedia(current.mediaKey);
+          return;
+        }
         final replacement = attachments == null ? null : await _saveMedia(attachments);
         if (attachments != null) {
           row['mediaKey'] = replacement;
@@ -251,11 +269,18 @@ class ThreadNotesStore {
 
   Future<void> remove(String key, String id) =>
       _change(key, (prefs, rows) async {
-        final index = rows.indexWhere(
-          (raw) => _decode(raw)?['id']?.toString() == id,
-        );
-        if (index < 0) return;
-        final note = ThreadNote.fromJson(_decode(rows[index])!);
+        Map<String, dynamic>? targetRow;
+        var index = -1;
+        for (var i = 0; i < rows.length; i++) {
+          final decoded = _decode(rows[i]);
+          if (decoded?['id']?.toString() == id) {
+            targetRow = decoded;
+            index = i;
+            break;
+          }
+        }
+        if (index < 0 || targetRow == null) return;
+        final note = ThreadNote.fromJson(targetRow);
         rows.removeAt(index);
         await _save(prefs, key, rows);
         await _removeMedia(note.mediaKey);

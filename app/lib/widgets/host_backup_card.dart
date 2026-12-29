@@ -11,12 +11,32 @@ class HostBackupCard extends StatefulWidget {
 
 class _HostBackupCardState extends State<HostBackupCard> {
   String? _selectedHostId;
-  Set<String> _selectedHarnesses = {'codex', 't3', 'antigravity'};
+  final Set<String> _selectedHarnesses = {'codex', 't3', 'antigravity'};
   List<Map<String, dynamic>> _backups = const [];
   List<Map<String, dynamic>> _harnesses = const [];
   bool _loading = false;
   bool _busy = false;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.client.addListener(_onClientChange);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _loadBackups();
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.client.removeListener(_onClientChange);
+    super.dispose();
+  }
+
+  void _onClientChange() {
+    if (!mounted) return;
+    setState(() {});
+  }
 
   String? _effectiveHostId() {
     final online = widget.client.hostList.where((h) => h.online).toList();
@@ -148,15 +168,31 @@ class _HostBackupCardState extends State<HostBackupCard> {
                 const SizedBox(height: 4),
                 DropdownButtonFormField<String>(
                   value: targetHostId,
+                  isExpanded: true,
                   dropdownColor: const Color(0xFF27272A),
                   style: const TextStyle(color: Colors.white, fontSize: 13.5),
                   items: onlineHosts
-                      .map((h) => DropdownMenuItem(value: h.id, child: Text('${h.name} (${h.id})')))
+                      .map((h) => DropdownMenuItem(
+                            value: h.id,
+                            child: Text(
+                              '${h.name} (${h.id})${h.id == sourceHostId ? '' : ' · 需先同步文件'}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ))
                       .toList(),
                   onChanged: (v) {
                     if (v != null) setDialogState(() => targetHostId = v);
                   },
                 ),
+                if (targetHostId != sourceHostId)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 8),
+                    child: Text(
+                      '跨设备恢复暂不支持直接推送，请先通过主机管理页 /api/backups/file 同步至目标主机后恢复。',
+                      style: TextStyle(color: Color(0xFFFBBF24), fontSize: 12),
+                    ),
+                  ),
               ],
             ],
           ),
@@ -166,7 +202,9 @@ class _HostBackupCardState extends State<HostBackupCard> {
               child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
             ),
             FilledButton(
-              onPressed: () => Navigator.pop(dctx, true),
+              onPressed: targetHostId == sourceHostId
+                  ? () => Navigator.pop(dctx, true)
+                  : null,
               child: const Text('确认恢复'),
             ),
           ],

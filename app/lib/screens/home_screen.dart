@@ -36,7 +36,6 @@ class _HomeScreenState extends State<HomeScreen> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   DateTime? _lastBackPressAt;
   final TextEditingController _searchCtrl = TextEditingController();
-  final TextEditingController _quickAskCtrl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
 
   bool _searchMode = false;
@@ -52,17 +51,16 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _onlyGemini = false;
   List<Map<String, dynamic>> _cloudChatGptList = [];
   bool _loadingChatGpt = false;
+  String? _cloudChatGptError;
   final Set<String> _collapsedSections = {};
 
   String? _newThreadHostId;
   String? _newThreadProjectPath;
-  bool _creatingThread = false;
   CodexThread? _desktopSelectedThread;
   bool _openingFloatingThread = false;
 
-  static const _kHomeDraftKey = 'vibe_draft_home_quick_ask';
-  Timer? _quickDraftTimer;
   Timer? _updateCheckTimer;
+  bool _checkingUpdate = false;
   Set<String> _draftThreadKeys = const {};
   Set<String> _noteThreadKeys = const {};
   SharedPreferences? _draftPrefs;
@@ -95,16 +93,16 @@ class _HomeScreenState extends State<HomeScreen> {
     fb.attach();
     _updateCheckTimer = Timer(const Duration(seconds: 3), () async {
       if (!mounted) return;
-      final info = await AppUpdater.checkForUpdate();
-      if (info != null && mounted) {
-        setState(() {
-          _availableUpdate = info;
-          _updateBannerDismissed = false;
-        });
-      }
+      try {
+        final info = await AppUpdater.checkForUpdate();
+        if (info != null && mounted) {
+          setState(() {
+            _availableUpdate = info;
+            _updateBannerDismissed = false;
+          });
+        }
+      } catch (_) {}
     });
-    _quickAskCtrl.addListener(_onQuickDraftChanged);
-    _restoreQuickDraft();
     _refreshDraftKeys();
     _loadAppVersion();
   }
@@ -155,59 +153,62 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (_) {}
   }
 
-  Future<void> _restoreQuickDraft() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final saved = prefs.getString(_kHomeDraftKey);
-      if (saved != null && saved.isNotEmpty && mounted && _quickAskCtrl.text.isEmpty) {
-        _quickAskCtrl.text = saved;
-        _quickAskCtrl.selection = TextSelection.collapsed(offset: saved.length);
-      }
-    } catch (_) {}
-  }
-
-  void _onQuickDraftChanged() {
-    _quickDraftTimer?.cancel();
-    _quickDraftTimer = Timer(const Duration(milliseconds: 250), () async {
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        final txt = _quickAskCtrl.text;
-        if (txt.trim().isEmpty) {
-          await prefs.remove(_kHomeDraftKey);
-        } else {
-          await prefs.setString(_kHomeDraftKey, txt);
-        }
-      } catch (_) {}
-    });
-  }
-
   @override
   void dispose() {
     JarvisSession.of(widget.client).openScreen = null;
     final fb = FloatingBallService.of(widget.client);
     fb.onOpenJarvis = null;
     fb.onOpenThread = null;
-    _quickDraftTimer?.cancel();
     _updateCheckTimer?.cancel();
-    _quickAskCtrl.removeListener(_onQuickDraftChanged);
     _searchCtrl.dispose();
-    _quickAskCtrl.dispose();
     _searchFocus.dispose();
     super.dispose();
   }
 
+  Future<void> _launchExternal(
+    String url, {
+    LaunchMode mode = LaunchMode.inAppBrowserView,
+  }) async {
+    try {
+      final ok = await launchUrl(Uri.parse(url), mode: mode);
+      if (!ok && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('无法打开链接', style: TextStyle(color: Colors.white)),
+            backgroundColor: Color(0xFF3B1A1F),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('打开链接失败：$e', style: const TextStyle(color: Color(0xFFFEE2E2))),
+            backgroundColor: const Color(0xFF3B1A1F),
+          ),
+        );
+      }
+    }
+  }
+
   String _notebookDraft() {
     final project = _draftTarget;
-    if (project == null) return _quickAskCtrl.text;
+    if (project == null) return '';
     final key = ChatScreen.draftKey(project.hostId, '', project.project.path);
-    return _draftPrefs?.getString(key) ?? _quickAskCtrl.text;
+    return _draftPrefs?.getString(key) ?? '';
   }
 
   Future<void> _restoreNotebookDraft(String text, CodexThread? thread) async {
     final project = _draftTarget;
     if (thread == null && project == null) {
-      _quickAskCtrl.text = [_quickAskCtrl.text, text]
-          .where((part) => part.trim().isNotEmpty).join('\n');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('请先等待主机连接并选择项目后再恢复草稿'),
+            backgroundColor: Color(0xFF27272E),
+          ),
+        );
+      }
       return;
     }
     final key = ChatScreen.draftKey(
@@ -229,9 +230,11 @@ class _HomeScreenState extends State<HomeScreen> {
         _openNewThreadForProject(project!);
       }
     } catch (_) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('恢复草稿失败，笔记已保留')),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('恢复草稿失败，笔记已保留')),
+        );
+      }
     }
   }
 
@@ -312,7 +315,9 @@ class _HomeScreenState extends State<HomeScreen> {
           initialAction: initialAction ?? 'focus',
         ),
       ),
-    );
+    ).then((_) {
+      if (mounted) _refreshDraftKeys();
+    });
   }
 
   HostProjectRef? get _draftTarget {
@@ -345,72 +350,6 @@ class _HomeScreenState extends State<HomeScreen> {
       backgroundColor: Colors.transparent,
       builder: (_) => ProjectActionSheet(client: widget.client, projectRef: ref),
     );
-  }
-
-  Future<void> _startNewThread() async {
-    final text = _quickAskCtrl.text.trim();
-    if (text.isEmpty || _creatingThread) return;
-
-    String? hostId = _newThreadHostId;
-    if (hostId == null && _selectedHostIds.length == 1) {
-      hostId = _selectedHostIds.first;
-    }
-    hostId ??= widget.client.defaultHostId;
-    if (hostId == null) {
-      _openConnectionSheet();
-      return;
-    }
-    final hostProjects =
-        widget.client.hosts[hostId]?.projects ?? widget.client.allProjects;
-    final cwd = _newThreadProjectPath ??
-        (hostProjects.isNotEmpty ? hostProjects.first.path : null);
-    if (cwd == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请先连接主机并选择项目', style: TextStyle(color: Colors.white)),
-          backgroundColor: Color(0xFF27272E),
-        ),
-      );
-      return;
-    }
-
-    HapticFeedback.mediumImpact();
-    setState(() => _creatingThread = true);
-    try {
-      final res = await widget.client.startThread(hostId, cwd, text);
-      _quickAskCtrl.clear();
-      if (!mounted) return;
-      final newId = res['threadId']?.toString();
-      setState(() => _creatingThread = false);
-      if (newId != null && newId.isNotEmpty) {
-        final tempThread = CodexThread(
-          id: newId,
-          hostId: hostId,
-          title: text.length > 60 ? text.substring(0, 60) : text,
-          preview: text,
-          cwd: cwd,
-          projectId: hostProjects
-              .where((p) => p.path == cwd)
-              .map((p) => p.id)
-              .firstOrNull,
-          pinned: false,
-          status: 'active',
-          updatedAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
-          createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
-        );
-        _openThread(tempThread);
-      }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _creatingThread = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content:
-              Text('创建会话失败: ${e.toString().replaceFirst("Exception: ", "")}', style: const TextStyle(color: Color(0xFFFEE2E2))),
-          backgroundColor: const Color(0xFF3B1A1F),
-        ),
-      );
-    }
   }
 
   void _pickProjectForNewThread() {
@@ -551,19 +490,27 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _loadCloudChatGpt({bool force = false}) async {
     if (_loadingChatGpt) return;
-    setState(() => _loadingChatGpt = true);
+    setState(() {
+      _loadingChatGpt = true;
+      _cloudChatGptError = null;
+    });
     final merged = <Map<String, dynamic>>[];
     final seen = <String>{};
+    Object? lastError;
+    int succeeded = 0;
     for (final h in widget.client.hostList.where((h) => h.online)) {
       try {
         final list = await widget.client
             .listChatGptConversations(h.id, force: force);
+        succeeded++;
         for (final item in list) {
           final id = item['id']?.toString() ?? '';
           if (id.isEmpty || !seen.add(id)) continue;
           merged.add({...item, 'hostId': h.id});
         }
-      } catch (_) {}
+      } catch (e) {
+        lastError = e;
+      }
     }
     merged.sort((a, b) =>
         ((b['updatedAt'] as num?) ?? 0).compareTo((a['updatedAt'] as num?) ?? 0));
@@ -571,6 +518,9 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _cloudChatGptList = merged;
         _loadingChatGpt = false;
+        _cloudChatGptError = (succeeded == 0 && lastError != null)
+            ? lastError.toString().replaceFirst('Exception: ', '')
+            : null;
       });
     }
   }
@@ -583,197 +533,19 @@ class _HomeScreenState extends State<HomeScreen> {
     final title = conv['title']?.toString() ?? 'ChatGPT 对话';
     if (hostId.isEmpty || convId.isEmpty) return;
 
-    showModalBottomSheet(
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF121215),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
-      builder: (ctx) => SafeArea(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(ctx).size.height * 0.84,
-          ),
-          child: FutureBuilder<Map<String, dynamic>>(
-            future: widget.client.readChatGptConversation(hostId, convId),
-            builder: (ctx, snap) {
-              final msgs = ((snap.data?['messages'] as List?) ?? const [])
-                  .whereType<Map>()
-                  .toList();
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const SizedBox(height: 10),
-                  Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF3A3A3C),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(18, 12, 12, 8),
-                    child: Row(
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 7, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF064E3B),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: const Text(
-                            'ChatGPT',
-                            style: TextStyle(
-                              color: Color(0xFF34D399),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        TextButton.icon(
-                          onPressed: () {
-                            launchUrl(
-                              Uri.parse('https://chatgpt.com/c/$convId'),
-                              mode: LaunchMode.inAppBrowserView,
-                            );
-                          },
-                          icon: const Icon(Icons.open_in_browser_rounded,
-                              size: 16, color: Color(0xFF34D399)),
-                          label: const Text(
-                            '网页继续',
-                            style: TextStyle(
-                                color: Color(0xFF34D399), fontSize: 12.5),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Divider(color: Color(0xFF232328), height: 1),
-                  if (snap.connectionState == ConnectionState.waiting)
-                    const Padding(
-                      padding: EdgeInsets.all(40),
-                      child: CodexArcSpinner(size: 26),
-                    )
-                  else if (snap.hasError)
-                    Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Text(
-                        '读取失败: ${snap.error}',
-                        style: const TextStyle(color: Color(0xFFFCA5A5)),
-                      ),
-                    )
-                  else
-                    Flexible(
-                      child: Builder(builder: (bctx) {
-                        final scrollCtrl = ScrollController();
-                        return Stack(
-                          children: [
-                            ListView.separated(
-                              controller: scrollCtrl,
-                              padding:
-                                  const EdgeInsets.fromLTRB(18, 12, 18, 64),
-                              itemCount: msgs.length,
-                              separatorBuilder: (_, __) =>
-                                  const SizedBox(height: 12),
-                              itemBuilder: (_, i) {
-                                final m = msgs[i];
-                                final isUser = m['role'] == 'user';
-                                final text = m['text']?.toString() ?? '';
-                                return Align(
-                                  alignment: isUser
-                                      ? Alignment.centerRight
-                                      : Alignment.centerLeft,
-                                  child: Container(
-                                    constraints:
-                                        const BoxConstraints(maxWidth: 320),
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 13, vertical: 10),
-                                    decoration: BoxDecoration(
-                                      color: isUser
-                                          ? const Color(0xFF26262A)
-                                          : const Color(0xFF1A1A1E),
-                                      borderRadius: BorderRadius.circular(14),
-                                    ),
-                                    child: isUser
-                                        ? SelectableText(
-                                            text,
-                                            style: const TextStyle(
-                                              color: Color(0xFFE5E5EA),
-                                              fontSize: 14,
-                                              height: 1.48,
-                                            ),
-                                          )
-                                        : RichMarkdownView(
-                                            data: text,
-                                            fontSize: 14.2,
-                                            selectable: true,
-                                            onOpenWeb: () {
-                                              launchUrl(
-                                                Uri.parse(
-                                                    'https://chatgpt.com/c/$convId'),
-                                                mode: LaunchMode.inAppBrowserView,
-                                              );
-                                            },
-                                            onTapLink: (label, href, _) {
-                                              if (href != null &&
-                                                  href.startsWith('http')) {
-                                                launchUrl(Uri.parse(href),
-                                                    mode: LaunchMode
-                                                        .externalApplication);
-                                              }
-                                            },
-                                          ),
-                                  ),
-                                );
-                              },
-                            ),
-                            Positioned(
-                              right: 16,
-                              bottom: 14,
-                              child: FloatingActionButton.small(
-                                heroTag: 'cg_jump_bottom',
-                                backgroundColor: const Color(0xFF26262B),
-                                foregroundColor: Colors.white,
-                                tooltip: '跳到最新位置',
-                                onPressed: () {
-                                  if (!scrollCtrl.hasClients) return;
-                                  HapticFeedback.selectionClick();
-                                  scrollCtrl.animateTo(
-                                    scrollCtrl.position.maxScrollExtent,
-                                    duration: const Duration(milliseconds: 280),
-                                    curve: Curves.easeOutCubic,
-                                  );
-                                },
-                                child: const Icon(
-                                    Icons.arrow_downward_rounded,
-                                    size: 18),
-                              ),
-                            ),
-                          ],
-                        );
-                      }),
-                    ),
-                ],
-              );
-            },
-          ),
-        ),
+      builder: (_) => _CloudChatGptReaderSheet(
+        client: widget.client,
+        hostId: hostId,
+        convId: convId,
+        title: title,
+        onLaunchUrl: _launchExternal,
       ),
     );
   }
@@ -994,7 +766,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: RefreshIndicator(
                     color: const Color(0xFFA5B4FC),
                     backgroundColor: const Color(0xFF1C1C1E),
-                    onRefresh: () => widget.client.reconnectNow(),
+                    onRefresh: () => _onlyChatGpt
+                        ? _loadCloudChatGpt(force: true)
+                        : widget.client.reconnectNow(),
                     child: _buildThreadList(
                       sections,
                       bottomPadding: isDesktop ? 16 : 98,
@@ -1171,13 +945,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ),
-            const SizedBox(width: 6),
-            GestureDetector(
-              onTap: () => setState(() => _updateBannerDismissed = true),
-              child: const Padding(
-                padding: EdgeInsets.all(2),
-                child: Icon(Icons.close_rounded, size: 15, color: Color(0xFF9CA3AF)),
-              ),
+            const SizedBox(width: 2),
+            IconButton(
+              tooltip: '忽略',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              visualDensity: VisualDensity.compact,
+              onPressed: () => setState(() => _updateBannerDismissed = true),
+              icon: const Icon(Icons.close_rounded, size: 15, color: Color(0xFF9CA3AF)),
             ),
           ],
         ),
@@ -1383,16 +1158,16 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ),
-            GestureDetector(
-              onTap: _openConnectionSheet,
-              behavior: HitTestBehavior.opaque,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Row(
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                GestureDetector(
+                  onTap: _openConnectionSheet,
+                  behavior: HitTestBehavior.opaque,
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 10),
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
@@ -1412,79 +1187,98 @@ class _HomeScreenState extends State<HomeScreen> {
                             color: Color(0xFFA1A1AA), size: 17),
                       ],
                     ),
-                    if (_appVersion.isNotEmpty) ...[
-                      const SizedBox(height: 2.5),
-                      GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () async {
-                          HapticFeedback.selectionClick();
-                          if (_availableUpdate != null) {
-                            await showUpdateDialog(context, _availableUpdate!);
-                            return;
-                          }
-                          final info = await AppUpdater.checkForUpdate(manual: true);
-                          if (!mounted) return;
-                          if (info != null) {
-                            setState(() {
-                              _availableUpdate = info;
-                              _updateBannerDismissed = false;
-                            });
-                            await showUpdateDialog(context, info);
-                          } else {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('当前已是最新版本', style: TextStyle(color: Colors.white)),
-                                backgroundColor: Color(0xFF27272E),
-                                duration: Duration(seconds: 2),
-                              ),
-                            );
-                          }
-                        },
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (_availableUpdate != null) ...[
-                              Container(
-                                width: 6,
-                                height: 6,
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFF2DD4BF),
-                                  shape: BoxShape.circle,
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: const Color(0xFF2DD4BF).withValues(alpha: 0.75),
-                                      blurRadius: 6,
-                                      spreadRadius: 1,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                            ],
-                            Text(
-                              _availableUpdate != null
-                                  ? '$_appVersion · 新版'
-                                  : _appVersion,
-                              style: TextStyle(
-                                color: _availableUpdate != null
-                                    ? const Color(0xFF5EEAD4)
-                                    : const Color(0xFF8B8B94),
-                                fontSize: 10.5,
-                                fontWeight: _availableUpdate != null
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
-                                letterSpacing: 0.35,
-                                height: 1.0,
-                                fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                if (_appVersion.isNotEmpty) ...[
+                  const SizedBox(height: 2.5),
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () async {
+                      if (_checkingUpdate) return;
+                      HapticFeedback.selectionClick();
+                      if (_availableUpdate != null) {
+                        await showUpdateDialog(context, _availableUpdate!);
+                        return;
+                      }
+                      setState(() => _checkingUpdate = true);
+                      try {
+                        final info = await AppUpdater.checkForUpdate(manual: true);
+                        if (!mounted) return;
+                        if (info != null) {
+                          setState(() {
+                            _availableUpdate = info;
+                            _updateBannerDismissed = false;
+                          });
+                          await showUpdateDialog(context, info);
+                        } else {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('当前已是最新版本', style: TextStyle(color: Colors.white)),
+                              backgroundColor: Color(0xFF27272E),
+                              duration: Duration(seconds: 2),
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('检查更新失败：$e', style: const TextStyle(color: Color(0xFFFEE2E2))),
+                            backgroundColor: const Color(0xFF3B1A1F),
+                          ),
+                        );
+                      } finally {
+                        if (mounted) setState(() => _checkingUpdate = false);
+                      }
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_availableUpdate != null) ...[
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF2DD4BF),
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: const Color(0xFF2DD4BF).withValues(alpha: 0.75),
+                                    blurRadius: 6,
+                                    spreadRadius: 1,
+                                  ),
+                                ],
                               ),
                             ),
+                            const SizedBox(width: 4),
                           ],
-                        ),
+                          Text(
+                            _checkingUpdate
+                                ? '检查中…'
+                                : (_availableUpdate != null
+                                    ? '$_appVersion · 新版'
+                                    : _appVersion),
+                            style: TextStyle(
+                              color: _availableUpdate != null
+                                  ? const Color(0xFF5EEAD4)
+                                  : const Color(0xFF8B8B94),
+                              fontSize: 10.5,
+                              fontWeight: _availableUpdate != null
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              letterSpacing: 0.35,
+                              height: 1.0,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ],
-                ),
-              ),
+                    ),
+                  ),
+                ],
+              ],
             ),
             Align(
               alignment: Alignment.centerRight,
@@ -1526,7 +1320,10 @@ class _HomeScreenState extends State<HomeScreen> {
     final c = widget.client;
     final hosts = c.hostList;
     final unreadCount = c.allThreads
-        .where((t) => !t.isArchived && c.isThreadUnread(t))
+        .where((t) =>
+            !t.isArchived &&
+            c.isThreadUnread(t) &&
+            (_showHidden || !c.getThreadMeta(t.hostId, t.id).hidden))
         .length;
     final activeCount = c.allThreads
         .where((t) =>
@@ -1632,7 +1429,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      _microHostBadge(hShort, hColor, fontSize: 13),
+                      _microHostBadge(hShort, hColor, fontSize: 10.5),
                       const SizedBox(width: 5),
                       Text(
                         modeTag,
@@ -1840,13 +1637,18 @@ class _HomeScreenState extends State<HomeScreen> {
       final onlineHost =
           widget.client.hostList.where((h) => h.online).firstOrNull;
       final items = sections.expand((s) => s.threads).toList();
+      final isDesktop = MediaQuery.of(context).size.width >= 860;
       return ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         physics: const BouncingScrollPhysics(
             parent: AlwaysScrollableScrollPhysics()),
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 98),
+        padding: EdgeInsets.fromLTRB(16, 10, 16, bottomPadding),
         children: [
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
             children: [
               const Text(
                 'Gemini 对话',
@@ -1856,56 +1658,74 @@ class _HomeScreenState extends State<HomeScreen> {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const Spacer(),
-              TextButton.icon(
-                onPressed: () {
-                  launchUrl(
-                    Uri.parse('https://gemini.google.com'),
-                    mode: LaunchMode.inAppBrowserView,
-                  );
-                },
-                icon: const Icon(Icons.open_in_browser_rounded,
-                    size: 15, color: Color(0xFF60A5FA)),
-                label: const Text(
-                  'Gemini 网页',
-                  style: TextStyle(color: Color(0xFF60A5FA), fontSize: 12.5),
-                ),
-              ),
-              if (onlineHost != null)
-                TextButton.icon(
-                  onPressed: () {
-                    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-                    final draft = CodexThread(
-                      id: '',
-                      hostId: onlineHost.id,
-                      title: '新 Gemini 对话',
-                      preview: '',
-                      cwd: '',
-                      projectId: null,
-                      pinned: false,
-                      status: 'idle',
-                      updatedAt: now,
-                      createdAt: now,
-                      provider: 'gemini',
-                    );
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => ChatScreen(
-                          client: widget.client,
-                          thread: draft,
-                          initialAction: 'focus',
-                          initialGeminiMode: true,
-                        ),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.add_rounded,
-                      size: 16, color: Color(0xFF818CF8)),
-                  label: const Text(
-                    '新建 Gemini',
-                    style: TextStyle(color: Color(0xFF818CF8), fontSize: 13),
+              Wrap(
+                spacing: 2,
+                runSpacing: 2,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TextButton.icon(
+                    onPressed: () => _launchExternal('https://gemini.google.com'),
+                    icon: const Icon(Icons.open_in_browser_rounded,
+                        size: 15, color: Color(0xFF60A5FA)),
+                    label: const Text(
+                      'Gemini 网页',
+                      style: TextStyle(color: Color(0xFF60A5FA), fontSize: 12.5),
+                    ),
                   ),
-                ),
+                  TextButton.icon(
+                    onPressed: onlineHost == null
+                        ? null
+                        : () {
+                            final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+                            final draft = CodexThread(
+                              id: '',
+                              hostId: onlineHost.id,
+                              title: '新 Gemini 对话',
+                              preview: '',
+                              cwd: '',
+                              projectId: null,
+                              pinned: false,
+                              status: 'idle',
+                              updatedAt: now,
+                              createdAt: now,
+                              provider: 'gemini',
+                            );
+                            if (isDesktop) {
+                              setState(() => _desktopSelectedThread = draft);
+                              return;
+                            }
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => ChatScreen(
+                                  client: widget.client,
+                                  thread: draft,
+                                  initialAction: 'focus',
+                                  initialGeminiMode: true,
+                                ),
+                              ),
+                            ).then((_) {
+                              if (mounted) _refreshDraftKeys();
+                            });
+                          },
+                    icon: Icon(
+                      Icons.add_rounded,
+                      size: 16,
+                      color: onlineHost == null
+                          ? const Color(0xFF52525B)
+                          : const Color(0xFF818CF8),
+                    ),
+                    label: Text(
+                      onlineHost == null ? '离线' : '新建 Gemini',
+                      style: TextStyle(
+                        color: onlineHost == null
+                            ? const Color(0xFF52525B)
+                            : const Color(0xFF818CF8),
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
           if (items.isEmpty)
@@ -1925,22 +1745,29 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     if (_onlyChatGpt) {
-      final filteredCloud = _searchQuery.isEmpty
-          ? _cloudChatGptList
-          : _cloudChatGptList
-              .where((c) => (c['title']?.toString() ?? '')
-                  .toLowerCase()
-                  .contains(_searchQuery.toLowerCase()))
-              .toList();
+      final isDesktop = MediaQuery.of(context).size.width >= 860;
+      final q = _searchQuery.toLowerCase();
+      final filteredCloud = _cloudChatGptList.where((c) {
+        if (_selectedHostIds.isNotEmpty) {
+          final hid = c['hostId']?.toString() ?? '';
+          if (!_selectedHostIds.contains(hid)) return false;
+        }
+        if (q.isEmpty) return true;
+        return (c['title']?.toString() ?? '').toLowerCase().contains(q);
+      }).toList();
       final onlineHost =
           widget.client.hostList.where((h) => h.online).firstOrNull;
       return ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         physics: const BouncingScrollPhysics(
             parent: AlwaysScrollableScrollPhysics()),
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 98),
+        padding: EdgeInsets.fromLTRB(16, 10, 16, bottomPadding),
         children: [
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
             children: [
               const Text(
                 'ChatGPT 对话',
@@ -1950,58 +1777,99 @@ class _HomeScreenState extends State<HomeScreen> {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const Spacer(),
-              TextButton.icon(
-                onPressed: () {
-                  launchUrl(
-                    Uri.parse('https://chatgpt.com'),
-                    mode: LaunchMode.inAppBrowserView,
-                  );
-                },
-                icon: const Icon(Icons.open_in_browser_rounded,
-                    size: 15, color: Color(0xFF60A5FA)),
-                label: const Text(
-                  '纯 ChatGPT 网页',
-                  style: TextStyle(color: Color(0xFF60A5FA), fontSize: 12.5),
-                ),
-              ),
-              if (onlineHost != null)
-                TextButton.icon(
-                  onPressed: () {
-                    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-                    final draft = CodexThread(
-                      id: '',
-                      hostId: onlineHost.id,
-                      title: '新 ChatGPT 对话',
-                      preview: '',
-                      cwd: '',
-                      projectId: null,
-                      pinned: false,
-                      status: 'idle',
-                      updatedAt: now,
-                      createdAt: now,
-                    );
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => ChatScreen(
-                          client: widget.client,
-                          thread: draft,
-                          initialAction: 'focus',
-                          initialChatGptMode: true,
-                        ),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.add_rounded,
-                      size: 16, color: Color(0xFF34D399)),
-                  label: const Text(
-                    '新建 ChatGPT',
-                    style: TextStyle(color: Color(0xFF34D399), fontSize: 13),
+              Wrap(
+                spacing: 2,
+                runSpacing: 2,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TextButton.icon(
+                    onPressed: () => _launchExternal('https://chatgpt.com'),
+                    icon: const Icon(Icons.open_in_browser_rounded,
+                        size: 15, color: Color(0xFF60A5FA)),
+                    label: const Text(
+                      '网页版',
+                      style: TextStyle(color: Color(0xFF60A5FA), fontSize: 12.5),
+                    ),
                   ),
-                ),
+                  TextButton.icon(
+                    onPressed: onlineHost == null
+                        ? null
+                        : () {
+                            final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+                            final draft = CodexThread(
+                              id: '',
+                              hostId: onlineHost.id,
+                              title: '新 ChatGPT 对话',
+                              preview: '',
+                              cwd: '',
+                              projectId: null,
+                              pinned: false,
+                              status: 'idle',
+                              updatedAt: now,
+                              createdAt: now,
+                            );
+                            if (isDesktop) {
+                              setState(() => _desktopSelectedThread = draft);
+                              return;
+                            }
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => ChatScreen(
+                                  client: widget.client,
+                                  thread: draft,
+                                  initialAction: 'focus',
+                                  initialChatGptMode: true,
+                                ),
+                              ),
+                            ).then((_) {
+                              if (mounted) _refreshDraftKeys();
+                            });
+                          },
+                    icon: Icon(
+                      Icons.add_rounded,
+                      size: 16,
+                      color: onlineHost == null
+                          ? const Color(0xFF52525B)
+                          : const Color(0xFF34D399),
+                    ),
+                    label: Text(
+                      onlineHost == null ? '离线' : '新建 ChatGPT',
+                      style: TextStyle(
+                        color: onlineHost == null
+                            ? const Color(0xFF52525B)
+                            : const Color(0xFF34D399),
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
           ...sections.expand((s) => s.threads).map(_buildThreadRow),
+          if (_cloudChatGptError != null)
+            Container(
+              margin: const EdgeInsets.only(top: 10),
+              padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFF3B1A1F),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '拉取 ChatGPT 云端历史失败：$_cloudChatGptError',
+                      style: const TextStyle(color: Color(0xFFFEE2E2), fontSize: 12),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => _loadCloudChatGpt(force: true),
+                    child: const Text('重试', style: TextStyle(color: Color(0xFFFCA5A5), fontSize: 12)),
+                  ),
+                ],
+              ),
+            ),
           if (_loadingChatGpt && filteredCloud.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 40),
@@ -2137,7 +2005,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     final listScale = widget.client.listScale.clamp(0.5, 1.5);
-    final sysScale = View.of(context).platformDispatcher.textScaleFactor;
+    final sysScale = MediaQuery.textScalerOf(context).scale(1);
     return MediaQuery(
       data: MediaQuery.of(context).copyWith(
         textScaler: TextScaler.linear(sysScale * listScale),
@@ -2188,28 +2056,26 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: Row(
                   children: [
                     Expanded(
-                      child: Row(
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          Flexible(
-                            child: Text(
-                              section.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                              ),
+                          Text(
+                            section.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                          if (section.hostId != null) ...[
-                            const SizedBox(width: 7),
+                          if (section.hostId != null)
                             _microHostBadge(
                               widget.client.hostShortLabel(section.hostId!),
                               widget.client.hostColor(section.hostId!),
                             ),
-                          ],
-                          const SizedBox(width: 6),
                           Container(
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 6, vertical: 1.5),
@@ -2226,8 +2092,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                             ),
                           ),
-                          if (unreadInSection > 0) ...[
-                            const SizedBox(width: 6),
+                          if (unreadInSection > 0)
                             Container(
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 6, vertical: 1.5),
@@ -2244,12 +2109,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                 ),
                               ),
                             ),
-                          ],
-                          if (activeInSection > 0) ...[
-                            const SizedBox(width: 7),
+                          if (activeInSection > 0)
                             _microHostBadge('运行中 $activeInSection', const Color(0xFFFBBF24)),
-                          ],
-                          const SizedBox(width: 4),
                           AnimatedRotation(
                             turns: collapsed ? -0.25 : 0,
                             duration: const Duration(milliseconds: 160),
@@ -2357,34 +2218,49 @@ class _HomeScreenState extends State<HomeScreen> {
                   Row(
                     children: [
                       Builder(builder: (_) {
-                        final isT3 = thread.id.startsWith('t3:');
+                        final prov = thread.provider.trim().toLowerCase();
+                        final isT3 = thread.id.startsWith('t3:') || prov == 't3';
                         final cwdLower = thread.cwd.toLowerCase();
-                        final isCg = !isT3 && cwdLower.contains('chatgpt-chats');
-                        final isGem = !isT3 && !isCg && cwdLower.contains('gemini-chats');
+                        final isCg = !isT3 &&
+                            (prov == 'chatgpt' || cwdLower.contains('chatgpt-chats'));
+                        final isGem = !isT3 &&
+                            !isCg &&
+                            (prov == 'gemini' || cwdLower.contains('gemini-chats'));
+                        final isAg = !isT3 && !isCg && !isGem && prov == 'antigravity';
                         final label = isT3
                             ? 'T3'
-                            : (isCg ? 'GPT' : (isGem ? 'Gemini' : 'Codex'));
+                            : (isCg
+                                ? 'GPT'
+                                : (isGem
+                                    ? 'Gemini'
+                                    : (isAg ? 'AG' : 'Codex')));
                         final bg = isT3
                             ? const Color(0xFF1E293B)
                             : isCg
                                 ? const Color(0xFF064E3B)
                                 : isGem
                                     ? const Color(0xFF1E1B4B)
-                                    : const Color(0xFF1C1C21);
+                                    : isAg
+                                        ? const Color(0xFF082F49)
+                                        : const Color(0xFF1C1C21);
                         final border = isT3
                             ? const Color(0xFF38BDF8)
                             : isCg
                                 ? const Color(0xFF34D399)
                                 : isGem
                                     ? const Color(0xFF818CF8)
-                                    : const Color(0xFF3F3F46);
+                                    : isAg
+                                        ? const Color(0xFF0EA5E9)
+                                        : const Color(0xFF3F3F46);
                         final fg = isT3
                             ? const Color(0xFF7DD3FC)
                             : isCg
                                 ? const Color(0xFF6EE7B7)
                                 : isGem
                                     ? const Color(0xFFA5B4FC)
-                                    : const Color(0xFFA1A1AA);
+                                    : isAg
+                                        ? const Color(0xFF7DD3FC)
+                                        : const Color(0xFFA1A1AA);
                         return Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 5, vertical: 1),
@@ -2438,40 +2314,33 @@ class _HomeScreenState extends State<HomeScreen> {
                     ],
                   ),
                   SizedBox(height: 4 * listScale),
-                  Row(
+                  Wrap(
+                    spacing: 5,
+                    runSpacing: 3,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      if (_draftThreadKeys.contains('${thread.hostId}_${thread.id}')) ...[
+                      if (_draftThreadKeys.contains('${thread.hostId}_${thread.id}'))
                         _microHostBadge('草稿', const Color(0xFFF59E0B)),
-                        const SizedBox(width: 5),
-                      ],
-                      if (_noteThreadKeys.contains('${thread.hostId}_${thread.id}')) ...[
+                      if (_noteThreadKeys.contains('${thread.hostId}_${thread.id}'))
                         _microHostBadge('笔记', const Color(0xFF60A5FA)),
-                        const SizedBox(width: 5),
-                      ],
                       _microHostBadge(hostLabel, hostColor),
-                      if (projName != null && projName.isNotEmpty) ...[
-                        const SizedBox(width: 5),
-                        Flexible(
-                          child: Text(
-                            projName,
-                            maxLines: 1,
+                      if (projName != null && projName.isNotEmpty)
+                        Text(
+                          projName,
+                          maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             color: Color(0xFF71717A),
                             fontSize: 11.5,
                           ),
                         ),
-                      ),
-                      ],
-                      if (meta.tags.isNotEmpty) ...[
-                        const SizedBox(width: 6),
+                      if (meta.tags.isNotEmpty)
                         ...meta.tags.take(3).map((tag) {
                           final icon = reviewTagIcon(tag);
                           final accent = icon != null
                               ? reviewTagColor(tag)
                               : const Color(0xFFA5B4FC);
                           return Container(
-                            margin: const EdgeInsets.only(right: 4),
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 5, vertical: 1.5),
                             decoration: BoxDecoration(
@@ -2507,9 +2376,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                           );
                         }),
-                      ],
-                      if (c.exactTime && relTime.isNotEmpty) ...[
-                        const SizedBox(width: 8),
+                      if (c.exactTime && relTime.isNotEmpty)
                         Text(
                           relTime,
                           style: const TextStyle(
@@ -2518,7 +2385,6 @@ class _HomeScreenState extends State<HomeScreen> {
                             fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
-                      ],
                     ],
                   ),
                   if (meta.note != null && meta.note!.isNotEmpty) ...[
@@ -2567,8 +2433,8 @@ class _HomeScreenState extends State<HomeScreen> {
         .firstOrNull;
 
     final hint = selectedRef != null
-        ? '在 ${selectedRef.project.name} 问问 Codex'
-        : '问问 Codex';
+        ? '在 ${selectedRef.project.name} 开始新对话'
+        : '开始新对话';
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -2662,27 +2528,26 @@ class _HomeScreenState extends State<HomeScreen> {
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  GestureDetector(
-                    onTap: () => _openDraftChat(initialAction: 'attach'),
-                    child: const SizedBox(
-                      width: 30,
-                      height: 32,
-                      child: Icon(Icons.add_rounded,
-                          color: Colors.white, size: 20),
-                    ),
+                  IconButton(
+                    tooltip: '添加附件',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _openDraftChat(initialAction: 'attach'),
+                    icon: const Icon(Icons.add_rounded, color: Colors.white, size: 20),
                   ),
-                  GestureDetector(
-                    onTap: () => _openDraftChat(initialAction: 'mention'),
-                    child: const SizedBox(
-                      width: 28,
-                      height: 32,
-                      child: Icon(Icons.alternate_email_rounded,
-                          color: Color(0xFFD4D4D8), size: 17),
-                    ),
+                  IconButton(
+                    tooltip: '引用 @',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _openDraftChat(initialAction: 'mention'),
+                    icon: const Icon(Icons.alternate_email_rounded,
+                        color: Color(0xFFD4D4D8), size: 17),
                   ),
                   SizedBox(
-                    width: 28,
-                    height: 32,
+                    width: 34,
+                    height: 36,
                     child: NotebookMenu(
                       client: widget.client,
                       scope: const NoteScope.global(),
@@ -2692,8 +2557,12 @@ class _HomeScreenState extends State<HomeScreen> {
                       onChanged: _refreshDraftKeys,
                     ),
                   ),
-                  GestureDetector(
-                    onTap: () {
+                  IconButton(
+                    tooltip: '定时任务',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
                       final ref = _draftTarget;
                       final hostId = ref?.hostId ?? widget.client.defaultHostId;
                       if (hostId == null) {
@@ -2706,64 +2575,60 @@ class _HomeScreenState extends State<HomeScreen> {
                         hostId: hostId,
                         scope: 'global',
                         cwd: ref?.project.path ?? '',
-                        initialDraftText: _quickAskCtrl.text,
+                        initialDraftText: '',
                       );
                     },
-                    child: const SizedBox(
-                      width: 28,
-                      height: 32,
-                      child: Icon(
-                        Icons.schedule_send_rounded,
-                        color: Color(0xFF65DCBA),
-                        size: 16.5,
-                      ),
+                    icon: const Icon(
+                      Icons.schedule_send_rounded,
+                      color: Color(0xFF65DCBA),
+                      size: 16.5,
                     ),
                   ),
                   const Spacer(),
-                  GestureDetector(
-                    onTap: _pickProjectForNewThread,
-                    child: SizedBox(
-                      width: 30,
-                      height: 32,
-                      child: Icon(
-                        Icons.folder_outlined,
-                        color: selectedRef != null
-                            ? const Color(0xFF60A5FA)
-                            : const Color(0xFFA1A1AA),
-                        size: 17,
-                      ),
+                  IconButton(
+                    tooltip: '选择项目',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _pickProjectForNewThread,
+                    icon: Icon(
+                      Icons.folder_outlined,
+                      color: selectedRef != null
+                          ? const Color(0xFF60A5FA)
+                          : const Color(0xFFA1A1AA),
+                      size: 17,
                     ),
                   ),
-                  GestureDetector(
-                    onTap: () => _openDraftChat(initialAction: 'model'),
-                    child: const SizedBox(
-                      width: 30,
-                      height: 32,
-                      child: Icon(Icons.tune_rounded,
-                          color: Color(0xFFA1A1AA), size: 17),
-                    ),
+                  IconButton(
+                    tooltip: '模型与参数',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _openDraftChat(initialAction: 'model'),
+                    icon: const Icon(Icons.tune_rounded,
+                        color: Color(0xFFA1A1AA), size: 17),
                   ),
-                  GestureDetector(
-                    onTap: () => _openDraftChat(initialAction: 'voice'),
-                    child: const SizedBox(
-                      width: 30,
-                      height: 32,
-                      child: Icon(Icons.mic_none_rounded,
-                          color: Color(0xFFA1A1AA), size: 18),
-                    ),
+                  IconButton(
+                    tooltip: '语音输入',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _openDraftChat(initialAction: 'voice'),
+                    icon: const Icon(Icons.mic_none_rounded,
+                        color: Color(0xFFA1A1AA), size: 18),
                   ),
-                  GestureDetector(
-                    onTap: _openConnectionSheet,
-                    child: SizedBox(
-                      width: 30,
-                      height: 32,
-                      child: Icon(
-                        widget.client.transport == ActiveTransport.direct
-                            ? Icons.bolt_rounded
-                            : Icons.cloud_outlined,
-                        color: _transportDotColor(),
-                        size: 18,
-                      ),
+                  IconButton(
+                    tooltip: '连接状态',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _openConnectionSheet,
+                    icon: Icon(
+                      widget.client.transport == ActiveTransport.direct
+                          ? Icons.bolt_rounded
+                          : Icons.cloud_outlined,
+                      color: _transportDotColor(),
+                      size: 18,
                     ),
                   ),
                 ],
@@ -2778,7 +2643,16 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildDrawer() {
     final c = widget.client;
     final refs = c.allHostProjects;
-    final hiddenCount = c.threadMeta.values.where((m) => m.hidden).length;
+    final hiddenCount = c.allThreads
+        .where((t) => !t.isArchived && c.getThreadMeta(t.hostId, t.id).hidden)
+        .length;
+    final unreadByProject = <String, int>{};
+    for (final t in c.allThreads) {
+      if (t.isArchived || t.projectId == null) continue;
+      if (!c.isThreadUnread(t)) continue;
+      final k = '${t.hostId}::${t.projectId}';
+      unreadByProject[k] = (unreadByProject[k] ?? 0) + 1;
+    }
 
     return Drawer(
       backgroundColor: const Color(0xFF0E0E10),
@@ -2791,7 +2665,7 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Row(
                 children: [
                   const Text(
-                    'Codex 项目',
+                    '项目',
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: 18,
@@ -2848,12 +2722,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   final hostColor = c.hostColor(ref.hostId);
                   final hostLabel = c.hostShortLabel(ref.hostId);
                   final isPinned = pMeta.pinned ?? p.pinned;
-                  final unreadCnt = (c.hosts[ref.hostId]?.threads.values ?? const [])
-                      .where((t) =>
-                          t.projectId == p.id &&
-                          !t.isArchived &&
-                          c.isThreadUnread(t))
-                      .length;
+                  final unreadCnt = unreadByProject[ref.key] ?? 0;
 
                   return ListTile(
                     dense: true,
@@ -3053,4 +2922,216 @@ class _ThreadSection {
     this.projectRef,
     required this.threads,
   });
+}
+
+class _CloudChatGptReaderSheet extends StatefulWidget {
+  final CodexClient client;
+  final String hostId;
+  final String convId;
+  final String title;
+  final Future<void> Function(String url, {LaunchMode mode}) onLaunchUrl;
+
+  const _CloudChatGptReaderSheet({
+    required this.client,
+    required this.hostId,
+    required this.convId,
+    required this.title,
+    required this.onLaunchUrl,
+  });
+
+  @override
+  State<_CloudChatGptReaderSheet> createState() =>
+      _CloudChatGptReaderSheetState();
+}
+
+class _CloudChatGptReaderSheetState extends State<_CloudChatGptReaderSheet> {
+  late final Future<Map<String, dynamic>> _future =
+      widget.client.readChatGptConversation(widget.hostId, widget.convId);
+  final ScrollController _scrollCtrl = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final maxBubbleWidth = MediaQuery.sizeOf(context).width * 0.82;
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.84,
+        ),
+        child: FutureBuilder<Map<String, dynamic>>(
+          future: _future,
+          builder: (ctx, snap) {
+            final msgs = ((snap.data?['messages'] as List?) ?? const [])
+                .whereType<Map>()
+                .toList();
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(height: 10),
+                Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF3A3A3C),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 12, 12, 8),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF064E3B),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Text(
+                          'ChatGPT',
+                          style: TextStyle(
+                            color: Color(0xFF34D399),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () => widget.onLaunchUrl(
+                          'https://chatgpt.com/c/${widget.convId}',
+                        ),
+                        icon: const Icon(Icons.open_in_browser_rounded,
+                            size: 16, color: Color(0xFF34D399)),
+                        label: const Text(
+                          '网页继续',
+                          style: TextStyle(
+                              color: Color(0xFF34D399), fontSize: 12.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(color: Color(0xFF232328), height: 1),
+                if (snap.connectionState == ConnectionState.waiting)
+                  const Padding(
+                    padding: EdgeInsets.all(40),
+                    child: CodexArcSpinner(size: 26),
+                  )
+                else if (snap.hasError)
+                  Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      '读取失败: ${snap.error}',
+                      style: const TextStyle(color: Color(0xFFFCA5A5)),
+                    ),
+                  )
+                else
+                  Flexible(
+                    child: Stack(
+                      children: [
+                        ListView.separated(
+                          controller: _scrollCtrl,
+                          padding: const EdgeInsets.fromLTRB(18, 12, 18, 64),
+                          itemCount: msgs.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(height: 12),
+                          itemBuilder: (_, i) {
+                            final m = msgs[i];
+                            final isUser = m['role'] == 'user';
+                            final text = m['text']?.toString() ?? '';
+                            return Align(
+                              alignment: isUser
+                                  ? Alignment.centerRight
+                                  : Alignment.centerLeft,
+                              child: Container(
+                                constraints:
+                                    BoxConstraints(maxWidth: maxBubbleWidth),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 13, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: isUser
+                                      ? const Color(0xFF26262A)
+                                      : const Color(0xFF1A1A1E),
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: isUser
+                                    ? SelectableText(
+                                        text,
+                                        style: const TextStyle(
+                                          color: Color(0xFFE5E5EA),
+                                          fontSize: 14,
+                                          height: 1.48,
+                                        ),
+                                      )
+                                    : RichMarkdownView(
+                                        data: text,
+                                        fontSize: 14.2,
+                                        selectable: true,
+                                        onOpenWeb: () => widget.onLaunchUrl(
+                                          'https://chatgpt.com/c/${widget.convId}',
+                                        ),
+                                        onTapLink: (label, href, _) {
+                                          if (href != null &&
+                                              href.startsWith('http')) {
+                                            widget.onLaunchUrl(
+                                              href,
+                                              mode: LaunchMode
+                                                  .externalApplication,
+                                            );
+                                          }
+                                        },
+                                      ),
+                              ),
+                            );
+                          },
+                        ),
+                        Positioned(
+                          right: 16,
+                          bottom: 14,
+                          child: FloatingActionButton.small(
+                            heroTag: 'cg_jump_bottom',
+                            backgroundColor: const Color(0xFF26262B),
+                            foregroundColor: Colors.white,
+                            tooltip: '跳到最新位置',
+                            onPressed: () {
+                              if (!_scrollCtrl.hasClients) return;
+                              HapticFeedback.selectionClick();
+                              _scrollCtrl.animateTo(
+                                _scrollCtrl.position.maxScrollExtent,
+                                duration: const Duration(milliseconds: 280),
+                                curve: Curves.easeOutCubic,
+                              );
+                            },
+                            child: const Icon(Icons.arrow_downward_rounded,
+                                size: 18),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
 }
