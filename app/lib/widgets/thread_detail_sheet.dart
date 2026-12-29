@@ -247,44 +247,53 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                 final del = (r['deletions'] as num?)?.toInt() ?? 0;
                 final changed = (r['changedFiles'] as num?)?.toInt() ?? 0;
                 final dirty = r['dirty'] == true || changed > 0;
+                final mentioned = r['mentioned'] == true;
                 return Row(
                   children: [
                     Icon(
-                      Icons.folder_outlined,
+                      mentioned ? Icons.star_rounded : Icons.folder_outlined,
                       size: 14,
-                      color: dirty ? const Color(0xFFFBBF24) : const Color(0xFF71717A),
+                      color: mentioned
+                          ? const Color(0xFF60A5FA)
+                          : (dirty ? const Color(0xFFFBBF24) : const Color(0xFF71717A)),
                     ),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      flex: 2,
-                      child: Text(
-                        name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                    if (branch.isNotEmpty) ...[
-                      const SizedBox(width: 6),
-                      Flexible(
-                        flex: 2,
-                        child: Text(
-                          branch,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xFF94A3B8),
-                            fontSize: 11.5,
-                            fontFamily: 'monospace',
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Flexible(
+                            flex: 3,
+                            child: Text(
+                              name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: mentioned ? const Color(0xFF93C5FD) : Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: mentioned ? FontWeight.w600 : FontWeight.w500,
+                              ),
+                            ),
                           ),
-                        ),
+                          if (branch.isNotEmpty) ...[
+                            const SizedBox(width: 6),
+                            Flexible(
+                              flex: 2,
+                              child: Text(
+                                branch,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFF94A3B8),
+                                  fontSize: 11,
+                                  fontFamily: 'monospace',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                    ],
-                    const Spacer(),
+                    ),
+                    const SizedBox(width: 8),
                     Text(
                       '+$add',
                       style: TextStyle(
@@ -715,7 +724,12 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                         style: const TextStyle(color: Color(0xFFFCA5A5), fontSize: 12),
                       ),
                     ),
-                  _sectionLabel('统计概览'),
+                  _sectionLabel(
+                    '统计概览',
+                    trailing: stats['isFullHistory'] == false
+                        ? const Text('仅已载入部分', style: TextStyle(color: Color(0xFF71717A), fontSize: 10.5))
+                        : null,
+                  ),
                   Row(
                     children: [
                       _buildStatTile('消息', '${stats['messages'] ?? '—'}', const Color(0xFFA5B4FC)),
@@ -724,10 +738,20 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                       const SizedBox(width: 6),
                       _buildStatTile('子代理', '${stats['subagents'] ?? subagents.length}', const Color(0xFF2DD4BF)),
                       const SizedBox(width: 6),
-                      _buildStatTile('改文件', '${stats['filesChanged'] ?? '—'}', const Color(0xFFFBBF24)),
+                      _buildStatTile(
+                        (stats['fileEdits'] as num?) != null ? '改文件次' : '改文件',
+                        '${stats['fileEdits'] ?? stats['filesChanged'] ?? '—'}',
+                        const Color(0xFFFBBF24),
+                      ),
                     ],
                   ),
-                  _sectionLabel('仓库与工作目录'),
+                  _sectionLabel(
+                    '工作区仓库',
+                    trailing: const Text(
+                      '磁盘未提交改动 · 非仅本会话',
+                      style: TextStyle(color: Color(0xFF71717A), fontSize: 10.5),
+                    ),
+                  ),
                   _buildRepos(repos, cwd, worktreePath),
                   _sectionLabel('额度'),
                   _card(

@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 const gitCache = new Map(); // cwd -> { ts, repos }
 const GIT_CACHE_TTL_MS = 15_000;
 const GIT_CMD_TIMEOUT_MS = 2_000;
-const MAX_REPOS = 12;
+const MAX_REPOS = 40;
 
 function cleanPath(raw) {
   return String(raw || '')
@@ -70,7 +70,7 @@ async function inspectOneRepo(repoPath) {
   };
 }
 
-export async function inspectGitRepos(rawCwd, { force = false } = {}) {
+export async function inspectGitRepos(rawCwd, { force = false, focusHints = [] } = {}) {
   const cwd = cleanPath(rawCwd);
   if (!cwd) return [];
   const norm = cwd.replace(/\\/g, '/').toLowerCase();
@@ -78,45 +78,54 @@ export async function inspectGitRepos(rawCwd, { force = false } = {}) {
     return [];
   }
   const now = Date.now();
+  let repos;
   const cached = gitCache.get(norm);
   if (!force && cached && now - cached.ts < GIT_CACHE_TTL_MS) {
-    return cached.repos;
-  }
-  if (!existsSync(cwd)) return [];
-  const candidates = [];
-  if (existsSync(join(cwd, '.git'))) {
-    candidates.push(cwd);
+    repos = cached.repos;
   } else {
-    try {
-      const entries = readdirSync(cwd, { withFileTypes: true });
-      for (const ent of entries) {
-        if (!ent.isDirectory()) continue;
-        if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
-        const child = join(cwd, ent.name);
-        if (existsSync(join(child, '.git'))) {
-          candidates.push(child);
-          if (candidates.length >= MAX_REPOS) break;
+    if (!existsSync(cwd)) return [];
+    const candidates = [];
+    if (existsSync(join(cwd, '.git'))) {
+      candidates.push(cwd);
+    } else {
+      try {
+        const entries = readdirSync(cwd, { withFileTypes: true });
+        for (const ent of entries) {
+          if (!ent.isDirectory()) continue;
+          if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+          const child = join(cwd, ent.name);
+          if (existsSync(join(child, '.git'))) {
+            candidates.push(child);
+            if (candidates.length >= MAX_REPOS) break;
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
+    if (!candidates.length) {
+      gitCache.set(norm, { ts: now, repos: [] });
+      return [];
+    }
+    repos = (await Promise.all(candidates.map((dir) => inspectOneRepo(dir)))).filter(Boolean);
+    if (gitCache.size > 60) {
+      gitCache.delete(gitCache.keys().next().value);
+    }
+    gitCache.set(norm, { ts: now, repos });
   }
-  if (!candidates.length) {
-    gitCache.set(norm, { ts: now, repos: [] });
-    return [];
-  }
-  const results = (await Promise.all(candidates.map((dir) => inspectOneRepo(dir)))).filter(Boolean);
-  results.sort((a, b) => {
+  const hintBlob = focusHints.filter(Boolean).join('\n').toLowerCase();
+  const decorated = repos.map((r) => {
+    const nm = String(r.name || '').toLowerCase();
+    const mentioned = Boolean(hintBlob && nm.length >= 3 && hintBlob.includes(nm));
+    return mentioned ? { ...r, mentioned: true } : { ...r, mentioned: false };
+  });
+  decorated.sort((a, b) => {
+    if (a.mentioned !== b.mentioned) return a.mentioned ? -1 : 1;
     const da = a.additions + a.deletions + a.changedFiles;
     const db = b.additions + b.deletions + b.changedFiles;
     if (da > 0 !== db > 0) return db > 0 ? 1 : -1;
     if (da !== db) return db - da;
     return a.name.localeCompare(b.name);
   });
-  if (gitCache.size > 60) {
-    gitCache.delete(gitCache.keys().next().value);
-  }
-  gitCache.set(norm, { ts: now, repos: results });
-  return results;
+  return decorated;
 }
 
 export function normalizeSubagentStatus(raw) {

@@ -2692,7 +2692,8 @@ async function handleRequest(method, params, source, clientWs) {
         } catch {}
       }
       const cwd = t3Details?.cwd || t3Read?.cwd || '';
-      const repos = await inspectGitRepos(cwd, { force });
+      const focusHints = [title, ...items.slice(-40).flatMap((it) => [it?.title, it?.text, it?.detail])];
+      const repos = await inspectGitRepos(cwd, { force, focusHints });
       const itemSubagents = items
         .filter((it) => it?.kind === 'subagent')
         .map((it) => ({
@@ -2716,7 +2717,35 @@ async function handleRequest(method, params, source, clientWs) {
           relationship: 'fork',
         };
       }
-      const stats = aggregateItemStats(items);
+      const pageStats = aggregateItemStats(items);
+      const dbStats = t3Details?.totalStats;
+      const stats = dbStats
+        ? {
+            ...pageStats,
+            messages: Math.max(pageStats.messages, dbStats.messages),
+            userMessages: Math.max(pageStats.userMessages, dbStats.userMessages),
+            assistantMessages: Math.max(pageStats.assistantMessages, dbStats.assistantMessages),
+            tools: Math.max(pageStats.tools, dbStats.tools),
+            runningTools: Math.max(pageStats.runningTools, dbStats.runningTools),
+            fileEdits: dbStats.fileEdits,
+            filesChanged: Math.max(pageStats.filesChanged, dbStats.fileEdits),
+            subagents: Math.max(pageStats.subagents, dbStats.subagents, subagents.length),
+            activeSubagents: Math.max(
+              pageStats.activeSubagents,
+              dbStats.activeSubagents,
+              subagents.filter((s) => s.status === 'inProgress').length,
+            ),
+            isFullHistory: true,
+          }
+        : {
+            ...pageStats,
+            subagents: Math.max(pageStats.subagents, subagents.length),
+            activeSubagents: Math.max(
+              pageStats.activeSubagents,
+              subagents.filter((s) => s.status === 'inProgress').length,
+            ),
+            isFullHistory: !t3Read?.more,
+          };
       base = {
         threadId,
         title,
@@ -2737,14 +2766,7 @@ async function handleRequest(method, params, source, clientWs) {
         lineage: { parent },
         subagents,
         sideChats: t3Details?.sideChats || [],
-        stats: {
-          ...stats,
-          subagents: Math.max(stats.subagents, subagents.length),
-          activeSubagents: Math.max(
-            stats.activeSubagents,
-            subagents.filter((s) => s.status === 'inProgress').length,
-          ),
-        },
+        stats,
         totalLoadedItems: items.length,
       };
     } else {
@@ -2765,7 +2787,8 @@ async function handleRequest(method, params, source, clientWs) {
         (!isOvProv && rolloutCtx) ||
         estimateContextUsage(items, { model, source: isOvProv ? `${lastProv}-estimate` : 'codex-estimate' });
       const cwd = row.cwd || '';
-      const repos = await inspectGitRepos(cwd, { force });
+      const focusHints = [title, ...items.slice(-40).flatMap((it) => [it?.title, it?.text, it?.detail])];
+      const repos = await inspectGitRepos(cwd, { force, focusHints });
       const itemSubagents = items
         .filter((it) => it?.kind === 'subagent')
         .map((it) => ({

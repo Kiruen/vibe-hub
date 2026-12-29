@@ -1146,6 +1146,46 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
             relationship: String(lin?.relationshipToParent || (ff ? 'fork' : 'parent')),
           }
         : null;
+      let totalStats = null;
+      try {
+        const msgAgg = db.prepare(`
+          SELECT
+            SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
+            SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistants,
+            COUNT(*) AS total
+          FROM orchestration_v2_projection_messages
+          WHERE thread_id = ?
+        `).get(rawId);
+        const itemAgg = db.prepare(`
+          SELECT
+            SUM(CASE WHEN type IN ('command_execution','dynamic_tool','file_search','mcp_tool','web_search') THEN 1 ELSE 0 END) AS tools,
+            SUM(CASE WHEN type IN ('command_execution','dynamic_tool','file_search','mcp_tool','web_search') AND status IN ('running','in_progress','waiting') THEN 1 ELSE 0 END) AS running_tools,
+            SUM(CASE WHEN type = 'file_change' THEN 1 ELSE 0 END) AS file_edits,
+            SUM(CASE WHEN type = 'subagent' THEN 1 ELSE 0 END) AS sub_items
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ?
+        `).get(rawId);
+        const subAgg = db.prepare(`
+          SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN lower(COALESCE(status,'')) IN ('running','in_progress','starting','waiting','queued','pending') THEN 1 ELSE 0 END) AS active
+          FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ?
+        `).get(rawId);
+        const userMessages = Number(msgAgg?.users) || 0;
+        const assistantMessages = Number(msgAgg?.assistants) || 0;
+        const subCount = Math.max(Number(subAgg?.total) || 0, Number(itemAgg?.sub_items) || 0);
+        totalStats = {
+          messages: Number(msgAgg?.total) || (userMessages + assistantMessages),
+          userMessages,
+          assistantMessages,
+          tools: Number(itemAgg?.tools) || 0,
+          runningTools: Number(itemAgg?.running_tools) || 0,
+          subagents: subCount,
+          activeSubagents: Number(subAgg?.active) || 0,
+          fileEdits: Number(itemAgg?.file_edits) || 0,
+        };
+      } catch {}
       return {
         provider: String(row.default_provider || 'antigravity'),
         runtimeMode: String(tp?.runtimeMode || ''),
@@ -1159,6 +1199,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         lineage: { parent },
         subagents,
         sideChats,
+        ...(totalStats ? { totalStats } : {}),
       };
     } catch (err) {
       logReadError('getThreadDetails', err);
