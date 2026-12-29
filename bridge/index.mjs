@@ -2344,7 +2344,8 @@ async function handleRequest(method, params, source, clientWs) {
   if (method === 'chatgpt.start') {
     const ws = chatgpt.ensureChatWorkspace();
     const messageId = String(params?.messageId || randomUUID());
-    return deliver({ ...params, cwd: ws }, true, messageId);
+    return once(recentMessages, messageId, { method, params }, () =>
+      deliver({ ...params, cwd: ws }, true, messageId));
   }
   if (method === 'gemini.models') {
     const force = params?.force === true;
@@ -2778,9 +2779,11 @@ async function handleRequest(method, params, source, clientWs) {
       return { rawUserText, cleanUserText, extractedQuotes };
     };
 
-    const appendAgyUserItem = (tid, overlays, parsed, model, reasoningEffort, queued = false) => {
+    const messageId = String(params?.messageId || randomUUID());
+    const appendAgyUserItem = (tid, overlays, parsed, model, reasoningEffort, queued = false, cid = messageId) => {
       const userItem = {
         id: `agy-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ...(cid ? { clientId: String(cid) } : {}),
         kind: 'user',
         text: parsed.cleanUserText || parsed.rawUserText,
         annotations: queued
@@ -2802,6 +2805,7 @@ async function handleRequest(method, params, source, clientWs) {
       return userItem;
     };
 
+    return once(recentMessages, messageId, { method, params }, async () => {
     if (method === 'thread.send' && threadId && antigravity.isRunning(threadId)) {
       const parsed = parseUserMessage(params?.text);
       const overlays = threadProviderOverlays.get(threadId) || [];
@@ -3070,6 +3074,7 @@ async function handleRequest(method, params, source, clientWs) {
     });
 
     return { threadId, provider: 'antigravity', accepted: true };
+    });
   }
 
   // Context Handoff when switching BACK from Antigravity -> Codex

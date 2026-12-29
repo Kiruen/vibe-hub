@@ -118,6 +118,77 @@ for (const [name, files] of Object.entries({
   overflow: Array(11).fill({dataBase64:'YQ=='}), empty:[{dataBase64:''}],
   invalid:[{dataBase64:'!!!!'}], missing:[null], oversized:[{dataBase64:'a'.repeat(20971524)}],
 })) test('reject ' + name, () => assert.throws(() => validateUploads(files)));
+
+test('once deduplicates concurrent and retried sends with the same messageId', async () => {
+  const seen = new Map();
+  let calls = 0;
+  const payload = { method: 'thread.send', params: { threadId: 't1', provider: 'antigravity', text: 'hello' } };
+  const [r1, r2] = await Promise.all([
+    once(seen, 'msg-1', payload, async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 10));
+      return { threadId: 't1', accepted: true };
+    }),
+    once(seen, 'msg-1', payload, async () => {
+      calls++;
+      return { threadId: 't1', accepted: true };
+    }),
+  ]);
+  const r3 = await once(seen, 'msg-1', payload, async () => {
+    calls++;
+    return { threadId: 't1', accepted: true };
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(r1, { threadId: 't1', accepted: true });
+  assert.deepEqual(r2, r1);
+  assert.deepEqual(r3, r1);
+});
+
+test('once rejects reusing the same messageId for different content', async () => {
+  const seen = new Map();
+  await once(seen, 'msg-2', { method: 'chatgpt.start', params: { text: 'a' } }, async () => ({ ok: true }));
+  assert.throws(
+    () => once(seen, 'msg-2', { method: 'chatgpt.start', params: { text: 'b' } }, async () => ({ ok: true })),
+    /消息标识重复/,
+  );
+});
+
+test('once keeps uncertain errors locked and allows retry after definite failure', async () => {
+  const seen = new Map();
+  let definiteCalls = 0;
+  const payload = { method: 'thread.send', params: { text: 'retry-me' } };
+  await assert.rejects(
+    once(seen, 'msg-def', payload, async () => {
+      definiteCalls++;
+      throw new Error('invalid');
+    }),
+    /invalid/,
+  );
+  const res = await once(seen, 'msg-def', payload, async () => {
+    definiteCalls++;
+    return { ok: true };
+  });
+  assert.equal(definiteCalls, 2);
+  assert.deepEqual(res, { ok: true });
+
+  let uncertainCalls = 0;
+  const uncertainErr = Object.assign(new Error('socket closed mid-flight'), { uncertain: true });
+  await assert.rejects(
+    once(seen, 'msg-unc', payload, async () => {
+      uncertainCalls++;
+      throw uncertainErr;
+    }),
+    /socket closed/,
+  );
+  await assert.rejects(
+    once(seen, 'msg-unc', payload, async () => {
+      uncertainCalls++;
+      return { ok: true };
+    }),
+    /socket closed/,
+  );
+  assert.equal(uncertainCalls, 1);
+});
 test('accept valid upload', () => assert.equal(validateUploads([{dataBase64:'YQ=='}]).length,1));
 test('in flight deduplication and content collision', async () => {
   const messages = new Map();

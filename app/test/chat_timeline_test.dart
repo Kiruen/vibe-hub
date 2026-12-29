@@ -53,4 +53,65 @@ void main() {
       kind: 'user', text: 'same', status: 'queued');
     expect(pendingQueueItems([sent], [queuedFirst, queuedSecond, queuedSecond]), [queuedSecond]);
   });
+  test('queued antigravity echo with extra annotation reconciles by clientId', () {
+    const local = ChatItem(
+      id: 'local-agy-1',
+      clientId: 'm-local-agy-1',
+      kind: 'user',
+      text: 'continue please',
+      status: 'completed',
+    );
+    const remote = ChatItem(
+      id: 'agy-u-123',
+      clientId: 'm-local-agy-1',
+      kind: 'user',
+      text: 'continue please',
+      annotations: ['已排队：当前任务完成后自动发送'],
+      status: 'completed',
+    );
+    final items = [local];
+    mergeItems(items, [remote]);
+    expect(items, [remote]);
+  });
+  test('mention-expanded remote message reconciles with local bubble by clientId', () {
+    const local = ChatItem(
+      id: 'local-m-1',
+      clientId: 'm-local-m-1',
+      kind: 'user',
+      text: '@src check this',
+      status: 'completed',
+    );
+    const remote = ChatItem(
+      id: 'agy-u-456',
+      clientId: 'm-local-m-1',
+      kind: 'user',
+      text: '## Referenced Directory\npath: src\n\n@src check this',
+      status: 'completed',
+    );
+    final items = [local];
+    mergeItems(items, [remote]);
+    expect(items.length, 1);
+    expect(items.single.id, 'agy-u-456');
+  });
+  test('repeated resync echoes of same clientId produce one bubble', () {
+    const local = ChatItem(
+      id: 'local-dup',
+      clientId: 'm-dup',
+      kind: 'user',
+      text: 'hello',
+      status: 'completed',
+    );
+    const remote = ChatItem(
+      id: 'srv-dup',
+      clientId: 'm-dup',
+      kind: 'user',
+      text: 'hello',
+      status: 'completed',
+    );
+    final items = [local];
+    mergeItems(items, [remote]);
+    mergeItems(items, [remote]);
+    expect(items.length, 1);
+    expect(items.single.id, 'srv-dup');
+  });
 }

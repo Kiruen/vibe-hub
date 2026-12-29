@@ -3407,6 +3407,274 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
+  String _buildTranscriptText({int maxChars = 12000}) {
+    final items = (_reading ?? _items)
+        .where((m) => (m.kind == 'user' || m.kind == 'assistant') && m.text.trim().isNotEmpty)
+        .toList();
+    if (items.isEmpty) return '';
+    final blocks = <String>[];
+    for (final m in items) {
+      final role = m.kind == 'user' ? '用户' : '助手';
+      blocks.add('### $role\n${m.text.trim()}');
+    }
+    var body = blocks.join('\n\n---\n\n');
+    if (body.length > maxChars) {
+      body = '...(已截取最近部分)\n\n${body.substring(body.length - maxChars)}';
+    }
+    return body;
+  }
+
+  void _openDraftWithText(String text, {String? titleHint}) {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final draft = CodexThread(
+      id: '',
+      hostId: _activeHostId,
+      title: titleHint ?? '新对话',
+      preview: '',
+      cwd: _codexThread.cwd,
+      projectId: _codexThread.projectId,
+      pinned: false,
+      status: 'idle',
+      updatedAt: now,
+      createdAt: now,
+    );
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ChatScreen(
+          client: widget.client,
+          thread: draft,
+          initialAction: 'focus',
+          initialClip: DraftClip(
+            source: _title,
+            text: text,
+            attachments: const [],
+          ),
+        ),
+      ),
+    );
+  }
+
+  bool _convertingToT3 = false;
+
+  Future<void> _convertToT3Conversation() async {
+    if (_convertingToT3) return;
+    final draftText = _inputCtrl.text.trim();
+    final transcript = _buildTranscriptText();
+    final content = transcript.isNotEmpty
+        ? '以下是原对话「$_title」的完整内容，请在 T3 中基于此继续：\n\n$transcript'
+            '${draftText.isNotEmpty ? '\n\n---\n### 继续补充\n$draftText' : ''}'
+        : draftText;
+    if (content.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前没有可转换的对话内容')),
+      );
+      return;
+    }
+    if (_codexThread.cwd.isEmpty) {
+      _openDraftWithText(content, titleHint: '[T3] $_title');
+      return;
+    }
+    _convertingToT3 = true;
+    HapticFeedback.mediumImpact();
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('正在一键创建 T3 对话…', style: TextStyle(color: Colors.white)),
+        backgroundColor: Color(0xFF27272E),
+        duration: Duration(seconds: 2),
+      ),
+    );
+    try {
+      final res = await widget.client.startThread(
+        _activeHostId,
+        _codexThread.cwd,
+        content,
+        provider: 't3',
+      );
+      if (!mounted) return;
+      final newId = (res['threadId'] ?? '').toString();
+      if (newId.isEmpty) throw Exception('未返回新 T3 对话 ID');
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final t3Thread = CodexThread(
+        id: newId,
+        hostId: _activeHostId,
+        title: '[T3] ${_title.isEmpty ? "新对话" : _title}',
+        preview: draftText.isNotEmpty ? draftText : content.substring(0, content.length > 120 ? 120 : content.length),
+        cwd: _codexThread.cwd,
+        projectId: _codexThread.projectId,
+        pinned: false,
+        status: 'active',
+        updatedAt: nowSec,
+        createdAt: nowSec,
+      );
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('已创建 T3 对话，正在跳转…', style: TextStyle(color: Colors.white)),
+            backgroundColor: Color(0xFF1E293B),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => ChatScreen(client: widget.client, thread: t3Thread),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('直接创建 T3 失败，已打开预填草稿：${e.toString().replaceFirst("Exception: ", "")}'),
+          ),
+        );
+      _openDraftWithText(content, titleHint: '[T3] $_title');
+    } finally {
+      _convertingToT3 = false;
+    }
+  }
+
+  void _openComposerToolsSheet() {
+    _unfocus();
+    HapticFeedback.selectionClick();
+    final items = _reading ?? _items;
+    ChatItem? latestBranchTarget;
+    for (final m in items.reversed) {
+      if (m.kind == 'assistant' && m.text.trim().isNotEmpty) {
+        latestBranchTarget = m;
+        break;
+      }
+    }
+    latestBranchTarget ??= items.isNotEmpty ? items.last : null;
+    final hasThread = _threadId.isNotEmpty && !_isDraft;
+    final hasTranscript = _buildTranscriptText().isNotEmpty;
+    final hasComposerContent = _inputCtrl.text.trim().isNotEmpty ||
+        _pendingAttachments.isNotEmpty ||
+        _pendingMentions.isNotEmpty ||
+        _quotedReplyText != null;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      backgroundColor: const Color(0xFF1C1C1F),
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.72),
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.only(bottom: 12),
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(18, 0, 18, 8),
+                child: Text(
+                  '快捷功能',
+                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (hasThread && latestBranchTarget != null)
+                ListTile(
+                  leading: const Icon(Icons.call_split_rounded, color: Color(0xFF93C5FD)),
+                  title: const Text('创建新分支', style: TextStyle(color: Colors.white)),
+                  subtitle: const Text('从当前最新回复分叉出新对话，可选原项目或跨机器',
+                      style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _forkFromReply(latestBranchTarget!);
+                  },
+                ),
+              ListTile(
+                leading: const Icon(Icons.bolt_rounded, color: Color(0xFFA78BFA)),
+                title: const Text('一键转 T3', style: TextStyle(color: Colors.white)),
+                subtitle: const Text('在原项目直接新建一个相同内容的 T3 对话',
+                    style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _convertToT3Conversation();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.terminal_rounded, color: Color(0xFF6EE7B7)),
+                title: const Text('插入快捷指令', style: TextStyle(color: Colors.white)),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  if (_isReadOnlyDuplicate) {
+                    _notifyReadOnly();
+                    return;
+                  }
+                  final picked = await showQuickCommandPicker(context);
+                  if (picked != null && mounted) {
+                    _restoreNoteToInput(picked.content);
+                  }
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.open_in_new_rounded, color: Color(0xFFFCD34D)),
+                title: const Text('用当前内容新开对话', style: TextStyle(color: Colors.white)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  final seed = _inputCtrl.text.trim().isNotEmpty
+                      ? _inputCtrl.text.trim()
+                      : (latestBranchTarget?.text.trim() ?? '');
+                  _openDraftWithText(seed);
+                },
+              ),
+              if (hasTranscript)
+                ListTile(
+                  leading: const Icon(Icons.copy_all_rounded, color: Color(0xFFE4E4E7)),
+                  title: const Text('复制整段对话', style: TextStyle(color: Colors.white)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    Clipboard.setData(ClipboardData(text: _buildTranscriptText(maxChars: 100000)));
+                    HapticFeedback.lightImpact();
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('已复制整段对话'), duration: Duration(seconds: 2)),
+                    );
+                  },
+                ),
+              if (_contextUsage != null)
+                ListTile(
+                  leading: const Icon(Icons.data_usage_rounded, color: Color(0xFF67E8F9)),
+                  title: Text('上下文详情（${_contextUsage!.percent}%）',
+                      style: const TextStyle(color: Colors.white)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _openContextUsageSheet(_contextUsage!);
+                  },
+                ),
+              ListTile(
+                leading: const Icon(Icons.vertical_align_bottom_rounded, color: Color(0xFFA1A1AA)),
+                title: const Text('滚动到最新消息', style: TextStyle(color: Colors.white)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _scrollToLatest();
+                },
+              ),
+              if (hasComposerContent)
+                ListTile(
+                  leading: const Icon(Icons.cleaning_services_outlined, color: Color(0xFFF87171)),
+                  title: const Text('清空输入框', style: TextStyle(color: Color(0xFFFCA5A5))),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _inputCtrl.clear();
+                    setState(() {
+                      _pendingAttachments.clear();
+                      _pendingMentions.clear();
+                      _quotedReplyText = null;
+                      _quotedReplyAuthor = null;
+                    });
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _openAssistantMoreMenu(ChatItem item) {
     _unfocus();
     HapticFeedback.selectionClick();
@@ -5869,6 +6137,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           Icons.schedule_send_rounded,
                           size: 16.5,
                           color: Color(0xFF65DCBA),
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: _sending || _restoringDraft
+                          ? null
+                          : _openComposerToolsSheet,
+                      child: const SizedBox(
+                        width: 28,
+                        height: 32,
+                        child: Tooltip(
+                          message: '综合功能',
+                          child: Icon(
+                            Icons.apps_rounded,
+                            size: 17,
+                            color: Color(0xFFA1A1AA),
+                          ),
                         ),
                       ),
                     ),
