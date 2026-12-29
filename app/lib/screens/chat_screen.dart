@@ -397,6 +397,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _autoApproveCommands = false;
   bool _draftAutoApproveCommands = true;
   bool _changingCommandApproval = false;
+  ContextUsageData? _contextUsage;
+  bool _handoffBannerDismissed = false;
   String? _selectedModel; // null = host default
   String? _selectedEffort; // null = host default
   String? _quotedReplyText;
@@ -723,6 +725,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _status = snap.status;
       _error = null;
       _autoApproveCommands = snap.autoApproveCommands;
+      if (snap.contextUsage != null) _contextUsage = snap.contextUsage;
       if (_status == 'active') {
         _activeSince = _epochToDateTime(snap.activeSince) ?? _activeSince;
       } else {
@@ -820,6 +823,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _activeSince = null;
         }
         _autoApproveCommands = cached.autoApproveCommands;
+        _contextUsage = cached.contextUsage;
         _items
           ..clear()
           ..addAll(cached.items);
@@ -858,6 +862,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _activeSince = null;
         }
         _autoApproveCommands = snap.autoApproveCommands;
+        if (snap.contextUsage != null) _contextUsage = snap.contextUsage;
         if (_selectedModel == null &&
             _selectedEffort == null &&
             _selectedProvider == 'codex' &&
@@ -5121,9 +5126,83 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _selectedProvider == 'codex';
     final approved = _isDraft ? _draftAutoApproveCommands : _autoApproveCommands;
 
+    final ctx = _contextUsage;
+    final showHandoffHint = ctx != null &&
+        !_handoffBannerDismissed &&
+        (ctx.used >= 120000 || ctx.percent >= 70);
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (showHandoffHint)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 5),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
+              decoration: BoxDecoration(
+                color: (ctx.percent >= 85
+                        ? const Color(0xFF3B1519)
+                        : const Color(0xFF2B2110))
+                    .withValues(alpha: 0.92),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: (ctx.percent >= 85
+                          ? const Color(0xFFF87171)
+                          : const Color(0xFFFBBF24))
+                      .withValues(alpha: 0.4),
+                  width: 0.7,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.swap_horiz_rounded,
+                    size: 13.5,
+                    color: ctx.percent >= 85
+                        ? const Color(0xFFFCA5A5)
+                        : const Color(0xFFFDE68A),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '上下文 ${_formatShortTokens(ctx.used)} / ${_formatShortTokens(ctx.limit)} (${ctx.percent}%) · 建议 Handoff',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: ctx.percent >= 85
+                            ? const Color(0xFFFECACA)
+                            : const Color(0xFFFDE68A),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () => _openContextUsageSheet(ctx),
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      child: Text(
+                        '详情',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () => setState(() => _handoffBannerDismissed = true),
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(Icons.close_rounded,
+                          size: 13, color: Color(0xFFA1A1AA)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         if (_editingMessageIndex != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
@@ -5395,6 +5474,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                     },
                             ),
                           ],
+                          if (_contextUsage != null) ...[
+                            const SizedBox(width: 5),
+                            GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                _openContextUsageSheet(_contextUsage!);
+                              },
+                              child: Tooltip(
+                                message:
+                                    '上下文 ${_formatShortTokens(_contextUsage!.used)} / ${_formatShortTokens(_contextUsage!.limit)} (${_contextUsage!.percent}%)',
+                                child: _ContextUsageRing(
+                                  ratio: _contextUsage!.ratio,
+                                  percent: _contextUsage!.percent,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -5480,4 +5577,209 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ],
     );
   }
+
+  String _formatShortTokens(int n) {
+    if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
+    if (n >= 1000) return '${(n / 1000).toStringAsFixed(n >= 10000 ? 0 : 1)}k';
+    return '$n';
+  }
+
+  void _openContextUsageSheet(ContextUsageData ctx) {
+    _unfocus();
+    final color = ctx.percent >= 80
+        ? const Color(0xFFF87171)
+        : (ctx.percent >= 60 ? const Color(0xFFFBBF24) : const Color(0xFF34D399));
+    Widget row(String label, String value) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          child: Row(
+            children: [
+              Text(label,
+                  style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
+              const Spacer(),
+              Text(value,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w500)),
+            ],
+          ),
+        );
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF18181B),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetCtx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 34,
+                  height: 3.5,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF3F3F46),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  _ContextUsageRing(ratio: ctx.ratio, percent: ctx.percent, size: 28),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '上下文窗口使用情况',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          '${_formatShortTokens(ctx.used)} / ${_formatShortTokens(ctx.limit)} tokens (${ctx.percent}%)',
+                          style: TextStyle(color: color, fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: LinearProgressIndicator(
+                  value: ctx.ratio,
+                  minHeight: 6,
+                  backgroundColor: const Color(0xFF27272A),
+                  valueColor: AlwaysStoppedAnimation<Color>(color),
+                ),
+              ),
+              const SizedBox(height: 12),
+              row('输入 (Input)', _formatShortTokens(ctx.input)),
+              row('缓存命中 (Cached)', _formatShortTokens(ctx.cachedInput)),
+              row('输出 (Output)', _formatShortTokens(ctx.output)),
+              if (ctx.reasoning > 0)
+                row('推理 (Reasoning)', _formatShortTokens(ctx.reasoning)),
+              if (ctx.sessionTotal > 0)
+                row('会话累计总消耗', _formatShortTokens(ctx.sessionTotal)),
+              const Divider(color: Color(0xFF27272A), height: 20),
+              const Text(
+                '规则引擎触发器「上下文达到 Token 阈值」(context.token_threshold) 已就绪，默认 ≥ 120k 或 ≥ 70% 时在输入框上方提示轻量 Handoff。',
+                style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Color(0xFF3F3F46)),
+                      ),
+                      onPressed: () {
+                        Navigator.pop(sheetCtx);
+                        _openModelEffortSheet();
+                      },
+                      icon: const Icon(Icons.swap_horiz_rounded, size: 16),
+                      label: const Text('切换模型 / Handoff', style: TextStyle(fontSize: 12.5)),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFFA1A1AA),
+                      side: const BorderSide(color: Color(0xFF3F3F46)),
+                    ),
+                    onPressed: () {
+                      setState(() => _handoffBannerDismissed = true);
+                      Navigator.pop(sheetCtx);
+                    },
+                    child: const Text('忽略提醒', style: TextStyle(fontSize: 12.5)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ContextUsageRing extends StatelessWidget {
+  final double ratio;
+  final int percent;
+  final double size;
+
+  const _ContextUsageRing({
+    required this.ratio,
+    required this.percent,
+    this.size = 18,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final color = percent >= 80
+        ? const Color(0xFFF87171)
+        : (percent >= 60 ? const Color(0xFFFBBF24) : const Color(0xFF34D399));
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(
+        painter: _ContextRingPainter(ratio: ratio, color: color),
+        child: Center(
+          child: size >= 24
+              ? Text(
+                  '$percent',
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 8.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                )
+              : null,
+        ),
+      ),
+    );
+  }
+}
+
+class _ContextRingPainter extends CustomPainter {
+  final double ratio;
+  final Color color;
+
+  const _ContextRingPainter({required this.ratio, required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = size.width >= 24 ? 2.6 : 2.1;
+    final rect = Offset.zero & size;
+    final inset = rect.deflate(stroke / 2);
+    final track = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..color = const Color(0xFF3F3F46);
+    canvas.drawArc(inset, 0, 6.2831853, false, track);
+    if (ratio > 0) {
+      final fill = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke
+        ..strokeCap = StrokeCap.round
+        ..color = color;
+      canvas.drawArc(inset, -1.5707963, 6.2831853 * ratio.clamp(0.03, 1.0), false, fill);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ContextRingPainter oldDelegate) =>
+      oldDelegate.ratio != ratio || oldDelegate.color != color;
 }

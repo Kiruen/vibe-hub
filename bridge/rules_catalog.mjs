@@ -334,6 +334,16 @@ export const TRIGGER_TYPES = [
     defaultConfig: {},
   },
   {
+    type: 'context.token_threshold',
+    category: 'lifecycle',
+    label: '上下文达到 Token 阈值',
+    description: '当对话上下文使用量达到指定 Token 数或百分比时触发，常用于弹出轻量 Handoff 提醒。',
+    scopes: ['global', 'thread'],
+    mode: 'event',
+    eventTypes: ['context.usage', 'turn.completed'],
+    defaultConfig: { thresholdTokens: 120000, thresholdPercent: 70 },
+  },
+  {
     type: 'file.changed',
     category: 'lifecycle',
     label: '涉及文件变更',

@@ -1497,6 +1497,7 @@ class CodexClient extends ChangeNotifier {
       provider: t['provider']?.toString(),
       model: t['model']?.toString(),
       reasoningEffort: t['reasoningEffort']?.toString(),
+      contextUsage: ContextUsageData.fromJson(t['contextUsage']),
       items: items,
       prompts: prompts,
       more: t['more'] == true,

@@ -14,7 +14,7 @@ import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './present
 import { inspectFileForPreview, parseByteRange, readFileChunk, resolvePreviewFile } from './file_preview.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
 import { createT3Store } from './t3_store.mjs';
-import { activityDay, readRolloutUsage } from './activity_usage.mjs';
+import { activityDay, readRolloutContext, readRolloutUsage } from './activity_usage.mjs';
 import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
@@ -692,6 +692,7 @@ function totalMessagesCount() {
 
 let cachedStatsPayload = null;
 const threadActiveSince = new Map();
+const emittedContextBuckets = new Set();
 let cachedStatsAt = 0;
 function buildActivityStats() {
   const now = Date.now();
@@ -1165,6 +1166,22 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
   } else {
     threadActiveSince.delete(threadId);
   }
+  const contextUsage = row.rollout_path ? readRolloutContext(row.rollout_path) : null;
+  if (contextUsage && (contextUsage.used >= 120000 || contextUsage.percent >= 70)) {
+    const bucket = `${threadId}:${Math.floor(contextUsage.used / 10000)}`;
+    if (!emittedContextBuckets.has(bucket)) {
+      emittedContextBuckets.add(bucket);
+      if (emittedContextBuckets.size > 500) emittedContextBuckets.clear();
+      eventBus.emit('context.usage', {
+        threadId,
+        contextUsed: contextUsage.used,
+        contextLimit: contextUsage.limit,
+        contextPercent: contextUsage.percent,
+        contextUsage,
+        summary: `上下文已用 ${contextUsage.used} / ${contextUsage.limit} (${contextUsage.percent}%)`,
+      });
+    }
+  }
   return {
     thread: {
       id: threadId,
@@ -1177,6 +1194,7 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
       ...(activeSince ? { activeSince } : {}),
       autoApproveCommands: autoApproveThreads.has(threadId),
       ...(lastProv ? { provider: lastProv } : {}),
+      ...(contextUsage ? { contextUsage } : {}),
       model: lastProv === 'antigravity' ? ovMeta?.model : row.model,
       reasoningEffort: lastProv === 'antigravity' ? ovMeta?.reasoningEffort : row.reasoning_effort,
       items: [...items.values()],

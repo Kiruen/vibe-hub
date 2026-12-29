@@ -422,6 +422,52 @@ class ChatItem {
   }
 }
 
+class ContextUsageData {
+  final int used;
+  final int limit;
+  final int percent;
+  final int input;
+  final int cachedInput;
+  final int output;
+  final int reasoning;
+  final int sessionTotal;
+  final String source;
+
+  const ContextUsageData({
+    required this.used,
+    required this.limit,
+    required this.percent,
+    this.input = 0,
+    this.cachedInput = 0,
+    this.output = 0,
+    this.reasoning = 0,
+    this.sessionTotal = 0,
+    this.source = '',
+  });
+
+  double get ratio => limit > 0 ? (used / limit).clamp(0.0, 1.0) : 0.0;
+
+  static ContextUsageData? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final used = (raw['used'] as num?)?.toInt() ?? 0;
+    final limit = (raw['limit'] as num?)?.toInt() ?? 0;
+    if (limit <= 0) return null;
+    final percent = (raw['percent'] as num?)?.toInt() ??
+        ((used / limit) * 100).round().clamp(0, 100);
+    return ContextUsageData(
+      used: used,
+      limit: limit,
+      percent: percent,
+      input: (raw['input'] as num?)?.toInt() ?? 0,
+      cachedInput: (raw['cachedInput'] as num?)?.toInt() ?? 0,
+      output: (raw['output'] as num?)?.toInt() ?? 0,
+      reasoning: (raw['reasoning'] as num?)?.toInt() ?? 0,
+      sessionTotal: (raw['sessionTotal'] as num?)?.toInt() ?? 0,
+      source: (raw['source'] ?? '').toString(),
+    );
+  }
+}
+
 class ThreadSnapshotData {
   final bool autoApproveCommands;
   final String threadId;
@@ -434,6 +480,7 @@ class ThreadSnapshotData {
   final String? provider;
   final String? model;
   final String? reasoningEffort;
+  final ContextUsageData? contextUsage;
   final List<ChatItem> items;
   final List<PromptRequest> prompts;
   final bool more;
@@ -451,6 +498,7 @@ class ThreadSnapshotData {
     this.provider,
     this.model,
     this.reasoningEffort,
+    this.contextUsage,
     required this.items,
     this.prompts = const [],
     required this.more,

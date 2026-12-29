@@ -688,6 +688,20 @@ export function createRulesEngine({
           const m = rx ? text.match(rx) : null;
           return m ? { matched: true, extras: { match: { 0: m[0] } } } : { matched: false };
         }
+        case 'context.token_threshold': {
+          const thresholdTokens = Number(cfg.thresholdTokens ?? 120000);
+          const thresholdPercent = Number(cfg.thresholdPercent ?? 0);
+          const used = Number(event.contextUsed ?? event.used ?? event.contextUsage?.used ?? 0);
+          const percent = Number(event.contextPercent ?? event.percent ?? event.contextUsage?.percent ?? 0);
+          const hitTokens = thresholdTokens > 0 && used >= thresholdTokens;
+          const hitPercent = thresholdPercent > 0 && percent >= thresholdPercent;
+          if (!hitTokens && !hitPercent) return { matched: false };
+          return {
+            matched: true,
+            reason: `上下文 ${used} tokens (${percent}%) 达到阈值`,
+            meta: { used, percent, thresholdTokens, thresholdPercent },
+          };
+        }
         case 'turn.completed': {
           const minSec = Number(cfg.minDurationSeconds || 0);
           if (minSec > 0 && Number(event.durationSeconds || 0) < minSec) return { matched: false };

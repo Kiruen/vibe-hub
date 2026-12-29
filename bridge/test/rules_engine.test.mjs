@@ -117,12 +117,12 @@ function makeHarness(overrides = {}) {
   };
 }
 
-test('catalog has 36 triggers, 26 actions, unique ids, and valid recipes', () => {
+test('catalog has 37 triggers, 48 actions, unique ids, and valid recipes', () => {
   const meta = getCatalogMeta();
-  assert.equal(meta.triggers.length, 36);
-  assert.equal(meta.actions.length, 26);
-  assert.equal(TRIGGER_MAP.size, 36);
-  assert.equal(ACTION_MAP.size, 26);
+  assert.equal(meta.triggers.length, 37);
+  assert.equal(meta.actions.length, 48);
+  assert.equal(TRIGGER_MAP.size, 37);
+  assert.equal(ACTION_MAP.size, 48);
   for (const r of RULE_RECIPES) {
     assert.ok(TRIGGER_MAP.has(r.trigger.type), `recipe ${r.id} has unknown trigger ${r.trigger.type}`);
     for (const a of r.actions) {

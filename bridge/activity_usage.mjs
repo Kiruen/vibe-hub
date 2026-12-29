@@ -52,6 +52,75 @@ export function readRolloutUsage(path) {
 }
 
 const usageMarker = Buffer.from('total_token_usage');
+const contextMarker = Buffer.from('model_context_window');
+const contextCache = new Map();
+
+export function readRolloutContext(path) {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const { size, mtimeMs, ino } = fstatSync(fd);
+    const stamp = `${size}:${mtimeMs}:${ino}`;
+    const previous = contextCache.get(path);
+    if (previous?.stamp === stamp) return previous.context;
+    let context = null;
+    let remainder = Buffer.alloc(0);
+    for (let end = size; end > 0 && size - end < maxTailBytes && !context;) {
+      const start = Math.max(0, size - maxTailBytes, end - 65536);
+      const chunk = Buffer.allocUnsafe(end - start);
+      const bytes = readSync(fd, chunk, 0, chunk.length, start);
+      if (bytes !== chunk.length) break;
+      const combined = Buffer.concat([chunk, remainder]);
+      let lineEnd = combined.length;
+      for (let i = combined.length - 1; i >= 0 && !context; i--) {
+        if (combined[i] !== 10) continue;
+        context = parseContext(combined.subarray(i + 1, lineEnd));
+        lineEnd = i;
+      }
+      remainder = combined.subarray(0, lineEnd);
+      end = start;
+      if (start === 0 && !context) context = parseContext(remainder);
+    }
+    if (contextCache.size >= 2000) contextCache.delete(contextCache.keys().next().value);
+    contextCache.set(path, { stamp, context });
+    return context;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function parseContext(line) {
+  if (!line.includes(contextMarker)) return null;
+  try {
+    const event = JSON.parse(line.toString('utf8'));
+    if (event?.payload?.type !== 'token_count') return null;
+    const info = event.payload.info;
+    if (!info || typeof info !== 'object') return null;
+    const limit = Number(info.model_context_window);
+    const last = info.last_token_usage;
+    const total = info.total_token_usage;
+    if (!Number.isFinite(limit) || limit <= 0 || !last || typeof last !== 'object') return null;
+    const used = Number(last.total_tokens) ||
+      ((Number(last.input_tokens) || 0) + (Number(last.output_tokens) || 0));
+    if (!Number.isFinite(used) || used < 0) return null;
+    return {
+      used: Math.round(used),
+      limit: Math.round(limit),
+      percent: Math.min(100, Math.round((used / limit) * 100)),
+      input: Number(last.input_tokens) || 0,
+      cachedInput: Number(last.cached_input_tokens) || 0,
+      output: Number(last.output_tokens) || 0,
+      reasoning: Number(last.reasoning_output_tokens) || 0,
+      sessionTotal: Number(total?.total_tokens) || 0,
+      source: 'codex-rollout',
+    };
+  } catch {
+    return null;
+  }
+}
+
 function parseUsage(line) {
   if (!line.includes(usageMarker)) return null;
   try {
