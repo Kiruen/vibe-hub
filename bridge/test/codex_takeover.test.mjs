@@ -191,8 +191,9 @@ test('resolveCodexTakeover auto-forks idle externally locked already-imported th
     assert.equal(calls[0][0], 'thread/fork');
     assert.equal(calls[0][1].lastTurnId, undefined);
     assert.equal(calls[1][0], 'thread/setName');
-    assert.equal(calls[2][0], 'thread/unsubscribe');
-    assert.equal(calls[2][1].threadId, 'fork-4');
+    assert.equal(calls[2][0], 'thread/inject_items');
+    assert.equal(calls[3][0], 'thread/unsubscribe');
+    assert.equal(calls[3][1].threadId, 'fork-4');
 
     // Second call reuses alias without forking again.
     const calls2 = [];
@@ -251,8 +252,9 @@ test('resolveCodexTakeover auto-forks active thread pinning lastCompletedTurnId 
     assert.equal(res.threadId, 't3:import:codex:fork-5');
     assert.equal(calls[0][0], 'thread/fork');
     assert.equal(calls[0][1].lastTurnId, 'turn-1');
-    assert.equal(calls[2][0], 'thread/unsubscribe');
-    assert.equal(calls[2][1].threadId, 'fork-5');
+    assert.equal(calls[2][0], 'thread/inject_items');
+    assert.equal(calls[3][0], 'thread/unsubscribe');
+    assert.equal(calls[3][1].threadId, 'fork-5');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

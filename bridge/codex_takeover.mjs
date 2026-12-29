@@ -452,6 +452,21 @@ export async function resolveCodexTakeover({
 
   const forkName = buildForkTitle(row?.name || row?.title || existing?.title);
   await app.call('thread/setName', { threadId: forkedId, name: forkName }).catch(() => {});
+  // Modern Codex creates thin/linked forks with only 2 header lines; T3's
+  // agentSessions.import skips rollouts that contain no response_item message.
+  // Inject a minimal official boundary marker so T3 discovers the fork while
+  // keeping full inherited parent history intact.
+  const boundaryText = isActive
+    ? '[T3 接管边界] 原对话仍在运行，已基于最近已完成回合继承上下文，可直接继续。'
+    : '[T3 接管边界] 已继承原对话完整上下文，可直接继续。';
+  await app.call('thread/inject_items', {
+    threadId: forkedId,
+    items: [{
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: boundaryText }],
+    }],
+  }).catch(() => {});
   // Immediately release Bridge's own lock on the newly forked thread so T3 can write to it!
   await app.call('thread/unsubscribe', { threadId: forkedId }).catch(() => {});
   const forkUnlocked = await waitForCodexUnlock(codexHome, forkedId, {
