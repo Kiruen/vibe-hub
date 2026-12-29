@@ -3124,10 +3124,11 @@ async function handleRequest(method, params, source, clientWs) {
     const skippedAssets = [];
     let transcriptPath = '';
 
-    if (fullText.length > 4000 || chatgptAssets.length > 0 || inlineFiles.length > 0) {
+    const forceFile = params?.forceFile === true;
+    if (forceFile || fullText.length > 4000 || chatgptAssets.length > 0 || inlineFiles.length > 0) {
       mkdirSync(bundleDir, { recursive: true });
     }
-    if (fullText.length > 4000) {
+    if (fullText.length > 0 && (forceFile || fullText.length > 4000)) {
       transcriptPath = join(bundleDir, 'transcript.md');
       writeFileSync(transcriptPath, `# ${title}\n\n${fullText}\n`, 'utf8');
     }

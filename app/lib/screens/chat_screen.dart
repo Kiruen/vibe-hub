@@ -4438,30 +4438,55 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (_convertingToT3) return;
     final draftText = _inputCtrl.text.trim();
     final transcript = _buildTranscriptText();
-    final content = transcript.isNotEmpty
+    final fallbackContent = transcript.isNotEmpty
         ? '以下是原对话「$_title」的完整内容，请在 T3 中基于此继续：\n\n$transcript'
             '${draftText.isNotEmpty ? '\n\n---\n### 继续补充\n$draftText' : ''}'
         : draftText;
-    if (content.isEmpty) {
+    if (fallbackContent.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('当前没有可转换的对话内容')),
       );
       return;
     }
     if (_codexThread.cwd.isEmpty) {
-      _openDraftWithText(content, titleHint: '[T3] $_title');
+      _openDraftWithText(fallbackContent, titleHint: '[T3] $_title');
       return;
     }
     _convertingToT3 = true;
     HapticFeedback.mediumImpact();
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
-        content: Text('正在一键创建 T3 对话…', style: TextStyle(color: Colors.white)),
+        content: Text('正在保存上下文并创建 T3 对话…', style: TextStyle(color: Colors.white)),
         backgroundColor: Color(0xFF27272E),
         duration: Duration(seconds: 2),
       ),
     );
+    var content = fallbackContent;
     try {
+      if (transcript.isNotEmpty) {
+        try {
+          final bundle = await widget.client.request(
+            _activeHostId,
+            'context.bundle',
+            {
+              'title': _title.isEmpty ? '原对话' : _title,
+              'text': transcript,
+              'forceFile': true,
+            },
+            timeout: const Duration(seconds: 15),
+          );
+          final transcriptPath = (bundle['transcriptPath'] ?? '').toString().trim();
+          if (transcriptPath.isNotEmpty) {
+            final safeTitle = _title.isEmpty ? '原对话' : _title;
+            content = '继续「$safeTitle」\n\n'
+                '原对话上下文已保存到本地文件：$transcriptPath\n'
+                '请先阅读该文件，再接着往下处理。'
+                '${draftText.isNotEmpty ? '\n\n$draftText' : ''}';
+          }
+        } catch (_) {
+          // Graceful fallback to inline transcript when host does not support forceFile bundling.
+        }
+      }
       final res = await widget.client.startThread(
         _activeHostId,
         _codexThread.cwd,
@@ -4581,16 +4606,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     unawaited(_takeoverByT3());
                   },
                 ),
-              ListTile(
-                leading: const Icon(Icons.bolt_rounded, color: Color(0xFFA78BFA)),
-                title: const Text('一键转 T3', style: TextStyle(color: Colors.white)),
-                subtitle: const Text('静态复制当前对话内容，新建一个 T3 对话',
-                    style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _convertToT3Conversation();
-                },
-              ),
+              if (!_canTakeOver && !_isReadOnlyDuplicate && !_threadId.startsWith('t3:') && !_isDraft)
+                ListTile(
+                  leading: const Icon(Icons.bolt_rounded, color: Color(0xFFA78BFA)),
+                  title: const Text('带上下文转 T3', style: TextStyle(color: Colors.white)),
+                  subtitle: const Text('保存原文为本地文件，仅发送简短续接指令',
+                      style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _convertToT3Conversation();
+                  },
+                ),
               ListTile(
                 leading: const Icon(Icons.terminal_rounded, color: Color(0xFF6EE7B7)),
                 title: const Text('插入快捷指令', style: TextStyle(color: Colors.white)),
