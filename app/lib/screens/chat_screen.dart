@@ -5115,7 +5115,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildFoldNonTextButton({bool compact = false}) {
+  Widget _buildFoldNonTextButton() {
     final hidden = _hideNonTextItems;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -5126,31 +5126,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       child: Tooltip(
         message: hidden ? '展开全部过程记录' : '折叠非文字内容（仅保留最新动静）',
         child: Container(
-          width: compact ? 25 : 28,
-          height: compact ? 28 : 28,
-          margin: compact ? const EdgeInsets.symmetric(vertical: 2) : null,
-          decoration: compact
-              ? (hidden
-                  ? BoxDecoration(
-                      color: const Color(0xFF38BDF8).withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(8),
-                    )
-                  : null)
-              : BoxDecoration(
-                  color: hidden
-                      ? const Color(0xFF38BDF8).withValues(alpha: 0.16)
-                      : const Color(0xFF1A1A1E),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: hidden
-                        ? const Color(0xFF38BDF8).withValues(alpha: 0.55)
-                        : const Color(0xFF2B2B32),
-                    width: 0.7,
-                  ),
-                ),
+          width: 28,
+          height: 28,
+          decoration: BoxDecoration(
+            color: hidden
+                ? const Color(0xFF38BDF8).withValues(alpha: 0.16)
+                : const Color(0xFF1A1A1E),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: hidden
+                  ? const Color(0xFF38BDF8).withValues(alpha: 0.55)
+                  : const Color(0xFF2B2B32),
+              width: 0.7,
+            ),
+          ),
           child: Icon(
             hidden ? Icons.unfold_more_rounded : Icons.unfold_less_rounded,
-            size: compact ? 17 : 16,
+            size: 16,
             color: hidden ? const Color(0xFF38BDF8) : const Color(0xFFA1A1AA),
           ),
         ),
@@ -7093,14 +7085,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             ),
           ),
-        if (_status == 'active')
+        if (_status == 'active' ||
+            _items.any((it) => it.kind != 'user' && it.kind != 'assistant'))
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 5),
             child: Row(
               children: [
                 _buildFoldNonTextButton(),
-                const SizedBox(width: 6),
-                Expanded(child: _buildRunningTaskStrip()),
+                if (_status == 'active') ...[
+                  const SizedBox(width: 6),
+                  Expanded(child: _buildRunningTaskStrip()),
+                ],
               ],
             ),
           ),
@@ -7263,10 +7258,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                    if (_status != 'active' &&
-                        _items.any((it) =>
-                            it.kind != 'user' && it.kind != 'assistant'))
-                      _buildFoldNonTextButton(compact: true),
                     GestureDetector(
                       onTap: _sending || _restoringDraft
                           ? null

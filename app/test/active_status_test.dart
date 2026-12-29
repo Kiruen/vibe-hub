@@ -482,18 +482,36 @@ void main() {
     expect(find.text('older-cmd-2'), findsOneWidget);
     expect(find.text('已折叠 2 条 · '), findsNothing);
   });
+
+  testWidgets('ChatScreen keeps fold button above composer even when idle', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _FoldTimelineClient(status: 'idle');
+    final thread = CodexThread.fromJson({
+      'id': 'fold-idle', 'hostId': 'h1', 'title': 'Fold Idle', 'status': 'idle',
+    });
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: thread)));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final btnRect = tester.getRect(find.byTooltip('展开全部过程记录'));
+    final inputRect = tester.getRect(find.byType(TextField));
+    expect(btnRect.bottom, lessThanOrEqualTo(inputRect.top));
+  });
 }
 
 class _FoldTimelineClient extends _OnlineStubClient {
+  _FoldTimelineClient({this.status = 'active'});
+  final String status;
+
   @override
   Future<ThreadSnapshotData> subscribeThread(String hostId, String threadId) async {
     return ThreadSnapshotData(
       hostId: 'h1',
-      threadId: 'fold-thread',
+      threadId: threadId,
       title: 'Fold Test',
       cwd: '',
       projectId: null,
-      status: 'active',
+      status: status,
       more: false,
       before: null,
       items: [
