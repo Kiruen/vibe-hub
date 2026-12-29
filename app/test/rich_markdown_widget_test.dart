@@ -237,5 +237,19 @@ Bad chart: \uE200genui\uE202{not valid json}\uE201
         expect(tester.takeException(), isNull, reason: 'Failed on fuzz seed $s');
       }
     });
+
+    test('strips codex-annotation tokens and SYSTEM_MESSAGE envelopes while preserving prose', () {
+      const ann =
+          ':codex-annotation{index="1" id="48e35708-5d32-4e48-a49f-24f2a2bedb1b"}\n\n按你要求已达标。';
+      expect(preprocessMarkdownForDisplay(ann), '按你要求已达标。');
+
+      const sys =
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system.\n\n'
+          '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-29T11:00:05Z sender=abc/task-2225 content=truncated';
+      expect(preprocessMarkdownForDisplay(sys), '');
+
+      const prose = '如果正文里提到 <SYSTEM_MESSAGE> 标签不要误删</SYSTEM_MESSAGE>';
+      expect(preprocessMarkdownForDisplay(prose), prose);
+    });
   });
 }

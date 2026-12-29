@@ -11,6 +11,7 @@ import '../models/chat_timeline.dart';
 import '../models/harness_spec.dart';
 import '../services/codex_client.dart';
 import '../jarvis/controls.dart';
+import 'stats_screen.dart';
 import '../services/floating_ball_service.dart';
 import '../services/attachment_drafts.dart';
 import '../services/draft_clipboard.dart';
@@ -541,6 +542,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _draftHideNonTextItems = true;
   bool _draftHideNonTextTouched = false;
   bool? _lastSyncedHideNonText;
+  final Set<String> _expandedFoldBlocks = <String>{};
+  final Set<String> _collapsedFoldBlocks = <String>{};
   String? _selectedModel; // null = host default
   String? _selectedEffort; // null = host default
   String? _quotedReplyText;
@@ -607,6 +610,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _setHideNonTextItems(bool next) {
+    _expandedFoldBlocks.clear();
+    _collapsedFoldBlocks.clear();
     final id = _threadMetaId;
     if (id.isEmpty) {
       setState(() {
@@ -619,6 +624,27 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _lastSyncedHideNonText = next;
     widget.client.setThreadHideNonTextItems(_activeHostId, id, next);
     setState(() {});
+  }
+
+  void _toggleFoldBlock(String blockKey, {required bool expand}) {
+    setState(() {
+      if (expand) {
+        _collapsedFoldBlocks.remove(blockKey);
+        if (_hideNonTextItems) _expandedFoldBlocks.add(blockKey);
+      } else {
+        _expandedFoldBlocks.remove(blockKey);
+        if (!_hideNonTextItems) _collapsedFoldBlocks.add(blockKey);
+      }
+    });
+  }
+
+  String _formatCompactBlockDuration(int seconds) {
+    if (seconds < 60) return '${seconds}s';
+    final h = seconds ~/ 3600;
+    final m = (seconds % 3600) ~/ 60;
+    final s = seconds % 60;
+    if (h > 0) return m > 0 ? '${h}h ${m}m' : '${h}h';
+    return s > 0 ? '${m}m ${s}s' : '${m}m';
   }
 
   void _flushDraftHideNonText() {
@@ -648,7 +674,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _threadId = widget.thread.id;
-    JarvisControls.of(widget.client).attach(_handlePanel, visibleThread: _visibleThread);
+    JarvisControls.of(widget.client).attach(_handlePanel, visibleThread: _visibleThread, actions: _pageActions);
     _codexThread = widget.thread;
     _isChatGptDraft = widget.initialChatGptMode;
     _isGeminiDraft = widget.initialGeminiMode;
@@ -1043,6 +1069,48 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String? _visibleThread() => _panelVisible && _threadId.isNotEmpty
       ? widget.client.threadMetaKey(_activeHostId, _threadId)
       : null;
+
+  String _foldActivity(bool hide) {
+    if (_hideNonTextItems != hide) _setHideNonTextItems(hide);
+    return hide ? '已折叠，只留最新一条过程记录。' : '过程记录都展开了。';
+  }
+
+  PageAction _foldAction(bool hide) {
+    final verb = hide ? '折叠' : '展开';
+    return PageAction('${verb}非文字内容', () => _foldActivity(hide), aliases: [
+      for (final what in ['非文字内容','非文字消息','非文字消息内容','非文本消息','非文本内容','过程记录','工具调用','全部过程记录']) ...[
+        '$verb$what', '把$what$verb',
+        if (hide) '把${what}折叠起来',
+      ],
+      if (hide) ...['折叠非文字内容（仅保留最新动静）','收起过程记录','只看文字'],
+      if (!hide) '显示全部过程记录',
+    ]);
+  }
+
+  Iterable<PageAction> _pageActions() sync* {
+    if (!_panelVisible) return;
+    yield _foldAction(true);
+    yield _foldAction(false);
+    yield PageAction('查看折叠状态', () => _hideNonTextItems
+        ? '过程记录已折叠，只留最新一条。' : '过程记录都展开着。', aliases: const ['现在折叠了吗','过程记录折叠了吗']);
+    final usage = _contextUsage;
+    if (usage != null) {
+      yield PageAction('查看上下文用量', () => '上下文用了百分之${usage.percent}，上限是${usage.limit}。',
+        aliases: const ['上下文用了多少']);
+    }
+    final owner = _owningT3Thread;
+    if (owner != null) {
+      yield PageAction('打开T3', () {
+        _openOwningT3Thread(owner);
+        return '正在切到接管这个对话的T3。';
+      });
+    } else if (_canTakeOver && widget.client.hosts[_activeHostId]?.online == true) {
+      yield PageAction('由T3接管对话', _runTakeover, target: _visibleThread(),
+        aliases: const ['让T3接管当前对话','T3接管当前会话','让T3接管这个会话','让T三接管当前对话'],
+        confirmation: '${_status == "active" ? "任务还在跑。" : ""}要让T3接管${widget.client.hostShortLabel(_activeHostId)}上的$_title，原窗口会变成只读');
+    }
+    yield* StatsScreen.navigation(context, widget.client);
+  }
 
   Future<String?> _handlePanel(PanelCommand cmd) async {
     if (!_panelVisible) return null;
@@ -2915,39 +2983,106 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
     }
     bool isNonText(ChatItem it) => it.kind != 'user' && it.kind != 'assistant';
-    final timeline = <ChatItem>[];
-    final collapsedSummaryById = <String, ({int hiddenCount, String latestLabel})>{};
-    if (!_hideNonTextItems) {
-      timeline.addAll(baseTimeline);
-    } else {
-      final nonTextIndices = <int>[];
-      for (var i = 0; i < baseTimeline.length; i++) {
-        if (isNonText(baseTimeline[i])) nonTextIndices.add(i);
+    final rows = <({
+      String key,
+      ChatItem? item,
+      String? foldBlockKey,
+      int hiddenCount,
+      int durationSec,
+      String latestLabel,
+      bool isActive,
+      bool isExpandedHeader,
+    })>[];
+    var i = 0;
+    while (i < baseTimeline.length) {
+      final it = baseTimeline[i];
+      if (!isNonText(it)) {
+        rows.add((
+          key: it.id,
+          item: it,
+          foldBlockKey: null,
+          hiddenCount: 0,
+          durationSec: 0,
+          latestLabel: '',
+          isActive: false,
+          isExpandedHeader: false,
+        ));
+        i++;
+        continue;
       }
-      final lastNonTextIndex = nonTextIndices.isNotEmpty ? nonTextIndices.last : -1;
-      final hiddenCount = nonTextIndices.length > 1 ? nonTextIndices.length - 1 : 0;
-      for (var i = 0; i < baseTimeline.length; i++) {
-        final it = baseTimeline[i];
-        if (!isNonText(it)) {
-          timeline.add(it);
-        } else if (i == lastNonTextIndex) {
-          if (hiddenCount > 0) {
-            final rawLatest = (it.title ?? it.text).replaceAll(RegExp(r'\s+'), ' ').trim();
-            final latestLabel = rawLatest.isEmpty
-                ? (it.kind == 'reasoning' ? '思考过程' : '过程记录')
-                : rawLatest;
-            collapsedSummaryById[it.id] = (
-              hiddenCount: hiddenCount,
-              latestLabel: latestLabel,
-            );
-          }
-          timeline.add(it);
+      final start = i;
+      while (i < baseTimeline.length && isNonText(baseTimeline[i])) {
+        i++;
+      }
+      final block = baseTimeline.sublist(start, i);
+      final blockKey = block.first.id;
+      final hasHighlighted = _highlightedItemId != null &&
+          block.any((b) => b.id == _highlightedItemId);
+      final isCollapsed = !hasHighlighted &&
+          (_hideNonTextItems
+              ? !_expandedFoldBlocks.contains(blockKey)
+              : _collapsedFoldBlocks.contains(blockKey));
+      final lastBlockItem = block.last;
+      final isBlockActive = block.any((b) => b.isStreaming) ||
+          (identical(lastBlockItem, latest) && _status == 'active');
+      var minTs = 0;
+      var maxTs = 0;
+      for (final b in block) {
+        if (b.createdAt > 0) {
+          if (minTs == 0 || b.createdAt < minTs) minTs = b.createdAt;
+          if (b.createdAt > maxTs) maxTs = b.createdAt;
+        }
+      }
+      final spanSec = (minTs > 0 && maxTs >= minTs) ? (maxTs - minTs) : 0;
+      final durationSec = spanSec <= 86400 ? spanSec : 0;
+      final rawLatest = (lastBlockItem.title ?? lastBlockItem.text)
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      final latestLabel = rawLatest.isEmpty
+          ? (lastBlockItem.kind == 'reasoning' ? '思考过程' : '过程记录')
+          : rawLatest;
+
+      if (isCollapsed) {
+        rows.add((
+          key: 'fold:$blockKey',
+          item: null,
+          foldBlockKey: blockKey,
+          hiddenCount: block.length,
+          durationSec: durationSec,
+          latestLabel: latestLabel,
+          isActive: isBlockActive,
+          isExpandedHeader: false,
+        ));
+      } else {
+        if (_expandedFoldBlocks.contains(blockKey) && block.isNotEmpty) {
+          rows.add((
+            key: 'fold-open:$blockKey',
+            item: null,
+            foldBlockKey: blockKey,
+            hiddenCount: block.length,
+            durationSec: durationSec,
+            latestLabel: latestLabel,
+            isActive: isBlockActive,
+            isExpandedHeader: true,
+          ));
+        }
+        for (final b in block) {
+          rows.add((
+            key: b.id,
+            item: b,
+            foldBlockKey: null,
+            hiddenCount: 0,
+            durationSec: 0,
+            latestLabel: '',
+            isActive: false,
+            isExpandedHeader: false,
+          ));
         }
       }
     }
     final branchOrigin = _branchOrigin;
     final hasTopHeader = _hasMore || branchOrigin != null;
-    if (timeline.isEmpty && !hasTopHeader) {
+    if (rows.isEmpty && !hasTopHeader) {
       return const Center(
         child: Text(
           '暂无消息，发一条消息继续会话',
@@ -2958,9 +3093,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
     // Align(topCenter) + shrinkWrap: true + reverse: true:
     // Short threads stack naturally top-down like ChatGPT, while long threads still land at offset 0 (latest) in 0ms!
-    final total = timeline.length + (hasTopHeader ? 1 : 0);
+    final total = rows.length + (hasTopHeader ? 1 : 0);
     final indexById = <String, int>{
-      for (var i = 0; i < timeline.length; i++) timeline[i].id: i,
+      for (var idx = 0; idx < rows.length; idx++) rows[idx].key: idx,
     };
     final chatScale = widget.client.chatScale.clamp(0.5, 1.5);
     final sysScale = MediaQuery.textScalerOf(context).scale(1);
@@ -2982,7 +3117,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         findChildIndexCallback: (key) {
           if (key is! ValueKey<String>) return null;
           final index = indexById[key.value];
-          return index == null ? null : timeline.length - 1 - index;
+          return index == null ? null : rows.length - 1 - index;
         },
         itemBuilder: (context, revIndex) {
         if (hasTopHeader && revIndex == total - 1) {
@@ -3062,17 +3197,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ],
           );
         }
-        final item = timeline[timeline.length - 1 - revIndex];
-        final collapsedInfo = collapsedSummaryById[item.id];
-        final rowChild = collapsedInfo != null
-            ? _buildCollapsedActivityRow(
-                hiddenCount: collapsedInfo.hiddenCount,
-                latestLabel: collapsedInfo.latestLabel,
-                isActive: item.isStreaming ||
-                    (identical(item, latest) && _status == 'active'),
-              )
-            : _buildItem(item);
-        return KeyedSubtree(key: ValueKey(item.id), child: item.id==_highlightedItemId
+        final row = rows[rows.length - 1 - revIndex];
+        if (row.foldBlockKey != null) {
+          if (row.isExpandedHeader) {
+            return KeyedSubtree(
+              key: ValueKey(row.key),
+              child: _buildExpandedBlockHeader(
+                blockKey: row.foldBlockKey!,
+                count: row.hiddenCount,
+              ),
+            );
+          }
+          return KeyedSubtree(
+            key: ValueKey(row.key),
+            child: _buildCollapsedActivityRow(
+              blockKey: row.foldBlockKey!,
+              hiddenCount: row.hiddenCount,
+              durationSec: row.durationSec,
+              latestLabel: row.latestLabel,
+              isActive: row.isActive,
+            ),
+          );
+        }
+        final item = row.item!;
+        final rowChild = _buildItem(item);
+        return KeyedSubtree(key: ValueKey(row.key), child: item.id==_highlightedItemId
             ? Container(
                 margin:const EdgeInsets.symmetric(vertical:4),
                 padding:const EdgeInsets.all(8),
@@ -3123,79 +3272,108 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return '↻ 已切换 · 跨引擎上下文交接';
   }
 
-  Widget _buildCollapsedActivityRow({
-    required int hiddenCount,
-    required String latestLabel,
-    required bool isActive,
+  Widget _buildExpandedBlockHeader({
+    required String blockKey,
+    required int count,
   }) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Material(
-        color: const Color(0xFF17171B),
-        borderRadius: BorderRadius.circular(9),
+      padding: const EdgeInsets.only(top: 4, bottom: 2),
+      child: Align(
+        alignment: Alignment.centerLeft,
         child: InkWell(
-          borderRadius: BorderRadius.circular(9),
+          borderRadius: BorderRadius.circular(6),
           onTap: () {
             HapticFeedback.selectionClick();
-            _setHideNonTextItems(false);
+            _toggleFoldBlock(blockKey, expand: false);
           },
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(9),
-              border: Border.all(
-                color: isActive
-                    ? const Color(0xFF38BDF8).withValues(alpha: 0.45)
-                    : const Color(0xFF2B2B32),
-                width: 0.7,
-              ),
-            ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
             child: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                if (isActive)
-                  const Padding(
-                    padding: EdgeInsets.only(right: 6),
-                    child: CodexArcSpinner(size: 11, strokeWidth: 1.6),
-                  )
-                else
-                  const Padding(
-                    padding: EdgeInsets.only(right: 6),
-                    child: Icon(
-                      Icons.unfold_more_rounded,
-                      size: 13.5,
-                      color: Color(0xFF7DD3FC),
-                    ),
-                  ),
                 Text(
-                  '已折叠 $hiddenCount 条 · ',
+                  '收起这 $count 条',
                   style: const TextStyle(
-                    color: Color(0xFF7DD3FC),
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                Expanded(
-                  child: Text(
-                    '最新：$latestLabel',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Color(0xFFA1A1AA),
-                      fontSize: 11,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                const Text(
-                  '展开',
-                  style: TextStyle(
                     color: Color(0xFF71717A),
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
                   ),
+                ),
+                const SizedBox(width: 2),
+                const Icon(
+                  Icons.keyboard_arrow_up_rounded,
+                  size: 14,
+                  color: Color(0xFF71717A),
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollapsedActivityRow({
+    required String blockKey,
+    required int hiddenCount,
+    required int durationSec,
+    required String latestLabel,
+    required bool isActive,
+  }) {
+    final summaryText = durationSec >= 1
+        ? '${isActive ? '处理中' : '处理了'} ${_formatCompactBlockDuration(durationSec)} · 已折叠 $hiddenCount 条'
+        : '已折叠 $hiddenCount 条';
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(7),
+        onTap: () {
+          HapticFeedback.selectionClick();
+          _toggleFoldBlock(blockKey, expand: true);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
+          child: Row(
+            children: [
+              if (isActive) ...[
+                const CodexArcSpinner(size: 11, strokeWidth: 1.5),
+                const SizedBox(width: 6),
+              ],
+              Text(
+                summaryText,
+                style: TextStyle(
+                  color: isActive
+                      ? const Color(0xFF7DD3FC)
+                      : const Color(0xFF8E8E93),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              if (isActive || durationSec < 1) ...[
+                const Text(
+                  ' · ',
+                  style: TextStyle(color: Color(0xFF52525B), fontSize: 11.5),
+                ),
+                Expanded(
+                  child: Text(
+                    latestLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFF71717A),
+                      fontSize: 11.5,
+                    ),
+                  ),
+                ),
+              ] else
+                const Spacer(),
+              const SizedBox(width: 2),
+              const Icon(
+                Icons.chevron_right_rounded,
+                size: 15,
+                color: Color(0xFF71717A),
+              ),
+            ],
           ),
         ),
       ),
@@ -4161,11 +4339,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   bool _takingOverToT3 = false;
 
+  bool get _canTakeOver => !_takingOverToT3 && !_isDraft && _threadId.isNotEmpty &&
+      !_threadId.startsWith('t3:') && _geminiConvId == null && _chatGptConvId == null &&
+      !_isReadOnlyDuplicate;
+
   Future<void> _takeoverByT3() async {
-    if (_takingOverToT3 || _isDraft || _threadId.isEmpty ||
-        _threadId.startsWith('t3:') || _geminiConvId != null || _chatGptConvId != null) {
-      return;
-    }
+    if (!_canTakeOver) return;
+    final target = (_activeHostId, _threadId);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -4190,7 +4370,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted || target != (_activeHostId, _threadId)) return;
+    await _runTakeover();
+  }
+
+  Future<String> _runTakeover() async {
+    if (!_canTakeOver) return '这个会话现在不能接管。';
+    final targetKey = (_activeHostId, _threadId);
     setState(() => _takingOverToT3 = true);
     HapticFeedback.mediumImpact();
     try {
@@ -4200,9 +4386,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         {'threadId': _threadId},
         timeout: const Duration(seconds: 55),
       );
-      if (!mounted) return;
       final t3Id = (res['threadId'] ?? '').toString().trim();
       if (t3Id.isEmpty) throw Exception('未返回 T3 会话 ID');
+      if (!mounted || targetKey != (_activeHostId, _threadId) || !_panelVisible) {
+        return 'T3已经接管，当前窗口没有切换。';
+      }
       final already = res['alreadyTakenOver'] == true;
       final target = widget.client.hosts[_activeHostId]?.threads[t3Id] ??
           CodexThread(
@@ -4226,14 +4414,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ),
       );
       _openOwningT3Thread(target);
+      return already ? '已经切到原来的T3会话。' : 'T3已接管，可以接着说了。';
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(e.toString().replaceFirst('Exception: ', '')),
           backgroundColor: const Color(0xFF7F1D1D),
         ),
       );
+      return '没能确认接管结果，先别重复操作。';
     } finally {
       if (mounted) setState(() => _takingOverToT3 = false);
     }
@@ -4375,11 +4564,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     _forkFromReply(latestBranchTarget!);
                   },
                 ),
-              if (hasThread &&
-                  !_threadId.startsWith('t3:') &&
-                  _geminiConvId == null &&
-                  _chatGptConvId == null &&
-                  !_isReadOnlyDuplicate)
+              if (_canTakeOver)
                 ListTile(
                   leading: const Icon(Icons.swap_horiz_rounded, color: Color(0xFF34D399)),
                   title: const Text('由 T3 接管对话', style: TextStyle(color: Colors.white)),
@@ -5121,7 +5306,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       behavior: HitTestBehavior.opaque,
       onTap: () {
         HapticFeedback.selectionClick();
-        _setHideNonTextItems(!hidden);
+        _foldActivity(!hidden);
       },
       child: Tooltip(
         message: hidden ? '展开全部过程记录' : '折叠非文字内容（仅保留最新动静）',
@@ -6983,7 +7168,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           const SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              '上下文 ${_formatShortTokens(ctx.used)} / ${_formatShortTokens(ctx.limit)} (${ctx.percent}%) · 建议 Handoff（点击填入）',
+                              '上下文 ${_formatShortTokens(ctx.used)}/${_formatShortTokens(ctx.limit)} (${ctx.percent}%) · 建议 Handoff',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(

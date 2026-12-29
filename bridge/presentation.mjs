@@ -1,6 +1,6 @@
 import { basename, extname } from 'node:path';
 import { existsSync } from 'node:fs';
-import { stripContextHandoff } from './providers/handoff.mjs';
+import { sanitizeAssistantText, stripContextHandoff } from './providers/handoff.mjs';
 
 const MAX_MESSAGE_CHARS = 16_000;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
@@ -314,7 +314,12 @@ export function toMobileItem(item, hint, onMediaPath) {
     }
     case 'agentMessage': {
       kind = 'assistant';
-      text = item.text || '';
+      const cleaned = sanitizeAssistantText(item.text || '');
+      text = cleaned.text;
+      if (!text && cleaned.systemSummaries.length) {
+        kind = 'system';
+        text = cleaned.systemSummaries.join(' · ');
+      }
       const browserCompletion = /^::browser-complete\{title=(".+")\}$/.exec(text.trim());
       if (browserCompletion) {
         try {

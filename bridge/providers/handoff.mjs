@@ -69,6 +69,56 @@ export function stripContextHandoff(rawText) {
   return rawText.replace(HANDOFF_BLOCK_RE, '').trim();
 }
 
+const CODEX_ANNOTATION_RE = /:codex-annotation\{[^}\n]*\}/g;
+const SYSTEM_MSG_BLOCK_RE =
+  /(?:^[ \t]*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\r?\n\s*)?<SYSTEM_MESSAGE>\s*([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|(?![\s\S]))/gim;
+
+function summarizeSystemEnvelope(body) {
+  const txt = String(body || '');
+  const taskMatch = txt.match(/Task id "([^"]+)" finished with result/i);
+  if (taskMatch) {
+    const shortId = taskMatch[1].split('/').pop();
+    return `后台任务已完成 (${shortId})`;
+  }
+  const senderMatch = txt.match(/sender=([^\s]+)/i);
+  if (senderMatch) {
+    const shortSender = senderMatch[1].split('/').pop();
+    return `系统消息 (${shortSender})`;
+  }
+  return '系统消息';
+}
+
+/**
+ * Strip Codex inline citation tokens (`:codex-annotation{...}`) and injected
+ * harness `<SYSTEM_MESSAGE>` envelopes from assistant-facing message text.
+ */
+export function sanitizeAssistantText(rawText) {
+  if (typeof rawText !== 'string' || !rawText) {
+    return { text: '', systemSummaries: [] };
+  }
+  let text = rawText;
+  const systemSummaries = [];
+
+  if (text.includes(':codex-annotation{')) {
+    text = text.replace(CODEX_ANNOTATION_RE, '');
+  }
+
+  if (text.includes('<SYSTEM_MESSAGE>')) {
+    text = text.replace(SYSTEM_MSG_BLOCK_RE, (full, body) => {
+      const hasPreamble = /not actually sent by the user/i.test(full);
+      const isEnvelope = /^\[Message\]\s+timestamp=/i.test(String(body || '').trim());
+      if (!hasPreamble && !isEnvelope) return full;
+      // Do not consume unclosed prose snippets unless the explicit harness preamble is present.
+      if (!/<\/SYSTEM_MESSAGE>\s*$/i.test(full) && !hasPreamble) return full;
+      systemSummaries.push(summarizeSystemEnvelope(body));
+      return '';
+    });
+  }
+
+  text = text.replace(/\n{3,}/g, '\n\n').trim();
+  return { text, systemSummaries };
+}
+
 /**
  * Build a concise single-line timeline divider for cross-provider switches
  * instead of dumping the full prompt packet as a fake "thinking" card.

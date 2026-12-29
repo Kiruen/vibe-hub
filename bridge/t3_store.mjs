@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createCursorStore } from './history_lag.mjs';
-import { stripContextHandoff } from './providers/handoff.mjs';
+import { sanitizeAssistantText, stripContextHandoff } from './providers/handoff.mjs';
 
 function guessAttachmentMime(filePath) {
   const lower = String(filePath || '').toLowerCase();
@@ -451,7 +451,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           }
         }
         let annotations = [];
-        if (m.role === 'user') {
+        let role = m.role === 'user' ? 'user' : 'assistant';
+        if (role === 'user') {
           text = stripContextHandoff(text);
           const extractedCitations = extractInlineT3Citations(text);
           if (extractedCitations.annotations.length) {
@@ -466,9 +467,29 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
             text = extractedAtts.text;
             attachments.push(...extractedAtts.attachments);
           }
+          const notifKind = String(payload?.notification?.source?.kind || '').toLowerCase();
+          const isSystemNotif =
+            notifKind === 'background_task' ||
+            notifKind === 'background_command' ||
+            (notifKind === 'system' && payload?.createdBy !== 'user') ||
+            (payload?.createdBy === 'agent' &&
+              payload?.creationSource === 'provider' &&
+              /^Background task (?:completed|failed|updated)\.?$/i.test(text));
+          if (isSystemNotif) {
+            role = 'system';
+            if (/^Background task completed\.?$/i.test(text)) text = '后台任务已完成';
+            else if (/^Background task failed\.?$/i.test(text)) text = '后台任务失败';
+            else if (/^Background task updated\.?$/i.test(text)) text = '后台任务状态更新';
+          }
+        } else {
+          const cleaned = sanitizeAssistantText(text);
+          text = cleaned.text;
+          if (!text && cleaned.systemSummaries.length > 0 && attachments.length === 0) {
+            role = 'system';
+            text = cleaned.systemSummaries.join(' · ');
+          }
         }
         if (!text && attachments.length === 0 && annotations.length === 0) continue;
-        const role = m.role === 'user' ? 'user' : 'assistant';
         timeline.push({
           order: order.get(m.item_key),
           item: {

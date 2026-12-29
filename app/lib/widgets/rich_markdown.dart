@@ -49,6 +49,39 @@ String preprocessMarkdownForDisplay(String raw) {
   // 0e. ChatGPT interactive input fallback text -> sleek inline indicator
   s = s.replaceAll('[Input value unavailable]', '`⌨️ 交互输入项（网页端可编辑）`');
 
+  // 0f. Strip Codex inline citation markers (`:codex-annotation{index="1" id="..."}`)
+  if (s.contains(':codex-annotation{')) {
+    s = s.replaceAll(RegExp(r':codex-annotation\{[^}\n]*\}'), '');
+  }
+
+  // 0g. Strip injected Antigravity <SYSTEM_MESSAGE> envelopes (with preamble or [Message] timestamp=)
+  if (s.contains('<SYSTEM_MESSAGE>')) {
+    s = s.replaceAllMapped(
+      RegExp(
+        r'(?:^[ \t]*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\r?\n\s*)?<SYSTEM_MESSAGE>\s*([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|(?![\s\S]))',
+        caseSensitive: false,
+        multiLine: true,
+      ),
+      (m) {
+        final full = m.group(0) ?? '';
+        final body = (m.group(1) ?? '').trim();
+        final hasPreamble =
+            full.toLowerCase().contains('not actually sent by the user');
+        final isEnvelope =
+            RegExp(r'^\[Message\]\s+timestamp=', caseSensitive: false)
+                .hasMatch(body);
+        if (!hasPreamble && !isEnvelope) return full;
+        if (!RegExp(r'<\/SYSTEM_MESSAGE>\s*$', caseSensitive: false)
+                .hasMatch(full) &&
+            !hasPreamble) {
+          return full;
+        }
+        return '';
+      },
+    );
+  }
+  s = s.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+
   // 1. Convert \[ ... \] display math blocks into clean formatted formula blocks
   s = s.replaceAllMapped(RegExp(r'\\\[\s*([\s\S]*?)\s*\\\]'), (m) {
     final expr = _prettyLatex(m.group(1) ?? '');

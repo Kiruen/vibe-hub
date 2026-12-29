@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createT3CliClient, resolveT3CliCommand } from '../providers/t3_cli.mjs';
 import { extractInlineT3Attachments, extractInlineT3Citations } from '../t3_store.mjs';
+import { sanitizeAssistantText } from '../providers/handoff.mjs';
 
 test('resolveT3CliCommand parses official t3.cmd wrapper into direct binary invocation', () => {
   const existing = new Set([
@@ -112,4 +113,19 @@ test('extractInlineT3Citations decodes t3-citation quote links into annotations'
   const res = extractInlineT3Citations(raw);
   assert.equal(res.text, '修复下吧');
   assert.deepEqual(res.annotations, ['顺手提醒 137 异常']);
+});
+
+test('sanitizeAssistantText strips codex-annotation and SYSTEM_MESSAGE envelopes', () => {
+  const withAnn = ':codex-annotation{index="1" id="48e35708-5d32-4e48-a49f-24f2a2bedb1b"}\n\n按你要求已达标。';
+  assert.equal(sanitizeAssistantText(withAnn).text, '按你要求已达标。');
+
+  const sysOnly =
+    'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system.\n\n' +
+    '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-29T11:00:05Z sender=abc/task-2225 content=Task id "abc/task-2225" finished with result:\ntruncated';
+  const res = sanitizeAssistantText(sysOnly);
+  assert.equal(res.text, '');
+  assert.deepEqual(res.systemSummaries, ['后台任务已完成 (task-2225)']);
+
+  const proseMention = '如果正文里提到 <SYSTEM_MESSAGE> 标签不要误删</SYSTEM_MESSAGE>';
+  assert.equal(sanitizeAssistantText(proseMention).text, proseMention);
 });
