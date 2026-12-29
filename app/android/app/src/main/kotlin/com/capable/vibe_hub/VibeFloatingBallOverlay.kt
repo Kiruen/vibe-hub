@@ -60,6 +60,10 @@ class VibeFloatingBallOverlay(
         repeatCount = ValueAnimator.INFINITE
         interpolator = LinearInterpolator()
         addUpdateListener {
+            val now = SystemClock.uptimeMillis()
+            // Cap overlay orbit redraws to ~24 FPS (cuts 120Hz GPU/compositor work by ~80%)
+            if (now - lastOrbitFrameMs < 40L) return@addUpdateListener
+            lastOrbitFrameMs = now
             val angle = it.animatedValue as Float
             ballOrbit?.angle = angle
             panelOrbit?.angle = angle
@@ -70,6 +74,8 @@ class VibeFloatingBallOverlay(
     private var jarvisRecording = false
     private var jarvisStateLabel = ""
     private var downAtMs = 0L
+    private var screenInteractive = true
+    private var lastOrbitFrameMs = 0L
 
     private var lastSnapshot: Map<*, *> = emptyMap<Any, Any>()
 
@@ -240,10 +246,25 @@ class VibeFloatingBallOverlay(
         if (panelExpanded) collapsePanel() else expandPanel()
     }
 
+    fun setScreenInteractive(interactive: Boolean) {
+        if (screenInteractive == interactive) return
+        screenInteractive = interactive
+        if (!interactive) {
+            orbitAnimator.cancel()
+            return
+        }
+        if (ballView == null) return
+        renderBall()
+        if (panelExpanded) {
+            positionPanel()
+            renderPanelContent()
+        }
+    }
+
     fun updateSnapshot(snapshot: Map<*, *>) {
         if (lastSnapshot == snapshot) return
         lastSnapshot = snapshot
-        if (ballView == null) return
+        if (ballView == null || !screenInteractive) return
         renderBall()
         if (panelExpanded) {
             positionPanel()
@@ -862,7 +883,8 @@ class VibeFloatingBallOverlay(
     private fun updateTaskOrbit(running: Boolean) {
         ballOrbit?.running = running
         panelOrbit?.running = running
-        val animate = running && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())
+        val animate = running && screenInteractive &&
+            (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())
         if (animate && !orbitAnimator.isStarted) orbitAnimator.start()
         if (!animate && orbitAnimator.isStarted) orbitAnimator.cancel()
     }

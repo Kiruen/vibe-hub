@@ -36,9 +36,7 @@ class _CodexMobileAppState extends State<CodexMobileApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && !_client.isConnected) {
-      _client.reconnectNow();
-    }
+    _client.setPowerState(appResumed: state == AppLifecycleState.resumed);
   }
 
   @override
@@ -132,23 +130,67 @@ class _CodexMobileAppState extends State<CodexMobileApp>
         useMaterial3: true,
         splashFactory: InkRipple.splashFactory,
       ),
-      builder: (context, child) {
-        return ListenableBuilder(
-          listenable: _client,
-          builder: (context, _) {
-            final sysScale =
-                View.of(context).platformDispatcher.textScaleFactor;
-            return MediaQuery(
-              data: MediaQuery.of(context).copyWith(
-                textScaler:
-                    TextScaler.linear(sysScale * _client.uiScale.clamp(0.5, 1.5)),
-              ),
-              child: child ?? const SizedBox.shrink(),
-            );
-          },
-        );
-      },
+      builder: (context, child) => _UiScaleMediaQuery(
+        client: _client,
+        child: child ?? const SizedBox.shrink(),
+      ),
       home: HomeScreen(client: _client),
+    );
+  }
+}
+
+/// Rebuilds the root [MediaQuery] only when [CodexClient.uiScale] actually changes,
+/// preventing full-app tree invalidations on every WebSocket ping/status event.
+class _UiScaleMediaQuery extends StatefulWidget {
+  final CodexClient client;
+  final Widget child;
+  const _UiScaleMediaQuery({required this.client, required this.child});
+
+  @override
+  State<_UiScaleMediaQuery> createState() => _UiScaleMediaQueryState();
+}
+
+class _UiScaleMediaQueryState extends State<_UiScaleMediaQuery> {
+  late double _scale;
+
+  @override
+  void initState() {
+    super.initState();
+    _scale = widget.client.uiScale.clamp(0.5, 1.5);
+    widget.client.addListener(_onClientChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _UiScaleMediaQuery oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.client != widget.client) {
+      oldWidget.client.removeListener(_onClientChanged);
+      _scale = widget.client.uiScale.clamp(0.5, 1.5);
+      widget.client.addListener(_onClientChanged);
+    }
+  }
+
+  void _onClientChanged() {
+    final next = widget.client.uiScale.clamp(0.5, 1.5);
+    if ((next - _scale).abs() > 0.001 && mounted) {
+      setState(() => _scale = next);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.client.removeListener(_onClientChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sysScale = View.of(context).platformDispatcher.textScaleFactor;
+    return MediaQuery(
+      data: MediaQuery.of(context).copyWith(
+        textScaler: TextScaler.linear(sysScale * _scale),
+      ),
+      child: widget.child,
     );
   }
 }

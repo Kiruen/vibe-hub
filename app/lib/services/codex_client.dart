@@ -145,6 +145,120 @@ class CodexClient extends ChangeNotifier {
   final Map<String, DateTime> _hostQuotaCachedAt = {};
   final Map<String, Future<Map<String, dynamic>>> _hostQuotaInFlight = {};
   Timer? _quotaAutoRefreshTimer;
+  Timer? _persistCacheTimer;
+  Timer? _persistMetaTimer;
+  bool _cacheDirty = false;
+  bool _metaDirty = false;
+  bool _appResumed = true;
+  bool _screenInteractive = true;
+
+  bool get appResumed => _appResumed;
+  bool get screenInteractive => _screenInteractive;
+
+  bool get _hasActiveThread =>
+      hosts.values.any((h) => h.threads.values.any((t) => t.isActive));
+
+  /// Returns adaptive heartbeat interval based on foreground/screen state,
+  /// or null to pause pings completely when idle with the screen off.
+  Duration? _heartbeatInterval({required bool isDirect}) {
+    if (!_screenInteractive) {
+      return _hasActiveThread ? const Duration(seconds: 120) : null;
+    }
+    if (_appResumed) {
+      return Duration(seconds: isDirect ? 20 : 30);
+    }
+    return Duration(seconds: isDirect ? 45 : 60);
+  }
+
+  /// Updates app visibility / screen interactive state to cut radio & CPU use
+  /// in the background without altering foreground or floating-ball UX.
+  void setPowerState({bool? appResumed, bool? screenInteractive}) {
+    final prevResumed = _appResumed;
+    final prevInteractive = _screenInteractive;
+    if (appResumed != null) _appResumed = appResumed;
+    if (screenInteractive != null) _screenInteractive = screenInteractive;
+    if (_appResumed == prevResumed && _screenInteractive == prevInteractive) {
+      return;
+    }
+    if (_disposed) return;
+
+    final wokeUp = (_appResumed && !prevResumed) ||
+        (_screenInteractive && !prevInteractive);
+    if (!_appResumed) {
+      flushPersistence();
+    }
+    _rescheduleAllPings(sendNowIfStale: wokeUp);
+
+    if (wokeUp) {
+      if (!isConnected) {
+        unawaited(reconnectNow());
+      } else {
+        _refreshExpiredQuotaIfNeeded();
+      }
+    }
+  }
+
+  void _refreshExpiredQuotaIfNeeded() {
+    if (!_appResumed || !_screenInteractive || !quotaAutoRefresh || demoMode || !isConnected) {
+      return;
+    }
+    final now = DateTime.now();
+    for (final h in hosts.values) {
+      if (!h.online) continue;
+      final at = _hostQuotaCachedAt[h.id];
+      if (at == null || now.difference(at).inSeconds >= quotaCacheSeconds) {
+        unawaited(fetchHostQuota(h.id).catchError((_) => <String, dynamic>{}));
+      }
+    }
+  }
+
+  void _rescheduleAllPings({bool sendNowIfStale = false}) {
+    for (final link in _directLinks.values) {
+      _scheduleLinkPing(link, sendNowIfStale: sendNowIfStale);
+    }
+    _scheduleLinkPing(_relayLink, sendNowIfStale: sendNowIfStale);
+  }
+
+  void _scheduleLinkPing(_SocketLink link, {bool sendNowIfStale = false}) {
+    link.pingTimer?.cancel();
+    link.pingTimer = null;
+    final ws = link.ws;
+    if (_disposed || !link.connected || ws == null) return;
+    final interval = _heartbeatInterval(isDirect: link.isDirect);
+    if (interval == null) return;
+    if (sendNowIfStale && link.pingSentAt == null) {
+      _sendPing(link);
+    }
+    link.pingTimer = Timer(interval, () {
+      if (_disposed || link.ws != ws || !link.connected) return;
+      final currentInterval = _heartbeatInterval(isDirect: link.isDirect);
+      if (currentInterval == null) return;
+      final pendingPing = link.pingSentAt;
+      final maxAge = Duration(seconds: currentInterval.inSeconds * 2);
+      if (pendingPing != null &&
+          DateTime.now().difference(pendingPing) >= maxAge) {
+        unawaited(ws.close());
+        return;
+      }
+      if (pendingPing == null) _sendPing(link);
+      _scheduleLinkPing(link);
+    });
+  }
+
+  void flushPersistence() {
+    if (_persistCacheTimer?.isActive == true || _cacheDirty) {
+      _persistCacheTimer?.cancel();
+      _persistCacheTimer = null;
+      _cacheDirty = false;
+      unawaited(_writeCacheNow());
+    }
+    if (_persistMetaTimer?.isActive == true || _metaDirty) {
+      _persistMetaTimer?.cancel();
+      _persistMetaTimer = null;
+      _metaDirty = false;
+      unawaited(_writeMetaNow());
+    }
+  }
   final Map<String, Map<String, dynamic>> modelUsage = {};
   final Map<String, Map<String, dynamic>> mentionUsage = {};
   final Map<String, Map<String, dynamic>> projectUsage = {};
@@ -610,6 +724,17 @@ class CodexClient extends ChangeNotifier {
   }
 
   Future<void> _persistMeta() async {
+    _metaDirty = true;
+    if (_persistMetaTimer?.isActive == true) return;
+    _persistMetaTimer = Timer(const Duration(milliseconds: 500), () {
+      _persistMetaTimer = null;
+      if (!_metaDirty || _disposed) return;
+      _metaDirty = false;
+      unawaited(_writeMetaNow());
+    });
+  }
+
+  Future<void> _writeMetaNow() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final payload = {
@@ -988,7 +1113,8 @@ class CodexClient extends ChangeNotifier {
         customClient: client,
         compression: CompressionOptions.compressionDefault,
       ).timeout(timeout);
-      ws.pingInterval = Duration(seconds: isDirect ? 15 : 25);
+      // Rely on adaptive app-layer JSON ping/pong instead of dual RFC-6455 pings
+      // so outdoor cellular radios can enter RRC_IDLE during background/screen-off.
       return ws;
     } catch (e) {
       client.close(force: true);
@@ -1061,20 +1187,10 @@ class CodexClient extends ChangeNotifier {
         cancelOnError: true,
       );
 
-      _sendPing(link);
-      link.pingTimer?.cancel();
-      link.pingTimer = Timer.periodic(Duration(seconds: link.isDirect ? 12 : 20), (_) {
-        if (link.ws != ws) return;
-        final pendingPing = link.pingSentAt;
-        final maxAge = Duration(seconds: link.isDirect ? 24 : 40);
-        if (pendingPing != null &&
-            DateTime.now().difference(pendingPing) >= maxAge) {
-          unawaited(ws.close());
-          _onLinkClosed(link, url, gen, timeout);
-          return;
-        }
-        if (pendingPing == null) _sendPing(link);
-      });
+      if (_heartbeatInterval(isDirect: link.isDirect) != null) {
+        _sendPing(link);
+      }
+      _scheduleLinkPing(link);
     } catch (e) {
       if (_disposed || gen != _gen) return;
       link.connected = false;
@@ -1115,7 +1231,7 @@ class CodexClient extends ChangeNotifier {
     if (_disposed || gen != _gen) return;
     link.reconnectTimer?.cancel();
     final delay = link.retryMs;
-    final cap = link.isDirect ? 12000 : 6000;
+    final cap = !_screenInteractive ? 60000 : (link.isDirect ? 12000 : 6000);
     link.retryMs = (link.retryMs * 2).clamp(300, cap);
     link.reconnectTimer = Timer(Duration(milliseconds: delay), () {
       if (!_disposed && gen == _gen) {
@@ -1202,9 +1318,15 @@ class CodexClient extends ChangeNotifier {
     final type = msg['type'];
     if (type == 'pong') {
       if (link.pingSentAt != null) {
-        link.rttMs = DateTime.now().difference(link.pingSentAt!).inMilliseconds;
+        final prevRtt = link.rttMs;
+        final nextRtt = DateTime.now().difference(link.pingSentAt!).inMilliseconds;
+        link.rttMs = nextRtt;
         link.pingSentAt = null;
-        notifyListeners();
+        final changedMeaningfully = prevRtt == null ||
+            (nextRtt - prevRtt).abs() >= (_appResumed ? 5 : 15);
+        if (_screenInteractive && changedMeaningfully) {
+          notifyListeners();
+        }
       }
       return;
     }
@@ -1421,6 +1543,17 @@ class CodexClient extends ChangeNotifier {
   }
 
   Future<void> _persistCache() async {
+    _cacheDirty = true;
+    if (_persistCacheTimer?.isActive == true) return;
+    _persistCacheTimer = Timer(const Duration(seconds: 2), () {
+      _persistCacheTimer = null;
+      if (!_cacheDirty || _disposed) return;
+      _cacheDirty = false;
+      unawaited(_writeCacheNow());
+    });
+  }
+
+  Future<void> _writeCacheNow() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final data = hosts.values.map((h) => h.toJson()).toList();
@@ -1762,7 +1895,9 @@ class CodexClient extends ChangeNotifier {
     _quotaAutoRefreshTimer = Timer.periodic(
       Duration(seconds: quotaCacheSeconds),
       (_) {
-        if (_disposed || demoMode || !isConnected) return;
+        if (_disposed || demoMode || !isConnected || !_appResumed || !_screenInteractive) {
+          return;
+        }
         for (final h in hosts.values) {
           if (h.online) {
             unawaited(fetchHostQuota(h.id).catchError((_) => <String, dynamic>{}));
@@ -2809,6 +2944,10 @@ class CodexClient extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _persistCacheTimer?.cancel();
+    _persistCacheTimer = null;
+    _persistMetaTimer?.cancel();
+    _persistMetaTimer = null;
     _quotaAutoRefreshTimer?.cancel();
     _quotaAutoRefreshTimer = null;
     _closeAll();

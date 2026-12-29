@@ -159,7 +159,7 @@ class MainActivity : FlutterActivity() {
             runOnUiThread {
                 if (event == "onJarvisHoldStart" || event == "onJarvisHoldRelease" ||
                     event == "onJarvisHoldCancel" || event == "onOpenJarvis" ||
-                    event == "onOpenThread"
+                    event == "onOpenThread" || event == "onScreenInteractive"
                 ) {
                     fbChannel.invokeMethod(event, args)
                 }
@@ -169,6 +169,9 @@ class MainActivity : FlutterActivity() {
             val prefs = getSharedPreferences("vibe_floating_ball", MODE_PRIVATE)
             when (call.method) {
                 "isAllowed" -> result.success(Settings.canDrawOverlays(this))
+                "isScreenInteractive" -> result.success(
+                    getSystemService(android.os.PowerManager::class.java)?.isInteractive != false,
+                )
                 "requestPermission" -> {
                     startActivity(
                         Intent(

@@ -65,7 +65,9 @@ class JarvisService : Service() {
             .setContentTitle("Jarvis 语音待命中").setOngoing(true).setContentIntent(open)
             .addAction(android.R.drawable.ic_media_pause, "停止", stop).build())
         if (wake?.isHeld != true) {
-            wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"VibeHub:Jarvis")
+            wake = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VibeHub:Jarvis")
+                .apply { setReferenceCounted(false) }
             wake?.acquire()
         }
         onReady?.invoke()

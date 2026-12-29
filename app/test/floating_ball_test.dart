@@ -62,4 +62,63 @@ void main() {
       expect(service.isCurrentThread('202', '2'), isFalse);
     },
   );
+
+  test(
+    'floating ball deduplicates unchanged snapshots and pauses pushes when screen is off',
+    () async {
+      const channel = MethodChannel('vibe/floating_ball');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var updateCalls = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'isAllowed':
+            return true;
+          case 'isEnabled':
+            return true;
+          case 'isScreenInteractive':
+            return true;
+          case 'updateSnapshot':
+            updateCalls++;
+            return null;
+          case 'getSettings':
+            return <String, Object?>{};
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final client = Fake();
+      final service = FloatingBallService.of(client);
+      await service.refreshStatus();
+      expect(updateCalls, 1);
+
+      // Identical snapshot is deduplicated and not sent across MethodChannel.
+      await service.pushSnapshotNow();
+      expect(updateCalls, 1);
+
+      // Screen off suppresses snapshot pushes and marks client non-interactive.
+      await messenger.handlePlatformMessage(
+        'vibe/floating_ball',
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('onScreenInteractive', {'interactive': false}),
+        ),
+        (_) {},
+      );
+      expect(client.screenInteractive, isFalse);
+      await service.pushSnapshotNow(force: true);
+      expect(updateCalls, 1);
+
+      // Screen on immediately resumes and pushes fresh snapshot once.
+      await messenger.handlePlatformMessage(
+        'vibe/floating_ball',
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('onScreenInteractive', {'interactive': true}),
+        ),
+        (_) {},
+      );
+      expect(client.screenInteractive, isTrue);
+      expect(updateCalls, 2);
+    },
+  );
 }

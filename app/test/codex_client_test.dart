@@ -438,5 +438,24 @@ void main() {
       expect(ordered, ['p3', 'p2', 'p1']);
       client.dispose();
     });
+
+    test('setPowerState tracks resumed and screen-interactive state safely', () {
+      final client = _OfflineCodexClient();
+      expect(client.appResumed, true);
+      expect(client.screenInteractive, true);
+
+      client.setPowerState(appResumed: false);
+      expect(client.appResumed, false);
+      expect(client.screenInteractive, true);
+
+      client.setPowerState(screenInteractive: false);
+      expect(client.appResumed, false);
+      expect(client.screenInteractive, false);
+
+      client.setPowerState(screenInteractive: true, appResumed: true);
+      expect(client.appResumed, true);
+      expect(client.screenInteractive, true);
+      client.dispose();
+    });
   });
 }

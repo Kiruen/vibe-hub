@@ -1,10 +1,14 @@
 package com.capable.vibe_hub
 
 import android.app.*
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.Settings
 
 /** Foreground service keeping VibeHub's floating ball alive across apps. */
@@ -17,12 +21,14 @@ class FloatingBallService : Service() {
 
         var instance: FloatingBallService? = null
         var onEvent: ((String, Map<String, Any?>?) -> Unit)? = null
+        var screenInteractive: Boolean = true
         var lastSnapshot: Map<*, *> = emptyMap<Any, Any>()
         var lastJarvisState: Map<*, *> = emptyMap<Any, Any>()
     }
 
     private var overlay: VibeFloatingBallOverlay? = null
     private var jarvisOverlay: JarvisCaptionOverlay? = null
+    private var screenReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -42,6 +48,9 @@ class FloatingBallService : Service() {
             launchMain(openJarvis = true)
         }
         startForegroundNotification()
+        screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive != false
+        overlay?.setScreenInteractive(screenInteractive)
+        registerScreenReceiver()
         overlay?.show()
         jarvisOverlay?.show()
         if (lastSnapshot.isNotEmpty()) overlay?.updateSnapshot(lastSnapshot)
@@ -92,12 +101,40 @@ class FloatingBallService : Service() {
     }
 
     override fun onDestroy() {
+        screenReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenReceiver = null
         jarvisOverlay?.hide()
         jarvisOverlay = null
         overlay?.hide()
         overlay = null
         instance = null
         super.onDestroy()
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiver != null) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val interactive = intent?.action != Intent.ACTION_SCREEN_OFF
+                if (screenInteractive == interactive) return
+                screenInteractive = interactive
+                overlay?.setScreenInteractive(interactive)
+                onEvent?.invoke("onScreenInteractive", mapOf("interactive" to interactive))
+            }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            screenReceiver = receiver
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

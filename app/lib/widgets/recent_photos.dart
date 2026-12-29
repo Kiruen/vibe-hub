@@ -29,7 +29,8 @@ class ScreenshotSuggestion extends StatefulWidget {
   State<ScreenshotSuggestion> createState() => _ScreenshotSuggestionState();
 }
 
-class _ScreenshotSuggestionState extends State<ScreenshotSuggestion> {
+class _ScreenshotSuggestionState extends State<ScreenshotSuggestion>
+    with WidgetsBindingObserver {
   Timer? timer;
   Map? current;
   static int? dismissed;
@@ -38,8 +39,32 @@ class _ScreenshotSuggestionState extends State<ScreenshotSuggestion> {
   void initState() {
     super.initState();
     if (Platform.isAndroid) {
-      timer = Timer.periodic(const Duration(seconds: 2), (_) => refresh());
-      WidgetsBinding.instance.addPostFrameCallback((_) => refresh());
+      WidgetsBinding.instance.addObserver(this);
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        _startPolling();
+        WidgetsBinding.instance.addPostFrameCallback((_) => refresh());
+      }
+    }
+  }
+
+  void _startPolling() {
+    if (timer?.isActive == true) return;
+    timer = Timer.periodic(const Duration(seconds: 3), (_) => refresh());
+  }
+
+  void _stopPolling() {
+    timer?.cancel();
+    timer = null;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!Platform.isAndroid) return;
+    if (state == AppLifecycleState.resumed) {
+      _startPolling();
+      unawaited(refresh());
+    } else {
+      _stopPolling();
     }
   }
 
@@ -65,7 +90,8 @@ class _ScreenshotSuggestionState extends State<ScreenshotSuggestion> {
 
   @override
   void dispose() {
-    timer?.cancel();
+    if (Platform.isAndroid) WidgetsBinding.instance.removeObserver(this);
+    _stopPolling();
     super.dispose();
   }
 

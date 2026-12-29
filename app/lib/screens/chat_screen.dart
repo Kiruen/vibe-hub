@@ -137,6 +137,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final ImagePicker _imagePicker = ImagePicker();
   Timer? _livenessTimer;
   Timer? _draftSaveTimer;
+  final ValueNotifier<int> _elapsedTick = ValueNotifier<int>(0);
   bool _initialClipApplied = false;
   bool _initialAnchorHandled = false;
   bool _referenceMode = false;
@@ -459,16 +460,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     unawaited(_restoreDraft());
     _livenessTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       if (!mounted || _threadId.isEmpty) return;
-      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
-          ModalRoute.of(context)?.isCurrent == true) {
-        unawaited(_refreshQueue());
+      if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
       }
+      unawaited(_refreshQueue());
       if (_status == 'active') {
         // Auto-resync silently if no event arrived for >6s while active (eliminates freeze/missed WS packets)
         if (DateTime.now().difference(_lastEventAt).inSeconds >= 6) {
           unawaited(_silentResync());
         }
-        setState(() {}); // refresh live elapsed timer
+        // Only tick the elapsed badge instead of rebuilding the entire ChatScreen every 2s.
+        _elapsedTick.value++;
       } else {
         _activeSince = null;
         if (_items.isEmpty &&
@@ -770,6 +773,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _livenessTimer?.cancel();
+    _elapsedTick.dispose();
     _queueRetryDelay?.cancel();
     widget.client.removeThreadEventListener(_onThreadEvent);
     if (_threadId.isNotEmpty) {
@@ -4543,10 +4547,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 ),
               ),
             const SizedBox(width: 5),
-            Text(label, style: const TextStyle(
-              fontSize: 11, fontWeight: FontWeight.w600,
-              fontFeatures: [FontFeature.tabularFigures()],
-            )),
+            if (running)
+              ValueListenableBuilder<int>(
+                valueListenable: _elapsedTick,
+                builder: (_, __, ___) => Text(
+                  _activeElapsed ?? '运行中',
+                  style: const TextStyle(
+                    fontSize: 11, fontWeight: FontWeight.w600,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              )
+            else
+              Text(label, style: const TextStyle(
+                fontSize: 11, fontWeight: FontWeight.w600,
+                fontFeatures: [FontFeature.tabularFigures()],
+              )),
           ],
         ),
       ),

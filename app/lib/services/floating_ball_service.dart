@@ -33,6 +33,8 @@ class FloatingBallService extends ChangeNotifier {
   int panelFontPercent = 100;
   bool jarvisWindowEnabled = true;
   bool jarvisWindowPinned = false;
+  bool _screenInteractive = true;
+  String _lastSnapshotSig = '';
   Timer? _syncTimer;
 
   void Function(String hostId, String threadId)? onOpenThread;
@@ -98,6 +100,9 @@ class FloatingBallService extends ChangeNotifier {
     try {
       final a = await _channel.invokeMethod<bool>('isAllowed') ?? false;
       final e = await _channel.invokeMethod<bool>('isEnabled') ?? false;
+      final interactive = await _channel.invokeMethod<bool>('isScreenInteractive') ?? true;
+      _screenInteractive = interactive;
+      client.setPowerState(screenInteractive: interactive);
       var changed = (a != allowed || e != enabled);
       allowed = a;
       enabled = e;
@@ -231,15 +236,18 @@ class FloatingBallService extends ChangeNotifier {
   }
 
   void _scheduleSync() {
-    if (!enabled) return;
+    if (!enabled || !_screenInteractive) return;
     if (_syncTimer?.isActive == true) return;
-    _syncTimer = Timer(const Duration(milliseconds: 500), () {
+    final delay = client.appResumed
+        ? const Duration(milliseconds: 500)
+        : const Duration(milliseconds: 1500);
+    _syncTimer = Timer(delay, () {
       unawaited(pushSnapshotNow());
     });
   }
 
   void _onJarvisChanged() {
-    if (!enabled) return;
+    if (!enabled || !_screenInteractive) return;
     unawaited(
       _channel
           .invokeMethod<void>('setJarvisState', {
@@ -362,15 +370,48 @@ class FloatingBallService extends ChangeNotifier {
     return '${seconds}秒';
   }
 
-  Future<void> pushSnapshotNow() async {
-    if (!enabled) return;
+  Future<void> pushSnapshotNow({bool force = false}) async {
+    if (!enabled || !_screenInteractive) return;
     try {
-      await _channel.invokeMethod<void>('updateSnapshot', buildSnapshot());
+      final snap = buildSnapshot();
+      final threads = (snap['threads'] as List?) ?? const [];
+      final sig = StringBuffer()
+        ..write(snap['onlineHosts'])..write('|')
+        ..write(snap['totalHosts'])..write('|')
+        ..write(snap['activeCount'])..write('|')
+        ..write(snap['unreadCount'])..write('|')
+        ..write(snap['bestRttMs'])..write('|')
+        ..write(snap['jarvisStatus'])..write('|')
+        ..write(snap['jarvisActive'])..write('|')
+        ..write(threads.length);
+      for (final item in threads.take(24)) {
+        if (item is Map) {
+          sig..write('|')..write(item['hostId'])..write(':')..write(item['threadId'])
+             ..write(':')..write(item['active'])..write(':')..write(item['unread'])
+             ..write(':')..write(item['current'])..write(':')..write(item['elapsed']);
+        }
+      }
+      final nextSig = sig.toString();
+      if (!force && nextSig == _lastSnapshotSig) return;
+      _lastSnapshotSig = nextSig;
+      await _channel.invokeMethod<void>('updateSnapshot', snap);
     } catch (_) {}
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     switch (call.method) {
+      case 'onScreenInteractive':
+        final map = call.arguments;
+        final interactive = map is Map ? (map['interactive'] != false) : true;
+        if (_screenInteractive != interactive) {
+          _screenInteractive = interactive;
+          client.setPowerState(screenInteractive: interactive);
+          if (!interactive) {
+            _syncTimer?.cancel();
+          } else if (enabled) {
+            await pushSnapshotNow(force: true);
+          }
+        }
       case 'onPermissionChanged':
         final ok = call.arguments == true;
         if (ok != allowed) {
