@@ -609,10 +609,10 @@ namespace VibeHubTray
             );
             menu.Items.Add(itemLoginCodex);
 
-            var itemLoginGemini = new ToolStripMenuItem("登录 Gemini CLI…");
+            var itemLoginGemini = new ToolStripMenuItem("配置 Gemini CLI (API Key)…");
             itemLoginGemini.Click += (s, e) => LaunchLoginTerminal(
-                "VibeHub · Gemini CLI 登录",
-                "if (Get-Command gemini -ErrorAction SilentlyContinue) { gemini } else { Write-Host '当前主机未安装 Gemini CLI，请先运行: npm install -g @google/gemini-cli' -ForegroundColor Yellow }"
+                "VibeHub · Gemini CLI 配置（个人 Google OAuth 已迁至 Antigravity，请选 API Key 或 Vertex AI）",
+                "if (Get-Command gemini -ErrorAction SilentlyContinue) { gemini } else { Write-Host '当前主机未安装 Gemini CLI（仅支持 API Key / Vertex AI）。如需安装请运行: npm install -g @google/gemini-cli' -ForegroundColor Yellow }"
             );
             menu.Items.Add(itemLoginGemini);
 

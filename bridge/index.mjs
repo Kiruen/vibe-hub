@@ -4593,7 +4593,7 @@ const httpServer = createServer((req, res) => {
         });
       }
       launchCmd = 'gemini';
-      winTitle = 'VibeHub · Gemini CLI 登录';
+      winTitle = 'VibeHub · Gemini CLI 配置（请选 API Key 或 Vertex AI）';
     } else if (provider === 'antigravity') {
       if (!antigravity.isAvailable()) {
         return sendJson(res, 404, {
@@ -4677,8 +4677,8 @@ input,textarea{width:100%;background:#0f0f12;color:#f4f4f5;border:1px solid #272
   <div class="actions"><span class="badge warn" id="codexAcc">检测中…</span><button class="btn btn-primary" id="btnLoginCodex">登录 Codex</button></div>
 </div>
 <div class="row">
-  <div><strong>Gemini CLI (OAuth)</strong><div style="font-size:12px;color:#71717a;margin-top:2px">@google/gemini-cli · Google 账号 OAuth 登录，独立额度（Pro 约 1500 RPD），免换 Cookie</div></div>
-  <div class="actions"><span class="badge warn" id="gcliAcc">检测中…</span><button class="btn btn-primary" id="btnLoginGcli">登录 Gemini CLI</button></div>
+  <div><strong>Gemini CLI (API Key / Vertex AI)</strong><div style="font-size:12px;color:#71717a;margin-top:2px">@google/gemini-cli · 仅支持 API Key 或 Vertex AI（个人 Google OAuth 已由 Google 官方迁至 Antigravity）</div></div>
+  <div class="actions"><span class="badge warn" id="gcliAcc">检测中…</span><button class="btn btn-primary" id="btnLoginGcli">配置 Gemini CLI</button></div>
 </div>
 <div class="row">
   <div><strong>Antigravity CLI</strong><div style="font-size:12px;color:#71717a;margin-top:2px">agy CLI · 用于同对话跨引擎切换与 Context Handoff（独立额度）</div></div>
