@@ -323,18 +323,15 @@ class JarvisSession extends ChangeNotifier {
         );
         if (d.ai.provider != 'auto') return;
         if (config['base'] is! String || config['model'] is! String) continue;
-        if (d.ai.base.isEmpty) {
-          d.ai.base = config['base'];
-          d.ai.model = config['model'];
-          d.ai.embedding = config['embedding'] ?? '';
-        }
-        if (d.ai.base == config['base']) {
-          d.ai.proxyBase = d.ai.base;
-          d.ai.proxy = (path, body) => d.c.request(h.id, 'jarvis.infer', {
-            'path': path,
-            'body': body,
-          }, timeout: const Duration(seconds: 32));
-        }
+        // Auto mode follows the live Bridge, including model/endpoint changes.
+        d.ai.base = config['base'];
+        d.ai.model = config['model'];
+        d.ai.embedding = config['embedding'] ?? '';
+        d.ai.proxyBase = d.ai.base;
+        d.ai.proxy = (path, body) => d.c.request(h.id, 'jarvis.infer', {
+          'path': path,
+          'body': body,
+        }, timeout: const Duration(seconds: 32));
         changed();
         return;
       } catch (_) {}
@@ -1217,8 +1214,10 @@ class JarvisSession extends ChangeNotifier {
       changed();
       return;
     }
-    // Discovery can finish on the original dispatcher while this fork runs.
-    if (work.ai.provider == 'auto' && work.ai.proxy == null && d.ai.proxy != null) {
+    // Discovery or a settings save can finish while the old request runs.
+    if (work.ai.provider != d.ai.provider || work.ai.base != d.ai.base ||
+        work.ai.model != d.ai.model ||
+        (work.ai.provider == 'auto' && work.ai.proxy == null && d.ai.proxy != null)) {
       work.ai = d.ai;
     }
     d = work;

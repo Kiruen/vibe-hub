@@ -13,7 +13,7 @@ class JarvisModelSettings extends StatefulWidget {
 }
 
 class _JarvisModelSettingsState extends State<JarvisModelSettings> {
-  late final Gateway current = widget.session.d.ai;
+  Gateway get current => widget.session.d.ai;
   late final base = TextEditingController(text: current.base);
   late final model = TextEditingController(text: current.model);
   late final key = TextEditingController(text: current.key);
@@ -37,7 +37,10 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
     final draft = Gateway();
     applyTo(draft);
     _drafts[provider] = draft;
-    final next = _drafts[value];
+    final next = _drafts[value] ??
+        (value == 'custom' && provider == 'auto'
+            ? (Gateway()..base=draft.base..model=draft.model..embedding=draft.embedding)
+            : null);
     setState(() {
       provider = value;
       _revealed.clear();
@@ -329,8 +332,8 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
     padding: const EdgeInsets.symmetric(vertical: 5),
     child: TextFormField(
       controller: controller,
-      key: ValueKey((provider, controller)),
-      readOnly: provider == 'auto' || testing || saving,
+      key: ValueKey(controller),
+      readOnly: testing || saving,
       obscureText: secret && !_revealed.contains(controller),
       enableSuggestions: false,
       keyboardType: (controller == base || controller == embeddingBase)
@@ -356,7 +359,21 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
       ),
       validator: (value) => validateField(controller, value?.trim() ?? ''),
       onChanged: (_) {
-        if (feedback.isNotEmpty) setState(() => feedback = '');
+        if (provider == 'auto') {
+          // An edited endpoint must not be sent through the Bridge's fixed
+          // model allowlist, or inherit credentials for a different host.
+          _drafts['auto'] = current.copy();
+          setState(() {
+            provider = 'custom';
+            key.clear();
+            embeddingKey.clear();
+            embeddingBase.clear();
+            remember = false;
+            feedback = '';
+          });
+        } else if (feedback.isNotEmpty) {
+          setState(() => feedback = '');
+        }
       },
     ),
   );

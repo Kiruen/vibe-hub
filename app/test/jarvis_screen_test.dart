@@ -35,6 +35,29 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
   }
 
+  testWidgets('editing an automatic endpoint preserves model and switches to direct mode', (tester) async {
+    session.d.ai
+      ..base = 'http://bridge.test/v1'
+      ..model = 'local-model'
+      ..embedding = 'local-embedding'
+      ..key = 'not-for-another-host';
+    await tester.pumpWidget(MaterialApp(home: JarvisModelSettings(session)));
+    await tester.enterText(find.byType(TextField).first, 'http://gateway.test/v1');
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('获取模型列表'), findsOneWidget);
+    expect(find.text('local-model'), findsOneWidget);
+    expect(find.text('local-embedding'), findsOneWidget);
+    expect(tester.widget<TextField>(find.byType(TextField).at(2)).controller!.text,isEmpty);
+    await tester.enterText(find.byType(TextField).at(1),'alternate');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(session.d.ai.provider,'custom');
+    expect(session.d.ai.base,'http://gateway.test/v1');
+    expect(session.d.ai.model,'alternate');
+    expect(session.d.ai.proxy,isNull);
+    expect((await SharedPreferences.getInstance()).getString('j.model'),'alternate');
+  });
+
   testWidgets('model discovery validates address but does not require model', (
     tester,
   ) async {

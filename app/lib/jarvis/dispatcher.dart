@@ -725,7 +725,47 @@ class Dispatcher {
         return replies.isEmpty?'当前范围内没有主机。':'${replies.join("。")}。';
       }
       final compact = LiveQuery.compact(q);
-      if (voice && RegExp(r'^(?:还在|在|正在)?跑的(?:会话|绘画|任务|对话)$').hasMatch(compact)) {
+      final activeKind = _kind(q);
+      if (LiveQuery.runningList(q.replaceFirst(_harness,''))) {
+        final prior = priorCount != null && DateTime.now().isBefore(priorCount.until)
+            ? priorCount : null;
+        final filter = Scope('',requestedScope?.host ?? prior?.scope.host,
+            requestedScope?.timeLabel != null ? requestedScope?.after : prior?.scope.after,
+            requestedScope?.timeLabel != null ? requestedScope?.before : prior?.scope.before,
+            timeLabel:requestedScope?.timeLabel ?? prior?.scope.timeLabel);
+        final byProject = q.contains('项目') ||
+            (!RegExp('任务|会话|对话|绘画').hasMatch(q) && (prior?.projects ?? false));
+        await _refresh(filter.host,activeKind);
+        decision='active-list';
+        final hosts=c.hostList.where((h)=>_inRange(h) &&
+            (filter.host==null || c.hostShortLabel(h.id)==filter.host));
+        if (!hosts.any((h)=>h.online)) return '当前范围内没有在线主机，暂时查不到。';
+        final prefix=hosts.any((h)=>!h.online)?'在线主机上，':'';
+        if (!byProject) {
+          return prefix + _listTasks(catalog(),filter,kind:activeKind,
+              countOnly:false,numberOnly:false,activeOnly:true,unreadOnly:false);
+        }
+        final active = catalog().where((e) =>
+            filter.allows(e.host,threads[e.id]!.updatedDateTime) &&
+            (activeKind==null || e.kind==activeKind) && _running(e)).toList();
+        final seen=<(String,String)>{};
+        final entries=active.where((e){
+          final t=threads[e.id]!;
+          return seen.add((t.hostId,t.projectId??t.cwd));
+        }).toList();
+        current=null;
+        context='';
+        _readUntil=DateTime.now().add(const Duration(minutes:3));
+        _lastCount=(scope:filter,projects:byProject,until:_readUntil!);
+        _overview=entries;
+        choices=entries.take(3).toList();
+        _overviewOffset=choices.length;
+        if(entries.isEmpty) return '${prefix}现在没有运行中的项目。';
+        final labels=choices.map((e)=>'${e.host} ${_spokenTitle(e)}').join('、');
+        final more=entries.length>choices.length?'，还有${entries.length-choices.length}个':'';
+        return '${prefix}有${entries.length}个项目在运行中：$labels$more。';
+      }
+      if (voice && RegExp(r'^跑的(?:会话|绘画|任务|对话)$').hasMatch(compact)) {
         decision = 'active-list';
         return _listTasks(rows, requestedScope ?? Scope('', null, null, null),
             countOnly: false, numberOnly: false, activeOnly: true, unreadOnly: false);

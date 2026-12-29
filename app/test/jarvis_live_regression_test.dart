@@ -22,6 +22,27 @@ class _Client extends OutdoorRig {
 }
 
 void main() {
+  test('running questions and sparse follow-ups never become title searches', () async {
+    final c=_Client();
+    addTearDown(c.dispose);
+    var d=Dispatcher(c);
+    for(final speech in ['现在还有项目在运行吗？','现在正在运行的项目呀。','然后看看还有没有在运行的。','还有哪些项目在跑','现在还有没有项目正在执行']) {
+      d=d.fork();
+      final answer=await d.ask(speech,voice:true);
+      expect(d.decision,'active-list',reason:speech);
+      expect(answer,contains('6个项目'),reason:speech);
+      expect(answer,contains('支付回调'));
+      expect(d.choices,hasLength(3));
+    }
+    expect(c.reads,0);
+    expect(c.sent,isEmpty);
+    expect(await d.ask('201上现在还有项目在运行吗',voice:true),contains('3个项目'));
+    expect(await d.fork().ask('然后看看还有没有在运行的',voice:true),contains('3个项目'));
+    for(final s in ['支付回调还在运行吗','中断正在运行的项目','给支付回调，看看还有没有在运行的','有几个项目在跑']) {
+      expect(LiveQuery.runningList(s),isFalse);
+    }
+  });
+
   test('time scoped digest reads recent results and preserves ordinals', () async {
     final c=_Client();
     addTearDown(c.dispose);

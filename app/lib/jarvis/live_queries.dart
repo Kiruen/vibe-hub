@@ -103,6 +103,20 @@ class LiveQuery {
   }
 
   static final _question = RegExp(r'多少|几个|几条|几项');
+
+  // A state question has no search subject. Only consume the entire phrase;
+  // a named task or an instruction containing these words must stay intact.
+  static bool runningList(String raw) {
+    final text = compact(raw)
+        .replaceFirst(RegExp(r'^(?:然后|那么|那|再|顺便|帮我|我想|看看|看一下|查一下|看下|查查|确认一下|问一下|说说|告诉我|现在|目前|当前)+'), '')
+        .replaceFirst(RegExp(r'(?:了没|没有|没|吗|呢|呀|啊|吧|了)$'), '');
+    return RegExp(
+      r'^(?:(?:还|都)?(?:有没有|有哪些|有什么|有|哪些|什么))?'
+      r'(?:(?:项目|任务|会话|对话|绘画)(?:还|都)?(?:正在运行|在运行|运行中|正在跑|在跑|跑着|在执行|正在执行)'
+      r'|(?:还|都)?(?:正在运行|在运行|运行中|正在跑|在跑|跑着|在执行|正在执行)的?(?:项目|任务|会话|对话|绘画)?)'
+      r'(?:的|着|有哪些|有什么|还有哪些|还有吗|还有没有|还有|有吗)?$',
+    ).hasMatch(text) && RegExp('项目|任务|会话|对话|绘画|有没有|有哪些|有什么|的').hasMatch(text);
+  }
   static final _active = RegExp(r'正在运行|在运行|运行中|正在跑|在跑|跑着|在执行|正在执行|赛跑');
   static final _allowed = RegExp(
     r'应该|现在|当前|目前|总共|一共|还是|还有|有|我|还|了|的|个|条|项(?!目)|任务|项目|会话|对话|绘画|置顶|未读',
