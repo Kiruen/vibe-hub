@@ -804,6 +804,91 @@ function totalMessagesCount() {
   return cachedCodexMsgCount + t3Count;
 }
 
+function buildActivitySeries({ granularity = 'hour', before = '', limit = 240 } = {}) {
+  const g = granularity === 'minute' ? 'minute' : 'hour';
+  const lim = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 240)));
+  const fmt = g === 'minute' ? '%Y-%m-%d %H:%M' : '%Y-%m-%d %H';
+  const beforeKey = String(before || '').trim();
+  const map = new Map();
+  let codexHasMore = false;
+  let t3HasMore = false;
+
+  const bump = (key, user, assistant) => {
+    if (!key) return;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = {
+        key,
+        label: g === 'minute' ? key.slice(11, 16) : key.slice(5, 13),
+        user: 0,
+        assistant: 0,
+        total: 0,
+      };
+      map.set(key, entry);
+    }
+    entry.user += user;
+    entry.assistant += assistant;
+    entry.total = entry.user + entry.assistant;
+  };
+
+  try {
+    const epochExpr = `CASE WHEN created_at_ms > 100000000000 THEN created_at_ms / 1000.0 ELSE created_at_ms END`;
+    const sql = beforeKey
+      ? `
+        SELECT
+          strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
+          SUM(CASE WHEN item_type = 'userMessage' THEN 1 ELSE 0 END) AS users,
+          SUM(CASE WHEN item_type = 'agentMessage' THEN 1 ELSE 0 END) AS assistants,
+          COUNT(*) AS cnt
+        FROM thread_items
+        WHERE item_type IN ('userMessage','agentMessage')
+        GROUP BY bucket
+        HAVING bucket < ?
+        ORDER BY bucket DESC
+        LIMIT ?
+      `
+      : `
+        SELECT
+          strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
+          SUM(CASE WHEN item_type = 'userMessage' THEN 1 ELSE 0 END) AS users,
+          SUM(CASE WHEN item_type = 'agentMessage' THEN 1 ELSE 0 END) AS assistants,
+          COUNT(*) AS cnt
+        FROM thread_items
+        WHERE item_type IN ('userMessage','agentMessage')
+        GROUP BY bucket
+        ORDER BY bucket DESC
+        LIMIT ?
+      `;
+    const rows = beforeKey
+      ? history.prepare(sql).all(beforeKey, lim + 1)
+      : history.prepare(sql).all(lim + 1);
+    codexHasMore = rows.length > lim;
+    for (const r of rows.slice(0, lim)) {
+      if (r.bucket) bump(String(r.bucket), Number(r.users) || 0, Number(r.assistants) || 0);
+    }
+  } catch {}
+
+  if (typeof t3Store.getSeries === 'function') {
+    const t3 = t3Store.getSeries({ granularity: g, before: beforeKey, limit: lim });
+    t3HasMore = Boolean(t3?.hasMore);
+    for (const item of t3?.items || []) {
+      bump(String(item.key || ''), Number(item.user) || 0, Number(item.assistant) || 0);
+    }
+  }
+
+  const desc = [...map.values()].sort((a, b) => b.key.localeCompare(a.key));
+  const hasMore = desc.length > lim || codexHasMore || t3HasMore;
+  const sliced = desc.slice(0, lim).reverse();
+  return {
+    hostId,
+    hostName,
+    granularity: g,
+    items: sliced,
+    hasMore,
+    nextBefore: hasMore && sliced.length > 0 ? sliced[0].key : null,
+  };
+}
+
 let cachedStatsPayload = null;
 const threadActiveSince = new Map();
 const emittedContextBuckets = new Set();
@@ -996,6 +1081,9 @@ function buildActivityStats() {
   const reasoningEfforts = [...effortMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);
   const topProjects = [...projectMap.values()].sort((a, b) => b.tokens - a.tokens || b.threads - a.threads);
 
+  const hourlySeed = buildActivitySeries({ granularity: 'hour', limit: 168 });
+  const minuteSeed = buildActivitySeries({ granularity: 'minute', limit: 240 });
+
   cachedStatsPayload = {
     hostId,
     hostName,
@@ -1026,6 +1114,10 @@ function buildActivityStats() {
     daily,
     weekly,
     monthly,
+    hourlySeries: hourlySeed.items,
+    hourlySeriesHasMore: hourlySeed.hasMore,
+    minuteSeries: minuteSeed.items,
+    minuteSeriesHasMore: minuteSeed.hasMore,
     hourly,
     hourlyUser,
     weekdays,
@@ -2817,6 +2909,13 @@ async function handleRequest(method, params, source, clientWs) {
   if (method === 'stats.get') {
     return buildActivityStats();
   }
+  if (method === 'stats.series') {
+    return buildActivitySeries({
+      granularity: params?.granularity === 'minute' ? 'minute' : 'hour',
+      before: params?.before ? String(params.before) : '',
+      limit: Number(params?.limit || 240),
+    });
+  }
   if (method === 'rules.meta') {
     return rulesEngine.getMeta();
   }
@@ -3549,6 +3648,14 @@ const httpServer = createServer((req, res) => {
   if (url.pathname === '/api/stats' && req.method === 'GET') {
     if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
     return sendJson(res, 200, buildActivityStats());
+  }
+  if (url.pathname === '/api/stats/series' && req.method === 'GET') {
+    if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+    return sendJson(res, 200, buildActivitySeries({
+      granularity: url.searchParams.get('granularity') === 'minute' ? 'minute' : 'hour',
+      before: url.searchParams.get('before') || '',
+      limit: Number(url.searchParams.get('limit') || 240),
+    }));
   }
 
   if (url.pathname === '/health') {

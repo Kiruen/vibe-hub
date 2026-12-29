@@ -822,5 +822,75 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  return { listThreads, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, close, isLastListOk: () => lastListOk };
+  function getSeries({ granularity = 'hour', before = '', limit = 240 } = {}) {
+    const g = granularity === 'minute' ? 'minute' : 'hour';
+    const lim = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 240)));
+    const fmt = g === 'minute' ? '%Y-%m-%d %H:%M' : '%Y-%m-%d %H';
+    const beforeKey = String(before || '').trim();
+    if (!ensureDb()) return { granularity: g, items: [], hasMore: false, nextBefore: null };
+    try {
+      const epochExpr = `CASE
+        WHEN typeof(created_at) IN ('integer','real') AND created_at > 100000000000 THEN created_at / 1000
+        WHEN typeof(created_at) IN ('integer','real') THEN created_at
+        ELSE CAST(strftime('%s', created_at) AS INTEGER)
+      END`;
+      const sql = beforeKey
+        ? `
+          SELECT
+            strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
+            SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
+            SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistants,
+            COUNT(*) AS cnt
+          FROM orchestration_v2_projection_messages
+          WHERE role IN ('user','assistant')
+            AND (${epochExpr}) > 0
+          GROUP BY bucket
+          HAVING bucket < ?
+          ORDER BY bucket DESC
+          LIMIT ?
+        `
+        : `
+          SELECT
+            strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
+            SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
+            SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistants,
+            COUNT(*) AS cnt
+          FROM orchestration_v2_projection_messages
+          WHERE role IN ('user','assistant')
+            AND (${epochExpr}) > 0
+          GROUP BY bucket
+          ORDER BY bucket DESC
+          LIMIT ?
+        `;
+      const rows = beforeKey
+        ? db.prepare(sql).all(beforeKey, lim + 1)
+        : db.prepare(sql).all(lim + 1);
+      const hasMore = rows.length > lim;
+      const sliced = hasMore ? rows.slice(0, lim) : rows;
+      sliced.reverse();
+      const items = sliced
+        .filter((r) => r.bucket)
+        .map((r) => {
+          const user = Number(r.users) || 0;
+          const assistant = Number(r.assistants) || 0;
+          return {
+            key: String(r.bucket),
+            label: g === 'minute' ? String(r.bucket).slice(11, 16) : String(r.bucket).slice(5, 13),
+            user,
+            assistant,
+            total: user + assistant,
+          };
+        });
+      return {
+        granularity: g,
+        items,
+        hasMore,
+        nextBefore: hasMore && items.length > 0 ? items[0].key : null,
+      };
+    } catch {
+      return { granularity: g, items: [], hasMore: false, nextBefore: null };
+    }
+  }
+
+  return { listThreads, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, getSeries, close, isLastListOk: () => lastListOk };
 }

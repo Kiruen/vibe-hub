@@ -3400,6 +3400,24 @@ class CodexClient extends ChangeNotifier {
         timeout: const Duration(seconds: 12));
   }
 
+  Future<Map<String, dynamic>> fetchHostStatsSeries(
+    String hostId, {
+    required String granularity,
+    String? before,
+    int limit = 240,
+  }) async {
+    return request(
+      hostId,
+      'stats.series',
+      {
+        'granularity': granularity,
+        if (before != null && before.isNotEmpty) 'before': before,
+        'limit': limit,
+      },
+      timeout: const Duration(seconds: 12),
+    );
+  }
+
   Future<Map<String, dynamic>> fetchRulesMeta(String hostId) async {
     return request(hostId, 'rules.meta', const {},
         timeout: const Duration(seconds: 10));

@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/codex_client.dart';
 
-enum _Granularity { hour, day, week, month }
+enum _Granularity { minute, hour, day, week, month }
 
 class StatsScreen extends StatefulWidget {
   final CodexClient client;
@@ -59,6 +59,16 @@ class _StatsScreenState extends State<StatsScreen> {
   final List<int> _hourlyUser = List.filled(24, 0);
   bool _hasHourlySplit = false;
   final List<int> _weekdays = List.filled(7, 0);
+  List<_BarPoint> _minuteSeries = const [];
+  List<_BarPoint> _hourlySeries = const [];
+  final Map<String, Map<String, _BarPoint>> _minuteByHost = {};
+  final Map<String, Map<String, _BarPoint>> _hourByHost = {};
+  final Map<String, String?> _minuteBefore = {};
+  final Map<String, String?> _hourBefore = {};
+  final Map<String, bool> _minuteHasMore = {};
+  final Map<String, bool> _hourHasMore = {};
+  bool _loadingMoreMinute = false;
+  bool _loadingMoreHour = false;
   List<_BarPoint> _daily = const [];
   List<_BarPoint> _weekly = const [];
   List<_BarPoint> _monthly = const [];
@@ -108,6 +118,12 @@ class _StatsScreenState extends State<StatsScreen> {
     final hourlyUser = List<int>.filled(24, 0);
     var hasHourlySplit = true;
     final weekdays = List<int>.filled(7, 0);
+    final minuteByHost = <String, Map<String, _BarPoint>>{};
+    final hourByHost = <String, Map<String, _BarPoint>>{};
+    final minuteBefore = <String, String?>{};
+    final hourBefore = <String, String?>{};
+    final minuteHasMore = <String, bool>{};
+    final hourHasMore = <String, bool>{};
     final dailyMap = <String, _BarPoint>{};
     final weeklyMap = <String, _BarPoint>{};
     final monthlyMap = <String, _BarPoint>{};
@@ -248,6 +264,36 @@ class _StatsScreenState extends State<StatsScreen> {
             final label = day.length >= 10 ? day.substring(5) : day;
             addBar(dailyMap, day, label, _toInt(raw['user']), _toInt(raw['assistant']));
           }
+        }
+        final hostHours = <String, _BarPoint>{};
+        for (final raw in _statsList(res['hourlySeries'])) {
+          if (raw is Map) {
+            final key = (raw['key'] ?? '').toString();
+            if (key.isEmpty) continue;
+            final label = (raw['label'] ?? (key.length >= 13 ? key.substring(5, 13) : key)).toString();
+            addBar(hostHours, key, label, _toInt(raw['user']), _toInt(raw['assistant']));
+          }
+        }
+        if (hostHours.isNotEmpty) {
+          hourByHost[h.id] = hostHours;
+          final oldest = (hostHours.keys.toList()..sort()).first;
+          hourBefore[h.id] = oldest;
+          hourHasMore[h.id] = res['hourlySeriesHasMore'] == true;
+        }
+        final hostMinutes = <String, _BarPoint>{};
+        for (final raw in _statsList(res['minuteSeries'])) {
+          if (raw is Map) {
+            final key = (raw['key'] ?? '').toString();
+            if (key.isEmpty) continue;
+            final label = (raw['label'] ?? (key.length >= 16 ? key.substring(11, 16) : key)).toString();
+            addBar(hostMinutes, key, label, _toInt(raw['user']), _toInt(raw['assistant']));
+          }
+        }
+        if (hostMinutes.isNotEmpty) {
+          minuteByHost[h.id] = hostMinutes;
+          final oldest = (hostMinutes.keys.toList()..sort()).first;
+          minuteBefore[h.id] = oldest;
+          minuteHasMore[h.id] = res['minuteSeriesHasMore'] == true;
         }
         for (final raw in _statsList(res['weekly'])) {
           if (raw is Map) {
@@ -417,6 +463,28 @@ class _StatsScreenState extends State<StatsScreen> {
       _daily = sortedDaily;
       _weekly = sortedWeekly;
       _monthly = sortedMonthly;
+      _hourByHost
+        ..clear()
+        ..addAll(hourByHost);
+      _minuteByHost
+        ..clear()
+        ..addAll(minuteByHost);
+      _hourBefore
+        ..clear()
+        ..addAll(hourBefore);
+      _minuteBefore
+        ..clear()
+        ..addAll(minuteBefore);
+      _hourHasMore
+        ..clear()
+        ..addAll(hourHasMore);
+      _minuteHasMore
+        ..clear()
+        ..addAll(minuteHasMore);
+      _hourlySeries = _mergeHostSeries(_hourByHost);
+      _minuteSeries = _mergeHostSeries(_minuteByHost);
+      _loadingMoreHour = false;
+      _loadingMoreMinute = false;
       _providers = sortedProv;
       _models = sortedModels.take(8).toList();
       _efforts = sortedEfforts;
@@ -450,18 +518,111 @@ class _StatsScreenState extends State<StatsScreen> {
     return '$n';
   }
 
+  static List<_BarPoint> _mergeHostSeries(Map<String, Map<String, _BarPoint>> byHost) {
+    final merged = <String, _BarPoint>{};
+    for (final hostMap in byHost.values) {
+      for (final entry in hostMap.entries) {
+        final prev = merged[entry.key];
+        final p = entry.value;
+        if (prev == null) {
+          merged[entry.key] = p;
+        } else {
+          merged[entry.key] = _BarPoint(
+            key: p.key,
+            label: p.label,
+            user: prev.user + p.user,
+            assistant: prev.assistant + p.assistant,
+          );
+        }
+      }
+    }
+    return merged.values.toList()..sort((a, b) => a.key.compareTo(b.key));
+  }
+
+  Future<void> _loadMoreSeries(_Granularity granularity) async {
+    final isMinute = granularity == _Granularity.minute;
+    if (isMinute ? _loadingMoreMinute : _loadingMoreHour) return;
+    final hasMoreMap = isMinute ? _minuteHasMore : _hourHasMore;
+    final beforeMap = isMinute ? _minuteBefore : _hourBefore;
+    final byHost = isMinute ? _minuteByHost : _hourByHost;
+    final targets = hasMoreMap.entries
+        .where((e) => e.value && (beforeMap[e.key]?.isNotEmpty ?? false))
+        .map((e) => e.key)
+        .toList();
+    if (targets.isEmpty) return;
+
+    setState(() {
+      if (isMinute) {
+        _loadingMoreMinute = true;
+      } else {
+        _loadingMoreHour = true;
+      }
+    });
+
+    final g = isMinute ? 'minute' : 'hour';
+    final results = await Future.wait(
+      targets.map((hostId) async {
+        try {
+          final data = await widget.client.fetchHostStatsSeries(
+            hostId,
+            granularity: g,
+            before: beforeMap[hostId],
+            limit: 240,
+          );
+          return (hostId, data);
+        } catch (_) {
+          return (hostId, null);
+        }
+      }),
+    );
+
+    if (!mounted) return;
+    setState(() {
+      for (final (hostId, data) in results) {
+        if (data == null) continue;
+        final hostMap = byHost.putIfAbsent(hostId, () => {});
+        String? oldest;
+        for (final raw in _statsList(data['items'])) {
+          if (raw is! Map) continue;
+          final key = (raw['key'] ?? '').toString();
+          if (key.isEmpty) continue;
+          final fallbackLabel = isMinute
+              ? (key.length >= 16 ? key.substring(11, 16) : key)
+              : (key.length >= 13 ? key.substring(5, 13) : key);
+          final label = (raw['label'] ?? fallbackLabel).toString();
+          hostMap[key] = _BarPoint(
+            key: key,
+            label: label,
+            user: _toInt(raw['user']),
+            assistant: _toInt(raw['assistant']),
+          );
+          if (oldest == null || key.compareTo(oldest) < 0) oldest = key;
+        }
+        final nextBefore = (data['nextBefore'] ?? '').toString();
+        final more = data['hasMore'] == true;
+        hasMoreMap[hostId] = more;
+        if (nextBefore.isNotEmpty) {
+          beforeMap[hostId] = nextBefore;
+        } else if (oldest != null) {
+          beforeMap[hostId] = oldest;
+        }
+      }
+      if (isMinute) {
+        _minuteSeries = _mergeHostSeries(_minuteByHost);
+        _loadingMoreMinute = false;
+      } else {
+        _hourlySeries = _mergeHostSeries(_hourByHost);
+        _loadingMoreHour = false;
+      }
+    });
+  }
+
   List<_BarPoint> get _activeSeries {
     switch (_granularity) {
+      case _Granularity.minute:
+        return _minuteSeries;
       case _Granularity.hour:
-        return List.generate(
-          24,
-          (h) => _BarPoint(
-            key: '$h',
-            label: h.toString().padLeft(2, '0'),
-            user: _hasHourlySplit ? _hourlyUser[h] : 0,
-            assistant: _hourly[h] - (_hasHourlySplit ? _hourlyUser[h] : 0),
-          ),
-        );
+        return _hourlySeries;
       case _Granularity.day:
         return _daily;
       case _Granularity.week:
@@ -862,26 +1023,75 @@ class _StatsScreenState extends State<StatsScreen> {
 
   Widget _buildTrendsTab(int peakHourIdx, int peakHourVal) {
     final weekdayPoints = const ['一', '二', '三', '四', '五', '六', '日'];
+    final isMinute = _granularity == _Granularity.minute;
+    final isHour = _granularity == _Granularity.hour;
+    final hasMore = isMinute
+        ? _minuteHasMore.values.any((v) => v)
+        : isHour
+            ? _hourHasMore.values.any((v) => v)
+            : false;
+    final loadingMore = isMinute ? _loadingMoreMinute : isHour ? _loadingMoreHour : false;
+
+    String trendSubtitle() {
+      switch (_granularity) {
+        case _Granularity.minute:
+          if (_minuteSeries.isEmpty) return '按分钟粒度 · 暂无数据（左滑可加载更多）';
+          final suffix = hasMore ? ' · 左滑加载更早' : ' · 已到最早';
+          return '${_minuteSeries.first.key} 至 ${_minuteSeries.last.key}$suffix';
+        case _Granularity.hour:
+          if (_hourlySeries.isEmpty) return '按小时粒度 · 暂无数据（左滑可加载更多）';
+          final suffix = hasMore ? ' · 左滑加载更早' : ' · 已到最早';
+          return '${_hourlySeries.first.key}:00 至 ${_hourlySeries.last.key}:00$suffix';
+        case _Granularity.day:
+          return _daily.isEmpty
+              ? '暂无消息历史'
+              : '${_daily.first.key} 至 ${_daily.last.key} · $_activeDays 个活跃日';
+        case _Granularity.week:
+          return '按周聚合趋势 · 左滑看更早';
+        case _Granularity.month:
+          return '按月聚合 · 全部历史（左滑看更早）';
+      }
+    }
+
     return _buildRefreshableList([
         _buildStatusBanner(),
         _sectionCard(
           title: '活动时间分布',
-          subtitle: _granularity == _Granularity.hour && peakHourVal > 0
-              ? '最活跃时段：${peakHourIdx.toString().padLeft(2, '0')}:00（${_fmtNum(peakHourVal)}）'
-              : _granularity == _Granularity.day
-                  ? (_daily.isEmpty ? '暂无消息历史' : '${_daily.first.key} 至 ${_daily.last.key} · $_activeDays 个活跃日')
-                  : _granularity == _Granularity.week
-                      ? '按周聚合趋势'
-                      : '按月聚合 · 全部历史（左滑看更早）',
+          subtitle: trendSubtitle(),
           trailing: _buildGranularitySwitch(),
           child: _InteractiveBarChart(
             points: _activeSeries,
-            isHourly: _granularity == _Granularity.hour,
+            isHourly: false,
             height: 205,
-            scrollable: _granularity != _Granularity.hour,
+            scrollable: true,
             emptyText: '暂无该粒度的数据',
-            showSplit: _granularity != _Granularity.hour || _hasHourlySplit,
+            showSplit: true,
+            hasMore: hasMore,
+            loadingMore: loadingMore,
+            onLoadMore: (isMinute || isHour) ? () => _loadMoreSeries(_granularity) : null,
             key: ValueKey('trend-${_granularity.name}'),
+          ),
+        ),
+        const SizedBox(height: 14),
+        _sectionCard(
+          title: '24 小时活跃分布',
+          subtitle: peakHourVal > 0
+              ? '全历史时段汇总 · 最活跃 ${peakHourIdx.toString().padLeft(2, '0')}:00（${_fmtNum(peakHourVal)}）'
+              : '全历史 00:00 ~ 23:00 活跃频率汇总',
+          child: _InteractiveBarChart(
+            points: List.generate(
+              24,
+              (h) => _BarPoint(
+                key: '$h',
+                label: h.toString().padLeft(2, '0'),
+                user: _hasHourlySplit ? _hourlyUser[h] : 0,
+                assistant: _hourly[h] - (_hasHourlySplit ? _hourlyUser[h] : 0),
+              ),
+            ),
+            isHourly: true,
+            height: 175,
+            scrollable: false,
+            showSplit: _hasHourlySplit,
           ),
         ),
         const SizedBox(height: 14),
@@ -1156,6 +1366,7 @@ class _StatsScreenState extends State<StatsScreen> {
 
   Widget _buildGranularitySwitch() {
     final items = const [
+      (_Granularity.minute, '分'),
       (_Granularity.hour, '时'),
       (_Granularity.day, '日'),
       (_Granularity.week, '周'),
@@ -1179,7 +1390,7 @@ class _StatsScreenState extends State<StatsScreen> {
             },
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 160),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
                 color: active ? const Color(0xFF2DD4BF) : Colors.transparent,
                 borderRadius: BorderRadius.circular(8),
@@ -1482,6 +1693,9 @@ class _InteractiveBarChart extends StatefulWidget {
   final bool scrollable;
   final bool showSplit;
   final String emptyText;
+  final bool hasMore;
+  final bool loadingMore;
+  final VoidCallback? onLoadMore;
 
   const _InteractiveBarChart({
     super.key,
@@ -1491,6 +1705,9 @@ class _InteractiveBarChart extends StatefulWidget {
     required this.scrollable,
     required this.showSplit,
     this.emptyText = '暂无数据',
+    this.hasMore = false,
+    this.loadingMore = false,
+    this.onLoadMore,
   });
 
   @override
@@ -1499,6 +1716,30 @@ class _InteractiveBarChart extends StatefulWidget {
 
 class _InteractiveBarChartState extends State<_InteractiveBarChart> {
   int? _selectedIdx;
+  late final ScrollController _scrollController;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController = ScrollController()..addListener(_onScroll);
+  }
+
+  void _onScroll() {
+    if (!widget.hasMore || widget.loadingMore || widget.onLoadMore == null) return;
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.maxScrollExtent > 0 && pos.pixels >= pos.maxScrollExtent - 160) {
+      widget.onLoadMore!();
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollController
+      ..removeListener(_onScroll)
+      ..dispose();
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(covariant _InteractiveBarChart oldWidget) {
@@ -1627,10 +1868,28 @@ class _InteractiveBarChartState extends State<_InteractiveBarChart> {
                 return chart;
               }
               return SingleChildScrollView(
+                controller: _scrollController,
                 scrollDirection: Axis.horizontal,
                 reverse: true,
                 physics: const BouncingScrollPhysics(),
-                child: chart,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (widget.loadingMore)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 12),
+                        child: SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Color(0xFF2DD4BF),
+                          ),
+                        ),
+                      ),
+                    chart,
+                  ],
+                ),
               );
             },
           ),
