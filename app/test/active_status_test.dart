@@ -437,6 +437,11 @@ void main() {
     expect(find.text('已折叠 1 条'), findsOneWidget);
     expect(find.text('已折叠 2 条'), findsOneWidget);
     expect(find.text('latest-cmd-3'), findsWidgets);
+    // Collapsed command summary renders on a separate line below the status/count header.
+    final block2SummaryRect = tester.getRect(find.text('已折叠 2 条'));
+    final block2CmdRect = tester.getRect(find.text('latest-cmd-3').first);
+    expect(block2CmdRect.top, greaterThanOrEqualTo(block2SummaryRect.bottom - 0.5));
+    expect((block2CmdRect.left - block2SummaryRect.left).abs(), lessThan(24));
     expect(client.getThreadMeta('h1', 'fold-thread').hideNonTextItems, isNull);
 
     // Button sits directly to the left of the running task strip.

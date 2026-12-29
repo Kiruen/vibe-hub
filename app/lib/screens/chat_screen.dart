@@ -3420,6 +3420,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final summaryText = durationSec >= 1
         ? '${isActive ? '处理中' : '处理了'} ${_formatCompactBlockDuration(durationSec)} · 已折叠 $hiddenCount 条'
         : '已折叠 $hiddenCount 条';
+    final trimmedLatest = latestLabel.trim();
+    final showDetailLine =
+        (isActive || durationSec < 1) && trimmedLatest.isNotEmpty;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: InkWell(
@@ -3431,40 +3434,52 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              if (isActive) ...[
-                const CodexArcSpinner(size: 11, strokeWidth: 1.5),
-                const SizedBox(width: 6),
-              ],
-              Text(
-                summaryText,
-                style: TextStyle(
-                  color: isActive
-                      ? const Color(0xFF7DD3FC)
-                      : const Color(0xFF8E8E93),
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (isActive) ...[
+                          const CodexArcSpinner(size: 11, strokeWidth: 1.5),
+                          const SizedBox(width: 6),
+                        ],
+                        Flexible(
+                          child: Text(
+                            summaryText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: isActive
+                                  ? const Color(0xFF7DD3FC)
+                                  : const Color(0xFF8E8E93),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (showDetailLine) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        trimmedLatest,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFF71717A),
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-              if (isActive || durationSec < 1) ...[
-                const Text(
-                  ' · ',
-                  style: TextStyle(color: Color(0xFF52525B), fontSize: 11.5),
-                ),
-                Expanded(
-                  child: Text(
-                    latestLabel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Color(0xFF71717A),
-                      fontSize: 11.5,
-                    ),
-                  ),
-                ),
-              ] else
-                const Spacer(),
-              const SizedBox(width: 2),
+              const SizedBox(width: 6),
               const Icon(
                 Icons.chevron_right_rounded,
                 size: 15,
