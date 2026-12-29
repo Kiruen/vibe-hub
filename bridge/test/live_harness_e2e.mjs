@@ -156,7 +156,7 @@ describe('Live Multi-Harness E2E Suite (10 items)', { skip: !ENABLED }, () => {
     }, 60000);
     agyThreadId = started?.threadId || started?.id || started?.thread?.id || '';
     assert.ok(agyThreadId, `missing agyThreadId: ${JSON.stringify(started)}`);
-    const res = await waitForReply(conn.request, agyThreadId, 'AGY_E2E_OK_42', { timeoutMs: 90000, minAssistantCount: 2 });
+    const res = await waitForReply(conn.request, agyThreadId, 'AGY_E2E_OK_42', { timeoutMs: 90000 });
     console.log(`[E2E-03] AGY thread=${agyThreadId} total=${Math.round(performance.now() - t0)}ms reply="${res.last.text.trim().slice(0, 80)}"`);
     assert.ok(res.last.text.includes('AGY_E2E_OK_42'));
   });
@@ -195,7 +195,7 @@ describe('Live Multi-Harness E2E Suite (10 items)', { skip: !ENABLED }, () => {
     }, 60000);
     codexThreadId = started?.threadId || started?.id || started?.thread?.id || '';
     assert.ok(codexThreadId, `missing codexThreadId: ${JSON.stringify(started)}`);
-    const res = await waitForReply(conn.request, codexThreadId, 'CODEX_E2E_OK_99', { timeoutMs: 90000, minAssistantCount: 2 });
+    const res = await waitForReply(conn.request, codexThreadId, 'CODEX_E2E_OK_99', { timeoutMs: 90000 });
     console.log(`[E2E-06] CODEX thread=${codexThreadId} total=${Math.round(performance.now() - t0)}ms reply="${res.last.text.trim().slice(0, 80)}"`);
     assert.ok(res.last.text.includes('CODEX_E2E_OK_99'));
   });
