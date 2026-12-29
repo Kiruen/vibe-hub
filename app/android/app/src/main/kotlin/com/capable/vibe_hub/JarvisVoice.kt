@@ -156,6 +156,7 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
         ch.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
+                    "clipDirectory" -> result.success(java.io.File(a.noBackupFilesDir, "jarvis-clips").absolutePath)
                     "readModelKey" -> {
                         if (closed || keyWorker.isShutdown) { result.success(""); return@setMethodCallHandler }
                         runCatching {

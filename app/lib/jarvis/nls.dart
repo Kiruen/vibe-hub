@@ -9,10 +9,14 @@ class NlsStream {
   NlsStream(this.client);
   final CodexClient client;
   WebSocket? _socket;
+  String? _stopFrame;
+  Completer<bool>? _drain;
+  bool get draining => _drain != null;
   int _generation = 0;
   Timer? _watchdog;
   final _random = Random.secure();
   double sentenceConfidence = -1;
+  int beginMs = -1, endMs = -1;
   Map? _credentials;
   bool get connected => _socket != null;
   String _id() => List.generate(
@@ -88,6 +92,16 @@ class NlsStream {
       _socket = socket;
       socket.pingInterval = const Duration(seconds: 15);
       final task = _id();
+      _stopFrame = jsonEncode({
+        'header': {
+          'appkey': cfg['appKey'],
+          'namespace': 'SpeechTranscriber',
+          'name': 'StopTranscription',
+          'task_id': task,
+          'message_id': _id(),
+        },
+        'payload': {},
+      });
       int? lastSentence;
       socket.listen(
         (frame) async {
@@ -103,6 +117,9 @@ class NlsStream {
               case 'TranscriptionResultChanged':
                 partial(message);
               case 'SentenceEnd':
+                beginMs =
+                    (data['payload']?['begin_time'] as num?)?.toInt() ?? -1;
+                endMs = (data['payload']?['time'] as num?)?.toInt() ?? -1;
                 final index = data['payload']?['index'];
                 if (index is int) {
                   if (lastSentence != null && index <= lastSentence!) return;
@@ -122,7 +139,12 @@ class NlsStream {
                 _credentials = null;
                 failed('NLS 服务错误 ${data["header"]["status"]}');
               case 'TranscriptionCompleted':
-                failed('NLS 会话已结束');
+                if (_drain != null) {
+                  _drain!.complete(true);
+                  stop();
+                } else {
+                  failed('NLS 会话已结束');
+                }
             }
           } catch (_) {
             failed('NLS 事件处理失败');
@@ -157,13 +179,41 @@ class NlsStream {
     }
   }
 
-  void audio(Uint8List bytes) {
+  // A SentenceEnd is not a stream boundary: one press can span several
+  // sentences. Only TranscriptionCompleted acknowledges all submitted audio.
+  Future<bool> finish() async {
+    final socket = _socket;
+    final frame = _stopFrame;
+    if (socket == null || frame == null || draining) return false;
+    final done = _drain = Completer<bool>();
     try {
-      _socket?.add(bytes);
-    } catch (_) {}
+      socket.add(frame);
+      return await done.future.timeout(
+        const Duration(milliseconds: 1400),
+        onTimeout: () => false,
+      );
+    } catch (_) {
+      return false;
+    } finally {
+      if (identical(_socket, socket)) stop();
+    }
+  }
+
+  bool audio(Uint8List bytes) {
+    if (draining || _socket == null) return false;
+    try {
+      _socket!.add(bytes);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   void stop() {
+    final done = _drain;
+    _drain = null;
+    _stopFrame = null;
+    if (done != null && !done.isCompleted) done.complete(false);
     _generation++;
     _watchdog?.cancel();
     final socket = _socket;

@@ -41,6 +41,10 @@ class JarvisJournal {
             .map((row) => Map<String, dynamic>.from(row)),
       );
     } catch (_) {}
+    // Older bridges reject speech-start and only count newly inserted ids.
+    for (final event in _outbox) {
+      if (event['kind'] == 'speech-start') event['kind'] = 'recognized';
+    }
     _ready = true;
     if (!(_prefs.getBool('j.journalImported') ?? false)) {
       for (final row in history.reversed) {
@@ -71,10 +75,10 @@ class JarvisJournal {
     _outbox.add({
       'id': '$_device-${now.microsecondsSinceEpoch}-${_sequence++}',
       'at': now.millisecondsSinceEpoch,
-      'kind': kind,
+      'kind': kind == 'speech-start' ? 'recognized' : kind,
       'request': request,
       'response': response,
-      'reason': reason,
+      'reason': kind == 'speech-start' ? 'speech-start:$reason' : reason,
       'target': target,
       if (elapsedMs != null) 'elapsedMs': elapsedMs,
       if (confidence != null) 'confidence': confidence,
@@ -113,7 +117,19 @@ class JarvisJournal {
               {'events': batch},
               timeout: const Duration(seconds: 3),
             );
-            if (response['accepted'] != batch.length) continue;
+            if (response['accepted'] != batch.length) {
+              final recent = await client.request(
+                host.id,
+                'jarvis.journal.read',
+                {'limit': 200},
+                timeout: const Duration(seconds: 3),
+              );
+              final ids = (recent['items'] as List)
+                  .whereType<Map>()
+                  .map((r) => r['id'])
+                  .toSet();
+              if (!batch.every((row) => ids.contains(row['id']))) continue;
+            }
             sent = true;
             break;
           } catch (_) {}

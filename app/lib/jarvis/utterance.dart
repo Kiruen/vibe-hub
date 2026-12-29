@@ -17,7 +17,12 @@ class Utterance {
   bool get isEmpty => _text.isEmpty;
   bool get incomplete => isIncomplete(_text);
   static bool isIncomplete(String text) =>
-      _incompleteRe.hasMatch(text.replaceFirst(_end, ''));
+      _incompleteRe.hasMatch(text.replaceFirst(_end, '')) ||
+      text.replaceFirst(_end, '').endsWith('就是说');
+
+  static bool shouldAnnounce(String text) =>
+      !isIncomplete(text) &&
+      RegExp(r'任务|会话|对话|项目|主机|机器|进展|进度|额度|用量|配额|变更|文件|队列|排队|运行|确认执行|^(?:请|帮我)?(?:查|看|找|打开|播报|汇报)').hasMatch(text);
 
   void add(String value, {double confidence = -1}) {
     final next = value.trim();
@@ -46,12 +51,21 @@ class Utterance {
 
   static bool noise(String text) {
     final value = text.replaceAll(_noisePunctRe, '');
-    if (value.isEmpty || _nonTask.hasMatch(value)) return true;
+    if (value.isEmpty || _nonTask.hasMatch(value) || RegExp(r'^喂+你们?好[呀吗啊]?$').hasMatch(value)) return true;
     if (_digitsOnlyRe.hasMatch(value)) return false;
     return _repeatNoiseRe.hasMatch(value);
   }
 
+  static String? joinTail(String previous,String next) {
+    final first=previous.replaceFirst(_end,'');
+    final second=next.replaceFirst(_end,'');
+    if(second=='行' && first.endsWith('运'))return '$first$next';
+    return null;
+  }
+
   static String _append(String previous, String next) {
+    final joined=joinTail(previous,next);
+    if(joined!=null)return joined;
     final first = previous.replaceFirst(_end, '');
     final second = next.replaceFirst(_end, '');
     if (first.isEmpty) return next;

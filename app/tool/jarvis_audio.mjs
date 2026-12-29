@@ -9,8 +9,9 @@ const dir = new URL('../build/jarvis-audio/', import.meta.url);
 const file = name => new URL(name, dir);
 const uuid = () => randomUUID().replaceAll('-', '');
 const batch = process.argv[2];
-if (!['pilot', 'outdoor', 'ui'].includes(batch)) throw Error('Specify pilot, outdoor or ui');
-let cases = JSON.parse(readFileSync(file(batch === 'ui' ? 'ui-manifest.json' : 'manifest.json')))
+const tail = ['tail','drain'].includes(batch);
+if (!['pilot', 'outdoor', 'ui'].includes(batch) && !tail) throw Error('Specify pilot, outdoor, ui, tail or drain');
+let cases = JSON.parse(readFileSync(file(tail ? 'tail-manifest.json' : batch === 'ui' ? 'ui-manifest.json' : 'manifest.json')))
   .filter(c => c.pilot === (batch === 'pilot'));
 const output = file(batch + '.jsonl');
 async function credentials() {
@@ -56,13 +57,13 @@ function transcribe(c) {
       encodeURIComponent(cfg.token), {handshakeTimeout: 6000});
     const finals = [];
     const task = uuid();
-    let done = false, start, lastIndex = -1;
+    let done = false, start, lastIndex = -1, at650 = '';
     function finish(error) {
       if (done) return;
       done = true;
       clearTimeout(timer);
       ws.terminate();
-      resolve({...c, profile, source:'synthetic-nls',
+      resolve({...c, profile, source:'synthetic-nls', ...(tail?{at650}:{}),
         sha256:createHash('sha256').update(data).digest('hex'), finals, error});
     }
     const timer = setTimeout(() => finish('timeout'), 18000);
@@ -80,17 +81,20 @@ function transcribe(c) {
       switch (header.name) {
         case 'TranscriptionStarted':
           start = performance.now();
-          for (let i = 0; i < data.length; i += 1280) {
+          for (let i = 0; i < (batch==='drain'?end+5120:data.length); i += 1280) {
             await delay(Math.max(0, start + i / 32 - performance.now()));
             if (done) return;
             ws.send(data.subarray(i, i + 1280));
           }
           send('StopTranscription', {});
           break;
+        case 'TranscriptionResultChanged':
+          if(performance.now()-start-end/32<=650) at650=payload.result;
+          break;
         case 'SentenceEnd':
           if (payload.index <= lastIndex) break;
           lastIndex = payload.index;
-          if (payload.result?.trim()) finals.push({text:payload.result,
+          if (payload.result?.trim()) finals.push({text:payload.result,begin:payload.begin_time,end:payload.time,
             confidence:payload.confidence ?? -1,
             ms:Math.round(performance.now() - start - end / 32)});
           break;

@@ -4,9 +4,31 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vibe_hub/jarvis/attention.dart';
+import 'package:vibe_hub/jarvis/nls.dart';
 import 'package:vibe_hub/jarvis/session.dart';
 import 'package:vibe_hub/jarvis/utterance.dart';
 import 'package:vibe_hub/services/codex_client.dart';
+
+class _DelayedNls extends NlsStream {
+  _DelayedNls(super.client);
+  final ack = Completer<bool>();
+  late void Function(String) update;
+  late void Function(String) finalized;
+  @override
+  Future<void> start({
+    required Future<void> Function() ready,
+    required void Function(String) partial,
+    required void Function(String) sentence,
+    required void Function(String) error,
+  }) async {
+    update = partial;
+    finalized = sentence;
+    await ready();
+  }
+
+  @override
+  Future<bool> finish() => ack.future;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -34,6 +56,65 @@ void main() {
     messenger.setMockMethodCallHandler(JarvisSession.voice, null);
   });
 
+  testWidgets(
+    'a separately finalized 行 completes 运行 without accepting standalone chatter',
+    (tester) async {
+      session.active = true;
+      await session.recognized('贾维斯，多少项目正在运？', .92, streaming: true);
+      await tester.pump(const Duration(milliseconds: 120));
+      await session.recognized('行。', .91, streaming: true);
+      expect(session.heard, '行。');
+      await tester.pump(const Duration(milliseconds: 510));
+      expect(session.log.where((r) => r.$1 == '我').single.$2, '多少项目正在运行');
+      expect(Utterance.noise('行。'), isTrue);
+      session.stop();
+    },
+  );
+
+  for (final ok in [true, false]) {
+    testWidgets(
+      'PTT never submits a partial before the stream acknowledgement: $ok',
+      (tester) async {
+        session.dispose();
+        final c = CodexClient();
+        final fake = _DelayedNls(c);
+        session = JarvisSession(c, stream: fake);
+        await session.init();
+        session.tts = 'mute';
+        session.asr = 'nls';
+        session.d.ai.provider = 'custom';
+        await session.startPushToTalk();
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(methods,contains('pcmStart'));
+        fake.update('多少项目正在运？');
+        final result = session.finishPushToTalk();
+        await tester.pump(const Duration(milliseconds: 700));
+        expect(session.log, isEmpty);
+        if (ok) {
+          fake.finalized('多少项目正在运？');
+          fake.finalized('行。');
+        }
+        fake.ack.complete(ok);
+        await tester.pump();
+        await result;
+        expect(
+          session.log.where((r) => r.$1 == '我').map((r) => r.$2),
+          ok ? ['多少项目正在运行。'] : [],
+        );
+        expect(session.active, isFalse);
+        session.stop();
+      },
+    );
+  }
+
+  test('ambient greetings and unfinished speech do not trigger progress', () {
+    expect(Utterance.noise('喂，你好。'), isTrue);
+    expect(Utterance.noise('喂，你好，查一下项目'), isFalse);
+    expect(Utterance.isIncomplete('这个项目有两个问题，就是说。'), isTrue);
+    expect(Utterance.shouldAnnounce('这个项目有两个问题，就是说。'), isFalse);
+    expect(Utterance.shouldAnnounce('你你和你无关，我会说完的人'), isFalse);
+    expect(Utterance.shouldAnnounce('帮我查一下额度'), isTrue);
+  });
   test('partial wake previews never arm or consume a wake', () {
     final a = Attention();
     expect(a.canInterrupt('Jarvis', 1, now, pending: false), isTrue);

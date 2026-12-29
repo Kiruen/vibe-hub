@@ -130,6 +130,20 @@ const uiPrompts = [
 void main() {
   final cases = [...probes, ...scenarios()];
   final dir = Directory('build/jarvis-audio')..createSync(recursive: true);
+  const tails = [
+    '多少项目正在运行',
+    '有多少项目正在运行',
+    '现在有几个项目在跑',
+    '现在还有多少额度',
+    '查一下最新用量',
+    '折叠当前对话的非文字内容',
+  ];
+  File('${dir.path}/tail-manifest.json').writeAsStringSync(
+    jsonEncode([
+      for (var i = 0; i < 12; i++)
+        {'id': 2000 + i, 'text': '${tails[i % tails.length]}。', 'pilot': false},
+    ]),
+  );
   File('${dir.path}/ui-manifest.json').writeAsStringSync(
     jsonEncode([
       for (final (i, text) in uiPrompts.indexed)

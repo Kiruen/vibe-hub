@@ -1,4 +1,5 @@
 import 'utterance.dart';
+import 'live_queries.dart';
 
 class Attention {
   String words = '贾维斯,Jarvis';
@@ -125,6 +126,6 @@ class Attention {
       return null;
     }
     lastReason = '未匹配追问';
-    return _followUpRe.hasMatch(q) ? q : null;
+    return _followUpRe.hasMatch(q) || LiveQuery.count(q) != null ? q : null;
   }
 }

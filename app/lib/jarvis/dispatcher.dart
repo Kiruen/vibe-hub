@@ -5,6 +5,7 @@ import 'gateway.dart';
 import 'controls.dart';
 import 'search.dart';
 import 'scope.dart';
+import 'live_queries.dart';
 
 class Dispatcher {
   final CodexClient c;
@@ -16,6 +17,7 @@ class Dispatcher {
   int _overviewOffset = 0;
   String _overviewLabel = '';
   Scope? _lastOverviewScope;
+  ({Scope scope, bool projects, DateTime until})? _lastCount;
   String? _lastKind, _contextId;
   static final _harness = RegExp(
     r'^(Codex|T3|ChatGPT|Antigravity|Gemini)(?![a-z0-9])(?:上|里)?的?\s*',
@@ -40,6 +42,7 @@ class Dispatcher {
   DiscussionRange range = const DiscussionRange();
   void setRange(DiscussionRange value) {
     range = value;
+    _lastCount = null;
     cancel();
     current = null;
     context = '';
@@ -58,6 +61,7 @@ class Dispatcher {
       .._overviewOffset = _overviewOffset
       .._overviewLabel = _overviewLabel
       .._lastOverviewScope = _lastOverviewScope
+      .._lastCount = _lastCount
       .._lastKind = _lastKind
       .._contextId = _contextId
       .._lastCountOnly = _lastCountOnly
@@ -404,6 +408,8 @@ class Dispatcher {
 
   Future<String> ask(String raw, {bool voice = false}) async {
     _spoken = voice;
+    final priorCount = _lastCount;
+    _lastCount = null;
     final s = raw
         .trim()
         .replaceFirst(RegExp(r'[。！!?？]+$'), '')
@@ -434,8 +440,10 @@ class Dispatcher {
     }
     final panel = PanelCommand.parse(s, voice: voice);
     if (panel != null) return _panel(panel);
-    final page = await _pageAction(s);
+    final shortcut = const {'折叠':'折叠非文字内容','展开':'展开全部过程记录','打开目录用量':'打开目录用量排行'}[LiveQuery.compact(s)];
+    final page = await _pageAction(shortcut??s);
     if (page != null) return page;
+    if(shortcut!=null)return '这页没有这个操作。';
     if (RegExp(r'^(?:请|帮我)?(?:播报|汇报|说说|听听)?(?:全局状态|工作简报|任务简报|骑行简报|整体情况|vibe\s*hub状态)$', caseSensitive: false).hasMatch(s)) {
       cancel();
       _lastOverviewScope = null;
@@ -657,6 +665,90 @@ class Dispatcher {
     }
     if (invalidTime) return '时间范围没听清，请说具体小时或天数。';
     if (unknownHost) return '找不到这台主机。';
+    if (!explicitSend.hasMatch(s) && action.isEmpty &&
+        (!opPattern.hasMatch(s) || s.startsWith('置顶') && LiveQuery.count(q)!=null)) {
+      if (LiveQuery.quota(q)) {
+        decision='quota';
+        final hosts=(scope.isEmpty ? c.hostList : scope).where(_inRange);
+        final replies=await Future.wait(hosts.map((h) async {
+          final name=c.hostShortLabel(h.id);
+          if(!h.online)return '$name离线';
+          try{
+            final data=await c.fetchHostQuota(h.id,force:s.contains('最新')||s.contains('刷新')).timeout(const Duration(seconds:4));
+            return '$name，${LiveQuery.describeQuota(data,s)}';
+          }catch(_){return '$name暂时没查到额度';}
+        }));
+        return replies.isEmpty?'当前范围内没有主机。':'${replies.join("。")}。';
+      }
+      final compact = LiveQuery.compact(q);
+      final project = RegExp(r'^(?:我)?(?:那个|这个)?(.{2,40}?)的?项目(?:帮我看一下)?(?:最新)?(?:怎么样了?|进度|进展|情况)?$').firstMatch(compact) ??
+          RegExp(r'^(?:我)?(?:那个|这个)?(app|应用|客户端|手机端)(?:的)?(?:怎么样了?|进度|进展|情况)$').firstMatch(compact);
+      if(project!=null && LiveQuery.count(q)==null && !RegExp('运行|多少|几个|正在|所有|全部|新建|创建').hasMatch(q)){
+        final key=norm(project[1]!);
+        final term=const {'哈巴':'hub','哈布':'hub','webb':'web','应用':'app','客户端':'app','手机端':'app'}[key]??key;
+        final matches=rows.where((e)=>norm(e.project).contains(term)).toList();
+        final exact=matches.where((e)=>norm(e.project)==term).toList();
+        final results=exact.isEmpty?matches:exact;
+        if(results.isEmpty) {
+          decision='project-unknown';
+          return term == 'app' ? '你指的是哪个 App？说个项目名就行。' : '范围里没找到这个项目，能说一下项目全名吗？';
+        }
+        final folders=results.map((e)=>(e.host, threads[e.id]!.cwd)).toSet();
+        choices=results.take(count).toList();
+        if(folders.length>1){
+          final seen=<(String,String)>{};
+          choices=results.where((e)=>seen.add((e.host, threads[e.id]!.cwd))).take(count).toList();
+          return '找到几个项目，选哪个？${choices.map((e)=>"${e.host} ${e.project}").join("，")}。';
+        }
+        decision='project-latest';
+        final latest=results.first;
+        final answer=await select(latest);
+        choices=results.take(count).toList();
+        return '${latest.project}最近的会话，$answer';
+      }
+      final countQuery=LiveQuery.count(q);
+      if(countQuery!=null&&!_numberRequested(s)){
+        decision='live-count';
+        final previous = priorCount != null && DateTime.now().isBefore(priorCount.until) &&
+                !RegExp('项目|会话|任务|对话|绘画').hasMatch(q)
+            ? priorCount : null;
+        final projectsOnly = previous?.projects ?? countQuery.projects;
+        final inherited = previous?.scope;
+        final filter = Scope('', requestedScope?.host ?? inherited?.host,
+            requestedScope?.timeLabel != null ? requestedScope?.after : inherited?.after,
+            requestedScope?.timeLabel != null ? requestedScope?.before : inherited?.before,
+            timeLabel: requestedScope?.timeLabel ?? inherited?.timeLabel);
+        _lastCount = (scope: filter, projects: projectsOnly,
+            until: DateTime.now().add(const Duration(seconds: 45)));
+        if (countQuery.filter == 'active' || countQuery.filter == 'soon') {
+          await _refresh(filter.host, null);
+          rows = catalog();
+        }
+        final filtered=rows.where((e){
+          final t=threads[e.id]!;
+          if (!filter.allows(e.host, t.updatedDateTime)) return false;
+          return switch(countQuery.filter){
+            'active' || 'soon'=>_running(e),
+            'unread'=>c.isThreadUnread(t),
+            'pinned'=>c.getThreadMeta(t.hostId,t.id).pinned??t.pinned,
+            _=>true,
+          };
+        }).toList();
+        final names={'active':'在跑','unread':'未读','pinned':'置顶','all':''};
+        final n=projectsOnly?filtered.map((e){
+          final t=threads[e.id]!;
+          return (t.hostId,t.projectId??t.cwd);
+        }).toSet().length:filtered.length;
+        choices=filtered.take(count).toList();
+        current=null;
+        final noun = projectsOnly ? '项目' : '会话';
+        if (countQuery.filter == 'soon') {
+          return n == 0 ? '现在没有任务在跑。' : '还有$n个${noun}在跑，暂时看不出哪些快结束了。';
+        }
+        if(projectsOnly && countQuery.filter=='active')return '当前有$n个项目有任务运行。';
+        return '现在有$n个$noun${names[countQuery.filter]}。';
+      }
+    }
     if (refersToCurrent &&
         current != null &&
         !explicitSend.hasMatch(q) &&

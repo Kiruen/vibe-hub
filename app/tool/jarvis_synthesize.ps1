@@ -1,9 +1,9 @@
 # Run after dart tool/jarvis_audio_cases.dart. Never capture a microphone.
-param([switch]$Ui)
+param([switch]$Ui,[switch]$Tail)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Speech
 $dir = Join-Path $PSScriptRoot '../build/jarvis-audio'
-$manifest = if ($Ui) { 'ui-manifest.json' } else { 'manifest.json' }
+$manifest = if ($Tail) { 'tail-manifest.json' } elseif ($Ui) { 'ui-manifest.json' } else { 'manifest.json' }
 $cases = Get-Content -LiteralPath "$dir/$manifest" -Raw -Encoding UTF8 | ConvertFrom-Json
 $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $format = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, 16, 1)

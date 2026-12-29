@@ -6,6 +6,7 @@ import '../screens/chat_screen.dart';
 import 'dispatcher.dart';
 import 'attention.dart';
 import 'session.dart';
+import 'recording_screen.dart';
 import 'model_settings.dart';
 import 'scope.dart';
 
@@ -489,6 +490,9 @@ class _JarvisState extends State<JarvisScreen> {
       appBar: AppBar(
         title: const Text('Jarvis'),
         actions: [
+          if(session.clips != null)
+            IconButton(tooltip:'原声记录',icon:const Icon(Icons.graphic_eq),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder:(_)=>RecordingScreen(session)))),
           IconButton(
             tooltip: 'LLM 配置',
             onPressed: busy || !ready ? null : modelSettings,

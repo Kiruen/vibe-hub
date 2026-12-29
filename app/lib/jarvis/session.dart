@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +10,7 @@ import 'dispatcher.dart';
 import 'nls.dart';
 import 'utterance.dart';
 import 'journal.dart';
+import 'recordings.dart';
 import 'scope.dart';
 
 /// The voice session belongs to the client, independently of its screen.
@@ -18,9 +20,9 @@ class JarvisSession extends ChangeNotifier {
   static JarvisSession of(CodexClient client) =>
       _sessions[client] ??= JarvisSession(client);
 
-  JarvisSession(CodexClient client)
+  JarvisSession(CodexClient client,{NlsStream? stream})
     : d = Dispatcher(client),
-      nls = NlsStream(client),
+      nls = stream ?? NlsStream(client),
       journal = JarvisJournal(client) {
     voice.setMethodCallHandler(event);
   }
@@ -28,6 +30,7 @@ class JarvisSession extends ChangeNotifier {
   Dispatcher d;
   final NlsStream nls;
   final JarvisJournal journal;
+  VoiceClips? clips;
   bool _fallback = false, _usingNls = false;
   int _nlsFailures = 0;
   final attention = Attention();
@@ -58,6 +61,7 @@ class JarvisSession extends ChangeNotifier {
   String microphone = '麦克风待命';
   int _errors = 0, _epoch = 0;
   int finalCount = 0, acceptedCount = 0;
+  bool _announced = false;
   bool _starting = false, screenOpen = false;
   bool _pttMode = false, _pttWasActive = false, _pttStopAfterReply = false;
   bool _pttFinalizing = false, _pttDispatching = false;
@@ -88,6 +92,14 @@ class JarvisSession extends ChangeNotifier {
   Future<void> init() => _initializing ??= _load();
   Future<void> _load() async {
     final p = await SharedPreferences.getInstance();
+    try {
+      final path = await voice.invokeMethod<String>('clipDirectory');
+      if (path != null && path.isNotEmpty) {
+        const privateClips = bool.fromEnvironment('JARVIS_PRIVATE_CLIPS');
+        if(privateClips && !p.containsKey('j.keepClips')) await p.setBool('j.keepClips',true);
+        clips = VoiceClips(Directory(path))..setEnabled(p.getBool('j.keepClips') ?? false);
+      }
+    } catch (_) { /* Non-Android or older host without private storage. */ }
     try {
       final saved = jsonDecode(p.getString('j.recentLog') ?? '[]') as List;
       log.addAll(
@@ -308,6 +320,7 @@ class JarvisSession extends ChangeNotifier {
   }
 
   void stop([String message = '已暂停']) {
+    clips?.reset();
     ++_epoch;
     ++_pttSeq;
     _pttMode = false;
@@ -367,6 +380,7 @@ class JarvisSession extends ChangeNotifier {
           nls.start(
             ready: () async {
               if (!active || !_usingNls || epoch != _epoch) return;
+              clips?.reset();
               try {
                 final ok = await voice.invokeMethod('pcmStart');
                 if (!active || !_usingNls || epoch != _epoch) return;
@@ -387,6 +401,12 @@ class JarvisSession extends ChangeNotifier {
             },
             sentence: (value) {
               if (_usingNls && active) {
+                final addressed = attention.wake.hasMatch(value.trim());
+                if (!_pttMode && !_echo(value, DateTime.now()) && (addressed ||
+                    !_utterance.isEmpty && attention.wake.hasMatch(_utterance.text) ||
+                    attention.canInterrupt(value,nls.sentenceConfidence,DateTime.now(),pending:d.pending))) {
+                  clips?.keep(nls.beginMs,nls.endMs,value,nls.sentenceConfidence);
+                }
                 unawaited(
                   recognized(value, nls.sentenceConfidence, streaming: true),
                 );
@@ -406,6 +426,12 @@ class JarvisSession extends ChangeNotifier {
 
   void nlsFailed(String message) {
     if (!active || !_usingNls) return;
+    if(_pttFinalizing) {
+      _usingNls=false;
+      nls.stop();
+      unawaited(native('pcmStop'));
+      return;
+    }
     _usingNls = false;
     partial = '';
     level = 0;
@@ -488,12 +514,19 @@ class JarvisSession extends ChangeNotifier {
 
   /// Starts a push-to-talk capture from the floating ball (reuses full Jarvis session).
   Future<void> startPushToTalk() async {
+    if (_pttFinalizing && nls.draining) {
+      nls.stop();
+      _usingNls=false;
+      unawaited(native('pcmStop'));
+      listen(0);
+    }
     final mySeq = ++_pttSeq;
     final tail = _pttTailCompleter;
     _pttTailCompleter = null;
     if (tail != null && !tail.isCompleted) tail.complete();
     _pttFinalizing = false;
     _pttMode = true;
+    clips?.beginPress();
     final resumeCapture = _pttDispatching;
     _pttWasActive = active && !_pttStopAfterReply;
     _pttStopAfterReply = false;
@@ -534,8 +567,21 @@ class JarvisSession extends ChangeNotifier {
     _pttFinalizing = true;
     final stopAfter = !_pttWasActive;
 
-    // Give streaming/native ASR a short grace window to deliver the tail final packet.
-    if (active && (_pttBuffer.trim().isEmpty || partial.trim().isNotEmpty)) {
+    final streaming = active && _usingNls;
+    var completed = true;
+    final clock = Stopwatch()..start();
+    if (streaming) {
+      status = '收尾转写中…';
+      changed();
+      // AudioRecord delivers 100 ms frames. Let the in-flight frame reach
+      // the socket before requesting a final, even if an earlier sentence ended.
+      await Future<void>.delayed(const Duration(milliseconds:160));
+      if (!_pttMode || _pttSeq != mySeq) return;
+      completed=await nls.finish();
+      if (!_pttMode || _pttSeq != mySeq) return;
+      _usingNls=false;
+      unawaited(native('pcmStop'));
+    } else if (active && (_pttBuffer.trim().isEmpty || partial.trim().isNotEmpty)) {
       status = '收尾转写中…';
       feedback = '正在确认最后一句';
       changed();
@@ -550,7 +596,11 @@ class JarvisSession extends ChangeNotifier {
 
     if (!_pttMode || _pttSeq != mySeq) return;
 
-    final captured = _combinePttText(_pttBuffer, partial);
+    final captured = streaming ? (completed ? _pttBuffer.trim() : '') : _combinePttText(_pttBuffer, partial);
+    if (streaming) clips?.keepPress(captured);
+    journal.record('recognized', request:captured,
+      reason:streaming?(completed?'ptt-final':'ptt-unconfirmed'):'ptt-native',
+      elapsedMs:clock.elapsedMilliseconds);
     _pttMode = false;
     _pttFinalizing = false;
     _pttBuffer = '';
@@ -559,11 +609,13 @@ class JarvisSession extends ChangeNotifier {
     _utterance.clear();
 
     if (captured.isEmpty) {
+      final message=completed?'未检测到语音':'没听全，这次没有提交。';
       if (stopAfter) {
-        stop('未检测到语音');
+        stop(message);
       } else {
         status = '聆听中';
-        feedback = '未检测到语音';
+        feedback = message;
+        if (streaming) listen(0);
         changed();
       }
       return;
@@ -599,6 +651,12 @@ class JarvisSession extends ChangeNotifier {
       return;
     }
     if (!_pttMode && !_pttFinalizing) return;
+    final restart = _pttFinalizing && _usingNls;
+    if(restart) {
+      nls.stop();
+      _usingNls=false;
+      unawaited(native('pcmStop'));
+    }
     ++_pttSeq;
     final c = _pttTailCompleter;
     _pttTailCompleter = null;
@@ -615,6 +673,7 @@ class JarvisSession extends ChangeNotifier {
     } else {
       status = '聆听中';
       feedback = '已取消语音';
+      if(restart) listen(0);
       changed();
     }
   }
@@ -630,7 +689,7 @@ class JarvisSession extends ChangeNotifier {
     if (_pttMode) {
       final t = s.trim();
       if (t.isNotEmpty) {
-        _pttBuffer = _pttBuffer.isEmpty ? t : '$_pttBuffer $t';
+        _pttBuffer = Utterance.joinTail(_pttBuffer,t) ?? (_pttBuffer.isEmpty ? t : '$_pttBuffer $t');
         heard = _pttBuffer;
         status = _pttFinalizing ? '收尾转写中…' : '已听清 · 松开发送';
         changed();
@@ -647,7 +706,7 @@ class JarvisSession extends ChangeNotifier {
     final now = DateTime.now();
     final reason = _echo(s, now)
         ? 'echo'
-        : attention.guardIncomplete && Utterance.noise(s)
+        : attention.guardIncomplete && Utterance.noise(s) && Utterance.joinTail(_utterance.text,s)==null
         ? 'noise'
         : attention.filter && confidence >= 0 && confidence < attention.min
         ? '识别置信度不足'
@@ -810,7 +869,7 @@ class JarvisSession extends ChangeNotifier {
       case 'pcm':
         if (_usingNls) {
           final bytes = call.arguments as Uint8List;
-          nls.audio(bytes);
+          if(nls.audio(bytes)) clips?.feed(bytes);
           // Never drop audio; only throttle the UI meter and overlay updates.
           if (!_meterDue()) return;
           final samples = ByteData.sublistView(bytes);
@@ -936,6 +995,8 @@ class JarvisSession extends ChangeNotifier {
       journal.record('superseded', request: _inFlightText, reason: 'merged');
       s = combined;
       feedback = Utterance.cancels(s) ? '正在取消' : '已合并补充，重新调度';
+    } else {
+      _announced = false;
     }
     final serial = ++_requestSerial;
     final epoch = _epoch;
@@ -955,11 +1016,13 @@ class JarvisSession extends ChangeNotifier {
     _responseClock = stopwatch;
     firstSpeechMs = null;
     _progressTimer?.cancel();
-    if (active && tts != 'mute' && voiceInput) {
+    if (active && tts != 'mute' && voiceInput && !_announced && Utterance.shouldAnnounce(s)) {
       _progressTimer = Timer(const Duration(milliseconds: 300), () {
         if (epoch != _epoch || serial != _requestSerial || !busy || !active ||
             tts == 'mute' || partial.isNotEmpty || !_utterance.isEmpty) return;
+        _announced = true;
         reply = confirming ? '我在等主机回复。'
+            : RegExp('用量|配额|额度').hasMatch(s) ? '我查一下额度。'
             : RegExp('变更|文件').hasMatch(s) ? '我查一下改了哪些文件。'
             : RegExp('队列|排队').hasMatch(s) ? '我看看还有几条在等。'
             : RegExp('任务|主机|机器|项目').hasMatch(s) ? '我看看哪些还在跑。'
@@ -1013,6 +1076,10 @@ class JarvisSession extends ChangeNotifier {
     _executingConfirmation = false;
     _inFlightText = '';
     busy = false;
+    if (_announced && result.isEmpty && _queuedAsk == null &&
+        work.decision == 'no-supported-target') {
+      result = '没找到对应的会话，能说个项目名吗？';
+    }
     journal.record(
       'result',
       request: s,
