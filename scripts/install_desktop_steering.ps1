@@ -13,9 +13,6 @@ if ($Disable) {
     Write-Host 'Desktop steering disabled. The original launcher is restored on the next desktop restart.'
     return
 }
-if ($Enable) {
-    throw 'Desktop steering is temporarily disabled: the desktop organization-policy startup handshake is incompatible with the adapter.'
-}
 $node = Join-Path $env:ProgramFiles 'nodejs\node.exe'
 if (-not (Test-Path $node)) { throw 'Node.js is required on the desktop host' }
 $ws = Join-Path $root 'bridge\node_modules\ws'
@@ -32,4 +29,13 @@ if (-not (Test-Path $compiler)) { throw 'Windows C# compiler is missing' }
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $override)) { throw 'Failed to build desktop launcher' }
 & $override --version
 if ($LASTEXITCODE -ne 0) { throw 'Desktop launcher version check failed' }
-Write-Host 'Desktop steering launcher staged for development testing. Use -Disable to restore the official launcher.'
+if ($Enable) {
+    $previous = [Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User')
+    if ($previous -ne $override) {
+        [IO.File]::WriteAllText($previousPath, [string]$previous)
+        [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH',$override,'User')
+    }
+    Write-Host 'Desktop steering enabled for the next desktop restart. Use -Disable to restore the official launcher.'
+} else {
+    Write-Host 'Desktop steering launcher staged. Use -Enable to opt in, or -Disable to restore.'
+}

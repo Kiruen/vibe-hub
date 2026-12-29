@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 
 const transportError = () => new Error('T3 附件连接中断');
 
-function rpc(socket, tag, payload) {
+function rpc(socket, tag, payload, { timeoutMs = 12_000 } = {}) {
   const id = randomUUID();
   return new Promise((resolve, reject) => {
     const finish = (error, result) => {
@@ -20,10 +20,17 @@ function rpc(socket, tag, payload) {
       catch { return; }
       if (!reply || reply._tag !== 'Exit' || reply.requestId !== id) return;
       if (reply.exit?._tag === 'Success') finish(null, reply.exit.value);
-      else finish(new Error(tag === 'orchestration.dispatchCommand'
-        ? 'T3 拒绝了带附件的消息' : 'T3 拒绝了附件上传请求'));
+      else {
+        const detail = reply.exit?.cause?.failure?.message || reply.exit?.cause?.error?.message || '';
+        const base = tag === 'orchestration.dispatchCommand'
+          ? 'T3 拒绝了带附件的消息'
+          : tag === 'attachments.createUploadUrl'
+            ? 'T3 拒绝了附件上传请求'
+            : `T3 拒绝了请求（${tag}）`;
+        finish(new Error(detail ? `${base}: ${detail}` : base));
+      }
     };
-    const timer = setTimeout(lost, 12_000);
+    const timer = setTimeout(lost, timeoutMs);
     socket.on('message', receive);
     socket.once('close', lost);
     socket.send(JSON.stringify({ _tag: 'Request', id, tag, payload, headers: [] }),
@@ -81,6 +88,17 @@ async function withT3Socket(cli, fn) {
       void cli.run(['auth', 'session', 'revoke', session.sessionId], { timeout: 5000 }).catch(() => {});
     }
   }
+}
+
+export async function callT3Rpc(cli, tag, payload, { timeoutMs = 45_000 } = {}) {
+  return withT3Socket(cli, async (socket) => {
+    try {
+      return await rpc(socket, tag, payload, { timeoutMs });
+    } catch (error) {
+      if (error.message === 'T3 附件连接中断') error.uncertain = true;
+      throw error;
+    }
+  });
 }
 
 export async function dispatchT3Command(cli, command) {

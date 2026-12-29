@@ -1,17 +1,24 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { WebSocket } from 'ws';
-import { resolveCodexBinary } from './rpc.mjs';
+import { resolveDesktopCodexBinary } from './rpc.mjs';
 import { ownerManifest } from './desktop_owner.mjs';
 
 const args = process.argv.slice(2);
-const binary = resolveCodexBinary();
+const binary = resolveDesktopCodexBinary();
 const codexDir = process.env.CODEX_HOME || join(homedir(), '.codex');
+const logPath = join(codexDir, 'vibe-hub-desktop-launcher.log');
+function logEvent(message) {
+  try {
+    mkdirSync(codexDir, { recursive: true });
+    appendFileSync(logPath, `${new Date().toISOString()} ${message}\n`);
+  } catch {}
+}
 // Preserve the desktop's startup arguments and environment, including its
 // dynamic MCP bindings. Only intercept its ordinary stdio app-server.
 const FLAGS_WITH_VALUE = new Set(['--config', '-c', '--profile', '-p', '--model', '-m', '--cd', '-C', '--sandbox', '-s', '--ask-for-approval', '-a', '--listen']);
@@ -56,13 +63,40 @@ async function launchShared() {
   }
   serverArgs.push('--listen', url, '--ws-auth', 'capability-token',
     '--ws-token-sha256', createHash('sha256').update(token).digest('hex'));
-  const child = spawn(binary, serverArgs, {
-    env, stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true,
-  });
   let socket;
   let lines;
   let stopped = false;
   let connected = false;
+  const earlyLines = [];
+  let stdinClosed = false;
+  lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const forwardLine = line => {
+    if (!line.trim()) return;
+    try {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'turn/start' && params?.threadId && id != null) {
+        if (startingTurns.size >= 200) startingTurns.delete(startingTurns.keys().next().value);
+        startingTurns.set(id, params.threadId);
+      }
+    } catch {}
+    socket.send(line);
+  };
+  lines.on('line', line => {
+    if (socket && socket.readyState === WebSocket.OPEN && connected) {
+      forwardLine(line);
+    } else if (earlyLines.length < 500) {
+      earlyLines.push(line);
+    }
+  });
+  lines.on('close', () => {
+    stdinClosed = true;
+    if (connected) stop();
+  });
+  logEvent(`starting binary=${binary} args=${JSON.stringify(serverArgs)}`);
+
+  const child = spawn(binary, serverArgs, {
+    env, stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true,
+  });
   const launcherPid = Number(process.env.VIBE_HUB_LAUNCHER_PID);
   const watchdog = setInterval(() => {
     if (!launcherPid) return;
@@ -105,12 +139,13 @@ async function launchShared() {
     socket = null;
     await new Promise(resolve => setTimeout(resolve, 150));
   }
-  if (!connected || stopped) {
-    stop(1);
-    return;
-  }
-  socket.on('error', () => stop(1));
-  socket.on('close', () => stop(1));
+    if (!connected || stopped) {
+      logEvent(`failed to connect ws=${url} stopped=${stopped}`);
+      stop(1);
+      return;
+    }
+    socket.on('error', err => { logEvent(`ws error: ${err?.message || err}`); stop(1); });
+    socket.on('close', (code, reason) => { logEvent(`ws close code=${code} reason=${reason?.toString?.() || ''}`); stop(1); });
   socket.on('message', data => {
     try {
       const { id, method, params, result } = JSON.parse(data.toString());
@@ -148,17 +183,9 @@ async function launchShared() {
     }
   }
   publish();
-  lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  lines.on('line', line => {
-    if (socket.readyState !== WebSocket.OPEN || !line.trim()) return;
-    try {
-      const { id, method, params } = JSON.parse(line);
-      if (method === 'turn/start' && params?.threadId && id != null) {
-        if (startingTurns.size >= 200) startingTurns.delete(startingTurns.keys().next().value);
-        startingTurns.set(id, params.threadId);
-      }
-    } catch {}
-    socket.send(line);
-  });
-  lines.on('close', () => stop());
+  logEvent(`ready ws=${url} flushedEarlyLines=${earlyLines.length}`);
+  while (earlyLines.length > 0 && socket.readyState === WebSocket.OPEN) {
+    forwardLine(earlyLines.shift());
+  }
+  if (stdinClosed) stop();
 }

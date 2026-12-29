@@ -3975,6 +3975,86 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   bool _convertingToT3 = false;
 
+  bool _takingOverToT3 = false;
+
+  Future<void> _takeoverByT3() async {
+    if (_takingOverToT3 || _isDraft || _threadId.isEmpty ||
+        _threadId.startsWith('t3:') || _geminiConvId != null || _chatGptConvId != null) {
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1C1C1F),
+        title: const Text('由 T3 接管对话', style: TextStyle(color: Colors.white, fontSize: 16)),
+        content: Text(
+          _status == 'active'
+              ? '当前 Codex 会话正在运行。接管会通过 T3 原生导入绑定真实会话 ID（不是静态复制），建议先等本轮结束或在桌面端停止后再接管。'
+              : '将通过 T3 原生 agentSessions.import 绑定此 Codex 会话的真实 ID（不是静态复制文本）。接管后 T3 会直接 thread/resume 续跑，并支持直插、取消队列和切换模型。',
+          style: const TextStyle(color: Color(0xFFD4D4D8), fontSize: 13.5, height: 1.45),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消', style: TextStyle(color: Color(0xFFA1A1AA))),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF7C3AED)),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('接管并跳转'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _takingOverToT3 = true);
+    HapticFeedback.mediumImpact();
+    try {
+      final res = await widget.client.request(
+        _activeHostId,
+        'thread.takeoverT3',
+        {'threadId': _threadId},
+        timeout: const Duration(seconds: 55),
+      );
+      if (!mounted) return;
+      final t3Id = (res['threadId'] ?? '').toString().trim();
+      if (t3Id.isEmpty) throw Exception('未返回 T3 会话 ID');
+      final already = res['alreadyTakenOver'] == true;
+      final target = widget.client.hosts[_activeHostId]?.threads[t3Id] ??
+          CodexThread(
+            id: t3Id,
+            hostId: _activeHostId,
+            title: (res['title'] ?? _title).toString(),
+            preview: 'T3 · codex',
+            cwd: _codexThread.cwd,
+            projectId: _codexThread.projectId,
+            pinned: false,
+            status: 'idle',
+            updatedAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            createdAt: _codexThread.createdAt,
+            provider: 'codex',
+            nativeThreadIds: [_threadId],
+          );
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(already ? '此会话已在 T3 中，已为你切换过去' : '已由 T3 接管，可直接续跑和插话'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+      _openOwningT3Thread(target);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(e.toString().replaceFirst('Exception: ', '')),
+          backgroundColor: const Color(0xFF7F1D1D),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _takingOverToT3 = false);
+    }
+  }
+
   Future<void> _convertToT3Conversation() async {
     if (_convertingToT3) return;
     final draftText = _inputCtrl.text.trim();
@@ -4111,10 +4191,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     _forkFromReply(latestBranchTarget!);
                   },
                 ),
+              if (hasThread &&
+                  !_threadId.startsWith('t3:') &&
+                  _geminiConvId == null &&
+                  _chatGptConvId == null &&
+                  !_isReadOnlyDuplicate)
+                ListTile(
+                  leading: const Icon(Icons.swap_horiz_rounded, color: Color(0xFF34D399)),
+                  title: const Text('由 T3 接管对话', style: TextStyle(color: Colors.white)),
+                  subtitle: const Text('绑定原 Codex 会话 ID，在 T3 中真实续跑并支持直插/队列',
+                      style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    unawaited(_takeoverByT3());
+                  },
+                ),
               ListTile(
                 leading: const Icon(Icons.bolt_rounded, color: Color(0xFFA78BFA)),
                 title: const Text('一键转 T3', style: TextStyle(color: Colors.white)),
-                subtitle: const Text('在原项目直接新建一个相同内容的 T3 对话',
+                subtitle: const Text('静态复制当前对话内容，新建一个 T3 对话',
                     style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
                 onTap: () {
                   Navigator.pop(ctx);
@@ -6462,7 +6557,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               : 160.0;
                           final scaler = MediaQuery.textScalerOf(context);
                           double fs = 10.0;
-                          while (fs > 7.0) {
+                          bool fits = false;
+                          while (fs >= 7.0) {
                             final tp = TextPainter(
                               text: TextSpan(
                                 text: label,
@@ -6476,10 +6572,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               textDirection: TextDirection.ltr,
                               textScaler: scaler,
                             )..layout(maxWidth: maxW);
-                            if (!tp.didExceedMaxLines) break;
+                            if (!tp.didExceedMaxLines) {
+                              fits = true;
+                              break;
+                            }
                             fs -= 0.5;
                           }
-                          return buildText(fs);
+                          final widgetText = buildText(fs < 7.0 ? 7.0 : fs);
+                          return fits
+                              ? widgetText
+                              : FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(maxWidth: maxW * 1.6),
+                                    child: widgetText,
+                                  ),
+                                );
                         },
                       )
                     : buildText(10),

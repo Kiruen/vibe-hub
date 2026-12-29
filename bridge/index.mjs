@@ -23,7 +23,7 @@ import { createJarvisJournal } from './jarvis_journal.mjs';
 import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
 import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from './desktop_drafts.mjs';
 import { readT3DesktopDraft } from './t3_drafts.mjs';
-import { dispatchT3Command, sendT3Attachments } from './providers/t3_attachments.mjs';
+import { callT3Rpc, dispatchT3Command, sendT3Attachments } from './providers/t3_attachments.mjs';
 import { branchProject, branchTitle as makeBranchTitle, importBranch } from './branches.mjs';
 import {
   buildContextHandoff,
@@ -2297,9 +2297,9 @@ async function handleRequest(method, params, source, clientWs) {
     getRow(threadId);
     await app.ensure();
     const items = await listQueuedItems(app, threadId, allowMediaPath);
-    const busy = busyOperation.has(threadId) || activeTurns.has(threadId) ||
-      (items.length > 0 && readDesktopOwner(codexHome)?.activeTurns[threadId]);
-    return { items, canStart: !busy, canWait: true };
+    const busy = busyOperation.has(threadId) || isThreadActive(threadId) ||
+      (items.length > 0 && Boolean(readDesktopOwner(codexHome)?.activeTurns[threadId]));
+    return { items, canStart: !busy, canSteer: false, canCancel: false, canWait: true };
   }
   if (method === 'thread.desktopDraft') {
     if (typeof threadId === 'string' && threadId.startsWith('t3:')) {
@@ -2422,6 +2422,68 @@ async function handleRequest(method, params, source, clientWs) {
       return { threadId, cancelled: true, runId };
     }
     throw new Error('当前仅支持取消 T3 / CLI 排队消息');
+  }
+  if (method === 'thread.takeoverT3') {
+    const rawId = String(threadId || '').trim();
+    if (!rawId || rawId.startsWith('t3:') || rawId.startsWith('gemini-web:') || rawId.startsWith('chatgpt-web:')) {
+      throw new Error('只有原生 Codex 会话支持由 T3 接管');
+    }
+    if (!t3Cli.isAvailable()) {
+      throw new Error('本机未检测到 T3 Code CLI，无法接管');
+    }
+    const row = getRow(rawId);
+    const findOwned = () =>
+      t3Store.listThreads().find((t) => Array.isArray(t.nativeThreadIds) && t.nativeThreadIds.includes(rawId));
+    const existing = findOwned();
+    if (existing) {
+      return {
+        threadId: existing.id,
+        nativeThreadId: rawId,
+        alreadyTakenOver: true,
+        title: existing.title,
+        projectTitle: existing.projectTitle,
+      };
+    }
+    if (isThreadActive(rawId) && params?.force !== true) {
+      throw new Error('该 Codex 会话仍在运行，请先等本轮结束或在桌面端停止后再由 T3 接管，避免两个进程同时写入');
+    }
+    const project = t3Store.projectForDirectory(row.cwd);
+    if (!project) {
+      throw new Error(`请先在 T3 Code 中打开该项目目录：${row.cwd || '（未知路径）'}`);
+    }
+    const imported = await callT3Rpc(
+      t3Cli,
+      'agentSessions.import',
+      { projectId: project.id },
+      { timeoutMs: 45_000 },
+    );
+    let owner = findOwned();
+    for (const delayMs of [150, 250, 350, 450, 500]) {
+      if (owner) break;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      owner = findOwned();
+    }
+    if (!owner) {
+      throw new Error(
+        `T3 已完成导入扫描（新增 ${imported?.importedCount ?? 0}，跳过 ${imported?.skippedCount ?? 0}），但未找到该会话（可能超过 30 天导入窗口或尚未落盘）`,
+      );
+    }
+    scheduleCatalog();
+    diagnostics.record('t3.takeover', {
+      threadId: rawId,
+      t3ThreadId: owner.id,
+      importedCount: imported?.importedCount ?? 0,
+      skippedCount: imported?.skippedCount ?? 0,
+    });
+    return {
+      threadId: owner.id,
+      nativeThreadId: rawId,
+      alreadyTakenOver: false,
+      importedCount: imported?.importedCount ?? 0,
+      skippedCount: imported?.skippedCount ?? 0,
+      title: owner.title,
+      projectTitle: owner.projectTitle,
+    };
   }
   if (method === 'thread.older') {
     if (String(threadId || '').startsWith('t3:')) {

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -64,6 +64,33 @@ export function resolveCodexRuntimes(env = process.env, platform = process.platf
 
 export function resolveCodexBinary() {
   return resolveCodexRuntimes()[0].binary;
+}
+
+export function resolveDesktopCodexBinary(env = process.env, platform = process.platform) {
+  if (env.CODEX_BIN) {
+    const binary = resolve(env.CODEX_BIN);
+    if (runtimeFile(binary)) return binary;
+  }
+  if (platform === 'win32') {
+    try {
+      const installLocation = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          '(Get-AppxPackage OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation',
+        ],
+        { encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+      ).trim();
+      if (installLocation) {
+        const bundled = join(installLocation, 'app', 'resources', 'codex.exe');
+        if (windowsRuntime(bundled)) return bundled;
+      }
+    } catch {
+      // Fall back to LOCALAPPDATA / PATH discovery below.
+    }
+  }
+  return resolveCodexBinary();
 }
 
 export class AppServer extends EventEmitter {
