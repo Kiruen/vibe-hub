@@ -603,11 +603,28 @@ namespace VibeHubTray
             menu.Items.Add(new ToolStripSeparator());
 
             var itemLoginCodex = new ToolStripMenuItem("登录 Codex / ChatGPT…");
-            itemLoginCodex.Click += (s, e) =>
-            {
-                try { Process.Start("powershell.exe", "-NoExit -Command \"codex login\""); } catch { }
-            };
+            itemLoginCodex.Click += (s, e) => LaunchLoginTerminal(
+                "VibeHub · Codex 登录",
+                "if (Get-Command codex -ErrorAction SilentlyContinue) { codex login } else { Write-Host '当前主机未安装 Codex CLI' -ForegroundColor Yellow }"
+            );
             menu.Items.Add(itemLoginCodex);
+
+            var itemLoginGemini = new ToolStripMenuItem("登录 Gemini CLI…");
+            itemLoginGemini.Click += (s, e) => LaunchLoginTerminal(
+                "VibeHub · Gemini CLI 登录",
+                "if (Get-Command gemini -ErrorAction SilentlyContinue) { gemini } else { Write-Host '当前主机未安装 Gemini CLI，请先运行: npm install -g @google/gemini-cli' -ForegroundColor Yellow }"
+            );
+            menu.Items.Add(itemLoginGemini);
+
+            var itemLoginAgy = new ToolStripMenuItem("登录 Antigravity…");
+            itemLoginAgy.Click += (s, e) => LaunchLoginTerminal(
+                "VibeHub · Antigravity 登录",
+                "$localAgy = Join-Path $env:LOCALAPPDATA 'agy\\bin\\agy.exe'; " +
+                "if (Get-Command agy -ErrorAction SilentlyContinue) { agy } " +
+                "elseif (Test-Path $localAgy) { & $localAgy } " +
+                "else { Write-Host '当前主机未安装 Antigravity CLI (agy)' -ForegroundColor Yellow }"
+            );
+            menu.Items.Add(itemLoginAgy);
 
             menu.Items.Add(new ToolStripSeparator());
 
@@ -667,6 +684,26 @@ namespace VibeHubTray
         private void OpenPanel()
         {
             try { Process.Start(string.Format("http://127.0.0.1:{0}/", _port)); } catch { }
+        }
+
+        private static void LaunchLoginTerminal(string title, string command)
+        {
+            try
+            {
+                string safeTitle = title.Replace("'", "''");
+                string script = string.Format(
+                    "$Host.UI.RawUI.WindowTitle = '{0}'; Write-Host '{0}...' -ForegroundColor Cyan; {1}",
+                    safeTitle, command
+                );
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+                var psi = new ProcessStartInfo("powershell.exe", "-NoExit -EncodedCommand " + encoded)
+                {
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Normal
+                };
+                Process.Start(psi);
+            }
+            catch { }
         }
 
         private void ExitTray(bool stopBridge)

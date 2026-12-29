@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -4582,8 +4582,10 @@ const httpServer = createServer((req, res) => {
     }
     const provider = String(url.searchParams.get('provider') || '').trim().toLowerCase();
     let launchCmd = '';
+    let winTitle = 'VibeHub 登录';
     if (provider === 'codex') {
       launchCmd = 'codex login';
+      winTitle = 'VibeHub · Codex 登录';
     } else if (provider === 'gemini-cli') {
       if (!geminiCli.isAvailable()) {
         return sendJson(res, 404, {
@@ -4591,6 +4593,7 @@ const httpServer = createServer((req, res) => {
         });
       }
       launchCmd = 'gemini';
+      winTitle = 'VibeHub · Gemini CLI 登录';
     } else if (provider === 'antigravity') {
       if (!antigravity.isAvailable()) {
         return sendJson(res, 404, {
@@ -4604,10 +4607,30 @@ const httpServer = createServer((req, res) => {
       launchCmd = agyBin.includes(' ') || agyBin.includes('\\')
         ? `& '${agyBin.replace(/'/g, "''")}'`
         : agyBin;
+      winTitle = 'VibeHub · Antigravity 登录';
     } else {
       return sendJson(res, 400, { error: '未知登录目标' });
     }
     try {
+      if (process.platform === 'win32') {
+        const innerScript = [
+          `$Host.UI.RawUI.WindowTitle = '${winTitle.replace(/'/g, "''")}'`,
+          `Write-Host '${winTitle.replace(/'/g, "''")}...' -ForegroundColor Cyan`,
+          launchCmd,
+        ].join('; ');
+        const encoded = Buffer.from(innerScript, 'utf16le').toString('base64');
+        const launcher = `Start-Process -FilePath 'powershell.exe' -WindowStyle Normal -ArgumentList @('-NoExit','-EncodedCommand','${encoded}')`;
+        execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', launcher], {
+          windowsHide: true,
+          timeout: 8000,
+        }, (err, _stdout, stderr) => {
+          if (err) {
+            return sendJson(res, 500, { error: (stderr || err.message || '启动登录窗口失败').trim() });
+          }
+          sendJson(res, 200, { ok: true, launched: launchCmd });
+        });
+        return;
+      }
       spawn('powershell.exe', ['-NoExit', '-Command', launchCmd], {
         detached: true, stdio: 'ignore', windowsHide: false,
       }).unref();
