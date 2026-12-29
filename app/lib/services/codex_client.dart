@@ -86,6 +86,8 @@ class CodexClient extends ChangeNotifier {
   static const _kModelUsage = 'codex_model_usage_v1';
   static const _kMentionUsage = 'codex_mention_usage_v1';
   static const _kMaxRelayFileMb = 'codex_max_relay_file_mb_v1';
+  static const _kQuotaCacheSeconds = 'codex_quota_cache_seconds_v1';
+  static const _kQuotaAutoRefresh = 'codex_quota_auto_refresh_v1';
 
   List<String> directUrls = List<String>.from(kDefaultDirectEndpoints);
   String relayUrl = kDefaultRelayUrl;
@@ -100,6 +102,8 @@ class CodexClient extends ChangeNotifier {
   double listScale = 1.0;
   double chatScale = 1.0;
   int maxRelayFileMb = 10;
+  int quotaCacheSeconds = 60; // default 1 minute
+  bool quotaAutoRefresh = true;
 
   final Map<String, CodexHost> hosts = {};
   final Map<String, ThreadMeta> threadMeta = {};
@@ -132,6 +136,9 @@ class CodexClient extends ChangeNotifier {
   final Map<String, List<Map<String, dynamic>>> _hostModelsCache = {};
   final Map<String, List<Map<String, dynamic>>> _hostProvidersCache = {};
   final Map<String, Map<String, dynamic>> _hostQuotaCache = {};
+  final Map<String, DateTime> _hostQuotaCachedAt = {};
+  final Map<String, Future<Map<String, dynamic>>> _hostQuotaInFlight = {};
+  Timer? _quotaAutoRefreshTimer;
   final Map<String, Map<String, dynamic>> modelUsage = {};
   final Map<String, Map<String, dynamic>> mentionUsage = {};
   final Map<String, Map<String, dynamic>> projectUsage = {};
@@ -744,6 +751,9 @@ class CodexClient extends ChangeNotifier {
     listScale = (prefs.getDouble(_kListScale) ?? 1.0).clamp(0.5, 1.5);
     chatScale = (prefs.getDouble(_kChatScale) ?? 1.0).clamp(0.5, 1.5);
     maxRelayFileMb = (prefs.getInt(_kMaxRelayFileMb) ?? 10).clamp(1, 50);
+    quotaCacheSeconds = (prefs.getInt(_kQuotaCacheSeconds) ?? 60).clamp(15, 3600);
+    quotaAutoRefresh = prefs.getBool(_kQuotaAutoRefresh) ?? true;
+    _restartQuotaAutoRefreshTimer();
     final usageRaw = prefs.getString(_kModelUsage);
     if (usageRaw != null && usageRaw.isNotEmpty) {
       try {
@@ -1654,21 +1664,81 @@ class CodexClient extends ChangeNotifier {
   Map<String, dynamic>? getCachedHostQuota(String hostId) =>
       _hostQuotaCache[hostId];
 
+  int? getCachedHostQuotaAgeSeconds(String hostId) {
+    final at = _hostQuotaCachedAt[hostId];
+    if (at == null) return null;
+    return DateTime.now().difference(at).inSeconds.clamp(0, 86400);
+  }
+
+  Future<void> setQuotaCacheSeconds(int seconds) async {
+    final clamped = seconds.clamp(15, 3600);
+    if (quotaCacheSeconds == clamped) return;
+    quotaCacheSeconds = clamped;
+    _restartQuotaAutoRefreshTimer();
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kQuotaCacheSeconds, clamped);
+  }
+
+  Future<void> setQuotaAutoRefresh(bool enabled) async {
+    if (quotaAutoRefresh == enabled) return;
+    quotaAutoRefresh = enabled;
+    _restartQuotaAutoRefreshTimer();
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kQuotaAutoRefresh, enabled);
+  }
+
+  void _restartQuotaAutoRefreshTimer() {
+    _quotaAutoRefreshTimer?.cancel();
+    _quotaAutoRefreshTimer = null;
+    if (!quotaAutoRefresh || _disposed) return;
+    _quotaAutoRefreshTimer = Timer.periodic(
+      Duration(seconds: quotaCacheSeconds),
+      (_) {
+        if (_disposed || demoMode || !isConnected) return;
+        for (final h in hosts.values) {
+          if (h.online) {
+            unawaited(fetchHostQuota(h.id).catchError((_) => <String, dynamic>{}));
+          }
+        }
+      },
+    );
+  }
+
   Future<Map<String, dynamic>> fetchHostQuota(
     String hostId, {
     bool force = false,
-  }) async {
-    if (!force && _hostQuotaCache.containsKey(hostId)) {
-      return _hostQuotaCache[hostId]!;
+  }) {
+    if (!force) {
+      final cached = _hostQuotaCache[hostId];
+      final cachedAt = _hostQuotaCachedAt[hostId];
+      if (cached != null &&
+          cachedAt != null &&
+          DateTime.now().difference(cachedAt).inSeconds < quotaCacheSeconds) {
+        return Future.value(cached);
+      }
     }
-    final res = await request(
-      hostId,
-      'quota.get',
-      {'force': force},
-      timeout: const Duration(seconds: 12),
-    );
-    _hostQuotaCache[hostId] = res;
-    return res;
+    final inFlight = _hostQuotaInFlight[hostId];
+    if (inFlight != null) return inFlight;
+    final future = () async {
+      try {
+        final res = await request(
+          hostId,
+          'quota.get',
+          {'force': force},
+          timeout: const Duration(seconds: 12),
+        );
+        _hostQuotaCache[hostId] = res;
+        _hostQuotaCachedAt[hostId] = DateTime.now();
+        notifyListeners();
+        return res;
+      } finally {
+        _hostQuotaInFlight.remove(hostId);
+      }
+    }();
+    _hostQuotaInFlight[hostId] = future;
+    return future;
   }
 
   Future<List<Map<String, dynamic>>> fetchHostProviders(
@@ -2615,6 +2685,8 @@ class CodexClient extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _quotaAutoRefreshTimer?.cancel();
+    _quotaAutoRefreshTimer = null;
     _closeAll();
     super.dispose();
   }

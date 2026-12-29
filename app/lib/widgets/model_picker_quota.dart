@@ -28,7 +28,22 @@ class _ModelPickerQuotaState extends State<ModelPickerQuota> {
   void initState() {
     super.initState();
     _quota = widget.client.getCachedHostQuota(widget.hostId);
+    widget.client.addListener(_onClientUpdate);
     unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    widget.client.removeListener(_onClientUpdate);
+    super.dispose();
+  }
+
+  void _onClientUpdate() {
+    if (!mounted) return;
+    final latest = widget.client.getCachedHostQuota(widget.hostId);
+    if (latest != null && !identical(latest, _quota)) {
+      setState(() => _quota = latest);
+    }
   }
 
   @override
@@ -104,6 +119,19 @@ class _ModelPickerQuotaState extends State<ModelPickerQuota> {
                   const Text(
                     '更新失败 · 上次数据',
                     style: TextStyle(color: Color(0xFFFBBF24), fontSize: 10),
+                  )
+                else if (widget.client.getCachedHostQuotaAgeSeconds(widget.hostId) != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 2),
+                    child: Text(
+                      () {
+                        final age = widget.client.getCachedHostQuotaAgeSeconds(widget.hostId)!;
+                        if (age < 5) return '刚刚';
+                        if (age < 60) return '${age}s前';
+                        return '${age ~/ 60}m前';
+                      }(),
+                      style: const TextStyle(color: Color(0xFF71717A), fontSize: 10),
+                    ),
                   ),
                 if (windows.length > 2)
                   IconButton(

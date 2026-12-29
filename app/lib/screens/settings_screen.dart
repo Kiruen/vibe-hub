@@ -776,6 +776,56 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     ],
                                   ),
                                 ),
+                                const Divider(color: Color(0xFF232328), height: 1),
+                                SwitchListTile(
+                                  dense: true,
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                                  title: const Text(
+                                    '后台自动查询额度',
+                                    style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 13),
+                                  ),
+                                  subtitle: const Text(
+                                    '按缓存周期自动更新在线主机额度，打开模型面板即看',
+                                    style: TextStyle(color: Color(0xFF71717A), fontSize: 11),
+                                  ),
+                                  value: widget.client.quotaAutoRefresh,
+                                  activeThumbColor: const Color(0xFF2DD4BF),
+                                  onChanged: (v) async {
+                                    await widget.client.setQuotaAutoRefresh(v);
+                                    if (mounted) setState(() {});
+                                  },
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                                  child: Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                    children: [
+                                      const Text(
+                                        '额度缓存时间',
+                                        style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                      ),
+                                      for (final entry in const <int, String>{
+                                        30: '30秒',
+                                        60: '1分钟',
+                                        120: '2分钟',
+                                        300: '5分钟',
+                                        600: '10分钟',
+                                      }.entries)
+                                        ChoiceChip(
+                                          label: Text(entry.value, style: const TextStyle(fontSize: 11)),
+                                          visualDensity: VisualDensity.compact,
+                                          selected: widget.client.quotaCacheSeconds == entry.key,
+                                          selectedColor: const Color(0xFF2DD4BF).withValues(alpha: 0.2),
+                                          onSelected: (_) async {
+                                            await widget.client.setQuotaCacheSeconds(entry.key);
+                                            if (mounted) setState(() {});
+                                          },
+                                        ),
+                                    ],
+                                  ),
+                                ),
                                 Padding(
                                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                                   child: Wrap(
