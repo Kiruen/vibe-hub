@@ -25,6 +25,26 @@ class LiveQuery {
         .isEmpty;
   }
 
+  // Parse the requested entity separately from conversational fillers. Match
+  // against the in-scope project catalogue, never against outgoing messages.
+  static String? projectName(String input) {
+    final s = compact(input);
+    final match = RegExp(
+      r'^(?:我)?(?:那个|这个)?(.{2,40}?)的?(?:项目|app|应用|客户端|手机端)(?:帮我看一下)?(?:最新)?(?:怎么样了?|如何了?|进度|进展|情况)?$',
+    ).firstMatch(s);
+    if (match != null &&
+        !['那个', '这个', '我那个', '我这个'].contains(match[1]) &&
+        !RegExp(r'^(?:发送|打开|关闭|删除|停止|取消|切换|折叠|展开|退出|重命名)').hasMatch(s)) {
+      return match[1];
+    }
+    if (RegExp(
+      r'^(?:我)?(?:那个|这个)?(?:app|应用|客户端|手机端)(?:的)?(?:怎么样了?|如何了?|进度|进展|情况)$',
+    ).hasMatch(s)) {
+      return 'app';
+    }
+    return null;
+  }
+
   static String describeQuota(Map data, String s) {
     final v = data['codex'];
     if (v is! Map) return '没查到Codex额度';

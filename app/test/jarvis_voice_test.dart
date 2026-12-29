@@ -11,6 +11,14 @@ import 'package:vibe_hub/services/codex_client.dart';
 
 class _DelayedNls extends NlsStream {
   _DelayedNls(super.client);
+  Completer<void>? handshake;
+  final received = <int>[];
+  @override
+  bool audio(Uint8List frame) {
+    received.add(frame.first);
+    return true;
+  }
+
   final ack = Completer<bool>();
   late void Function(String) update;
   late void Function(String) finalized;
@@ -23,6 +31,7 @@ class _DelayedNls extends NlsStream {
   }) async {
     update = partial;
     finalized = sentence;
+    if (handshake != null) await handshake!.future;
     await ready();
   }
 
@@ -71,6 +80,97 @@ void main() {
     },
   );
 
+  for (final delay in [0, 60, 180, 320, 580, 810, 950, 1100, 1250, 1900]) {
+    for (var frames = 1; frames <= 20; frames++) {
+      testWidgets('sparse PTT: ${delay}ms handshake, $frames frames', (
+        tester,
+      ) async {
+        session.dispose();
+        final c = CodexClient();
+        final fake = _DelayedNls(c)..handshake = Completer<void>();
+        session = JarvisSession(c, stream: fake);
+        await session.init();
+        session.tts = 'mute';
+        session.asr = 'nls';
+        session.d.ai.provider = 'custom';
+        await session.startPushToTalk();
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(methods, contains('pcmStart'));
+        final timer = Timer(
+          Duration(milliseconds: delay),
+          () => fake.handshake!.complete(),
+        );
+        for (var i = 0; i < frames; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+          await session.event(
+            MethodCall('pcm', Uint8List(3200)..first = i + 1),
+          );
+        }
+        final result = session.finishPushToTalk();
+        await tester.pump(const Duration(milliseconds: 160));
+        expect(methods, contains('pcmStop'));
+        final late = delay >= frames * 100 + 1360;
+        if (late) await tester.pump(const Duration(milliseconds: 1200));
+        if (timer.isActive)
+          await tester.pump(
+            Duration(
+              milliseconds: delay - frames * 100 - 160 - (late ? 1200 : 0),
+            ),
+          );
+        await tester.pump();
+        if (!late) {
+          fake.finalized('多少项目正在运行？');
+          fake.ack.complete(true);
+        }
+        await tester.pump();
+        await result;
+        expect(
+          fake.received,
+          late ? isEmpty : List.generate(frames, (i) => i + 1),
+        );
+        expect(session.log.where((r) => r.$1 == '我'), hasLength(late ? 0 : 1));
+        expect(session.active, isFalse);
+        session.dispose();
+        c.dispose();
+      });
+    }
+  }
+
+  for (final mode in ['silence', 'failure', 'cancel']) {
+    testWidgets('PTT $mode never dispatches a stale phrase', (tester) async {
+      session.dispose();
+      final c = CodexClient();
+      final fake = _DelayedNls(c);
+      if (mode == 'cancel') fake.handshake = Completer<void>();
+      session = JarvisSession(c, stream: fake);
+      await session.init();
+      session.asr = 'nls';
+      session.tts = 'mute';
+      await session.startPushToTalk();
+      await tester.pump(const Duration(milliseconds: 1));
+      await session.event(
+        MethodCall('pcm', Uint8List(9600)..first = mode == 'silence' ? 0 : 5),
+      );
+      if (mode == 'cancel') {
+        session.cancelPushToTalk();
+        fake.handshake!.complete();
+        await tester.pump();
+        expect(fake.received, isEmpty);
+      } else {
+        fake.finalized('多少项目正在运行');
+        if (mode == 'failure') session.nlsFailed('disconnected');
+        final result = session.finishPushToTalk();
+        fake.ack.complete(true);
+        await tester.pump(const Duration(milliseconds: 200));
+        await result;
+        expect(session.status, contains(mode == 'silence' ? '没收到声音' : '连接断了'));
+      }
+      expect(session.log, isEmpty);
+      expect(methods, isNot(contains('listen')));
+      session.dispose();
+      c.dispose();
+    });
+  }
   for (final ok in [true, false]) {
     testWidgets(
       'PTT never submits a partial before the stream acknowledgement: $ok',
@@ -85,7 +185,7 @@ void main() {
         session.d.ai.provider = 'custom';
         await session.startPushToTalk();
         await tester.pump(const Duration(milliseconds: 1));
-        expect(methods,contains('pcmStart'));
+        expect(methods, contains('pcmStart'));
         fake.update('多少项目正在运？');
         final result = session.finishPushToTalk();
         await tester.pump(const Duration(milliseconds: 700));

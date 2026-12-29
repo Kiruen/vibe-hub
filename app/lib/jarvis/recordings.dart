@@ -127,6 +127,35 @@ class VoiceClips {
     return _files();
   }
 
+  // Only for a private, local diagnostic build. Never log text, paths or PCM.
+  Future<List<String>> diagnostics() async {
+    final out = <String>[];
+    final items = await files();
+    out.add('clips=${items.length}');
+    for (final file in items.take(16)) {
+      final bytes = await file.readAsBytes();
+      if (bytes.length < 46) continue;
+      final data = ByteData.sublistView(bytes);
+      var peak = 0, first = -1, last = -1;
+      for (var i = 44; i + 1 < bytes.length; i += 2) {
+        final amp = data.getInt16(i, Endian.little).abs();
+        if (amp > peak) peak = amp;
+        if (amp >= 500) {
+          if (first < 0) first = (i - 44) ~/ 32;
+          last = (i - 44) ~/ 32;
+        }
+      }
+      final time = (await file.lastModified()).toLocal().toString().substring(
+        11,
+        19,
+      );
+      out.add(
+        '$time ms=${(bytes.length - 44) ~/ 32} peak=$peak first=$first last=$last',
+      );
+    }
+    return out;
+  }
+
   File meta(File f) => File(f.path.replaceFirst(RegExp(r'\.wav$'), '.json'));
   Future<void> _delete(File f) async {
     for (final file in [f, meta(f)]) {

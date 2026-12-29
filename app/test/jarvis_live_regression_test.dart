@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vibe_hub/jarvis/dispatcher.dart';
+import 'package:vibe_hub/jarvis/live_queries.dart';
 import 'package:vibe_hub/jarvis/scope.dart';
 import '../tool/jarvis_scenarios.dart' show OutdoorRig;
 
@@ -21,6 +22,21 @@ class _Client extends OutdoorRig {
 }
 
 void main() {
+  test(
+    'spoken project status, clarification and incomplete active list',
+    () async {
+      final c = _Client();
+      addTearDown(c.dispose);
+      final d = Dispatcher(c);
+      expect(LiveQuery.projectName('那个web hub的APP啊。'), 'webhub');
+      expect(LiveQuery.projectName('那个APP项目如何了呀？'), 'app');
+      expect(await d.ask('那个APP项目如何了呀？', voice: true), contains('选哪个'));
+      expect(await d.ask('那个app2的APP啊。', voice: true), contains('app2'));
+      expect(d.decision, 'project-latest');
+      expect(await d.ask('跑的绘画吗', voice: true), contains('运行中'));
+      expect(c.sent, isEmpty);
+    },
+  );
   final cases = <String, String>{
     for (final s in [
       '查询一下用量',

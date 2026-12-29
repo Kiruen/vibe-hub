@@ -674,21 +674,32 @@ class Dispatcher {
           final name=c.hostShortLabel(h.id);
           if(!h.online)return '$name离线';
           try{
-            final data=await c.fetchHostQuota(h.id,force:s.contains('最新')||s.contains('刷新')).timeout(const Duration(seconds:4));
+            final data=await c.fetchHostQuota(h.id,force:s.contains('最新')||s.contains('刷新')).timeout(
+              voice ? const Duration(milliseconds: 1200) : const Duration(seconds: 4));
             return '$name，${LiveQuery.describeQuota(data,s)}';
           }catch(_){return '$name暂时没查到额度';}
         }));
         return replies.isEmpty?'当前范围内没有主机。':'${replies.join("。")}。';
       }
       final compact = LiveQuery.compact(q);
-      final project = RegExp(r'^(?:我)?(?:那个|这个)?(.{2,40}?)的?项目(?:帮我看一下)?(?:最新)?(?:怎么样了?|进度|进展|情况)?$').firstMatch(compact) ??
-          RegExp(r'^(?:我)?(?:那个|这个)?(app|应用|客户端|手机端)(?:的)?(?:怎么样了?|进度|进展|情况)$').firstMatch(compact);
+      if (voice && RegExp(r'^(?:还在|在|正在)?跑的(?:会话|绘画|任务|对话)$').hasMatch(compact)) {
+        decision = 'active-list';
+        return _listTasks(rows, requestedScope ?? Scope('', null, null, null),
+            countOnly: false, numberOnly: false, activeOnly: true, unreadOnly: false);
+      }
+      final project = LiveQuery.projectName(q);
       if(project!=null && LiveQuery.count(q)==null && !RegExp('运行|多少|几个|正在|所有|全部|新建|创建').hasMatch(q)){
-        final key=norm(project[1]!);
-        final term=const {'哈巴':'hub','哈布':'hub','webb':'web','应用':'app','客户端':'app','手机端':'app'}[key]??key;
-        final matches=rows.where((e)=>norm(e.project).contains(term)).toList();
+        final key=norm(project);
+        final literal = rows.any((e) => norm(e.project) == key);
+        final term=literal ? key : const {'哈巴':'hub','哈布':'hub','webb':'web','webhub':'vibehub','应用':'app','客户端':'app','手机端':'app'}[key]??key;
+        if (term.isEmpty) return '你指的是哪个项目？';
+        final visibleId = JarvisControls.of(c).visibleThread;
+        final matches=rows.where((e)=>norm(e.project).contains(term) ||
+            norm(threads[e.id]!.cwd).endsWith('${term}app')).toList();
         final exact=matches.where((e)=>norm(e.project)==term).toList();
-        final results=exact.isEmpty?matches:exact;
+        var results=exact.isEmpty?matches:exact;
+        final visibleMatch = results.where((e) => e.id == visibleId).firstOrNull;
+        if (visibleMatch != null) results = [visibleMatch];
         if(results.isEmpty) {
           decision='project-unknown';
           return term == 'app' ? '你指的是哪个 App？说个项目名就行。' : '范围里没找到这个项目，能说一下项目全名吗？';
@@ -702,9 +713,10 @@ class Dispatcher {
         }
         decision='project-latest';
         final latest=results.first;
-        final answer=await select(latest);
+        current = latest;
+        final answer=await report(latest, brief: voice);
         choices=results.take(count).toList();
-        return '${latest.project}最近的会话，$answer';
+        return visibleMatch != null ? '当前会话，$answer' : '${latest.project}最近的会话，$answer';
       }
       final countQuery=LiveQuery.count(q);
       if(countQuery!=null&&!_numberRequested(s)){
