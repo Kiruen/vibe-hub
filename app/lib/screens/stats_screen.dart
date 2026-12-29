@@ -1800,7 +1800,11 @@ class _InteractiveBarChartState extends State<_InteractiveBarChart> {
             child: Row(
               children: [
                 Text(
-                  widget.isHourly ? '${sel.label}:00' : sel.key,
+                  widget.isHourly
+                      ? '${sel.label}:00'
+                      : (sel.key.length == 13 && sel.key.contains(' ')
+                          ? '${sel.key}:00'
+                          : sel.key),
                   style: const TextStyle(
                     color: Color(0xFF2DD4BF),
                     fontSize: 12,
@@ -1913,8 +1917,9 @@ class _StackedBarPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     if (points.isEmpty) return;
-    const topPad = 20.0;
-    const bottomPad = 22.0;
+    final topPad = 20.0;
+    final hasDayMarkers = points.any((p) => p.key.length >= 13 && p.key.contains(' '));
+    final bottomPad = hasDayMarkers ? 36.0 : 22.0;
     final chartH = size.height - topPad - bottomPad;
     final maxVal = points.fold<int>(1, (m, p) => math.max(m, p.total));
     final slotW = size.width / points.length;
@@ -1928,6 +1933,12 @@ class _StackedBarPainter extends CustomPainter {
       canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
     }
 
+    final dayLinePaint = Paint()
+      ..color = const Color(0xFF2DD4BF).withValues(alpha: 0.28)
+      ..strokeWidth = 1.0;
+    final drawnDateRanges = <({double left, double right})>[];
+    String? prevDay;
+
     final hasSelection = selectedIndex != null && selectedIndex! < points.length;
     final labelStep = points.length <= 8
         ? 1
@@ -1940,6 +1951,44 @@ class _StackedBarPainter extends CustomPainter {
     final pendingLabels = <({double x, TextPainter tp, bool isSel})>[];
     for (var i = 0; i < points.length; i++) {
       final p = points[i];
+      if (hasDayMarkers && p.key.length >= 10) {
+        final day = p.key.substring(0, 10);
+        if (day != prevDay) {
+          final isBoundary = prevDay != null;
+          prevDay = day;
+          final boundaryX = slotW * i;
+          if (isBoundary) {
+            canvas.drawLine(
+              Offset(boundaryX, topPad),
+              Offset(boundaryX, topPad + chartH + 2),
+              dayLinePaint,
+            );
+          }
+          final shortDay = day.substring(5); // MM-DD
+          final dateTp = TextPainter(
+            text: TextSpan(
+              text: shortDay,
+              style: const TextStyle(
+                color: Color(0xFF5EEAD4),
+                fontSize: 9.0,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          final double dx = (boundaryX + 2.0)
+              .clamp(0.0, math.max(0.0, size.width - dateTp.width))
+              .toDouble();
+          final right = dx + dateTp.width;
+          final overlapsDate = drawnDateRanges.any(
+            (r) => dx < r.right + 6.0 && right > r.left - 6.0,
+          );
+          if (!overlapsDate) {
+            dateTp.paint(canvas, Offset(dx, topPad + chartH + 20));
+            drawnDateRanges.add((left: dx, right: right));
+          }
+        }
+      }
       final isSel = hasSelection && i == selectedIndex;
       final alpha = hasSelection && !isSel ? 0.38 : 1.0;
       final userPaint = Paint()
@@ -2001,9 +2050,12 @@ class _StackedBarPainter extends CustomPainter {
       }
 
       if (isSel || i % labelStep == 0 || i == points.length - 1) {
+        final tickText = hasDayMarkers && p.key.length == 13
+            ? '${p.key.substring(11, 13)}时'
+            : p.label;
         final tp = TextPainter(
           text: TextSpan(
-            text: p.label,
+            text: tickText,
             style: TextStyle(
               color: isSel ? Colors.white : const Color(0xFF9CA3AF),
               fontSize: 9.5,
