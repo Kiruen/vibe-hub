@@ -45,6 +45,7 @@ import { createT3CliClient } from './providers/t3_cli.mjs';
 import { createBackupManager } from './backup.mjs';
 import { createAutoCompactGuardManager } from './auto_compact_guard.mjs';
 import { createRulesEngine } from './rules_engine.mjs';
+import { aggregateItemStats, inspectGitRepos, mergeSubagents } from './thread_detail.mjs';
 
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
@@ -429,9 +430,27 @@ rulesEngine = createRulesEngine({
   onRulesChanged: broadcastRulesChanged,
 });
 
-// SQLite read-only connections to Codex Desktop databases
-const state = new DatabaseSync(join(codexHome, 'state_5.sqlite'), { readOnly: true, timeout: 1500 });
-const history = new DatabaseSync(join(codexHome, 'thread_history_1.sqlite'), { readOnly: true, timeout: 1500 });
+// SQLite read-only connections to Codex Desktop databases (retry transient open locks/races on restart)
+function openReadOnlyDbWithRetry(dbPath, { timeoutMs = 1500, attempts = 6, delayMs = 250 } = {}) {
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return new DatabaseSync(dbPath, { readOnly: true, timeout: timeoutMs });
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || '');
+      const code = Number(err?.errcode || 0);
+      const retryable = code === 14 || code === 5 || code === 6 || /unable to open|locked|busy/i.test(msg);
+      if (!retryable || i === attempts - 1) throw err;
+      Atomics.wait(sleepBuf, 0, 0, delayMs * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+
+const state = openReadOnlyDbWithRetry(join(codexHome, 'state_5.sqlite'));
+const history = openReadOnlyDbWithRetry(join(codexHome, 'thread_history_1.sqlite'));
 const app = new AppServer(codexHome);
 const projectFile = join(codexHome, '.codex-global-state.json');
 const desktopDraftDatabase = join(codexHome, '.codex-global-state.sqlite');
@@ -1024,7 +1043,8 @@ function buildActivityStats() {
       r.tokens_used = tok;
       tokensUsed += tok;
       if (tok > 0) tokenThreads++;
-      bump(providerMap, r.model_provider || 'codex', tok);
+      const normProvider = String(r.model_provider || 'codex').trim().toLowerCase() || 'codex';
+      bump(providerMap, normProvider, tok);
       if (r.model) bump(modelMap, r.model, tok);
       if (r.reasoning_effort) bump(effortMap, r.reasoning_effort, tok);
       const proj = r.cwd ? String(r.cwd).split(/[\\/]/).filter(Boolean).pop() || r.cwd : '未分类';
@@ -1049,7 +1069,7 @@ function buildActivityStats() {
         archived: r.archived === 1,
         title: (r.name || r.title || '未命名会话').slice(0, 80),
         model: r.model || '',
-        provider: r.model_provider || 'codex',
+        provider: String(r.model_provider || 'codex').trim().toLowerCase() || 'codex',
         tokens: Number(r.tokens_used) || 0,
       }));
   } catch {}
@@ -1338,10 +1358,21 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
       if (ta && tb && ta !== tb) return ta - tb;
       return 0;
     });
-    const t3ContextUsage = estimateContextUsage(mergedItems, {
+    const estimatedContext = estimateContextUsage(mergedItems, {
       model: t3.model || '',
       source: 't3-estimate',
     });
+    let t3ContextUsage = estimatedContext;
+    if (threadId.startsWith('t3:import:codex:')) {
+      const nativeId = threadId.slice('t3:import:codex:'.length);
+      try {
+        const codexRow = byId.get(nativeId);
+        const rolloutCtx = codexRow?.rollout_path ? readRolloutContext(codexRow.rollout_path) : null;
+        if (rolloutCtx && (!estimatedContext || t3.more || rolloutCtx.used >= estimatedContext.used)) {
+          t3ContextUsage = { ...rolloutCtx, source: 'codex-rollout' };
+        }
+      } catch {}
+    }
     const fakeRow = { id: threadId, cwd: t3.cwd, title: t3.title };
     return {
       thread: {
@@ -2628,6 +2659,215 @@ async function handleRequest(method, params, source, clientWs) {
       addSubscription(threadId, value, source, clientWs);
     }
     return value;
+  }
+  if (method === 'thread.details') {
+    const force = params?.force === true;
+    const isT3 = String(threadId || '').startsWith('t3:');
+    let base = null;
+    let items = [];
+    let contextUsage = null;
+    let status = 'idle';
+    let title = '';
+    let model = '';
+    let reasoningEffort = '';
+    if (isT3) {
+      const t3Details = t3Store.getThreadDetails(threadId);
+      const t3Read = t3Store.readThread(threadId);
+      if (!t3Details && !t3Read) throw new Error('本机没有找到该 T3 会话');
+      items = Array.isArray(t3Read?.items) ? t3Read.items : [];
+      for (const ov of threadProviderOverlays.get(threadId) ?? []) items.push(ov);
+      title = t3Read?.title || '';
+      model = t3Read?.model || '';
+      reasoningEffort = t3Read?.reasoningEffort || '';
+      status = t3Read?.status === 'active' || isAnyCliRunning(threadId) ? 'active' : 'idle';
+      const est = estimateContextUsage(items, { model, source: 't3-estimate' });
+      contextUsage = est;
+      if (threadId.startsWith('t3:import:codex:')) {
+        try {
+          const codexRow = byId.get(threadId.slice('t3:import:codex:'.length));
+          const rolloutCtx = codexRow?.rollout_path ? readRolloutContext(codexRow.rollout_path) : null;
+          if (rolloutCtx && (!est || t3Read?.more || rolloutCtx.used >= est.used)) {
+            contextUsage = { ...rolloutCtx, source: 'codex-rollout' };
+          }
+        } catch {}
+      }
+      const cwd = t3Details?.cwd || t3Read?.cwd || '';
+      const repos = await inspectGitRepos(cwd, { force });
+      const itemSubagents = items
+        .filter((it) => it?.kind === 'subagent')
+        .map((it) => ({
+          id: it.subagent?.id || it.id,
+          title: it.subagent?.role || it.title || '子代理',
+          driver: it.subagent?.driver || t3Details?.provider || 't3',
+          status: it.status || 'completed',
+          childThreadId: it.subagent?.childThreadId || '',
+          prompt: it.subagent?.prompt || it.detail || '',
+          result: it.subagent?.result || '',
+          startedAt: it.subagent?.startedAt || it.createdAt || 0,
+          completedAt: it.subagent?.completedAt || 0,
+          durationSec: it.subagent?.durationSec || 0,
+        }));
+      const subagents = mergeSubagents(t3Details?.subagents || [], itemSubagents);
+      let parent = t3Details?.lineage?.parent || null;
+      if (!parent && t3Read?.forkedFrom?.threadId) {
+        parent = {
+          threadId: t3Read.forkedFrom.threadId,
+          title: t3Read.forkedFrom.title || '父对话',
+          relationship: 'fork',
+        };
+      }
+      const stats = aggregateItemStats(items);
+      base = {
+        threadId,
+        title,
+        provider: t3Details?.provider || t3Read?.provider || 'antigravity',
+        runtimeMode: t3Details?.runtimeMode || '',
+        interactionMode: t3Details?.interactionMode || '',
+        model,
+        reasoningEffort,
+        status,
+        branch: t3Details?.branch || '',
+        worktreePath: t3Details?.worktreePath || '',
+        projectTitle: t3Details?.projectTitle || '',
+        cwd,
+        repos,
+        contextUsage,
+        pullRequests: t3Details?.pullRequests || [],
+        issues: t3Details?.issues || [],
+        lineage: { parent },
+        subagents,
+        sideChats: t3Details?.sideChats || [],
+        stats: {
+          ...stats,
+          subagents: Math.max(stats.subagents, subagents.length),
+          activeSubagents: Math.max(
+            stats.activeSubagents,
+            subagents.filter((s) => s.status === 'inProgress').length,
+          ),
+        },
+        totalLoadedItems: items.length,
+      };
+    } else {
+      const row = getRow(threadId);
+      const records = page(threadId, Number.MAX_SAFE_INTEGER);
+      const prefix = threadOverlayMeta.get(threadId)?.prefix || [];
+      items = [...prefix, ...records.items];
+      for (const ov of threadProviderOverlays.get(threadId) ?? []) items.push(ov);
+      const ovMeta = threadOverlayMeta.get(threadId);
+      const lastProv = threadLastProvider.get(threadId) || ovMeta?.provider || 'codex';
+      const isOvProv = isCliOverlayProvider(lastProv);
+      title = threadTitle(row);
+      model = (isOvProv ? ovMeta?.model : row.model) || '';
+      reasoningEffort = (isOvProv ? ovMeta?.reasoningEffort : row.reasoning_effort) || '';
+      status = row.archived ? 'archived' : isThreadActive(threadId) ? 'active' : 'idle';
+      const rolloutCtx = row.rollout_path ? readRolloutContext(row.rollout_path) : null;
+      contextUsage =
+        (!isOvProv && rolloutCtx) ||
+        estimateContextUsage(items, { model, source: isOvProv ? `${lastProv}-estimate` : 'codex-estimate' });
+      const cwd = row.cwd || '';
+      const repos = await inspectGitRepos(cwd, { force });
+      const itemSubagents = items
+        .filter((it) => it?.kind === 'subagent')
+        .map((it) => ({
+          id: it.subagent?.id || it.id,
+          title: it.subagent?.role || it.title || '子代理',
+          driver: it.subagent?.driver || lastProv || 'codex',
+          status: it.status || 'completed',
+          childThreadId: it.subagent?.childThreadId || '',
+          prompt: it.subagent?.prompt || it.detail || '',
+          result: it.subagent?.result || '',
+          startedAt: it.subagent?.startedAt || it.createdAt || 0,
+          completedAt: it.subagent?.completedAt || 0,
+          durationSec: it.subagent?.durationSec || 0,
+        }));
+      const childSubagents = [];
+      const sideChats = [];
+      if (threadColumns.has('attached_thread_parent_id')) {
+        try {
+          const childRows = state
+            .prepare(
+              'SELECT id, title, name, model_provider, updated_at, agent_nickname, agent_role FROM threads WHERE attached_thread_parent_id = ? ORDER BY updated_at DESC LIMIT 40',
+            )
+            .all(threadId);
+          for (const c of childRows) {
+            const cid = String(c.id || '');
+            const cTitle = String(c.agent_nickname || c.agent_role || c.name || c.title || '子会话').slice(0, 120);
+            if (c.agent_nickname || c.agent_role) {
+              childSubagents.push({
+                id: cid,
+                title: cTitle,
+                driver: String(c.model_provider || 'codex').toLowerCase(),
+                status: isThreadActive(cid) ? 'inProgress' : 'completed',
+                childThreadId: cid,
+                prompt: '',
+                result: '',
+                startedAt: toSeconds(c.updated_at),
+                completedAt: 0,
+                durationSec: 0,
+              });
+            } else {
+              sideChats.push({
+                threadId: cid,
+                title: cTitle,
+                provider: String(c.model_provider || 'codex').toLowerCase(),
+                status: isThreadActive(cid) ? 'active' : 'idle',
+                relationship: 'child',
+                updatedAt: toSeconds(c.updated_at),
+              });
+            }
+          }
+        } catch {}
+      }
+      const subagents = mergeSubagents(childSubagents, itemSubagents);
+      let parent = null;
+      if (ovMeta?.forkedFrom?.threadId) {
+        parent = {
+          threadId: ovMeta.forkedFrom.threadId,
+          title: ovMeta.forkedFrom.title || '父对话',
+          relationship: 'fork',
+        };
+      } else if (threadColumns.has('attached_thread_parent_id') && row.attached_thread_parent_id) {
+        const pRow = byId.get(row.attached_thread_parent_id);
+        parent = {
+          threadId: String(row.attached_thread_parent_id),
+          title: pRow ? threadTitle(pRow) : '父对话',
+          relationship: 'parent',
+        };
+      }
+      const stats = aggregateItemStats(items);
+      const projTitle = cwd ? String(cwd).split(/[\\/]/).filter(Boolean).pop() || '' : '';
+      base = {
+        threadId,
+        title,
+        provider: lastProv,
+        runtimeMode: '',
+        interactionMode: '',
+        model,
+        reasoningEffort,
+        status,
+        branch: repos[0]?.branch || '',
+        worktreePath: '',
+        projectTitle: projTitle,
+        cwd,
+        repos,
+        contextUsage,
+        pullRequests: [],
+        issues: [],
+        lineage: { parent },
+        subagents,
+        sideChats,
+        stats: {
+          ...stats,
+          subagents: Math.max(stats.subagents, subagents.length),
+          activeSubagents: Math.max(
+            stats.activeSubagents,
+            subagents.filter((s) => s.status === 'inProgress').length,
+          ),
+        },
+        totalLoadedItems: items.length,
+      };
+    }
+    return base;
   }
   if (method === 'thread.interrupt') {
     const prevToken = agyActiveTurnToken.get(threadId);

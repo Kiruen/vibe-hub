@@ -55,18 +55,19 @@ class VibeFloatingBallOverlay(
     private var snapAnimator: ValueAnimator? = null
     private var ballOrbit: TaskOrbit? = null
     private var panelOrbit: TaskOrbit? = null
-    private val orbitAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
-        duration = 2800L
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener {
-            val now = SystemClock.uptimeMillis()
-            // Cap overlay orbit redraws to ~24 FPS (cuts 120Hz GPU/compositor work by ~80%)
-            if (now - lastOrbitFrameMs < 40L) return@addUpdateListener
-            lastOrbitFrameMs = now
-            val angle = it.animatedValue as Float
-            ballOrbit?.angle = angle
-            panelOrbit?.angle = angle
+    private var orbitRunning = false
+    private var orbitAngle = 0f
+    private val orbitTickRunnable = object : Runnable {
+        override fun run() {
+            if (!orbitRunning || !screenInteractive || ballView == null) {
+                orbitRunning = false
+                return
+            }
+            // ~15 FPS (66ms) instead of a 120Hz ValueAnimator firing VSync callbacks continuously
+            orbitAngle = (orbitAngle + 8.5f) % 360f
+            ballOrbit?.angle = orbitAngle
+            panelOrbit?.angle = orbitAngle
+            handler.postDelayed(this, 66L)
         }
     }
     private var holdCancelledBySlide = false
@@ -74,7 +75,6 @@ class VibeFloatingBallOverlay(
     private var jarvisRecording = false
     private var jarvisStateLabel = ""
     private var screenInteractive = true
-    private var lastOrbitFrameMs = 0L
 
     private var lastSnapshot: Map<*, *> = emptyMap<Any, Any>()
 
@@ -255,7 +255,7 @@ class VibeFloatingBallOverlay(
         jarvisRecording = false
         holdCancelledBySlide = false
         snapAnimator?.cancel()
-        orbitAnimator.cancel()
+        stopOrbitLoop()
         collapsePanel()
         dismissRing()
         ballView?.let { runCatching { wm.removeViewImmediate(it) } }
@@ -275,7 +275,7 @@ class VibeFloatingBallOverlay(
         if (screenInteractive == interactive) return
         screenInteractive = interactive
         if (!interactive) {
-            orbitAnimator.cancel()
+            stopOrbitLoop()
             snapAnimator?.cancel()
             cancelTimers()
             val wasHold = gesture.state == FloatingBallPressGesture.State.HOLD_ACTIVE || jarvisRecording
@@ -925,13 +925,23 @@ class VibeFloatingBallOverlay(
         renderPanelContent()
     }
 
+    private fun stopOrbitLoop() {
+        orbitRunning = false
+        handler.removeCallbacks(orbitTickRunnable)
+    }
+
     private fun updateTaskOrbit(running: Boolean) {
         ballOrbit?.running = running
         panelOrbit?.running = running
-        val animate = running && screenInteractive &&
+        val animate = running && screenInteractive && ballView != null &&
             (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())
-        if (animate && !orbitAnimator.isStarted) orbitAnimator.start()
-        if (!animate && orbitAnimator.isStarted) orbitAnimator.cancel()
+        if (animate && !orbitRunning) {
+            orbitRunning = true
+            handler.removeCallbacks(orbitTickRunnable)
+            handler.post(orbitTickRunnable)
+        } else if (!animate && orbitRunning) {
+            stopOrbitLoop()
+        }
     }
 
     private inner class TaskOrbit(private val corner: Float?) : Drawable() {

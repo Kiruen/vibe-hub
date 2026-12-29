@@ -158,12 +158,19 @@ class _ModelPickerQuotaState extends State<ModelPickerQuota> {
                   tooltip: '刷新额度',
                   iconSize: 16,
                   visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(width: 28, height: 28),
                   color: const Color(0xFFA1A1AA),
                   onPressed: _loading ? null : () => _load(force: true),
                   icon: _loading
                       ? const SizedBox.square(
-                          dimension: 13,
-                          child: CircularProgressIndicator(strokeWidth: 1.5),
+                          dimension: 12,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.5,
+                            valueColor: AlwaysStoppedAnimation<Color>(
+                              Color(0xFFA1A1AA),
+                            ),
+                          ),
                         )
                       : const Icon(Icons.refresh_rounded),
                 ),

@@ -217,7 +217,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
                  't:' || turn_item_id
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ?
-            AND type IN ('reasoning', 'command_execution', 'dynamic_tool', 'file_change', 'web_search', 'file_search', 'error')
+            AND type IN ('reasoning', 'command_execution', 'dynamic_tool', 'file_change', 'web_search', 'file_search', 'subagent', 'error')
         )
         SELECT * FROM timeline WHERE (sort_key, item_key) < (?, ?)
         ORDER BY sort_key DESC, item_key DESC LIMIT ?
@@ -524,7 +524,41 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           ti.status === 'running' || ti.status === 'in_progress' || ti.status === 'waiting'
             ? 'inProgress'
             : (ti.status === 'failed' || ti.status === 'error' ? 'failed' : 'completed');
-        if (tType === 'error') {
+        if (tType === 'subagent') {
+          const startedAt = toEpochSec(p.startedAt || p.createdAt || ti.updated_at);
+          const completedAt = toEpochSec(p.completedAt || (tStatus !== 'inProgress' ? ti.updated_at : ''));
+          const durationSec = startedAt > 0 && completedAt >= startedAt ? completedAt - startedAt : 0;
+          const rawChildId = String(p.childThreadId || '').trim();
+          const role = String(p.title || p.role || '子代理').trim().slice(0, 120);
+          const prompt = String(p.prompt || '').trim();
+          const resultText = typeof p.result === 'string'
+            ? p.result.trim()
+            : (p.result && typeof p.result === 'object' ? JSON.stringify(p.result).slice(0, 1200) : '');
+          timeline.push({
+            order: order.get(ti.item_key),
+            item: {
+              id: String(ti.turn_item_id),
+              kind: 'subagent',
+              title: role,
+              text: prompt ? prompt.slice(0, 240) : role,
+              detail: [prompt, resultText].filter(Boolean).join('\n\n').slice(0, 2000),
+              status: tStatus,
+              createdAt: startedAt || toEpochSec(ti.updated_at),
+              provider: String(p.driver || p.providerInstanceId || row.default_provider || 'antigravity'),
+              subagent: {
+                id: String(p.subagentId || ti.turn_item_id),
+                childThreadId: rawChildId ? (rawChildId.startsWith('t3:') ? rawChildId : `t3:${rawChildId}`) : '',
+                driver: String(p.driver || p.providerInstanceId || row.default_provider || ''),
+                role,
+                prompt: prompt.slice(0, 2000),
+                result: resultText.slice(0, 2000),
+                startedAt,
+                completedAt,
+                durationSec,
+              },
+            },
+          });
+        } else if (tType === 'error') {
           const errTitle = String(p.title || '运行失败').trim();
           const errMsg = String(p.failure?.message || p.message || p.error || '').trim();
           const errCode = p.failure?.code ? `错误码: ${p.failure.code}` : '';
@@ -1024,5 +1058,113 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  return { listThreads, findThreadByNativeId, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
+  function getThreadDetails(prefixedId) {
+    if (!ensureDb()) return null;
+    const rawId = String(prefixedId || '').replace(/^t3:/, '');
+    if (!rawId) return null;
+    try {
+      const row = threadStmt.get(rawId);
+      if (!row) return null;
+      let tp = {};
+      try { tp = JSON.parse(row.payload_json || '{}'); } catch {}
+      const activeStarts = getActiveThreadStarts();
+      const subagents = [];
+      try {
+        const subRows = db.prepare(`
+          SELECT s.subagent_id, s.child_thread_id, s.provider, s.driver, s.status,
+                 s.started_at, s.completed_at, s.updated_at, s.payload_json,
+                 (SELECT COUNT(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = s.child_thread_id) AS msg_cnt,
+                 (SELECT COUNT(*) FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = s.child_thread_id) AS item_cnt
+          FROM orchestration_v2_projection_subagents s
+          WHERE s.thread_id = ?
+          ORDER BY COALESCE(s.completed_at, s.started_at, s.updated_at) DESC
+          LIMIT 60
+        `).all(rawId);
+        for (const s of subRows) {
+          let sp = {};
+          try { sp = JSON.parse(s.payload_json || '{}'); } catch {}
+          const rawSt = String(s.status || sp.status || '').toLowerCase();
+          const st = ['running', 'in_progress', 'starting', 'waiting', 'queued', 'pending'].includes(rawSt)
+            ? 'inProgress'
+            : (['failed', 'error', 'cancelled', 'interrupted'].includes(rawSt) ? 'failed' : 'completed');
+          const startedAt = toEpochSec(s.started_at || sp.startedAt);
+          const completedAt = toEpochSec(s.completed_at || sp.completedAt);
+          const durationSec = startedAt > 0 && completedAt >= startedAt ? completedAt - startedAt : 0;
+          const childRaw = String(s.child_thread_id || sp.childThreadId || '').trim();
+          const resultText = typeof sp.result === 'string'
+            ? sp.result.trim()
+            : (sp.result && typeof sp.result === 'object' ? JSON.stringify(sp.result).slice(0, 1500) : '');
+          subagents.push({
+            id: String(s.subagent_id || ''),
+            title: String(sp.title || '子代理').slice(0, 120),
+            driver: String(s.driver || sp.driver || s.provider || ''),
+            status: st,
+            childThreadId: childRaw ? (childRaw.startsWith('t3:') ? childRaw : `t3:${childRaw}`) : '',
+            prompt: String(sp.prompt || '').slice(0, 2000),
+            result: resultText.slice(0, 2000),
+            startedAt,
+            completedAt,
+            durationSec,
+            messageCount: Number(s.msg_cnt) || 0,
+            itemCount: Number(s.item_cnt) || 0,
+          });
+        }
+      } catch {}
+      const sideChats = [];
+      try {
+        const childRows = db.prepare(`
+          SELECT thread_id, title, default_provider, updated_at,
+                 json_extract(payload_json, '$.lineage.relationshipToParent') AS rel
+          FROM orchestration_v2_projection_threads
+          WHERE deleted_at IS NULL AND archived_at IS NULL
+            AND json_extract(payload_json, '$.lineage.parentThreadId') = ?
+            AND COALESCE(json_extract(payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+          ORDER BY updated_at DESC
+          LIMIT 25
+        `).all(rawId);
+        for (const c of childRows) {
+          const cid = String(c.thread_id);
+          sideChats.push({
+            threadId: cid.startsWith('t3:') ? cid : `t3:${cid}`,
+            title: String(c.title || '子会话').slice(0, 150),
+            provider: String(c.default_provider || 'antigravity'),
+            status: activeStarts.has(cid) ? 'active' : 'idle',
+            relationship: String(c.rel || 'fork'),
+            updatedAt: toEpochSec(c.updated_at),
+          });
+        }
+      } catch {}
+      const ff = tp?.forkedFrom;
+      const lin = tp?.lineage;
+      const rawParentId = String(
+        ff?.threadId || (lin?.relationshipToParent === 'fork' || lin?.relationshipToParent === 'subagent' ? lin?.parentThreadId : '') || '',
+      ).trim();
+      const parent = rawParentId
+        ? {
+            threadId: rawParentId.startsWith('t3:') ? rawParentId : `t3:${rawParentId}`,
+            title: String(row.parent_title || '父对话').slice(0, 150),
+            relationship: String(lin?.relationshipToParent || (ff ? 'fork' : 'parent')),
+          }
+        : null;
+      return {
+        provider: String(row.default_provider || 'antigravity'),
+        runtimeMode: String(tp?.runtimeMode || ''),
+        interactionMode: String(tp?.interactionMode || ''),
+        branch: String(tp?.branch || ''),
+        worktreePath: String(tp?.worktreePath || ''),
+        projectTitle: String(row.project_title || ''),
+        cwd: String(row.workspace_root || ''),
+        pullRequests: Array.isArray(tp?.pullRequests) ? tp.pullRequests : (tp?.linkedPullRequest ? [tp.linkedPullRequest] : []),
+        issues: Array.isArray(tp?.issues) ? tp.issues : [],
+        lineage: { parent },
+        subagents,
+        sideChats,
+      };
+    } catch (err) {
+      logReadError('getThreadDetails', err);
+      return null;
+    }
+  }
+
+  return { listThreads, findThreadByNativeId, readThread, getThreadDetails, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
 }

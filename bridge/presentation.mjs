@@ -247,6 +247,7 @@ export function toMobileItem(item, hint, onMediaPath) {
   let parsedChanges = null;
   let totalAdditions = 0;
   let totalDeletions = 0;
+  let subagentMeta = null;
 
   switch (item.type) {
     case 'userMessage': {
@@ -438,6 +439,51 @@ export function toMobileItem(item, hint, onMediaPath) {
       detail = q;
       break;
     }
+    case 'subAgentActivity': {
+      const rawKind = String(item.kind || '').trim().toLowerCase();
+      const agentThreadId = String(item.agentThreadId || item.childThreadId || '').trim();
+      const agentPath = String(item.agentPath || '').trim();
+      const role = agentPath ? basename(agentPath) : (item.title || item.role || '子代理');
+      kind = 'subagent';
+      title = role;
+      text = rawKind === 'completed' ? `${role} · 已完成` : rawKind === 'failed' ? `${role} · 失败` : `${role} · 已启动`;
+      detail = agentPath ? `路径: ${agentPath}` : '';
+      subagentMeta = {
+        id: String(agentThreadId || item.id || ''),
+        childThreadId: agentThreadId,
+        driver: 'codex',
+        role,
+        prompt: String(item.prompt || '').slice(0, 1200),
+        result: String(item.result || '').slice(0, 1200),
+        startedAt: 0,
+        completedAt: 0,
+        durationSec: 0,
+      };
+      break;
+    }
+    case 'collabAgentToolCall': {
+      const toolName = String(item.tool || '').trim().toLowerCase();
+      const receivers = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.filter(Boolean).map(String) : [];
+      if (toolName === 'wait' && !receivers.length) return null;
+      kind = 'subagent';
+      const firstChild = receivers[0] || '';
+      const role = String(item.title || item.agentName || (toolName === 'spawn_agent' ? '子代理任务' : `协作 · ${toolName || 'agent'}`));
+      title = role;
+      text = String(item.prompt || role).slice(0, 240);
+      detail = String(item.prompt || '').slice(0, 1600);
+      subagentMeta = {
+        id: String(firstChild || item.id || ''),
+        childThreadId: firstChild,
+        driver: 'codex',
+        role,
+        prompt: String(item.prompt || '').slice(0, 1600),
+        result: '',
+        startedAt: 0,
+        completedAt: 0,
+        durationSec: 0,
+      };
+      break;
+    }
     case 'contextCompaction':
       kind = 'system';
       text = '已整理上下文';
@@ -477,6 +523,9 @@ export function toMobileItem(item, hint, onMediaPath) {
     result.additions = totalAdditions;
     result.deletions = totalDeletions;
   }
+  if (subagentMeta) {
+    result.subagent = subagentMeta;
+  }
   return result;
 }
 
@@ -490,6 +539,8 @@ export const visibleItemTypes = [
   'mcpToolCall',
   'dynamicToolCall',
   'webSearch',
+  'subAgentActivity',
+  'collabAgentToolCall',
   'contextCompaction',
 ];
 

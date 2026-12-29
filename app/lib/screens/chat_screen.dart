@@ -30,6 +30,7 @@ import '../widgets/mention_picker.dart';
 import '../widgets/meta_sheets.dart';
 import '../widgets/model_picker_quota.dart';
 import '../widgets/rich_markdown.dart';
+import '../widgets/thread_detail_sheet.dart';
 
 /// Extracts an embedded reasoning-effort suffix such as `-xhigh` from model slugs
 /// like `gemini-helium-xhigh` or `claude-opus-5-5-high`.
@@ -499,6 +500,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   final List<ChatItem> _items = [];
   List<ChatItem> _queuedItems = [];
+  int _queuePollTicks = 0;
   bool _queueLoading = false;
   bool _queueSupported = true;
   bool _queueCanStart = false;
@@ -711,7 +713,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           !_isRouteCurrent) {
         return;
       }
-      unawaited(_refreshQueue());
+      _queuePollTicks++;
+      // Poll queue every 2s when active or items are queued; throttle to 12s when idle to save battery.
+      if (_status == 'active' || _queuedItems.isNotEmpty || _queuePollTicks % 6 == 0) {
+        unawaited(_refreshQueue());
+      }
       if (_status == 'active') {
         _emptyResyncTicks = 0;
         // Auto-resync silently if no event arrived for >6s while active (eliminates freeze/missed WS packets)
@@ -2953,6 +2959,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 8),
+          if (!_isDraft && _threadId.isNotEmpty)
+            IconButton(
+              tooltip: '会话详情',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.dashboard_outlined, color: Color(0xFFA1A1AA), size: 20),
+              onPressed: _openThreadDetailSheet,
+            ),
           if (!_isDraft && !_threadId.startsWith('t3:') && _selectedProvider == 'codex')
             IconButton(
               tooltip: '交还桌面',
@@ -3079,7 +3092,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           .trim();
       final latestLabel = rawLatest.isEmpty
           ? (lastBlockItem.kind == 'reasoning' ? '思考过程' : '过程记录')
-          : rawLatest;
+          : _compactCommandLabel(rawLatest);
 
       if (isCollapsed) {
         rows.add((
@@ -3713,13 +3726,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               : (customTitle.isNotEmpty ? customTitle : '思考过程'))
           : (customTitle.isNotEmpty ? customTitle : item.text);
       final compact = !isReasoning && !expanded;
-      final executable = compact
-          ? RegExp(r'^"([^"\r\n]+[\\/](?:pwsh|powershell|cmd|bash|wsl)\.exe)"(?=\s|$)',
-                  caseSensitive: false).firstMatch(header)
-          : null;
-      final preview = executable == null
-          ? header
-          : '${executable.group(1)!.split(RegExp(r'[\\/]+')).last}${header.substring(executable.end)}';
+      final preview = compact ? _compactCommandLabel(header) : header;
 
       return Padding(
         padding: EdgeInsets.symmetric(vertical: compact ? 2 : 3),
@@ -4734,6 +4741,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
                 ),
               ),
+              if (hasThread)
+                ListTile(
+                  leading: const Icon(Icons.dashboard_outlined, color: Color(0xFF60A5FA)),
+                  title: const Text('会话详情', style: TextStyle(color: Colors.white)),
+                  subtitle: const Text('查看 Git 仓库改动、谱系、子代理、额度与统计',
+                      style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _openThreadDetailSheet();
+                  },
+                ),
               if (hasThread && latestBranchTarget != null)
                 ListTile(
                   leading: const Icon(Icons.call_split_rounded, color: Color(0xFF93C5FD)),
@@ -5843,9 +5861,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       color: Color(0xFF9CA3AF),
                     ),
                   const SizedBox(width: 8),
-                  Flexible(
+                  Expanded(
                     child: Text(
                       isActive ? '任务信息 · 运行中' : '任务信息 · ${_isDraft ? '新会话' : '空闲'}',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: Colors.white,
                         fontSize: 15,
@@ -5853,7 +5874,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       ),
                     ),
                   ),
-                  const Spacer(),
+                  if (!_isDraft && _threadId.isNotEmpty)
+                    IconButton(
+                      tooltip: '会话详情',
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        _openThreadDetailSheet();
+                      },
+                      icon: const Icon(Icons.dashboard_outlined, size: 18, color: Color(0xFF93C5FD)),
+                    ),
                   IconButton(
                     tooltip: '连接详情 · $connection',
                     onPressed: () {
@@ -7830,6 +7859,67 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (_contextThresholdPercent > 0) '≥ $_contextThresholdPercent%',
     ];
     return parts.isEmpty ? '已关闭（可在设置中开启）' : parts.join(' 或 ');
+  }
+
+  String _compactCommandLabel(String raw) {
+    final trimmed = raw.trim();
+    final executable = RegExp(
+      r'^(?:\\?"|")?([A-Za-z]:[\\/][^"\r\n\\]*?(?:[\\/]+[^"\r\n]+)*?[\\/]+(?:pwsh|powershell|cmd|bash|wsl)\.exe)(?:\\?"|")?(?=\s|$)',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (executable == null) {
+      // Also shorten truncated quoted Windows PowerShell paths like `"C:\\Windows\\System32\\WindowsPowerShe...`
+      final truncated = RegExp(
+        r'^(?:\\?"|")?[A-Za-z]:[\\/]+Windows[\\/]+System32[\\/]+WindowsPowerSh\S*',
+        caseSensitive: false,
+      ).firstMatch(trimmed);
+      if (truncated != null) {
+        return 'powershell.exe${trimmed.substring(truncated.end)}';
+      }
+      return raw;
+    }
+    final base = executable.group(1)!.split(RegExp(r'[\\/]+')).last;
+    return '$base${trimmed.substring(executable.end)}';
+  }
+
+  void _openThreadById(String targetThreadId, String? targetTitle) {
+    if (targetThreadId.isEmpty || targetThreadId == _threadId) return;
+    final match = widget.client.allThreads.where((t) => t.hostId == _activeHostId && t.id == targetThreadId).firstOrNull;
+    final target = match ??
+        CodexThread(
+          id: targetThreadId,
+          hostId: _activeHostId,
+          title: (targetTitle?.trim().isNotEmpty == true) ? targetTitle!.trim() : '关联会话',
+          preview: '',
+          cwd: _codexThread.cwd,
+          projectId: _codexThread.projectId,
+          pinned: false,
+          status: 'idle',
+          updatedAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        );
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => ChatScreen(client: widget.client, thread: target)),
+    );
+  }
+
+  void _openThreadDetailSheet() {
+    if (_isDraft || _threadId.isEmpty) return;
+    _unfocus();
+    unawaited(showThreadDetailSheet(
+      context,
+      client: widget.client,
+      hostId: _activeHostId,
+      threadId: _threadId,
+      title: _codexThread.title,
+      provider: _selectedProvider,
+      model: _selectedModel,
+      reasoningEffort: _selectedEffort,
+      cwd: _codexThread.cwd,
+      fallbackContextUsage: _contextUsage,
+      onOpenContextSheet: _contextUsage == null ? null : () => _openContextUsageSheet(_contextUsage!),
+      onOpenThread: _openThreadById,
+    ));
   }
 
   void _openContextUsageSheet(ContextUsageData ctx) {
