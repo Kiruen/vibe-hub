@@ -105,6 +105,8 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
     private val keyWorker = Executors.newSingleThreadExecutor()
     private var rec: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
+    private var readyTts = false
+    private var ttsEngine: String? = null
     private var listenTimeoutRunnable: Runnable? = null
     private var speechTimeoutRunnable: Runnable? = null
     private var permission: MethodChannel.Result? = null
@@ -258,7 +260,13 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
         speechGeneration++
         speechTimeoutRunnable?.let { main.removeCallbacks(it) }
         speechTimeoutRunnable = null
-        tts?.stop(); tts?.shutdown(); tts = null
+        tts?.stop()
+        if (!readyTts || !active) releaseTts()
+    }
+    private fun releaseTts() {
+        tts?.shutdown()
+        tts = null
+        readyTts = false
     }
     private fun stop() {
         active = false
@@ -337,30 +345,50 @@ class JarvisVoice(private val a: Activity, messenger: BinaryMessenger) {
         val g = ++speechGeneration
         val rate = (call.argument<Number>("rate")?.toFloat() ?: 1.0f).coerceIn(0.5f, 2.0f)
         fun finish(ok: Boolean) { main.post {
-            if (speechGeneration == g) { stopSpeech(); if (!closed) ch.invokeMethod("spoken", ok) }
+            if (speechGeneration == g) {
+                if (!ok) readyTts = false
+                stopSpeech()
+                if (!closed) ch.invokeMethod("spoken", ok)
+            }
         } }
         val timeout = Runnable { finish(false) }
         speechTimeoutRunnable = timeout
         main.postDelayed(timeout, 90000)
         val engine = call.argument<String>("tts")?.substringBefore('/')?.takeIf { it.isNotEmpty() }
-        tts = TextToSpeech(a.applicationContext, { status -> main.post {
-            if (speechGeneration != g) return@post
-            val voice = tts ?: return@post
-            if (status != TextToSpeech.SUCCESS || voice.setLanguage(Locale.SIMPLIFIED_CHINESE) < 0) {
-                finish(false); return@post
-            }
+        val utterance = "reply-$g"
+        fun play(voice: TextToSpeech) {
             voice.setSpeechRate(rate)
             voice.setAudioAttributes(AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             voice.setOnUtteranceProgressListener(object: UtteranceProgressListener() {
-                override fun onStart(id: String?) {}
-                override fun onDone(id: String?) = finish(true)
+                override fun onStart(id: String?) {
+                    if (id == utterance) main.post {
+                        if (speechGeneration == g && !closed) ch.invokeMethod("speechStarted", call.argument<Int>("requestId"))
+                    }
+                }
+                override fun onDone(id: String?) { if (id == utterance) finish(true) }
                 @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) = finish(false)
-                override fun onError(id: String?, errorCode: Int) = finish(false)
+                override fun onError(id: String?) { if (id == utterance) finish(false) }
+                override fun onError(id: String?, errorCode: Int) { if (id == utterance) finish(false) }
             })
-            if (voice.speak(call.argument<String>("text").orEmpty(), TextToSpeech.QUEUE_FLUSH, null, "reply") == TextToSpeech.ERROR) finish(false)
+            if (voice.speak(call.argument<String>("text").orEmpty(), TextToSpeech.QUEUE_FLUSH, null, utterance) == TextToSpeech.ERROR) finish(false)
+        }
+        val warm = tts
+        if (readyTts && warm != null && ttsEngine == engine) {
+            play(warm)
+            return
+        }
+        releaseTts()
+        ttsEngine = engine
+        tts = TextToSpeech(a.applicationContext, { status -> main.post {
+            if (speechGeneration != g || closed) return@post
+            val voice = tts ?: return@post
+            if (status != TextToSpeech.SUCCESS || voice.setLanguage(Locale.SIMPLIFIED_CHINESE) < 0) {
+                finish(false); return@post
+            }
+            readyTts = true
+            play(voice)
         } }, engine)
     }
 }

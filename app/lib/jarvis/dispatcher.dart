@@ -1,6 +1,8 @@
 import '../models/codex_models.dart';
+import '../models/harness_spec.dart';
 import '../services/codex_client.dart';
 import 'gateway.dart';
+import 'controls.dart';
 import 'search.dart';
 import 'scope.dart';
 
@@ -16,13 +18,14 @@ class Dispatcher {
   Scope? _lastOverviewScope;
   String? _lastKind, _contextId;
   static final _harness = RegExp(
-    r'^(Codex|T3|ChatGPT|Antigravity)(?![a-z0-9])(?:上|里)?的?\s*',
+    r'^(Codex|T3|ChatGPT|Antigravity|Gemini)(?![a-z0-9])(?:上|里)?的?\s*',
     caseSensitive: false,
   );
   String? _kind(String s) => const {
     'codex': 'Codex',
     't3': 'T3',
     'chatgpt': 'ChatGPT',
+    'gemini': 'Gemini',
     'antigravity': 'Antigravity',
   }[_harness.firstMatch(s)?[1]?.toLowerCase()];
   bool _lastCountOnly = false, _lastNumberOnly = false;
@@ -85,7 +88,7 @@ class Dispatcher {
     await Future.wait(
       c.hostList.where((h) => h.online).map((h) async {
         final ids = rows
-            .where((e) => threads[e.id]!.hostId == h.id && e.kind != 'ChatGPT')
+            .where((e) => threads[e.id]!.hostId == h.id && !_cloud(e))
             .map((e) => threads[e.id]!.id)
             .toList();
         if (ids.isEmpty) return;
@@ -151,9 +154,9 @@ class Dispatcher {
       choices = choices.where((e) => threads.containsKey(e.id)).toList();
     }
     final total = _overview.length;
-    if (total == 0) return '$_overviewLabel没有任务。';
-    final active = _overview.where((e) => threads[e.id]!.isActive).length;
-    final header = '$_overviewLabel共$total项，运行中$active项。';
+    if (total == 0) return '${_overviewLabel}没有任务。';
+    final active = _overview.where(_running).length;
+    final header = '${_overviewLabel}共${total}项，运行中${active}项。';
     if (countOnly) return header;
     if (_overviewOffset >= total) return '已列完这$total项任务。';
     // A spoken overview lists a few short titles. Detailed history is a separate action.
@@ -163,7 +166,7 @@ class Dispatcher {
     final titles = page
         .map((e) {
           final title = e.title.trim().replaceAll(RegExp(r'\s+'), ' ');
-          return '${e.host} ${clip(title, 22)}${title.runes.length > 22 ? "…" : ""}${threads[e.id]!.isActive ? "（运行中）" : ""}';
+          return '${e.host} ${clip(title, 22)}${title.runes.length > 22 ? "…" : ""}${_running(e) ? "（运行中）" : ""}';
         })
         .join('；');
     return '${first ? header : ""}$titles。${_overviewOffset < total ? "还有${total - _overviewOffset}项。" : ""}';
@@ -196,7 +199,7 @@ class Dispatcher {
       final t = threads[e.id]!;
       return (kind == null || e.kind == kind) &&
           filter.allows(e.host, t.updatedDateTime) &&
-          (!activeOnly || t.isActive) &&
+          (!activeOnly || _running(e)) &&
           (!unreadOnly || c.isThreadUnread(t));
     }).toList();
     _overviewOffset = 0;
@@ -226,11 +229,9 @@ class Dispatcher {
       for (final t in h.threads.values) {
         final m = c.getThreadMeta(h.id, t.id);
         if (m.hidden || t.isArchived) continue;
-        final kind = t.id.startsWith('t3:')
-            ? 'T3'
-            : t.provider == 'antigravity'
-            ? 'Antigravity'
-            : 'Codex';
+        final kind = HarnessRegistry.classifyThread(
+          threadId: t.id, provider: t.provider, cwd: t.cwd,
+        ).label;
         if (!range.allows(host, kind, t.updatedDateTime, now)) continue;
         final id = c.threadMetaKey(h.id, t.id);
         threads[id] = t;
@@ -278,6 +279,45 @@ class Dispatcher {
 
   bool _inRange(CodexHost h) =>
       range.hosts.isEmpty || range.hosts.contains(c.hostShortLabel(h.id));
+
+  bool _cloud(Entry e) => e.kind == 'ChatGPT' &&
+      threads[e.id]?.id.startsWith('gpt:') == true;
+
+  bool _running(Entry e) {
+    final t = threads[e.id]!;
+    return t.isActive && c.hosts[t.hostId]?.online == true;
+  }
+
+  String _briefing() {
+    final hosts = c.hostList.where(_inRange).toList();
+    if (hosts.isEmpty) return '范围内没有主机。';
+    final offline = hosts.where((h) => !h.online).map((h) => c.hostShortLabel(h.id));
+    final entries = catalog();
+    final running = entries.where(_running).toList();
+    final unread = entries.where((e) => c.isThreadUnread(threads[e.id]!)).toList();
+    choices = {...running, ...unread}.take(3).toList();
+    return [
+      '当前目录，${hosts.length - offline.length}台在线',
+      if (offline.isNotEmpty) '${offline.join("、")}离线',
+      '运行中${running.length}项，未读${unread.length}项',
+      for (final e in choices)
+        '${e.host} ${clip(e.title, 20)}，${_running(e) ? "运行中" : "未读"}',
+    ].join('。');
+  }
+
+  Future<String> _panel(PanelCommand command) {
+    cancel();
+    _lastOverviewScope = null;
+    decision = 'panel-${command.action.name}';
+    return JarvisControls.of(c).dispatch(command);
+  }
+
+  Future<String> _open(Entry entry) async {
+    final thread = threads[entry.id];
+    if (thread == null || _cloud(entry)) return '无法打开该会话。';
+    current = entry;
+    return _panel(PanelCommand(PanelAction.openThread, thread: thread));
+  }
 
   // Refresh lists in parallel, but read individual threads directly.
   Future<void> _refresh(String? host, String? kind) async {
@@ -345,6 +385,38 @@ class Dispatcher {
     if (RegExp(r'^(?:现在的?|当前的?)?(?:讨论|检索|搜索)范围(?:是什么|呢)?$').hasMatch(s)) {
       return range.label;
     }
+    final panel = PanelCommand.parse(s);
+    if (panel != null) return _panel(panel);
+    if (RegExp(r'^(?:请|帮我)?(?:播报|汇报|说说|听听)?(?:全局状态|工作简报|任务简报|骑行简报|整体情况|vibe\s*hub状态)$', caseSensitive: false).hasMatch(s)) {
+      cancel();
+      _lastOverviewScope = null;
+      decision = 'briefing';
+      return _briefing();
+    }
+    final open = RegExp(r'^(?:请|帮我)?(?:打开|切到|切换到)(?:会话|对话|任务)[，,：: ]*(.+)$').firstMatch(s);
+    final ordinal = RegExp(r'^打开第([一二三四五六七八九1-9])个(?:会话|对话|任务)?$').firstMatch(s);
+    if (open != null || ordinal != null) {
+      final before = choices;
+      cancel();
+      _lastOverviewScope = null;
+      final list = catalog();
+      if (ordinal != null) {
+        final n = int.tryParse(ordinal[1]!) ?? '零一二三四五六七八九'.indexOf(ordinal[1]!);
+        if (n > before.length) return '没有这个候选会话。';
+        return _open(before[n - 1]);
+      }
+      final filter = Scope.parse(open![1]!, c.hostList.map((h) => c.hostShortLabel(h.id)), DateTime.now());
+      final key = norm(filter.query);
+      if (filter.invalidTime || key.isEmpty) return '请指定会话名称。';
+      final found = list.where((e) => filter.allows(e.host, threads[e.id]!.updatedDateTime) && e.name.contains(key)).toList();
+      final exact = found.where((e) => e.name == key).toList();
+      final hits = exact.isEmpty ? found : exact;
+      if (hits.isEmpty) return '没有找到对应会话。';
+      if (hits.length == 1) return _open(hits.first);
+      choices = hits.take(count).toList();
+      action = '打开';
+      return '有多个匹配，请说打开第几个。${choices.map(describe).join("。")}';
+    }
     final changedRange = range.change(
       s,
       c.hostList.map((h) => c.hostShortLabel(h.id)),
@@ -380,6 +452,7 @@ class Dispatcher {
         cancel();
         return '该会话已不在范围内。';
       }
+      if (action == '打开') return _open(target);
       question = pick?[2] ?? '最新进展';
       decision = 'ordinal';
       final result = await select(target);
@@ -494,6 +567,20 @@ class Dispatcher {
     final opPattern = RegExp(
       r'^(取消置顶|置顶|标为已读|标为未读|中断|交给电脑|查队列|查看变更|查看提问|查看模型|创建分支|隐藏会话|重命名|添加标签|添加备注|关闭自动批准|开启自动批准|回退一轮)[，,：: ]*',
     );
+    final visible = RegExp(r'^(当前窗口|屏幕上这个会话|当前界面|当前会话|这个窗口)(?:的)?(进度|进展|最新消息|最新回复|还在运行吗|队列|变更|提问|模型)?$');
+    Future<String> onScreen(String subject) async {
+      final key = JarvisControls.of(c).visibleThread;
+      final entry = rows.where((e) => e.id == key).firstOrNull;
+      if (entry == null) return '当前没有范围内可见的会话。';
+      final detail = visible.firstMatch(subject)?[2];
+      if (action.isEmpty) {
+        action = const {'队列':'查队列','变更':'查看变更','提问':'查看提问','模型':'查看模型'}[detail] ?? '';
+        question = detail ?? '最新消息';
+      }
+      decision = 'visible-thread';
+      return select(entry);
+    }
+    if (visible.hasMatch(q)) return onScreen(q);
     if (!explicitSend.hasMatch(q) && !refersToCurrent && !opPattern.hasMatch(q)) {
       q = restrict(q);
     }
@@ -548,7 +635,7 @@ class Dispatcher {
       for (final row in catalog()) {
         final thread = threads[row.id]!;
         final projectId = thread.projectId;
-        if (thread.isActive &&
+        if (_running(row) &&
             projectId != null &&
             projectId.isNotEmpty &&
             (requestedScope?.allows(row.host, thread.updatedDateTime) ??
@@ -638,6 +725,7 @@ class Dispatcher {
       q = '刚才那个';
     }
     if (invalidTime) return '时间范围没听清，请说具体小时或天数。';
+    if (visible.hasMatch(q)) return onScreen(q);
     if (currentReference.hasMatch(q)) {
       if (current == null || !rows.any((e) => e.id == current!.id)) {
         return '请先指定对话。';
@@ -816,7 +904,13 @@ class Dispatcher {
     current = e;
     if (c.hosts[t.hostId]?.online != true) return '${e.host}离线，无法确认最新状态。';
     if (action.isEmpty) return report(e);
-    if (e.kind == 'ChatGPT') return 'ChatGPT 历史仅支持查询。';
+    if (_cloud(e)) return 'ChatGPT 历史仅支持查询。';
+    final harness = HarnessRegistry.classifyThread(
+      threadId: t.id, provider: t.provider, cwd: t.cwd,
+    );
+    if (harness.isWebChat && !['查看模型','查看变更','查看提问'].contains(action)) {
+      return '${harness.label} 网页会话暂不支持该语音操作。';
+    }
     if (action == '查队列') {
       final r = await c.request(t.hostId, 'thread.queue', {'threadId': t.id});
       return '${e.label} 排队 ${(r["items"] as List).length} 条。';
@@ -1007,7 +1101,7 @@ class Dispatcher {
       }
       final t = threads[e.id]!;
       if (c.hosts[t.hostId]?.online != true) return '${e.label} 离线。';
-      if (e.kind == 'ChatGPT') {
+      if (_cloud(e)) {
         final data = await c.readChatGptConversation(
           t.hostId,
           t.id.substring(4),

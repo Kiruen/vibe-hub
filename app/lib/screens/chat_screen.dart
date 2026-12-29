@@ -10,6 +10,7 @@ import '../models/codex_models.dart';
 import '../models/chat_timeline.dart';
 import '../models/harness_spec.dart';
 import '../services/codex_client.dart';
+import '../jarvis/controls.dart';
 import '../services/floating_ball_service.dart';
 import '../services/attachment_drafts.dart';
 import '../services/draft_clipboard.dart';
@@ -477,6 +478,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _threadId = widget.thread.id;
+    JarvisControls.of(widget.client).attach(_handlePanel, visibleThread: _visibleThread);
     _codexThread = widget.thread;
     _isChatGptDraft = widget.initialChatGptMode;
     _isGeminiDraft = widget.initialGeminiMode;
@@ -824,6 +826,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    JarvisControls.of(widget.client).detach(_handlePanel);
     WidgetsBinding.instance.removeObserver(this);
     _livenessTimer?.cancel();
     _elapsedTick.dispose();
@@ -856,6 +859,59 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     if (shouldShow != _showScrollDown) {
       setState(() => _showScrollDown = shouldShow);
+    }
+  }
+
+  bool get _panelVisible => mounted && ModalRoute.of(context)?.isCurrent == true &&
+      !(Scaffold.maybeOf(context)?.isDrawerOpen ?? false);
+
+  String? _visibleThread() => _panelVisible && _threadId.isNotEmpty
+      ? widget.client.threadMetaKey(_activeHostId, _threadId)
+      : null;
+
+  Future<String?> _handlePanel(PanelCommand cmd) async {
+    if (!_panelVisible) return null;
+    switch (cmd.action) {
+      case PanelAction.location:
+        return _isDraft ? '新会话草稿。' : '${widget.client.hostShortLabel(_activeHostId)}，$_title。';
+      case PanelAction.readDraft:
+        final text = _inputCtrl.text.trim();
+        return text.isEmpty ? '输入框为空。' : String.fromCharCodes(text.runes.take(180));
+      case PanelAction.latest:
+      case PanelAction.oldest:
+      case PanelAction.up:
+      case PanelAction.down:
+        if (!_scrollCtrl.hasClients) return '尚无可滚动的消息。';
+        final p = _scrollCtrl.position;
+        final step = p.viewportDimension * .85;
+        // Chat uses a reversed list: older messages have larger offsets.
+        final target = switch (cmd.action) {
+          PanelAction.latest => p.minScrollExtent,
+          PanelAction.oldest => p.maxScrollExtent,
+          PanelAction.up => p.pixels + step,
+          _ => p.pixels - step,
+        };
+        final offset = target.clamp(p.minScrollExtent, p.maxScrollExtent).toDouble();
+        if (offset == p.pixels) return '已到边界。';
+        _scrollCtrl.jumpTo(offset);
+        return '已滚动。';
+      case PanelAction.threads:
+        _openQuickThreadSwitch();
+        return '已打开会话列表。';
+      case PanelAction.tools:
+        _openComposerToolsSheet();
+        return '已打开工具菜单。';
+      case PanelAction.models:
+        _openModelEffortSheet();
+        return '已请求打开模型选择。';
+      case PanelAction.attachments:
+        _openAttachmentMenu();
+        return '已打开附件菜单。';
+      case PanelAction.running:
+        _openRunningTasksSheet();
+        return '已打开运行面板。';
+      default:
+        return null;
     }
   }
 

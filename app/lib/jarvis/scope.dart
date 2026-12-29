@@ -220,7 +220,7 @@ class DiscussionRange {
   final int minutes;
   final Set<String> hosts;
   final Set<String> kinds;
-  static const harnesses = ['Codex', 'T3', 'Antigravity', 'ChatGPT'];
+  static const harnesses = ['Codex', 'T3', 'Antigravity', 'ChatGPT', 'Gemini'];
 
   String get timeLabel => minutes == 0
       ? '全部历史'

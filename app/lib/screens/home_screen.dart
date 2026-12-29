@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../jarvis/screen.dart';
+import '../jarvis/controls.dart';
 import '../jarvis/session.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -72,6 +73,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     JarvisSession.of(widget.client).openScreen = _openJarvis;
+    JarvisControls.of(widget.client).attach(_handlePanel);
     final fb = FloatingBallService.of(widget.client);
     fb.onOpenJarvis = _openJarvis;
     fb.onOpenThread = (hostId, threadId) {
@@ -156,6 +158,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     JarvisSession.of(widget.client).openScreen = null;
+    JarvisControls.of(widget.client).detach(_handlePanel);
     final fb = FloatingBallService.of(widget.client);
     fb.onOpenJarvis = null;
     fb.onOpenThread = null;
@@ -235,6 +238,76 @@ class _HomeScreenState extends State<HomeScreen> {
           const SnackBar(content: Text('恢复草稿失败，笔记已保留')),
         );
       }
+    }
+  }
+
+  Future<String?> _handlePanel(PanelCommand cmd) async {
+    if (!mounted) return null;
+    final nav = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    final drawer = _scaffoldKey.currentState?.isDrawerOpen ?? false;
+    switch (cmd.action) {
+      case PanelAction.back:
+        if (!nav.canPop()) return '已经在首页。';
+        return await nav.maybePop() ? '已请求返回。' : '无法返回。';
+      case PanelAction.home:
+        // Respect PopScope and never discard an editor that vetoes back.
+        for (var i = 0; i < 12 && mounted && route?.isCurrent != true; i++) {
+          if (!await nav.maybePop()) break;
+        }
+        if (!mounted || route?.isCurrent != true) return '当前页面未关闭。';
+        if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+          _scaffoldKey.currentState?.closeDrawer();
+        }
+        setState(() => _desktopSelectedThread = null);
+        return '已返回首页。';
+      case PanelAction.settings:
+        nav.push(MaterialPageRoute(builder: (_) => SettingsScreen(client: widget.client)));
+        return '已打开设置。';
+      case PanelAction.connections:
+        _openConnectionSheet();
+        return '已打开连接管理。';
+      case PanelAction.jarvis:
+        _openJarvis();
+        return '语音面板已打开。';
+      case PanelAction.openThread:
+        final thread = cmd.thread!;
+        if (MediaQuery.sizeOf(context).width >= 860 && route?.isCurrent != true) {
+          return '请先返回首页。';
+        }
+        _openThread(thread);
+        return '已打开${thread.title}。';
+      default:
+        if (route?.isCurrent != true || drawer) return null;
+    }
+    switch (cmd.action) {
+      case PanelAction.location:
+        return '首页，当前列表有${_filteredThreads().length}个会话。';
+      case PanelAction.drawer:
+        _scaffoldKey.currentState?.openDrawer();
+        return '已展开侧栏。';
+      case PanelAction.group:
+      case PanelAction.ungroup:
+        setState(() => _groupByProject = cmd.action == PanelAction.group);
+        return _groupByProject ? '已按项目分组。' : '已取消分组。';
+      case PanelAction.search:
+      case PanelAction.clearFilters:
+      case PanelAction.unread:
+      case PanelAction.active:
+        _searchFocus.unfocus();
+        setState(() {
+          _searchMode = cmd.action == PanelAction.search;
+          _searchCtrl.text = _searchQuery = cmd.text;
+          _onlyActive = cmd.action == PanelAction.active;
+          _onlyUnread = cmd.action == PanelAction.unread;
+          _onlyChatGpt = _onlyGemini = _showHidden = false;
+          _selectedTag = _selectedProjectKey = null;
+          _selectedHostIds.clear();
+          _collapsedSections.clear();
+        });
+        return '首页已更新，显示${_filteredThreads().length}个会话。';
+      default:
+        return null;
     }
   }
 

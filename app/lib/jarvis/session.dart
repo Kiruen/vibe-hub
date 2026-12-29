@@ -40,6 +40,9 @@ class JarvisSession extends ChangeNotifier {
   Map engines = {};
   Timer? _timer;
   Timer? _utteranceTimer;
+  Timer? _progressTimer;
+  Stopwatch? _responseClock;
+  int? firstSpeechMs;
   final _levelClock = Stopwatch()..start();
   int _lastLevelMs = -100;
   DateTime? _speechEndedAt;
@@ -72,6 +75,8 @@ class JarvisSession extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _epoch++;
+    _progressTimer?.cancel();
     _timer?.cancel();
     _utteranceTimer?.cancel();
     nls.stop();
@@ -323,6 +328,8 @@ class JarvisSession extends ChangeNotifier {
     _queuedAsk = null;
     _inFlightText = '';
     _requestSerial++;
+    _progressTimer?.cancel();
+    _responseClock = null;
     busy = false;
     _executingConfirmation = false;
     nls.stop();
@@ -838,11 +845,21 @@ class JarvisSession extends ChangeNotifier {
         }
       case 'partial':
         _partial(call.arguments as String);
+      case 'speechStarted':
+        if (!speaking || call.arguments != _requestSerial || firstSpeechMs != null) return;
+        firstSpeechMs = _responseClock?.elapsedMilliseconds;
+        journal.record('speech-start', reason: busy ? 'progress' : 'answer', elapsedMs: firstSpeechMs);
       case 'spoken':
         if (!speaking) return;
         speaking = false;
         _speechEndedAt = DateTime.now();
         if (call.arguments != true) feedback = '播报失败，请切换 TTS 引擎';
+        if (busy) {
+          status = '调度中';
+          if (!_usingNls) listen();
+          changed();
+          return;
+        }
         if (_pttStopAfterReply) {
           _pttStopAfterReply = false;
           stop(call.arguments == true ? '已完成' : '已回复');
@@ -935,13 +952,30 @@ class JarvisSession extends ChangeNotifier {
     changed();
     if (active && !duplex && voiceInput) listen(180);
     final stopwatch = Stopwatch()..start();
+    _responseClock = stopwatch;
+    firstSpeechMs = null;
+    _progressTimer?.cancel();
+    if (active && tts != 'mute' && voiceInput) {
+      _progressTimer = Timer(const Duration(milliseconds: 750), () {
+        if (epoch != _epoch || serial != _requestSerial || !busy || !active ||
+            tts == 'mute' || partial.isNotEmpty || !_utterance.isEmpty) return;
+        reply = confirming ? '正在等待主机回执。'
+            : RegExp('任务|主机|机器|项目').hasMatch(s) ? '正在核对任务状态。'
+            : '正在查询会话。';
+        speaking = true;
+        changed();
+        unawaited(_speak(reply, serial, duplex));
+      });
+    }
     journal.record('request', request: s);
     String result;
     if (!confirming &&
         !Utterance.cancels(s) &&
         d.ai.provider == 'auto' &&
         (!d.ai.enabled || d.ai.proxy == null)) {
-      await configureGateway();
+      // Discovery also runs at wake-up. Never block a local command on an
+      // offline model host; a late config is used by the next turn.
+      unawaited(configureGateway());
     }
     if (epoch != _epoch || serial != _requestSerial) return;
     final work = d.fork();
@@ -973,6 +1007,7 @@ class JarvisSession extends ChangeNotifier {
       if (_recognitionSettled == recognition) _recognitionSettled = null;
     }
     if (epoch != _epoch || serial != _requestSerial) return;
+    _progressTimer?.cancel();
     _executingConfirmation = false;
     _inFlightText = '';
     busy = false;
@@ -1004,6 +1039,10 @@ class JarvisSession extends ChangeNotifier {
       changed();
       return;
     }
+    // Discovery can finish on the original dispatcher while this fork runs.
+    if (work.ai.provider == 'auto' && work.ai.proxy == null && d.ai.proxy != null) {
+      work.ai = d.ai;
+    }
     d = work;
     if (work.decision == 'scope-change') unawaited(saveRange());
     log.insert(0, ('我', s));
@@ -1034,17 +1073,21 @@ class JarvisSession extends ChangeNotifier {
         : '文字模式';
     changed();
     if (speaking) {
-      await native('speak', {
-        'text': result,
-        'rate': rate,
-        'tts': tts,
-        'duplex': duplex && _usingNls && nls.connected,
-      });
+      await _speak(result, serial, duplex);
     } else if (active) {
       attention.lastReply = DateTime.now();
       listen();
     }
   }
+
+  Future<void> _speak(String text, int serial, bool duplex) =>
+      native('speak', {
+        'text': text,
+        'requestId': serial,
+        'rate': rate,
+        'tts': tts,
+        'duplex': duplex && _usingNls && nls.connected,
+      });
 
   Future<void> _persistRecentLog() {
     if (_logWriteQueued) return _logWrites;
