@@ -313,7 +313,18 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       const oldest = visible.at(-1);
       const more = rows.length > pageSize;
       const order = new Map(visible.map((entry, index) => [entry.item_key, index]));
-      const msgRows = visible.filter(entry => entry.message_id !== null);
+      const queuedMessageIds = new Set();
+      try {
+        const queuedRows = db.prepare(`
+          SELECT json_extract(payload_json, '$.userMessageId') AS msg_id
+          FROM orchestration_v2_projection_runs
+          WHERE thread_id = ? AND status = 'queued' AND completed_at IS NULL
+        `).all(rawId);
+        for (const qr of queuedRows) {
+          if (qr?.msg_id) queuedMessageIds.add(String(qr.msg_id));
+        }
+      } catch {}
+      const msgRows = visible.filter(entry => entry.message_id !== null && !queuedMessageIds.has(String(entry.message_id)));
       const timeline = [];
       for (const m of msgRows) {
         let payload = null;
@@ -621,5 +632,76 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     cachedThreads.clear();
   }
 
-  return { listThreads, readThread, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, close };
+  function listQueuedRuns(prefixedId) {
+    const rawId = String(prefixedId || '').replace(/^t3:/, '').trim();
+    if (!rawId || !ensureDb()) {
+      return { items: [], activeRunId: null, canStart: false, canSteer: false, canCancel: false, canWait: false, isHeld: false };
+    }
+    try {
+      const queuedRows = db.prepare(`
+        SELECT run_id, ordinal, provider, requested_at, payload_json
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ? AND status = 'queued' AND completed_at IS NULL
+        ORDER BY COALESCE(json_extract(payload_json, '$.queuePosition'), ordinal) ASC, ordinal ASC
+      `).all(rawId);
+      const activeRow = db.prepare(`
+        SELECT run_id
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ? AND completed_at IS NULL
+          AND status IN ('preparing', 'starting', 'running', 'waiting')
+        ORDER BY ordinal DESC
+        LIMIT 1
+      `).get(rawId);
+      const activeRunId = activeRow?.run_id ? String(activeRow.run_id) : null;
+      const msgStmt = db.prepare(`
+        SELECT message_id, created_at, payload_json
+        FROM orchestration_v2_projection_messages
+        WHERE message_id = ?
+        LIMIT 1
+      `);
+      const items = [];
+      let isHeld = false;
+      for (const r of queuedRows) {
+        let runPayload = {};
+        try { runPayload = JSON.parse(r.payload_json || '{}'); } catch {}
+        if (runPayload.queueHeld === true) isHeld = true;
+        const userMessageId = String(runPayload.userMessageId || '').trim();
+        const msgRow = userMessageId ? msgStmt.get(userMessageId) : null;
+        let msgPayload = {};
+        try { msgPayload = JSON.parse(msgRow?.payload_json || '{}'); } catch {}
+        let text = String(msgPayload?.context?.guest?.text || msgPayload?.text || '').trim();
+        text = text
+          .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/g, '')
+          .replace(/\[User attached one or more files without additional text\.[^\]]*\]/g, '')
+          .trim();
+        const tsRaw = msgRow?.created_at || r.requested_at;
+        const createdAt = typeof tsRaw === 'number'
+          ? (tsRaw > 100000000000 ? Math.floor(tsRaw / 1000) : Math.floor(tsRaw))
+          : (tsRaw ? Math.floor(Date.parse(tsRaw) / 1000) : 0);
+        items.push({
+          id: `queue-${r.run_id}`,
+          runId: String(r.run_id),
+          ...(userMessageId ? { clientId: userMessageId } : {}),
+          kind: 'user',
+          text: text || '排队消息',
+          status: 'queued',
+          queueHeld: runPayload.queueHeld === true,
+          createdAt: Number.isFinite(createdAt) ? createdAt : 0,
+        });
+      }
+      return {
+        items,
+        activeRunId,
+        canStart: items.length > 0 && !activeRunId,
+        canSteer: items.length > 0 && Boolean(activeRunId),
+        canCancel: items.length > 0,
+        canWait: false,
+        isHeld,
+      };
+    } catch {
+      return { items: [], activeRunId: null, canStart: false, canSteer: false, canCancel: false, canWait: false, isHeld: false };
+    }
+  }
+
+  return { listThreads, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, close };
 }

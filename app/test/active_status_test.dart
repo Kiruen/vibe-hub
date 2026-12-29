@@ -202,7 +202,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       await tester.tap(find.text('继续队列'));
       await tester.pump(const Duration(milliseconds: 300));
-      expect(find.textContaining('取消自动继续'), findsOneWidget);
+      expect(find.textContaining('等待空闲 · 取消'), findsOneWidget);
       if (cancel) await tester.tap(find.textContaining('取消自动继续'));
       client.writerBusy = false;
       await tester.pump(const Duration(seconds: 11));

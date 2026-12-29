@@ -363,6 +363,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _queueLoading = false;
   bool _queueSupported = true;
   bool _queueCanStart = false;
+  bool _queueCanSteer = false;
+  bool _queueCanCancel = false;
   bool _queueCanWait = false;
   String? _waitingQueueId;
   Timer? _queueRetryDelay;
@@ -532,11 +534,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           .map((item) => ChatItem.fromJson(Map<String, dynamic>.from(item))).toList();
       final next = pendingQueueItems(_items, items);
       final canStart = result['canStart'] == true;
-      if (next.isEmpty && _queuedItems.isEmpty && _waitingQueueId == null && canStart == _queueCanStart) return;
+      final canSteer = result['canSteer'] == true;
+      final canCancel = result['canCancel'] == true;
+      final canWait = result['canWait'] == true;
+      if (next.isEmpty && _queuedItems.isEmpty && _waitingQueueId == null &&
+          canStart == _queueCanStart && canSteer == _queueCanSteer && canCancel == _queueCanCancel) return;
       setState(() {
         _queuedItems = next;
         _queueCanStart = canStart;
-        _queueCanWait = result['canWait'] == true;
+        _queueCanSteer = canSteer;
+        _queueCanCancel = canCancel;
+        _queueCanWait = canWait;
         if (_waitingQueueId != next.firstOrNull?.id) _waitingQueueId = null;
       });
       if (_waitingQueueId != null && canStart &&
@@ -601,22 +609,104 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     });
   }
 
+  Future<void> _cancelQueuedItem(ChatItem item) async {
+    if (_startingQueuedItem || !item.id.startsWith('queue-')) return;
+    final threadId = _threadId;
+    final hostId = _activeHostId;
+    setState(() {
+      _startingQueuedItem = true;
+      _queueRevision++;
+    });
+    try {
+      await widget.client.request(hostId, 'thread.queueCancel', {
+        'threadId': threadId,
+        'queueId': item.id.substring('queue-'.length),
+      }, timeout: const Duration(seconds: 20));
+      if (mounted && threadId == _threadId && hostId == _activeHostId) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已取消排队消息'), duration: Duration(seconds: 2)),
+        );
+      }
+    } catch (error) {
+      if (mounted && threadId == _threadId && hostId == _activeHostId) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(error.toString().replaceFirst('Exception: ', '')),
+        ));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _startingQueuedItem = false);
+        if (threadId == _threadId && hostId == _activeHostId) {
+          unawaited(_silentResync());
+          unawaited(_refreshQueue(force: true));
+        }
+      }
+    }
+  }
+
   Widget _queueAction(ChatItem item) {
     if (_waitingQueueId == item.id) {
-      return TextButton(
-        onPressed: () => setState(() => _waitingQueueId = null),
-        child: const Text('等待空闲 · 取消自动继续'),
+      return _miniQueueChip(
+        label: '等待空闲 · 取消',
+        color: const Color(0xFFFBBF24),
+        onTap: () => setState(() => _waitingQueueId = null),
       );
     }
-    return TextButton(
-      onPressed: _startingQueuedItem || _sending ? null : () {
-        if (_queueCanStart) {
-          unawaited(_continueQueue(item));
-        } else {
-          _waitForQueue(item);
-        }
-      },
-      child: Text(_startingQueuedItem ? '正在继续…' : _queueCanStart ? '继续队列' : '空闲后继续'),
+    final canAct = _queueCanSteer || _queueCanStart || _queueCanWait;
+    final label = _startingQueuedItem
+        ? '处理中…'
+        : _queueCanSteer
+            ? '立即插话'
+            : (_queueCanStart ? '继续队列' : '空闲后继续');
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (canAct)
+          _miniQueueChip(
+            label: label,
+            color: _queueCanSteer ? const Color(0xFF34D399) : const Color(0xFF818CF8),
+            onTap: _startingQueuedItem
+                ? null
+                : () {
+                    if (_queueCanSteer || _queueCanStart) {
+                      unawaited(_continueQueue(item));
+                    } else {
+                      _waitForQueue(item);
+                    }
+                  },
+          ),
+        if (_queueCanCancel) ...[
+          const SizedBox(width: 6),
+          _miniQueueChip(
+            label: '取消',
+            color: const Color(0xFF94A3B8),
+            onTap: _startingQueuedItem ? null : () => unawaited(_cancelQueuedItem(item)),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _miniQueueChip({
+    required String label,
+    required Color color,
+    VoidCallback? onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: color.withValues(alpha: 0.35), width: 0.7),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(color: color, fontSize: 10.5, fontWeight: FontWeight.w500),
+        ),
+      ),
     );
   }
 
@@ -2353,30 +2443,30 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     maxWidth: MediaQuery.of(context).size.width * 0.82,
                   ),
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
+                      const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
                   decoration: BoxDecoration(
                     color: const Color(0xFF262629),
-                    borderRadius: BorderRadius.circular(20),
+                    borderRadius: BorderRadius.circular(17),
                   ),
                   child: Text(
                     displayText,
                     style: const TextStyle(
                       color: Colors.white,
-                      fontSize: 15.5,
-                      height: 1.45,
+                      fontSize: 14.5,
+                      height: 1.42,
                     ),
                   ),
                 ),
               ),
             if (item.status == 'queued')
               Padding(
-                padding: const EdgeInsets.only(top: 4, right: 6),
+                padding: const EdgeInsets.only(top: 3, right: 6),
                 child: Wrap(
                   crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 8,
+                  spacing: 6,
                   children: [
-                    const Text('已排队', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11)),
-                    if ((_queueCanStart || _queueCanWait) && _queuedItems.firstOrNull?.id == item.id &&
+                    const Text('已排队', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 10.5)),
+                    if ((_queueCanSteer || _queueCanStart || _queueCanWait || _queueCanCancel) &&
                         item.id.startsWith('queue-'))
                       _queueAction(item),
                   ],
@@ -2384,12 +2474,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             if (item.createdAt > 0)
               Padding(
-                padding: const EdgeInsets.only(top: 4, right: 6),
+                padding: const EdgeInsets.only(top: 3, right: 6),
                 child: Text(
                   _formatItemTime(item.createdAt),
                   style: const TextStyle(
                     color: Color(0xFF71717A),
-                    fontSize: 11,
+                    fontSize: 10.5,
                   ),
                 ),
               ),
@@ -2400,11 +2490,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
     if (item.kind == 'system') {
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
+        padding: const EdgeInsets.symmetric(vertical: 7),
         child: Center(
           child: Text(
             item.text,
-            style: const TextStyle(color: Color(0xFF71717A), fontSize: 12),
+            style: const TextStyle(color: Color(0xFF71717A), fontSize: 11),
           ),
         ),
       );
@@ -2445,10 +2535,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           },
           onLongPress: () => _openToolContextMenu(item, header),
           child: Container(
-            padding: EdgeInsets.symmetric(horizontal: 10, vertical: compact ? 5 : 7),
+            padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 10, vertical: compact ? 4 : 6),
             decoration: BoxDecoration(
               color: const Color(0xFF121214),
-              borderRadius: BorderRadius.circular(compact ? 9 : 12),
+              borderRadius: BorderRadius.circular(compact ? 8 : 10),
               border: Border.all(
                 color: isReasoning && item.isStreaming
                     ? const Color(0xFF3B82F6).withValues(alpha: 0.45)
@@ -2462,18 +2552,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 Row(
                   children: [
                     if (item.isStreaming)
-                      const CodexArcSpinner(size: 12, strokeWidth: 1.6)
+                      const CodexArcSpinner(size: 11.5, strokeWidth: 1.5)
                     else
                       Icon(
                         isReasoning
                             ? Icons.auto_awesome_rounded
                             : Icons.terminal_rounded,
-                        size: compact ? 12 : 14,
+                        size: compact ? 11.5 : 13,
                         color: item.status == 'failed'
                             ? const Color(0xFFF87171)
                             : isReasoning
                                 ? const Color(0xFFA5B4FC)
-                                : const Color(0xFF8E8E93),
+                                : const Color(0xFF71717A),
                       ),
                     const SizedBox(width: 6),
                     Expanded(
@@ -2483,7 +2573,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: const Color(0xFFA1A1AA),
-                          fontSize: compact ? 11.5 : 13,
+                          fontSize: compact ? 11 : 12.5,
                           fontFamily: 'monospace',
                         ),
                       ),
@@ -2494,7 +2584,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         child: const Padding(
                           padding: EdgeInsets.symmetric(horizontal: 4),
                           child: Icon(Icons.open_in_full_rounded,
-                              size: 13, color: Color(0xFF71717A)),
+                              size: 12, color: Color(0xFF71717A)),
                         ),
                       ),
                     if (hasBody)
@@ -2502,14 +2592,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         expanded
                             ? Icons.keyboard_arrow_up_rounded
                             : Icons.keyboard_arrow_down_rounded,
-                        size: compact ? 14 : 16,
-                        color: const Color(0xFF9CA3AF),
+                        size: compact ? 13 : 15,
+                        color: const Color(0xFF71717A),
                       ),
                   ],
                 ),
                 // Keep the collapsed preview compact while streaming and expanded text remain readable.
                 if (isReasoning && item.text.trim().isNotEmpty) ...[
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 4),
                   Text(
                     item.text.trim(),
                     maxLines: (expanded || item.isStreaming) ? null : 2,
@@ -2518,8 +2608,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         : TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: Color(0xFFA1A1AA),
-                      fontSize: 12.5,
-                      height: 1.48,
+                      fontSize: 12,
+                      height: 1.45,
                     ),
                   ),
                 ],
@@ -2624,12 +2714,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
             if (item.isStreaming)
               const Padding(
-                padding: EdgeInsets.only(top: 6),
-                child: CodexArcSpinner(size: 14, strokeWidth: 1.8),
+                padding: EdgeInsets.only(top: 4),
+                child: CodexArcSpinner(size: 12.5, strokeWidth: 1.6),
               )
             else if (item.text.trim().isNotEmpty)
               Padding(
-                padding: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.only(top: 5),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -2638,7 +2728,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       tooltip: '复制',
                       onTap: () => _copyText(item.text),
                     ),
-                    const SizedBox(width: 14),
+                    const SizedBox(width: 8),
                     _msgMicroBtn(
                       icon: Icons.format_quote_rounded,
                       tooltip: '引用回复',
@@ -2651,7 +2741,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         _focusNode.requestFocus();
                       },
                     ),
-                    const SizedBox(width: 14),
+                    const SizedBox(width: 8),
                     _msgMicroBtn(
                       icon: Icons.refresh_rounded,
                       tooltip: '重试上一条提问',
@@ -2671,7 +2761,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         }
                       },
                     ),
-                    const SizedBox(width: 14),
+                    const SizedBox(width: 8),
                     _msgMicroBtn(
                       icon: Icons.more_horiz_rounded,
                       tooltip: '更多',
@@ -2683,7 +2773,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         _formatItemTime(item.createdAt),
                         style: const TextStyle(
                           color: Color(0xFF71717A),
-                          fontSize: 11,
+                          fontSize: 10.5,
                         ),
                       ),
                     ],
@@ -2721,8 +2811,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(4),
-          child: Icon(icon, size: 17, color: const Color(0xFF8E8E93)),
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+          child: Icon(icon, size: 13.5, color: const Color(0xFF71717A)),
         ),
       ),
     );
@@ -3270,7 +3360,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         : header.startsWith('搜索')
                             ? Icons.search_rounded
                             : Icons.terminal_rounded,
-                    size: 18,
+                    size: 16,
                     color: const Color(0xFFA5B4FC),
                   ),
                   const SizedBox(width: 8),
@@ -3281,7 +3371,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 14.5,
+                        fontSize: 14,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -3290,7 +3380,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     IconButton(
                       tooltip: '浏览器打开',
                       icon: const Icon(Icons.open_in_new_rounded,
-                          size: 18, color: Color(0xFF93C5FD)),
+                          size: 16, color: Color(0xFF93C5FD)),
                       onPressed: () {
                         Navigator.pop(ctx);
                         _handleMarkdownLink(url, url);
@@ -3299,7 +3389,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   IconButton(
                     tooltip: '复制全部',
                     icon: const Icon(Icons.copy_rounded,
-                        size: 18, color: Color(0xFFA1A1AA)),
+                        size: 16, color: Color(0xFFA1A1AA)),
                     onPressed: () => _copyText(body),
                   ),
                 ],
@@ -3317,8 +3407,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     style: const TextStyle(
                       color: Color(0xFFE4E4E7),
                       fontFamily: 'monospace',
-                      fontSize: 12.5,
-                      height: 1.55,
+                      fontSize: 12,
+                      height: 1.5,
                     ),
                   ),
                 ),

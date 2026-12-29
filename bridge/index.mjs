@@ -21,7 +21,7 @@ import { createJarvisJournal } from './jarvis_journal.mjs';
 import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
 import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from './desktop_drafts.mjs';
 import { readT3DesktopDraft } from './t3_drafts.mjs';
-import { sendT3Attachments } from './providers/t3_attachments.mjs';
+import { dispatchT3Command, sendT3Attachments } from './providers/t3_attachments.mjs';
 import { branchProject, branchTitle as makeBranchTitle, importBranch } from './branches.mjs';
 import { buildContextHandoff } from './providers/handoff.mjs';
 import {
@@ -1860,7 +1860,9 @@ async function handleRequest(method, params, source, clientWs) {
     return result;
   }
   if (method === 'thread.queue') {
-    if (String(threadId).startsWith('t3:')) return { items: [] };
+    if (String(threadId).startsWith('t3:')) {
+      return t3Store.listQueuedRuns(threadId);
+    }
     getRow(threadId);
     await app.ensure();
     const items = await listQueuedItems(app, threadId, allowMediaPath);
@@ -1886,7 +1888,37 @@ async function handleRequest(method, params, source, clientWs) {
     throw new Error('暂时无法读取 Codex 桌面草稿');
   }
   if (method === 'thread.queueStart') {
-    if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');
+    if (String(threadId).startsWith('t3:')) {
+      const rawThreadId = String(threadId).slice(3);
+      const q = t3Store.listQueuedRuns(threadId);
+      const requestedId = String(params?.queueId || '').trim();
+      const target = requestedId
+        ? q.items.find((it) => it.runId === requestedId || it.id === `queue-${requestedId}`)
+        : q.items[0];
+      if (!target) return { threadId, delivery: 'empty' };
+      const commandId = `vh-q-${randomUUID()}`;
+      if (q.activeRunId) {
+        await dispatchT3Command(t3Cli, {
+          type: 'queued-message.promote-to-steer',
+          commandId,
+          threadId: rawThreadId,
+          queuedRunId: target.runId,
+          targetRunId: q.activeRunId,
+        });
+        diagnostics.record('t3.queue.steer', { threadId, runId: target.runId, targetRunId: q.activeRunId });
+        scheduleCatalog();
+        return { threadId, delivery: 'steered', runId: target.runId };
+      }
+      await dispatchT3Command(t3Cli, {
+        type: 'queued-run.start',
+        commandId,
+        threadId: rawThreadId,
+        runId: target.runId,
+      });
+      diagnostics.record('t3.queue.start', { threadId, runId: target.runId });
+      scheduleCatalog();
+      return { threadId, delivery: 'started', runId: target.runId };
+    }
     if (getRow(threadId).archived) throw new Error('已归档的会话需要先在桌面恢复');
     if (busyOperation.has(threadId) || activeTurns.has(threadId)) return { threadId, delivery: 'waiting' };
     busyOperation.add(threadId);
@@ -1908,6 +1940,21 @@ async function handleRequest(method, params, source, clientWs) {
     } finally {
       busyOperation.delete(threadId);
     }
+  }
+  if (method === 'thread.queueCancel') {
+    if (!String(threadId).startsWith('t3:')) throw new Error('当前仅支持取消 T3 排队消息');
+    const rawThreadId = String(threadId).slice(3);
+    const runId = String(params?.queueId || '').replace(/^queue-/, '').trim();
+    if (!runId) throw new Error('缺少排队任务 ID');
+    await dispatchT3Command(t3Cli, {
+      type: 'queued-run.cancel',
+      commandId: `vh-qc-${randomUUID()}`,
+      threadId: rawThreadId,
+      runId,
+    });
+    diagnostics.record('t3.queue.cancel', { threadId, runId });
+    scheduleCatalog();
+    return { threadId, cancelled: true, runId };
   }
   if (method === 'thread.older') {
     if (String(threadId || '').startsWith('t3:')) {

@@ -31,24 +31,24 @@ function rpc(socket, tag, payload) {
   });
 }
 
-export async function sendT3Attachments(cli, { threadId, messageId, text, attachments, newThread }) {
+async function withT3Socket(cli, fn) {
   const getJson = async args => JSON.parse((await cli.run(args, { timeout: 5000 })).stdout);
   const { url } = await getJson(['mcp', 'url', '--json']);
   const origin = new URL(url);
   if (!['http:', 'https:'].includes(origin.protocol) ||
       !['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)) {
-    throw new Error('T3 附件发送需要本机服务地址');
+    throw new Error('T3 连接需要本机服务地址');
   }
   const session = await getJson(['auth', 'session', 'issue',
     '--scope', 'orchestration:read', '--scope', 'orchestration:operate',
-    '--ttl', '5m', '--label', 'VibeHub attachments', '--json']);
+    '--ttl', '5m', '--label', 'VibeHub bridge', '--json']);
   let socket;
   try {
     const response = await fetch(new URL('/api/auth/websocket-ticket/rpc', origin), {
       method: 'POST', headers: { Authorization: `Bearer ${session.token}` },
       redirect: 'error', signal: AbortSignal.timeout(5000),
     });
-    if (!response.ok) throw new Error('T3 拒绝了附件会话认证');
+    if (!response.ok) throw new Error('T3 拒绝了会话认证');
     const { ticket } = await response.json();
     const wsUrl = new URL('/ws', origin);
     wsUrl.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -59,6 +59,27 @@ export async function sendT3Attachments(cli, { threadId, messageId, text, attach
       socket.once('open', resolve);
       socket.on('error', () => reject(transportError()));
     });
+    return await fn(socket, origin);
+  } finally {
+    socket?.close();
+    // A short TTL still bounds the session if the revoke command cannot run.
+    void cli.run(['auth', 'session', 'revoke', session.sessionId], { timeout: 5000 }).catch(() => {});
+  }
+}
+
+export async function dispatchT3Command(cli, command) {
+  return withT3Socket(cli, async (socket) => {
+    try {
+      return await rpc(socket, 'orchestration.dispatchCommand', command);
+    } catch (error) {
+      if (error.message === 'T3 附件连接中断') error.uncertain = true;
+      throw error;
+    }
+  });
+}
+
+export async function sendT3Attachments(cli, { threadId, messageId, text, attachments, newThread }) {
+  return withT3Socket(cli, async (socket, origin) => {
     // Each upload is independent. Dispatch only after every upload has succeeded.
     const refs = await Promise.all(attachments.map(async ({ kind, name, mime, bytes }) => {
       const meta = { type: kind === 'image' ? 'image' : 'file',
@@ -90,9 +111,5 @@ export async function sendT3Attachments(cli, { threadId, messageId, text, attach
       if (error.message === 'T3 附件连接中断') error.uncertain = true;
       throw error;
     }
-  } finally {
-    socket?.close();
-    // A short TTL still bounds the session if the revoke command cannot run.
-    void cli.run(['auth', 'session', 'revoke', session.sessionId], { timeout: 5000 }).catch(() => {});
-  }
+  });
 }

@@ -603,7 +603,7 @@ class _NativeSvgCardState extends State<_NativeSvgCard> {
                     _showCode ? '看图形' : '源码',
                     style: const TextStyle(
                       color: Color(0xFF93C5FD),
-                      fontSize: 11.5,
+                      fontSize: 11,
                     ),
                   ),
                 ),
@@ -623,12 +623,12 @@ class _NativeSvgCardState extends State<_NativeSvgCard> {
                 child: const Padding(
                   padding: EdgeInsets.all(3),
                   child: Icon(Icons.copy_rounded,
-                      size: 13.5, color: Color(0xFF8E8E93)),
+                      size: 13.5, color: Color(0xFF71717A)),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           if (_showCode)
             Container(
               padding: const EdgeInsets.all(10),
@@ -641,7 +641,7 @@ class _NativeSvgCardState extends State<_NativeSvgCard> {
                 style: const TextStyle(
                   color: Color(0xFFD4D4D8),
                   fontFamily: 'monospace',
-                  fontSize: 11.5,
+                  fontSize: 11,
                 ),
               ),
             )
