@@ -21,6 +21,7 @@ import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
 import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
+import { isCodexThreadLocked, resolveCodexTakeover } from './codex_takeover.mjs';
 import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from './desktop_drafts.mjs';
 import { readT3DesktopDraft } from './t3_drafts.mjs';
 import { callT3Rpc, dispatchT3Command, sendT3Attachments } from './providers/t3_attachments.mjs';
@@ -2579,88 +2580,33 @@ async function handleRequest(method, params, source, clientWs) {
       throw new Error('本机未检测到 T3 Code CLI，无法接管');
     }
     const row = getRow(rawId);
-    const findOwned = () =>
-      t3Store.findThreadByNativeId?.(rawId) ||
-      t3Store.listThreads().find((t) => Array.isArray(t.nativeThreadIds) && t.nativeThreadIds.includes(rawId));
-    const existing = findOwned();
-    if (existing) {
-      return {
-        threadId: existing.id,
-        nativeThreadId: rawId,
-        alreadyTakenOver: true,
-        title: existing.title,
-        projectTitle: existing.projectTitle,
-      };
-    }
-    if (isThreadActive(rawId) && params?.force !== true) {
-      throw new Error('该 Codex 会话仍在运行，请先等本轮结束或在桌面端停止后再由 T3 接管，避免两个进程同时写入');
-    }
-    const cleanCwd = String(row.cwd || '')
-      .replace(/^\\\\\?\\UNC\\/i, '\\\\')
-      .replace(/^\\\\\?\\/, '')
-      .trim();
-    let project = t3Store.projectForDirectory(cleanCwd);
-    if (!project && cleanCwd) {
-      const newProjectId = randomUUID();
-      const projTitle =
-        basename(cleanCwd.replace(/[\\/]+$/, '')) || 'Project';
-      try {
-        await callT3Rpc(
-          t3Cli,
-          'projects.mutate',
-          {
-            type: 'project.create',
-            commandId: `takeover-proj-${randomUUID()}`,
-            projectId: newProjectId,
-            title: projTitle,
-            workspaceRoot: cleanCwd,
-          },
-          { timeoutMs: 15_000 },
-        );
-        project = t3Store.projectForDirectory(cleanCwd) || { id: newProjectId };
-      } catch (err) {
-        const reason = String(err?.message || err || '').trim();
-        throw new Error(
-          `请先在 T3 Code 中打开该项目目录：${cleanCwd}${reason ? `（自动添加失败：${reason}）` : ''}`,
-        );
-      }
-    }
-    if (!project) {
-      throw new Error(`请先在 T3 Code 中打开该项目目录：${cleanCwd || '（未知路径）'}`);
-    }
-    const imported = await callT3Rpc(
+    const result = await resolveCodexTakeover({
+      rawId,
+      codexHome,
+      row,
+      app,
       t3Cli,
-      'agentSessions.import',
-      { projectId: project.id },
-      { timeoutMs: 45_000 },
-    );
-    let owner = findOwned();
-    for (const delayMs of [150, 250, 350, 450, 500]) {
-      if (owner) break;
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      owner = findOwned();
+      t3Store,
+      callRpc: callT3Rpc,
+      releaseWriter,
+      isThreadActive,
+      autoFork: params?.autoFork !== false,
+    });
+    if (!result.alreadyTakenOver) {
+      scheduleCatalog();
     }
-    if (!owner) {
-      throw new Error(
-        `T3 已完成导入扫描（新增 ${imported?.importedCount ?? 0}，跳过 ${imported?.skippedCount ?? 0}），但未找到该会话（可能超过 30 天导入窗口或尚未落盘）`,
-      );
-    }
-    scheduleCatalog();
     diagnostics.record('t3.takeover', {
       threadId: rawId,
-      t3ThreadId: owner.id,
-      importedCount: imported?.importedCount ?? 0,
-      skippedCount: imported?.skippedCount ?? 0,
+      t3ThreadId: result.threadId,
+      nativeThreadId: result.nativeThreadId,
+      forked: Boolean(result.forked),
+      wasActive: Boolean(result.wasActive),
+      releasedLock: Boolean(result.releasedLock),
+      writerUnlocked: Boolean(result.writerUnlocked),
+      importedCount: result.importedCount ?? 0,
+      skippedCount: result.skippedCount ?? 0,
     });
-    return {
-      threadId: owner.id,
-      nativeThreadId: rawId,
-      alreadyTakenOver: false,
-      importedCount: imported?.importedCount ?? 0,
-      skippedCount: imported?.skippedCount ?? 0,
-      title: owner.title,
-      projectTitle: owner.projectTitle,
-    };
+    return result;
   }
   if (method === 'thread.older') {
     if (String(threadId || '').startsWith('t3:')) {
@@ -3473,6 +3419,39 @@ async function handleRequest(method, params, source, clientWs) {
     const transport = native ? 't3-native' : 't3-cli';
     return once(recentMessages, messageId, { method, params }, async () => {
       if (startT3) threadId = `t3:${randomUUID()}`;
+      let redirectedFrom = null;
+      let takeoverInfo = null;
+      // Guard imported Codex threads: if another Codex client (or active turn)
+      // holds the single-writer lock, auto-release or auto-fork before sending.
+      if (!startT3 && String(threadId).startsWith('t3:import:codex:')) {
+        const nativeCodexId = String(threadId).slice('t3:import:codex:'.length).trim();
+        if (nativeCodexId && isCodexThreadLocked(codexHome, nativeCodexId)) {
+          let row = null;
+          try { row = getRow(nativeCodexId); } catch {}
+          takeoverInfo = await resolveCodexTakeover({
+            rawId: nativeCodexId,
+            codexHome,
+            row: row || { cwd: t3Before?.cwd || '', title: t3Before?.title || '' },
+            app,
+            t3Cli,
+            t3Store,
+            callRpc: callT3Rpc,
+            releaseWriter,
+            isThreadActive,
+            autoFork: true,
+          });
+          if (takeoverInfo?.threadId && takeoverInfo.threadId !== threadId) {
+            redirectedFrom = threadId;
+            threadId = takeoverInfo.threadId;
+            diagnostics.record('t3.send.redirect_unlocked', {
+              from: redirectedFrom,
+              to: threadId,
+              forked: Boolean(takeoverInfo.forked),
+              wasActive: Boolean(takeoverInfo.wasActive),
+            });
+          }
+        }
+      }
       const qBefore = !startT3 && wasActive ? t3Store.listQueuedRuns(threadId) : null;
       let delivery = 'started';
       let result = null;
@@ -3558,6 +3537,7 @@ async function handleRequest(method, params, source, clientWs) {
         accepted: true,
         queued: delivery === 'queued',
         ...(queueId ? { queueId } : {}),
+        ...(redirectedFrom ? { redirectedFrom, forked: Boolean(takeoverInfo?.forked), wasActive: Boolean(takeoverInfo?.wasActive) } : {}),
       };
     });
   }

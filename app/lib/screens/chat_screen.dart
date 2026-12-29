@@ -2120,7 +2120,39 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           model: _selectedModel,
           effort: _selectedEffort,
         );
+        final redirectedFrom = (receipt['redirectedFrom'] ?? '').toString().trim();
+        final redirectedTo = (receipt['threadId'] ?? '').toString().trim();
+        final didRedirect = redirectedFrom.isNotEmpty && redirectedTo.isNotEmpty && redirectedTo != _threadId;
         if (mounted) {
+          if (didRedirect) {
+            final wasActive = receipt['wasActive'] == true;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  wasActive
+                      ? '原对话仍在运行，已自动分叉到解锁副本并发送'
+                      : '原对话被其他客户端占用，已自动切到解锁副本并发送',
+                ),
+                duration: const Duration(seconds: 3),
+              ),
+            );
+            final target = widget.client.hosts[_activeHostId]?.threads[redirectedTo] ??
+                CodexThread(
+                  id: redirectedTo,
+                  hostId: _activeHostId,
+                  title: _title,
+                  preview: 'T3 · codex',
+                  cwd: _codexThread.cwd,
+                  projectId: _codexThread.projectId,
+                  pinned: false,
+                  status: 'active',
+                  updatedAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+                  createdAt: _codexThread.createdAt,
+                  provider: 'codex',
+                  nativeThreadIds: [_threadId],
+                );
+            _openOwningT3Thread(target);
+          }
           setState(() {
             if (receipt['delivery'] == 'answered') {
               _items.removeWhere((e) => e.id == localId);
@@ -4398,6 +4430,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         return 'T3已经接管，当前窗口没有切换。';
       }
       final already = res['alreadyTakenOver'] == true;
+      final forked = res['forked'] == true;
+      final wasActive = res['wasActive'] == true;
+      final releasedLock = res['releasedLock'] == true;
+      final takeoverMsg = already
+          ? (releasedLock ? '已自动释放写入锁并切到 T3 会话' : '此会话已在 T3 中，已为你切换过去')
+          : forked
+              ? (wasActive ? '原对话运行中，已基于最近完成回合自动分叉到 T3' : '原对话被桌面端占用，已自动创建解锁副本并由 T3 接管')
+              : '已由 T3 接管，可直接续跑和插话';
       final target = widget.client.hosts[_activeHostId]?.threads[t3Id] ??
           CodexThread(
             id: t3Id,
@@ -4415,12 +4455,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           );
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(already ? '此会话已在 T3 中，已为你切换过去' : '已由 T3 接管，可直接续跑和插话'),
-          duration: const Duration(seconds: 2),
+          content: Text(takeoverMsg),
+          duration: const Duration(seconds: 3),
         ),
       );
       _openOwningT3Thread(target);
-      return already ? '已经切到原来的T3会话。' : 'T3已接管，可以接着说了。';
+      return already
+          ? '已经切到原来的T3会话。'
+          : (forked ? '已自动分叉解锁并由T3接管。' : 'T3已接管，可以接着说了。');
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
