@@ -1161,20 +1161,25 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
             SUM(CASE WHEN type IN ('command_execution','dynamic_tool','file_search','mcp_tool','web_search') THEN 1 ELSE 0 END) AS tools,
             SUM(CASE WHEN type IN ('command_execution','dynamic_tool','file_search','mcp_tool','web_search') AND status IN ('running','in_progress','waiting') THEN 1 ELSE 0 END) AS running_tools,
             SUM(CASE WHEN type = 'file_change' THEN 1 ELSE 0 END) AS file_edits,
-            SUM(CASE WHEN type = 'subagent' THEN 1 ELSE 0 END) AS sub_items
+            SUM(CASE WHEN type = 'subagent' THEN 1 ELSE 0 END) AS sub_items,
+            SUM(CASE WHEN type = 'subagent' AND lower(COALESCE(status,'')) IN ('running','in_progress','starting','waiting','queued','pending') THEN 1 ELSE 0 END) AS running_sub_items
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ?
         `).get(rawId);
-        const subAgg = db.prepare(`
-          SELECT
-            COUNT(*) AS total,
-            SUM(CASE WHEN lower(COALESCE(status,'')) IN ('running','in_progress','starting','waiting','queued','pending') THEN 1 ELSE 0 END) AS active
-          FROM orchestration_v2_projection_subagents
-          WHERE thread_id = ?
-        `).get(rawId);
+        let subAgg = null;
+        try {
+          subAgg = db.prepare(`
+            SELECT
+              COUNT(*) AS total,
+              SUM(CASE WHEN lower(COALESCE(status,'')) IN ('running','in_progress','starting','waiting','queued','pending') THEN 1 ELSE 0 END) AS active
+            FROM orchestration_v2_projection_subagents
+            WHERE thread_id = ?
+          `).get(rawId);
+        } catch {}
         const userMessages = Number(msgAgg?.users) || 0;
         const assistantMessages = Number(msgAgg?.assistants) || 0;
         const subCount = Math.max(Number(subAgg?.total) || 0, Number(itemAgg?.sub_items) || 0);
+        const activeSubCount = Math.max(Number(subAgg?.active) || 0, Number(itemAgg?.running_sub_items) || 0);
         totalStats = {
           messages: Number(msgAgg?.total) || (userMessages + assistantMessages),
           userMessages,
@@ -1182,7 +1187,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           tools: Number(itemAgg?.tools) || 0,
           runningTools: Number(itemAgg?.running_tools) || 0,
           subagents: subCount,
-          activeSubagents: Number(subAgg?.active) || 0,
+          activeSubagents: activeSubCount,
           fileEdits: Number(itemAgg?.file_edits) || 0,
         };
       } catch {}

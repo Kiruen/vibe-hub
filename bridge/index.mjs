@@ -3608,7 +3608,38 @@ async function handleRequest(method, params, source, clientWs) {
     };
   }
   if (method === 'models.list') {
-    return { models: readCodexModels() };
+    const force = params?.force === true;
+    const reqProvider = String(params?.provider || 'codex').trim().toLowerCase();
+    if (reqProvider === 'antigravity') {
+      const agyInfo = await antigravity.listModels(force);
+      return { provider: 'antigravity', models: Array.isArray(agyInfo?.models) ? agyInfo.models : [] };
+    }
+    if (reqProvider === 'gemini-cli') {
+      const gcliInfo = await geminiCli.listModels(force);
+      return { provider: 'gemini-cli', models: Array.isArray(gcliInfo?.models) ? gcliInfo.models : [] };
+    }
+    if (reqProvider === 'gemini' || reqProvider === 'gemini-web') {
+      return { provider: 'gemini', models: Array.isArray(GEMINI_WEB_MODELS) ? GEMINI_WEB_MODELS : [] };
+    }
+    if (reqProvider === 't3') {
+      const [agyInfo, gcliInfo] = await Promise.all([
+        antigravity.listModels(force),
+        geminiCli.listModels(force),
+      ]);
+      const tag = (list, prov) => (Array.isArray(list) ? list.map((m) => ({ ...m, provider: m.provider || prov })) : []);
+      return {
+        provider: 't3',
+        models: [
+          ...tag(readCodexModels(), 'codex'),
+          ...tag(agyInfo?.models, 'antigravity'),
+          ...tag(gcliInfo?.models, 'gemini-cli'),
+        ],
+      };
+    }
+    if (reqProvider === 'codex' || reqProvider === '') {
+      return { provider: 'codex', models: readCodexModels() };
+    }
+    return { provider: reqProvider, models: [] };
   }
   if (method === 'chatgpt.read') {
     const convId = String(params?.conversationId || '').trim();

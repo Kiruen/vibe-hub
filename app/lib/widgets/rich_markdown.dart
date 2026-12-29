@@ -1236,6 +1236,14 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
   });
 
   @override
+  Widget? visitText(md.Text text, TextStyle? preferredStyle) {
+    // Work around flutter_markdown 0.7.7+1 bug: returning null leaves an empty
+    // _InlineElement('pre') in _inlines and trips assert(_inlines.isEmpty) at
+    // package:flutter_markdown/src/builder.dart:267.
+    return const SizedBox.shrink();
+  }
+
+  @override
   Widget? visitElementAfterWithContext(
     BuildContext context,
     md.Element element,

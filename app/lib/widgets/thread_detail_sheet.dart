@@ -153,17 +153,29 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
       padding: const EdgeInsets.only(top: 14, bottom: 6),
       child: Row(
         children: [
-          Text(
-            text,
-            style: const TextStyle(
-              color: Color(0xFF94A3B8),
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.2,
+          Flexible(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Color(0xFF94A3B8),
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.2,
+              ),
             ),
           ),
-          const Spacer(),
-          ?trailing,
+          if (trailing != null) ...[
+            const SizedBox(width: 8),
+            Flexible(
+              flex: 2,
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: trailing,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -401,14 +413,19 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                     child: const Text('估算', style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 9.5)),
                   ),
                 ],
-                const Spacer(),
-                Text(
-                  '${_formatTokens(ctx.used)} / ${_formatTokens(ctx.limit)} ($pct%)',
-                  style: TextStyle(
-                    color: color,
-                    fontSize: 12,
-                    fontFamily: 'monospace',
-                    fontWeight: FontWeight.w600,
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${_formatTokens(ctx.used)} / ${_formatTokens(ctx.limit)} ($pct%)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 12,
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
@@ -749,6 +766,8 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                     '工作区仓库',
                     trailing: const Text(
                       '磁盘未提交改动 · 非仅本会话',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(color: Color(0xFF71717A), fontSize: 10.5),
                     ),
                   ),
