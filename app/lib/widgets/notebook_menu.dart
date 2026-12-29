@@ -1,10 +1,9 @@
-import 'dart:typed_data';
-
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/codex_models.dart';
+import '../screens/quick_commands_screen.dart';
 import '../services/codex_client.dart';
 import '../services/thread_notes.dart';
 import 'attachment_widgets.dart';
@@ -22,11 +21,15 @@ void _message(BuildContext context, String text) {
 }
 
 Future<void> addNote(BuildContext context, NoteScope scope, String text) async {
+  if (text.trim().isEmpty) {
+    _message(context, '内容为空，未保存');
+    return;
+  }
   try {
     final note = await ThreadNotesStore.shared.add(scope.key, text);
     if (!context.mounted || note == null) return;
     HapticFeedback.lightImpact();
-    _message(context, scope.isGlobal ? '已加入全局笔记' : '已加入对话笔记');
+    _message(context, scope.isGlobal ? '已加入全局笔记本' : '已加入笔记本');
   } catch (_) {
     if (context.mounted) _message(context, '保存失败，请重试');
   }
@@ -91,6 +94,27 @@ class NotebookMenu extends StatelessWidget {
       case 'draft_note':
         await addNote(context, scope, readDraft());
         if (context.mounted) onChanged?.call();
+      case 'save_quick_cmd':
+        final draftText = readDraft().trim();
+        final saved = await showQuickCommandEditor(
+          context,
+          initialContent: draftText,
+        );
+        if (context.mounted && saved != null) {
+          HapticFeedback.lightImpact();
+          _message(context, '已保存为快捷指令');
+        }
+      case 'insert_quick_cmd':
+        final cmd = await showQuickCommandPicker(context);
+        if (context.mounted && cmd != null) {
+          await onRestore(cmd.content, null);
+        }
+      case 'manage_quick_cmds':
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => const QuickCommandsScreen(),
+          ),
+        );
       case 'desktop_draft':
         final load = readDesktopDraft;
         if (load != null) {
@@ -141,6 +165,20 @@ class NotebookMenu extends StatelessWidget {
           value: 'draft_note',
           enabled: readDraft().trim().isNotEmpty,
           child: const Text('对话框内容加入到笔记'),
+        ),
+        const PopupMenuDivider(),
+        const PopupMenuItem(
+          value: 'insert_quick_cmd',
+          child: Text('键入快捷指令'),
+        ),
+        PopupMenuItem(
+          value: 'save_quick_cmd',
+          enabled: readDraft().trim().isNotEmpty,
+          child: const Text('保存为快捷指令'),
+        ),
+        const PopupMenuItem(
+          value: 'manage_quick_cmds',
+          child: Text('快捷指令管理'),
         ),
         if (onClip != null) ...[
           const PopupMenuDivider(),
@@ -458,12 +496,19 @@ class _NotebookSheetState extends State<_NotebookSheet> {
   Map<NoteScope, List<ThreadNote>>? buckets;
   final _threads = <String, CodexThread>{};
   final _machines = <String?, List<NoteScope>>{};
+  final _searchCtrl = TextEditingController();
   bool failed = false;
 
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
   Future<void> _load({bool changed = false}) async {
@@ -547,6 +592,11 @@ class _NotebookSheetState extends State<_NotebookSheet> {
               onTap: () => Navigator.pop(ctx, 'edit'),
             ),
             ListTile(
+              leading: const Icon(Icons.bolt_rounded, color: Color(0xFFFBBF24)),
+              title: const Text('存为快捷指令'),
+              onTap: () => Navigator.pop(ctx, 'save_quick_cmd'),
+            ),
+            ListTile(
               leading: const Icon(Icons.copy_rounded),
               title: const Text('复制'),
               onTap: () => Navigator.pop(ctx, 'copy'),
@@ -569,6 +619,17 @@ class _NotebookSheetState extends State<_NotebookSheet> {
         Navigator.pop(context, (note.text.replaceAll(_noteAttachmentMarker, '').trim(), thread, false));
       case 'jump':
         Navigator.pop(context, ('', thread, true));
+      case 'save_quick_cmd':
+        final cleanText = note.text.replaceAll(_noteAttachmentMarker, '').trim();
+        if (cleanText.isEmpty) {
+          _message(context, '笔记正文为空');
+          return;
+        }
+        final saved = await showQuickCommandEditor(context, initialContent: cleanText);
+        if (mounted && saved != null) {
+          HapticFeedback.lightImpact();
+          _message(context, '已存为快捷指令');
+        }
       case 'copy':
         await Clipboard.setData(ClipboardData(text: note.text.replaceAll(_noteAttachmentMarker, '').trim()));
         if (mounted) _message(context, '已复制笔记');
@@ -606,24 +667,43 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     }
   }
 
-  Widget _row(NoteScope group, ThreadNote note) => ListTile(
-    key: ValueKey(note.id),
-    title: Text(
-      note.text.replaceAll(_noteAttachmentMarker, '').trim().isEmpty
-          ? '${note.attachmentCount} 个附件'
-          : note.text.replaceAll(_noteAttachmentMarker, '📎'),
-      maxLines: 5,
-      overflow: TextOverflow.ellipsis,
-      style: const TextStyle(fontSize: 14, height: 1.45),
-    ),
-    onTap: () => _editNote(group, note),
-    onLongPress: () => _actions(group, note),
-    trailing: IconButton(
-      tooltip: '笔记操作',
-      icon: const Icon(Icons.more_horiz_rounded),
-      onPressed: () => _actions(group, note),
-    ),
-  );
+  String _formatNoteTime(int createdAt) {
+    if (createdAt <= 0) return '';
+    final ms = createdAt > 1000000000000 ? createdAt : createdAt * 1000;
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${dt.month}/${dt.day} ${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  Widget _row(NoteScope group, ThreadNote note) {
+    final cleanText = note.text.replaceAll(_noteAttachmentMarker, '📎').trim();
+    final metaParts = <String>[
+      if (note.attachmentCount > 0) '📎 ${note.attachmentCount}',
+      if (note.createdAt > 0) _formatNoteTime(note.createdAt),
+    ];
+    return ListTile(
+      key: ValueKey(note.id),
+      title: Text(
+        cleanText.isEmpty ? '${note.attachmentCount} 个附件' : cleanText,
+        maxLines: 5,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 14, height: 1.45),
+      ),
+      subtitle: metaParts.isNotEmpty
+          ? Text(
+              metaParts.join(' · '),
+              style: const TextStyle(fontSize: 11, color: Colors.white38),
+            )
+          : null,
+      onTap: () => _editNote(group, note),
+      onLongPress: () => _actions(group, note),
+      trailing: IconButton(
+        tooltip: '笔记操作',
+        icon: const Icon(Icons.more_horiz_rounded),
+        onPressed: () => _actions(group, note),
+      ),
+    );
+  }
 
   Widget _threadGroup(NoteScope group) {
     final thread = _threads[group.key];
@@ -696,9 +776,14 @@ class _NotebookSheetState extends State<_NotebookSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final items = buckets?[scope] ?? const <ThreadNote>[];
+    final q = _searchCtrl.text.trim().toLowerCase();
+    final allItems = buckets?[scope] ?? const <ThreadNote>[];
+    final items = q.isEmpty
+        ? allItems
+        : allItems.where((n) => n.text.toLowerCase().contains(q)).toList();
     final hosts = _machines.keys.toList()
       ..sort((a, b) => (a ?? '').compareTo(b ?? ''));
+    final showSearch = scope.isGlobal || allItems.length > 3;
     return FractionallySizedBox(
       heightFactor: .8,
       child: SafeArea(
@@ -706,13 +791,52 @@ class _NotebookSheetState extends State<_NotebookSheet> {
         child: Column(
           children: [
             ListTile(
-              title: Text(scope.isGlobal ? '全部笔记本' : '对话笔记 (${items.length})'),
+              title: Text(scope.isGlobal ? '全部笔记本' : '对话笔记 (${allItems.length})'),
               trailing: TextButton.icon(
                 onPressed: () => _editNote(scope, null),
                 icon: const Icon(Icons.add),
                 label: Text(scope.isGlobal ? '加全局笔记' : '加笔记'),
               ),
             ),
+            if (showSearch)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Container(
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF252529),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.search_rounded, size: 17, color: Colors.white38),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: TextField(
+                          controller: _searchCtrl,
+                          style: const TextStyle(color: Colors.white, fontSize: 13),
+                          decoration: const InputDecoration(
+                            hintText: '搜索笔记…',
+                            hintStyle: TextStyle(color: Colors.white38, fontSize: 12.5),
+                            border: InputBorder.none,
+                            isDense: true,
+                          ),
+                          onChanged: (_) => setState(() {}),
+                        ),
+                      ),
+                      if (q.isNotEmpty)
+                        GestureDetector(
+                          onTap: () {
+                            _searchCtrl.clear();
+                            setState(() {});
+                          },
+                          child: const Icon(Icons.close_rounded, size: 15, color: Colors.white38),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
             const Divider(height: 1),
             Expanded(
               child: failed

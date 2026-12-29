@@ -88,6 +88,9 @@ class CodexClient extends ChangeNotifier {
   static const _kMaxRelayFileMb = 'codex_max_relay_file_mb_v1';
   static const _kQuotaCacheSeconds = 'codex_quota_cache_seconds_v1';
   static const _kQuotaAutoRefresh = 'codex_quota_auto_refresh_v1';
+  static const _kContextThresholdTokens = 'codex_context_threshold_tokens_v1';
+  static const _kContextThresholdPercent = 'codex_context_threshold_percent_v1';
+  static const _kCustomTags = 'codex_custom_tags_v1';
 
   List<String> directUrls = List<String>.from(kDefaultDirectEndpoints);
   String relayUrl = kDefaultRelayUrl;
@@ -104,6 +107,9 @@ class CodexClient extends ChangeNotifier {
   int maxRelayFileMb = 10;
   int quotaCacheSeconds = 60; // default 1 minute
   bool quotaAutoRefresh = true;
+  int contextThresholdTokens = 120000; // 0 disables token threshold
+  int contextThresholdPercent = 70; // 0 disables percent threshold
+  final List<String> customTags = [];
 
   final Map<String, CodexHost> hosts = {};
   final Map<String, ThreadMeta> threadMeta = {};
@@ -476,7 +482,7 @@ class CodexClient extends ChangeNotifier {
   }
 
   Set<String> get allUserTags {
-    final tags = <String>{};
+    final tags = <String>{...customTags};
     for (final m in threadMeta.values) {
       tags.addAll(m.tags);
     }
@@ -484,6 +490,22 @@ class CodexClient extends ChangeNotifier {
       tags.addAll(m.tags);
     }
     return tags;
+  }
+
+  Future<void> addCustomTag(String raw) async {
+    final t = raw.trim().replaceFirst(RegExp(r'^#+'), '');
+    if (t.isEmpty || customTags.contains(t)) return;
+    customTags.add(t);
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_kCustomTags, customTags);
+  }
+
+  Future<void> removeCustomTag(String tag) async {
+    if (!customTags.remove(tag)) return;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_kCustomTags, customTags);
   }
 
   void _sendMetaPatch(String scope, String key, Map<String, dynamic> patch) {
@@ -696,6 +718,24 @@ class CodexClient extends ChangeNotifier {
     return list;
   }
 
+  /// Returns the owning T3 thread when [threadId] is a native Codex thread
+  /// already wrapped/managed by a T3 thread on the same host.
+  /// Ambiguous mappings (multiple T3 threads pointing to the same nativeId) return null.
+  CodexThread? findOwningT3Thread(String hostId, String threadId) {
+    if (threadId.isEmpty || threadId.startsWith('t3:')) return null;
+    final host = hosts[hostId];
+    if (host == null) return null;
+    CodexThread? match;
+    for (final t in host.threads.values) {
+      if (!t.id.startsWith('t3:') || t.isArchived) continue;
+      if (t.nativeThreadIds.contains(threadId)) {
+        if (match != null && match.id != t.id) return null; // ambiguous
+        match = t;
+      }
+    }
+    return match;
+  }
+
   CodexProject? findProject(String? projectId) {
     if (projectId == null) return null;
     for (final h in hosts.values) {
@@ -753,6 +793,16 @@ class CodexClient extends ChangeNotifier {
     maxRelayFileMb = (prefs.getInt(_kMaxRelayFileMb) ?? 10).clamp(1, 50);
     quotaCacheSeconds = (prefs.getInt(_kQuotaCacheSeconds) ?? 60).clamp(15, 3600);
     quotaAutoRefresh = prefs.getBool(_kQuotaAutoRefresh) ?? true;
+    contextThresholdTokens =
+        (prefs.getInt(_kContextThresholdTokens) ?? 120000).clamp(0, 2000000);
+    contextThresholdPercent =
+        (prefs.getInt(_kContextThresholdPercent) ?? 70).clamp(0, 100);
+    final savedCustomTags = prefs.getStringList(_kCustomTags);
+    if (savedCustomTags != null) {
+      customTags
+        ..clear()
+        ..addAll(savedCustomTags.where((s) => s.trim().isNotEmpty));
+    }
     _restartQuotaAutoRefreshTimer();
     final usageRaw = prefs.getString(_kModelUsage);
     if (usageRaw != null && usageRaw.isNotEmpty) {
@@ -1508,6 +1558,7 @@ class CodexClient extends ChangeNotifier {
       model: t['model']?.toString(),
       reasoningEffort: t['reasoningEffort']?.toString(),
       contextUsage: ContextUsageData.fromJson(t['contextUsage']),
+      forkedFrom: BranchOrigin.fromJson(t['forkedFrom']),
       items: items,
       prompts: prompts,
       more: t['more'] == true,
@@ -1689,6 +1740,21 @@ class CodexClient extends ChangeNotifier {
     await prefs.setBool(_kQuotaAutoRefresh, enabled);
   }
 
+  Future<void> setContextThreshold({int? tokens, int? percent}) async {
+    final nextTokens = (tokens ?? contextThresholdTokens).clamp(0, 2000000);
+    final nextPercent = (percent ?? contextThresholdPercent).clamp(0, 100);
+    if (nextTokens == contextThresholdTokens &&
+        nextPercent == contextThresholdPercent) {
+      return;
+    }
+    contextThresholdTokens = nextTokens;
+    contextThresholdPercent = nextPercent;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kContextThresholdTokens, nextTokens);
+    await prefs.setInt(_kContextThresholdPercent, nextPercent);
+  }
+
   void _restartQuotaAutoRefreshTimer() {
     _quotaAutoRefreshTimer?.cancel();
     _quotaAutoRefreshTimer = null;
@@ -1847,6 +1913,51 @@ class CodexClient extends ChangeNotifier {
           'reasoningEffort': reasoningEffort,
       },
       timeout: const Duration(seconds: 40),
+    );
+  }
+
+  Future<Map<String, dynamic>> startGeminiChatThread(
+    String hostId,
+    String text, {
+    List<PendingAttachment> attachments = const [],
+    String? model,
+    String? reasoningEffort,
+    String? messageId,
+  }) async {
+    messageId ??=
+        'gm-${DateTime.now().microsecondsSinceEpoch}-${_reqSerial + 1}';
+    return request(
+      hostId,
+      'gemini.start',
+      {
+        'text': text,
+        'messageId': messageId,
+        if (attachments.isNotEmpty)
+          'attachments': _encodeAttachments(attachments),
+        if (model != null && model.isNotEmpty) 'model': model,
+        if (reasoningEffort != null && reasoningEffort.isNotEmpty)
+          'reasoningEffort': reasoningEffort,
+      },
+      timeout: const Duration(seconds: 40),
+    );
+  }
+
+  Future<Map<String, dynamic>> listGeminiModels(String hostId, {bool force = false}) async {
+    if (demoMode) {
+      return {
+        'available': true,
+        'loggedIn': true,
+        'models': [
+          {'slug': 'gemini-2.5-pro', 'name': 'Gemini 2.5 Pro', 'efforts': ['low', 'medium', 'high']},
+          {'slug': 'gemini-2.5-flash', 'name': 'Gemini 2.5 Flash', 'efforts': ['low', 'medium', 'high']},
+        ],
+      };
+    }
+    return request(
+      hostId,
+      'gemini.models',
+      {'force': force},
+      timeout: const Duration(seconds: 12),
     );
   }
 
@@ -2074,6 +2185,12 @@ class CodexClient extends ChangeNotifier {
           {'name': 'chat_screen.dart', 'relPath': 'app/lib/screens/chat_screen.dart', 'path': '/workspace/codex-hub/app/lib/screens/chat_screen.dart', 'ext': 'dart', 'size': 42100},
           {'name': 'README.md', 'relPath': 'README.md', 'path': '/workspace/codex-hub/README.md', 'ext': 'md', 'size': 3200},
         ],
+        'dirs': [
+          {'name': 'app', 'relPath': 'app', 'path': '/workspace/codex-hub/app', 'depth': 0},
+          {'name': 'bridge', 'relPath': 'bridge', 'path': '/workspace/codex-hub/bridge', 'depth': 0},
+          {'name': 'relay', 'relPath': 'relay', 'path': '/workspace/codex-hub/relay', 'depth': 0},
+          {'name': 'lib', 'relPath': 'app/lib', 'path': '/workspace/codex-hub/app/lib', 'depth': 1},
+        ],
         'chatgptChats': [
           {'id': 'cg-1', 'title': 'Distributed WebSocket Design Notes', 'updatedAt': DateTime.now().millisecondsSinceEpoch ~/ 1000 - 1200},
           {'id': 'cg-2', 'title': 'Flutter Performance Tuning Checklist', 'updatedAt': DateTime.now().millisecondsSinceEpoch ~/ 1000 - 86400},
@@ -2131,7 +2248,14 @@ class CodexClient extends ChangeNotifier {
       final path = (m['path'] ?? '').toString();
 
       if (kind == 'skill') {
-        skillTags.add('\$$title');
+        final lower = title.toLowerCase();
+        final textLower = userText.toLowerCase();
+        final alreadyInText = textLower.contains('\$$lower') || textLower.contains('@$lower');
+        if (!alreadyInText && !skillTags.any((s) => s.toLowerCase() == '\$$lower')) {
+          skillTags.add('\$$title');
+        }
+      } else if (kind == 'dir' && path.isNotEmpty) {
+        sections.add('## Referenced Directory (${hostShortLabel(mHostId)}):\n- $title: ${path.replaceAll('\\', '/')}');
       } else if (kind == 'file' && path.isNotEmpty) {
         if (mHostId == targetHostId || mHostId.isEmpty) {
           fileRefs.add({'name': title, 'path': path});

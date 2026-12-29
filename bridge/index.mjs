@@ -623,6 +623,7 @@ function buildCatalog() {
           updatedAt: effectiveUpdated,
           createdAt: row.created_at || ovMeta?.createdAt || effectiveUpdated,
           provider: threadLastProvider.get(row.id) || ovMeta?.provider || 'codex',
+          ...(ovMeta?.forkedFrom ? { forkedFrom: ovMeta.forkedFrom } : {}),
         },
       ];
     }),
@@ -645,30 +646,39 @@ function buildCatalog() {
       updatedAt: Number(ovMeta.updatedAt) || Math.floor(Date.now() / 1000),
       createdAt: Number(ovMeta.createdAt) || Math.floor(Date.now() / 1000),
       provider: ovMeta.provider || 'antigravity',
+      ...(ovMeta?.forkedFrom ? { forkedFrom: ovMeta.forkedFrom } : {}),
     });
   }
 
   // Include local T3 Code threads (read-only from ~/.t3/userdata/statev2.sqlite)
-  for (const t3t of t3Store.listThreads()) {
-    if (all.has(t3t.id)) continue;
-    const ovMeta = threadOverlayMeta.get(t3t.id);
-    const fakeRow = { id: t3t.id, cwd: t3t.cwd, title: t3t.title };
-    const isActive = t3t.status === 'active' || antigravity.isRunning(t3t.id);
-    all.set(t3t.id, {
-      id: t3t.id,
-      nativeThreadIds: t3t.nativeThreadIds,
-      hostId,
-      title: t3t.title,
-      preview: (ovMeta?.preview || t3t.preview || '').slice(0, 350),
-      cwd: t3t.cwd,
-      projectId: resolveProjectId(fakeRow),
-      pinned: pinnedThreadIds.has(t3t.id),
-      status: isActive ? 'active' : 'idle',
-      activeSince: isActive ? (t3t.activeSince || null) : null,
-      updatedAt: Math.max(t3t.updatedAt, Number(ovMeta?.updatedAt) || 0),
-      createdAt: t3t.createdAt,
-      provider: t3t.defaultProvider || 'antigravity',
-    });
+  const t3List = t3Store.listThreads();
+  if (typeof t3Store.isLastListOk === 'function' && !t3Store.isLastListOk() && t3List.length === 0) {
+    for (const [tid, entry] of latestThreads) {
+      if (String(tid).startsWith('t3:') && !all.has(tid)) all.set(tid, entry);
+    }
+  } else {
+    for (const t3t of t3List) {
+      if (all.has(t3t.id)) continue;
+      const ovMeta = threadOverlayMeta.get(t3t.id);
+      const fakeRow = { id: t3t.id, cwd: t3t.cwd, title: t3t.title };
+      const isActive = t3t.status === 'active' || antigravity.isRunning(t3t.id);
+      all.set(t3t.id, {
+        id: t3t.id,
+        nativeThreadIds: t3t.nativeThreadIds,
+        hostId,
+        title: t3t.title,
+        preview: (ovMeta?.preview || t3t.preview || '').slice(0, 350),
+        cwd: t3t.cwd,
+        projectId: resolveProjectId(fakeRow),
+        pinned: pinnedThreadIds.has(t3t.id) || Boolean(t3t.pinned),
+        ...(t3t.forkedFrom ? { forkedFrom: t3t.forkedFrom } : {}),
+        status: isActive ? 'active' : 'idle',
+        activeSince: isActive ? (t3t.activeSince || null) : null,
+        updatedAt: Math.max(t3t.updatedAt, Number(ovMeta?.updatedAt) || 0),
+        createdAt: t3t.createdAt,
+        provider: t3t.defaultProvider || 'antigravity',
+      });
+    }
   }
   return { projects, all };
 }
@@ -1082,6 +1092,7 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
         provider: t3.provider || 'antigravity',
         model: t3.model || '',
         reasoningEffort: t3.reasoningEffort || '',
+        ...(t3.forkedFrom ? { forkedFrom: t3.forkedFrom } : {}),
         items: mergedItems,
         prompts: [],
         more: t3.more,
@@ -1195,6 +1206,7 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
       autoApproveCommands: autoApproveThreads.has(threadId),
       ...(lastProv ? { provider: lastProv } : {}),
       ...(contextUsage ? { contextUsage } : {}),
+      ...(ovMeta?.forkedFrom ? { forkedFrom: ovMeta.forkedFrom } : {}),
       model: lastProv === 'antigravity' ? ovMeta?.model : row.model,
       reasoningEffort: lastProv === 'antigravity' ? ovMeta?.reasoningEffort : row.reasoning_effort,
       items: [...items.values()],
@@ -1634,7 +1646,7 @@ function removeSubscription(threadId, source, clientWs) {
 }
 
 const SKIP_DIRS = new Set([
-  '.git', 'node_modules', 'build', '.dart_tool', '.venv', 'venv', 'dist', 'target', '__pycache__', '.gradle', '.idea', 'obj', 'bin',
+  '.git', 'node_modules', 'build', '.dart_tool', '.venv', 'venv', 'dist', 'target', '__pycache__', '.gradle', '.idea', 'obj', 'bin', 'out', 'coverage', '.cache', '.next', '.turbo',
 ]);
 
 let cachedSkills = [];
@@ -1785,8 +1797,53 @@ function listWorkspaceFiles(cwd, query = '', limit = 80) {
     }
   };
   walk(cwd, 0);
+  files.sort((a, b) => {
+    const da = a.relPath.split('/').length;
+    const db = b.relPath.split('/').length;
+    if (da !== db) return da - db;
+    return a.relPath.localeCompare(b.relPath);
+  });
   return files;
 }
+
+function listWorkspaceDirs(cwd, query = '', limit = 80) {
+  if (!cwd || !existsSync(cwd)) return [];
+  const q = String(query || '').trim().toLowerCase();
+  const dirs = [];
+  const walk = (dir, depth) => {
+    if (depth > 3 || dirs.length >= limit * 2) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue;
+      const full = join(dir, e.name);
+      const rel = relative(cwd, full).replace(/\\/g, '/');
+      if (!q || e.name.toLowerCase().includes(q) || rel.toLowerCase().includes(q)) {
+        dirs.push({
+          name: e.name,
+          relPath: rel,
+          path: full,
+          depth,
+        });
+      }
+      if (depth < 2) walk(full, depth + 1);
+    }
+  };
+  walk(cwd, 0);
+  dirs.sort((a, b) => {
+    if (a.depth !== b.depth) return a.depth - b.depth;
+    return a.relPath.localeCompare(b.relPath);
+  });
+  return dirs.slice(0, limit);
+}
+
+const ensureGeminiChatWorkspace = () => {
+  const dir = join(codexHome, 'gemini-chats');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+};
 
 async function handleRequest(method, params, source, clientWs) {
   let { threadId } = params || {};
@@ -2028,13 +2085,26 @@ async function handleRequest(method, params, source, clientWs) {
         src ? inherited.slice(0, boundary + 1) : params.messages);
       const now = Math.floor(Date.now() / 1000);
       const {threadId: id, title, prefix} = branch;
+      const forkedFrom = threadId
+        ? {
+            threadId,
+            title: String(src ? threadTitle(src) : params.title || '原对话').replace(/^\[分支\]\s*/, '').slice(0, 150),
+            ...(params.itemId ? { itemId: String(params.itemId) } : {}),
+          }
+        : (params.sourceThreadId
+            ? {
+                threadId: String(params.sourceThreadId),
+                title: String(params.title || '原对话').replace(/^\[分支\]\s*/, '').slice(0, 150),
+              }
+            : null);
       threadOverlayMeta.set(id, {
         title, prefix, cwd: target.path, provider: 'codex', createdAt: now, updatedAt: now,
+        ...(forkedFrom ? { forkedFrom } : {}),
       });
       persistOverlaysNow();
       publishCatalog();
-      emitConversationEvent('thread.created', id, {threadTitle: title, cwd: target.path, isBranch: true});
-      return {threadId: id, title, cwd: target.path, projectId: target.id};
+      emitConversationEvent('thread.created', id, {threadTitle: title, cwd: target.path, isBranch: true, ...(forkedFrom ? { forkedFrom: forkedFrom.threadId } : {})});
+      return {threadId: id, title, cwd: target.path, projectId: target.id, ...(forkedFrom ? { forkedFrom } : {})};
     }
     const trailingTurns = Math.max(0, Number(params?.trailingTurns || 0));
     const itemId = String(params?.itemId || '').trim();
@@ -2096,9 +2166,30 @@ async function handleRequest(method, params, source, clientWs) {
     const branchTitle = makeBranchTitle(baseTitle);
     const cwd = project?.path || origMeta?.cwd || projectData[0]?.path || '';
     const nowSec = Math.floor(Date.now() / 1000);
-    if (inherited) {
+    const forkedFrom = {
+      threadId,
+      title: baseTitle.slice(0, 150),
+      ...(itemId ? { itemId } : {}),
+    };
+    if (isT3Fork) {
+      const prevOv = threadOverlayMeta.get(forkedId) || {};
+      threadOverlayMeta.set(forkedId, { ...prevOv, forkedFrom });
+      persistOverlaysSoon();
+    } else if (inherited) {
       threadOverlayMeta.set(forkedId, {
-        title: branchTitle, prefix: inherited, cwd, provider: 'codex', createdAt: nowSec, updatedAt: nowSec,
+        title: branchTitle, prefix: inherited, cwd, provider: 'codex', createdAt: nowSec, updatedAt: nowSec, forkedFrom,
+      });
+      persistOverlaysSoon();
+    } else {
+      const prevOv = threadOverlayMeta.get(forkedId) || {};
+      threadOverlayMeta.set(forkedId, {
+        ...prevOv,
+        title: branchTitle,
+        cwd,
+        provider: prevOv.provider || threadLastProvider.get(threadId) || 'codex',
+        createdAt: prevOv.createdAt || nowSec,
+        updatedAt: nowSec,
+        forkedFrom,
       });
       persistOverlaysSoon();
     }
@@ -2123,6 +2214,7 @@ async function handleRequest(method, params, source, clientWs) {
       title: branchTitle,
       cwd,
       projectId: project?.id ?? origMeta?.projectId ?? null,
+      forkedFrom,
     };
   }
   if (method === 'thread.rollback') {
@@ -2224,10 +2316,11 @@ async function handleRequest(method, params, source, clientWs) {
     const skills = listSkills().filter(
       (s) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
     );
-    const files = listWorkspaceFiles(cwd, query, 100);
+    const files = listWorkspaceFiles(cwd, query, 120);
+    const dirs = listWorkspaceDirs(cwd, query, 80);
     const allChatGpt = await chatgpt.listConversations(force);
     const chatgptChats = allChatGpt.filter((c) => !q || c.title.toLowerCase().includes(q));
-    return { skills, files, chatgptChats };
+    return { skills, files, dirs, chatgptChats };
   }
   if (method === 'chatgpt.list') {
     const force = params?.force === true;
@@ -2252,6 +2345,42 @@ async function handleRequest(method, params, source, clientWs) {
     const ws = chatgpt.ensureChatWorkspace();
     const messageId = String(params?.messageId || randomUUID());
     return deliver({ ...params, cwd: ws }, true, messageId);
+  }
+  if (method === 'gemini.models') {
+    const force = params?.force === true;
+    const info = await antigravity.listModels(force);
+    const allModels = Array.isArray(info?.models) ? info.models : [];
+    const geminiOnly = allModels.filter((m) =>
+      /gemini/i.test(`${m?.slug || ''} ${m?.name || ''}`),
+    );
+    return {
+      available: Boolean(info?.available),
+      loggedIn: Boolean(info?.loggedIn),
+      workspace: ensureGeminiChatWorkspace(),
+      models: geminiOnly.length ? geminiOnly : allModels,
+    };
+  }
+  if (method === 'gemini.list') {
+    const ws = ensureGeminiChatWorkspace();
+    const wsNorm = ws.replace(/\\/g, '/').toLowerCase();
+    const conversations = [...latestThreads.values()]
+      .filter((t) => String(t.cwd || '').replace(/\\/g, '/').toLowerCase().includes(wsNorm)
+        || String(t.cwd || '').toLowerCase().includes('gemini-chats'))
+      .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+    return { conversations, workspace: ws };
+  }
+  if (method === 'gemini.start') {
+    const ws = ensureGeminiChatWorkspace();
+    const info = await antigravity.listModels(false).catch(() => ({ models: [] }));
+    const defaultGemini = (info?.models || []).find((m) => /gemini/i.test(`${m?.slug || ''} ${m?.name || ''}`))?.slug
+      || (info?.models || [])[0]?.slug
+      || '';
+    return handleRequest('thread.start', {
+      ...params,
+      cwd: ws,
+      provider: 'antigravity',
+      model: params?.model || defaultGemini,
+    }, source, clientWs);
   }
   if (method === 'context.bundle') {
     const bundleRoot = join(codexHome, 'context-bundles');

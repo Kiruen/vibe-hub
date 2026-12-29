@@ -80,7 +80,18 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let cachedList = [];
   let cachedActiveVersion = '';
   let cachedActiveStarts = new Map();
+  let lastReadErrorAt = 0;
+  let lastListOk = true;
   const cachedThreads = new Map(); // rawId -> { version, value }
+
+  function logReadError(label, err) {
+    const now = Date.now();
+    if (now - lastReadErrorAt < 10_000) return;
+    lastReadErrorAt = now;
+    try {
+      console.error(`[t3_store] ${label}:`, err?.message || err);
+    } catch {}
+  }
 
   function getDbVersion() {
     if (!existsSync(dbPath)) return '';
@@ -103,7 +114,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       db = new DatabaseSync(dbPath, { readOnly: true });
       // Speed up cold reads against T3's large WAL database without mutating anything.
       try {
-        db.exec('PRAGMA mmap_size = 268435456; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;');
+        db.exec('PRAGMA busy_timeout = 3000; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;');
       } catch {}
       listStmt = db.prepare(`
         SELECT
@@ -113,16 +124,28 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           t.created_at,
           COALESCE((SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m
                     WHERE m.thread_id = t.thread_id AND m.role IN ('user','assistant')), t.created_at) AS activity_at,
+          json_extract(t.payload_json, '$.pinnedAt') AS pinned_at,
+          json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent_thread_id,
+          json_extract(t.payload_json, '$.lineage.relationshipToParent') AS parent_rel,
+          json_extract(t.payload_json, '$.forkedFrom.threadId') AS forked_from_thread_id,
+          json_extract(t.payload_json, '$.forkedFrom.runId') AS forked_from_run_id,
+          parent.title AS parent_title,
           p.title AS project_title,
           p.workspace_root AS workspace_root
         FROM orchestration_v2_projection_threads t
+        LEFT JOIN orchestration_v2_projection_threads parent
+          ON parent.thread_id = COALESCE(
+            NULLIF(json_extract(t.payload_json, '$.forkedFrom.threadId'), ''),
+            CASE WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'fork'
+              THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END
+          )
         LEFT JOIN projection_projects p ON t.project_id = p.project_id
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL
           AND t.thread_id NOT LIKE 'import:codex:%'
           AND t.thread_id NOT LIKE 'thread:subagent:%'
-        ORDER BY activity_at DESC
-        LIMIT 200
+        ORDER BY CASE WHEN json_extract(t.payload_json, '$.pinnedAt') IS NOT NULL THEN 0 ELSE 1 END, activity_at DESC
+        LIMIT 500
       `);
       // Keep the partial-index predicate and exclude idle subagents from active work.
       activeRunsStmt = db.prepare(`
@@ -145,9 +168,16 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           t.created_at,
           t.updated_at,
           t.payload_json,
+          parent.title AS parent_title,
           p.title AS project_title,
           p.workspace_root AS workspace_root
         FROM orchestration_v2_projection_threads t
+        LEFT JOIN orchestration_v2_projection_threads parent
+          ON parent.thread_id = COALESCE(
+            NULLIF(json_extract(t.payload_json, '$.forkedFrom.threadId'), ''),
+            CASE WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'fork'
+              THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END
+          )
         LEFT JOIN projection_projects p ON t.project_id = p.project_id
         WHERE t.thread_id = ?
         LIMIT 1
@@ -243,15 +273,19 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       cachedActiveVersion = version;
       cachedActiveStarts = starts;
       return starts;
-    } catch {
-      return new Map();
+    } catch (err) {
+      logReadError('getActiveThreadStarts', err);
+      return cachedActiveStarts;
     }
   }
 
   function listThreads() {
     const version = getDbVersion();
     if (version && version === cachedListVersion) return cachedList;
-    if (!ensureDb()) return [];
+    if (!ensureDb()) {
+      lastListOk = false;
+      return cachedList;
+    }
     try {
       const activeStarts = getActiveThreadStarts(version);
       const nativeThreads = new Map();
@@ -273,6 +307,20 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         const rawId = String(r.thread_id);
         const isActive = activeStarts.has(rawId);
         const activeSince = isActive ? (activeStarts.get(rawId) || 0) : 0;
+        const rawParentId = String(
+          r.forked_from_thread_id ||
+            (r.parent_rel === 'fork' ? r.parent_thread_id : '') ||
+            '',
+        ).trim();
+        const forkedFrom = rawParentId
+          ? {
+              threadId: rawParentId.startsWith('t3:') || rawParentId.startsWith('import:codex:')
+                ? rawParentId
+                : `t3:${rawParentId}`,
+              title: String(r.parent_title || '原对话').slice(0, 150),
+              ...(r.forked_from_run_id ? { runId: String(r.forked_from_run_id) } : {}),
+            }
+          : null;
         return {
           id: `t3:${rawId}`,
           rawId,
@@ -282,6 +330,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           cwd: String(r.workspace_root || ''),
           projectTitle: String(r.project_title || ''),
           defaultProvider: String(r.default_provider || 'antigravity'),
+          pinned: Boolean(r.pinned_at),
+          ...(forkedFrom ? { forkedFrom } : {}),
           status: isActive ? 'active' : 'idle',
           activeSince: activeSince > 0 ? activeSince : null,
           createdAt: toEpochSec(r.created_at),
@@ -290,9 +340,12 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       });
       cachedListVersion = version;
       cachedList = result;
+      lastListOk = true;
       return result;
-    } catch {
-      return [];
+    } catch (err) {
+      logReadError('listThreads', err);
+      lastListOk = false;
+      return cachedList;
     }
   }
 
@@ -471,6 +524,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       const items = timeline.map((x) => x.item);
       let model = '';
       let reasoningEffort = '';
+      let forkedFrom = null;
       try {
         const tp = JSON.parse(row.payload_json || '{}');
         const ms = tp?.modelSelection;
@@ -481,6 +535,20 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
             ['thought_level', 'reasoning_effort', 'effort'].includes(String(o?.id || '')),
           );
           if (efOpt?.value) reasoningEffort = String(efOpt.value).trim();
+        }
+        const ff = tp?.forkedFrom;
+        const lin = tp?.lineage;
+        const rawParentId = String(
+          ff?.threadId || (lin?.relationshipToParent === 'fork' ? lin?.parentThreadId : '') || '',
+        ).trim();
+        if (rawParentId) {
+          forkedFrom = {
+            threadId: rawParentId.startsWith('t3:') || rawParentId.startsWith('import:codex:')
+              ? rawParentId
+              : `t3:${rawParentId}`,
+            title: String(row.parent_title || '原对话').slice(0, 150),
+            ...(ff?.runId ? { runId: String(ff.runId) } : {}),
+          };
         }
       } catch {}
       const activeStarts = getActiveThreadStarts(version);
@@ -493,6 +561,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         provider: String(row.default_provider || 'antigravity'),
         model,
         reasoningEffort,
+        ...(forkedFrom ? { forkedFrom } : {}),
         status: isActive ? 'active' : 'idle',
         activeSince: activeSince > 0 ? activeSince : null,
         items,
@@ -703,5 +772,5 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  return { listThreads, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, close };
+  return { listThreads, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, close, isLastListOk: () => lastListOk };
 }

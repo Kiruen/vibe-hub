@@ -67,6 +67,40 @@ class CodexProject {
       };
 }
 
+class BranchOrigin {
+  final String threadId;
+  final String title;
+  final String? itemId;
+  final String? runId;
+
+  const BranchOrigin({
+    required this.threadId,
+    required this.title,
+    this.itemId,
+    this.runId,
+  });
+
+  static BranchOrigin? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final threadId = (raw['threadId'] ?? '').toString().trim();
+    if (threadId.isEmpty) return null;
+    final title = (raw['title'] ?? '原对话').toString().trim();
+    return BranchOrigin(
+      threadId: threadId,
+      title: title.isEmpty ? '原对话' : title,
+      itemId: raw['itemId']?.toString(),
+      runId: raw['runId']?.toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'threadId': threadId,
+        'title': title,
+        if (itemId != null && itemId!.isNotEmpty) 'itemId': itemId,
+        if (runId != null && runId!.isNotEmpty) 'runId': runId,
+      };
+}
+
 class CodexThread {
   final String id;
   final List<String> nativeThreadIds;
@@ -81,6 +115,7 @@ class CodexThread {
   final int updatedAt; // unix seconds
   final int createdAt; // unix seconds
   final String provider;
+  final BranchOrigin? forkedFrom;
 
   const CodexThread({
     required this.id,
@@ -96,6 +131,7 @@ class CodexThread {
     required this.updatedAt,
     required this.createdAt,
     this.provider = '',
+    this.forkedFrom,
   });
 
   bool get isActive => status == 'active';
@@ -132,6 +168,7 @@ class CodexThread {
       updatedAt: updatedAt ?? this.updatedAt,
       createdAt: createdAt,
       provider: provider,
+      forkedFrom: forkedFrom,
     );
   }
 
@@ -151,6 +188,7 @@ class CodexThread {
       updatedAt: (json['updatedAt'] is num) ? (json['updatedAt'] as num).toInt() : 0,
       createdAt: (json['createdAt'] is num) ? (json['createdAt'] as num).toInt() : 0,
       provider: (json['provider'] ?? '').toString(),
+      forkedFrom: BranchOrigin.fromJson(json['forkedFrom']),
     );
   }
 
@@ -168,6 +206,7 @@ class CodexThread {
         'updatedAt': updatedAt,
         'createdAt': createdAt,
         if (provider.isNotEmpty) 'provider': provider,
+        if (forkedFrom != null) 'forkedFrom': forkedFrom!.toJson(),
       };
 }
 
@@ -481,6 +520,7 @@ class ThreadSnapshotData {
   final String? model;
   final String? reasoningEffort;
   final ContextUsageData? contextUsage;
+  final BranchOrigin? forkedFrom;
   final List<ChatItem> items;
   final List<PromptRequest> prompts;
   final bool more;
@@ -499,6 +539,7 @@ class ThreadSnapshotData {
     this.model,
     this.reasoningEffort,
     this.contextUsage,
+    this.forkedFrom,
     required this.items,
     this.prompts = const [],
     required this.more,

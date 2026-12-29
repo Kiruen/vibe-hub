@@ -117,6 +117,46 @@ test('t3_store reports waiting runs and background command executions as active 
   }
 });
 
+test('t3_store exposes pinned status and forkedFrom parent lineage', () => {
+  const { dir, db, cleanup } = makeTempT3Db();
+  const store = createT3Store(dir);
+  try {
+    const ts = '2026-12-26T08:00:00.000Z';
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('parent-1', 'p1', 'Parent Thread', 'antigravity', ?, ?, NULL, NULL, ?)`).run(
+      ts,
+      ts,
+      JSON.stringify({ pinnedAt: ts }),
+    );
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('child-1', 'p1', 'Child Branch', 'codex', ?, ?, NULL, NULL, ?)`).run(
+      ts,
+      ts,
+      JSON.stringify({
+        forkedFrom: { type: 'run', threadId: 'parent-1', runId: 'run:1' },
+        lineage: { parentThreadId: 'parent-1', relationshipToParent: 'fork' },
+      }),
+    );
+
+    const list = Object.fromEntries(store.listThreads().map((t) => [t.id, t]));
+    assert.equal(list['t3:parent-1'].pinned, true);
+    assert.equal(list['t3:child-1'].pinned, false);
+    assert.deepEqual(list['t3:child-1'].forkedFrom, {
+      threadId: 't3:parent-1',
+      title: 'Parent Thread',
+      runId: 'run:1',
+    });
+
+    const detail = store.readThread('t3:child-1');
+    assert.deepEqual(detail.forkedFrom, {
+      threadId: 't3:parent-1',
+      title: 'Parent Thread',
+      runId: 'run:1',
+    });
+  } finally {
+    store.close();
+    cleanup();
+  }
+});
+
 test('pages messages and tools with identical timestamps without dropping older replies', () => {
   const { dir, db, cleanup } = makeTempT3Db();
   const store = createT3Store(dir);

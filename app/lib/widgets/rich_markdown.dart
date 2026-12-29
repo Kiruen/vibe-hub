@@ -401,6 +401,9 @@ class RichMarkdownView extends StatefulWidget {
   final VoidCallback? onOpenWeb;
   final void Function(String selectedText)? onQuoteSelection;
   final void Function(String selectedText)? onAddNoteSelection;
+  final void Function(String selectedText)? onAddQuickCommandSelection;
+  final void Function(String code)? onInsertCodeToInput;
+  final void Function(String code)? onStartNewChatWithCode;
 
   const RichMarkdownView({
     super.key,
@@ -412,6 +415,9 @@ class RichMarkdownView extends StatefulWidget {
     this.onOpenWeb,
     this.onQuoteSelection,
     this.onAddNoteSelection,
+    this.onAddQuickCommandSelection,
+    this.onInsertCodeToInput,
+    this.onStartNewChatWithCode,
   });
 
   @override
@@ -433,7 +439,16 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
         data: blocks.first.text,
         selectable: false,
         styleSheet: codexMarkdownStyleSheet(fontSize: widget.fontSize),
-        builders: {'pre': _CopyableCodeBlockBuilder(fontSize: widget.fontSize)},
+        builders: {
+          'pre': _CopyableCodeBlockBuilder(
+            fontSize: widget.fontSize,
+            onInsert: widget.onInsertCodeToInput,
+            onStartNewChat: widget.onStartNewChatWithCode,
+            onQuote: widget.onQuoteSelection,
+            onAddNote: widget.onAddNoteSelection,
+            onAddQuickCommand: widget.onAddQuickCommandSelection,
+          ),
+        },
         onTapLink: widget.onTapLink,
       );
     } else {
@@ -457,15 +472,33 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
       contextMenuBuilder: (ctx, selectableRegionState) {
         final items =
             List<ContextMenuButtonItem>.from(selectableRegionState.contextMenuButtonItems);
-        if (widget.onAddNoteSelection != null && _selectedText.isNotEmpty) {
+        if (widget.onAddQuickCommandSelection != null && _selectedText.isNotEmpty) {
           items.insert(
             0,
             ContextMenuButtonItem(
-              label: '加为笔记',
+              label: '存为快捷指令',
               onPressed: () {
                 final picked = _selectedText;
                 ContextMenuController.removeAny();
                 selectableRegionState.clearSelection();
+                _selectedText = '';
+                if (picked.isNotEmpty) {
+                  widget.onAddQuickCommandSelection!(picked);
+                }
+              },
+            ),
+          );
+        }
+        if (widget.onAddNoteSelection != null && _selectedText.isNotEmpty) {
+          items.insert(
+            0,
+            ContextMenuButtonItem(
+              label: '加入笔记本',
+              onPressed: () {
+                final picked = _selectedText;
+                ContextMenuController.removeAny();
+                selectableRegionState.clearSelection();
+                _selectedText = '';
                 if (picked.isNotEmpty) {
                   widget.onAddNoteSelection!(picked);
                 }
@@ -482,6 +515,7 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
                 final picked = _selectedText;
                 ContextMenuController.removeAny();
                 selectableRegionState.clearSelection();
+                _selectedText = '';
                 if (picked.isNotEmpty) {
                   widget.onQuoteSelection!(picked);
                 }
@@ -505,7 +539,16 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
           data: b.text,
           selectable: false,
           styleSheet: codexMarkdownStyleSheet(fontSize: widget.fontSize),
-          builders: {'pre': _CopyableCodeBlockBuilder(fontSize: widget.fontSize)},
+          builders: {
+          'pre': _CopyableCodeBlockBuilder(
+            fontSize: widget.fontSize,
+            onInsert: widget.onInsertCodeToInput,
+            onStartNewChat: widget.onStartNewChatWithCode,
+            onQuote: widget.onQuoteSelection,
+            onAddNote: widget.onAddNoteSelection,
+            onAddQuickCommand: widget.onAddQuickCommandSelection,
+          ),
+        },
           onTapLink: widget.onTapLink,
         );
       case RichBlockKind.svg:
@@ -1137,8 +1180,20 @@ class _NativeSliderCardState extends State<_NativeSliderCard> {
 
 class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
   final double fontSize;
+  final void Function(String code)? onInsert;
+  final void Function(String code)? onStartNewChat;
+  final void Function(String code)? onQuote;
+  final void Function(String code)? onAddNote;
+  final void Function(String code)? onAddQuickCommand;
 
-  _CopyableCodeBlockBuilder({required this.fontSize});
+  _CopyableCodeBlockBuilder({
+    required this.fontSize,
+    this.onInsert,
+    this.onStartNewChat,
+    this.onQuote,
+    this.onAddNote,
+    this.onAddQuickCommand,
+  });
 
   @override
   Widget? visitElementAfterWithContext(
@@ -1164,6 +1219,11 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
       code: code,
       language: language,
       fontSize: fontSize - 1.5,
+      onInsert: onInsert,
+      onStartNewChat: onStartNewChat,
+      onQuote: onQuote,
+      onAddNote: onAddNote,
+      onAddQuickCommand: onAddQuickCommand,
     );
   }
 }
@@ -1172,11 +1232,21 @@ class _CopyableCodeBlock extends StatefulWidget {
   final String code;
   final String language;
   final double fontSize;
+  final void Function(String code)? onInsert;
+  final void Function(String code)? onStartNewChat;
+  final void Function(String code)? onQuote;
+  final void Function(String code)? onAddNote;
+  final void Function(String code)? onAddQuickCommand;
 
   const _CopyableCodeBlock({
     required this.code,
     required this.language,
     required this.fontSize,
+    this.onInsert,
+    this.onStartNewChat,
+    this.onQuote,
+    this.onAddNote,
+    this.onAddQuickCommand,
   });
 
   @override
@@ -1190,12 +1260,14 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
     HapticFeedback.selectionClick();
     Clipboard.setData(ClipboardData(text: widget.code));
     setState(() => _copied = true);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('已复制代码块'),
-        duration: Duration(milliseconds: 1100),
-      ),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('已复制内容'),
+          duration: Duration(milliseconds: 1100),
+        ),
+      );
     Future.delayed(const Duration(milliseconds: 1500), () {
       if (mounted) setState(() => _copied = false);
     });
@@ -1213,6 +1285,112 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
               size: 13.5,
               color: _copied ? const Color(0xFF34D399) : const Color(0xFF71717A),
             ),
+          ),
+        ),
+      );
+
+  Widget _moreMenuButton() => PopupMenuButton<String>(
+        tooltip: '更多操作',
+        padding: EdgeInsets.zero,
+        color: const Color(0xFF1E1E24),
+        onSelected: (action) {
+          HapticFeedback.selectionClick();
+          switch (action) {
+            case 'copy':
+              _copy();
+            case 'new_chat':
+              widget.onStartNewChat?.call(widget.code);
+            case 'insert':
+              widget.onInsert?.call(widget.code);
+            case 'quote':
+              widget.onQuote?.call(widget.code);
+            case 'note':
+              widget.onAddNote?.call(widget.code);
+            case 'quick_cmd':
+              widget.onAddQuickCommand?.call(widget.code);
+          }
+        },
+        itemBuilder: (_) => [
+          const PopupMenuItem(
+            value: 'copy',
+            child: Row(
+              children: [
+                Icon(Icons.copy_rounded, size: 16, color: Color(0xFFD4D4D8)),
+                SizedBox(width: 8),
+                Text('复制', style: TextStyle(color: Colors.white, fontSize: 13)),
+              ],
+            ),
+          ),
+          if (widget.onStartNewChat != null)
+            const PopupMenuItem(
+              value: 'new_chat',
+              child: Row(
+                children: [
+                  Icon(Icons.add_comment_outlined,
+                      size: 16, color: Color(0xFF38BDF8)),
+                  SizedBox(width: 8),
+                  Text('用此内容开新对话（原项目）',
+                      style: TextStyle(color: Colors.white, fontSize: 13)),
+                ],
+              ),
+            ),
+          if (widget.onInsert != null)
+            const PopupMenuItem(
+              value: 'insert',
+              child: Row(
+                children: [
+                  Icon(Icons.input_rounded, size: 16, color: Color(0xFF6EE7B7)),
+                  SizedBox(width: 8),
+                  Text('填入输入框',
+                      style: TextStyle(color: Colors.white, fontSize: 13)),
+                ],
+              ),
+            ),
+          if (widget.onQuote != null)
+            const PopupMenuItem(
+              value: 'quote',
+              child: Row(
+                children: [
+                  Icon(Icons.format_quote_rounded,
+                      size: 16, color: Color(0xFFA5B4FC)),
+                  SizedBox(width: 8),
+                  Text('引用回复',
+                      style: TextStyle(color: Colors.white, fontSize: 13)),
+                ],
+              ),
+            ),
+          if (widget.onAddNote != null)
+            const PopupMenuItem(
+              value: 'note',
+              child: Row(
+                children: [
+                  Icon(Icons.bookmark_add_outlined,
+                      size: 16, color: Color(0xFFF59E0B)),
+                  SizedBox(width: 8),
+                  Text('加入笔记本',
+                      style: TextStyle(color: Colors.white, fontSize: 13)),
+                ],
+              ),
+            ),
+          if (widget.onAddQuickCommand != null)
+            const PopupMenuItem(
+              value: 'quick_cmd',
+              child: Row(
+                children: [
+                  Icon(Icons.bolt_rounded, size: 16, color: Color(0xFFFBBF24)),
+                  SizedBox(width: 8),
+                  Text('存为快捷指令',
+                      style: TextStyle(color: Colors.white, fontSize: 13)),
+                ],
+              ),
+            ),
+        ],
+        child: const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+          child: Icon(
+            Icons.more_horiz_rounded,
+            size: 14.5,
+            color: Color(0xFF71717A),
           ),
         ),
       );
@@ -1253,6 +1431,7 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
                       ),
                       const Spacer(),
                       _copyButton(),
+                      _moreMenuButton(),
                     ],
                   ),
                 ),
@@ -1274,8 +1453,14 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
                   ),
                 ),
                 Padding(
-                  padding: const EdgeInsets.only(right: 5),
-                  child: _copyButton(),
+                  padding: const EdgeInsets.only(right: 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _copyButton(),
+                      _moreMenuButton(),
+                    ],
+                  ),
                 ),
               ],
             ),

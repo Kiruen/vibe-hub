@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import '../services/codex_client.dart';
 
 class MentionItem {
-  final String kind; // thread, chatgpt, file, skill, project
+  final String kind; // thread, chatgpt, dir, file, skill, project
   final String hostId;
   final String id;
   final String title;
@@ -16,6 +16,7 @@ class MentionItem {
   final List<String> tags;
   final int updatedAt;
   final String? ext;
+  final int depth;
 
   const MentionItem({
     required this.kind,
@@ -30,6 +31,7 @@ class MentionItem {
     this.tags = const [],
     this.updatedAt = 0,
     this.ext,
+    this.depth = 0,
   });
 
   String get uniqueKey => '$kind::$hostId::$id';
@@ -57,11 +59,12 @@ class MentionPickerSheet extends StatefulWidget {
 
 class _MentionPickerSheetState extends State<MentionPickerSheet> {
   final TextEditingController _searchCtrl = TextEditingController();
-  String _tab = 'all'; // all, thread, chatgpt, file, skill, project
-  String _subTab = 'all';
+  String _tab = 'dir'; // all, dir, thread, chatgpt, file, skill, project
+  String _subTab = 'direct';
   String _query = '';
   bool _refreshing = false;
 
+  List<MentionItem> _remoteDirs = [];
   List<MentionItem> _remoteFiles = [];
   List<MentionItem> _remoteSkills = [];
   List<MentionItem> _remoteChatGpt = [];
@@ -139,6 +142,27 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
   }) {
     final hostLabel = widget.client.hostShortLabel(hostId);
     if (isPrimaryHost) {
+      _remoteDirs = ((res['dirs'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) {
+            final depth = (e['depth'] is num) ? (e['depth'] as num).toInt() : 0;
+            final rel = (e['relPath'] ?? e['name'] ?? '').toString();
+            return MentionItem(
+              kind: 'dir',
+              hostId: hostId,
+              id: (e['path'] ?? '').toString(),
+              title: (e['name'] ?? '').toString(),
+              subtitle: rel,
+              path: (e['path'] ?? '').toString(),
+              badge: depth == 0 ? '子目录' : 'DIR',
+              badgeColor: depth == 0
+                  ? const Color(0xFF38BDF8)
+                  : const Color(0xFF60A5FA),
+              depth: depth,
+            );
+          })
+          .toList();
+
       _remoteFiles = ((res['files'] as List?) ?? const [])
           .whereType<Map>()
           .map((e) {
@@ -269,6 +293,11 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
           (id: 'week', label: '过去 7 天'),
           (id: 'earlier', label: '更早'),
         ];
+      case 'dir':
+        return const [
+          (id: 'direct', label: '直属子目录'),
+          (id: 'all', label: '全部目录'),
+        ];
       case 'file':
         return const [
           (id: 'all', label: '全部'),
@@ -294,6 +323,21 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
 
     bool match(String a, String b) =>
         q.isEmpty || a.toLowerCase().contains(q) || b.toLowerCase().contains(q);
+
+    // 0. Project directories (shown first in `dir` tab and top of `all` tab)
+    if (_tab == 'all' || _tab == 'dir') {
+      var added = 0;
+      for (final d in _remoteDirs) {
+        if (_tab == 'dir' && _subTab == 'direct' && q.isEmpty && d.depth != 0) {
+          continue;
+        }
+        if (match(d.title, d.subtitle)) {
+          out.add(d);
+          added++;
+          if (_tab == 'all' && added >= 8) break;
+        }
+      }
+    }
 
     // 1. ChatGPT conversations
     if (_tab == 'all' || _tab == 'chatgpt') {
@@ -458,6 +502,8 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
         return Icons.auto_awesome_rounded;
       case 'thread':
         return Icons.chat_bubble_outline_rounded;
+      case 'dir':
+        return Icons.folder_copy_outlined;
       case 'file':
         return Icons.description_outlined;
       case 'skill':
@@ -475,9 +521,13 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
     final subTabs = _secondaryTabs();
     final mq = MediaQuery.of(context);
     final bottomInset = math.max(mq.viewInsets.bottom, mq.viewPadding.bottom);
+    final sheetHeight = math.min(
+      mq.size.height * 0.78 + bottomInset,
+      mq.size.height - mq.viewPadding.top - 12,
+    );
 
     return Container(
-      height: MediaQuery.of(context).size.height * 0.78 + bottomInset,
+      height: sheetHeight,
       decoration: const BoxDecoration(
         color: Color(0xFF141417),
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
@@ -531,6 +581,18 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
                             onChanged: (v) => setState(() => _query = v),
                           ),
                         ),
+                        if (_query.isNotEmpty)
+                          GestureDetector(
+                            onTap: () {
+                              _searchCtrl.clear();
+                              setState(() => _query = '');
+                            },
+                            child: const Padding(
+                              padding: EdgeInsets.only(left: 4),
+                              child: Icon(Icons.close_rounded,
+                                  color: Color(0xFF71717A), size: 17),
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -562,14 +624,16 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 16),
               children: [
+                _primaryChip('dir',
+                    '目录${_remoteDirs.isNotEmpty ? " ${_remoteDirs.length}" : ""}'),
                 _primaryChip('all', '全部'),
-                _primaryChip('chatgpt',
-                    'ChatGPT${_remoteChatGpt.isNotEmpty ? " ${_remoteChatGpt.length}" : ""}'),
-                _primaryChip('thread', 'Codex 对话'),
                 _primaryChip('file',
                     '文件${_remoteFiles.isNotEmpty ? " ${_remoteFiles.length}" : ""}'),
                 _primaryChip('skill',
                     'Skills${_remoteSkills.isNotEmpty ? " ${_remoteSkills.length}" : ""}'),
+                _primaryChip('thread', 'Codex 对话'),
+                _primaryChip('chatgpt',
+                    'ChatGPT${_remoteChatGpt.isNotEmpty ? " ${_remoteChatGpt.length}" : ""}'),
                 _primaryChip('project', '项目'),
               ],
             ),
@@ -593,10 +657,36 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
           Expanded(
             child: items.isEmpty
                 ? Center(
-                    child: Text(
-                      _refreshing ? '正在拉取列表…' : '没有匹配的可引用内容',
-                      style: const TextStyle(
-                          color: Color(0xFF71717A), fontSize: 13.5),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _refreshing ? '正在拉取列表…' : '没有匹配的可引用内容',
+                          style: const TextStyle(
+                              color: Color(0xFF71717A), fontSize: 13.5),
+                        ),
+                        if (!_refreshing) ...[
+                          const SizedBox(height: 10),
+                          if (_query.isNotEmpty)
+                            TextButton(
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() => _query = '');
+                              },
+                              child: const Text('清空搜索'),
+                            )
+                          else if (_tab == 'dir' && _subTab == 'direct')
+                            TextButton(
+                              onPressed: () => setState(() => _subTab = 'all'),
+                              child: const Text('查看全部子目录'),
+                            )
+                          else
+                            TextButton(
+                              onPressed: () => _loadCatalog(forceRefresh: true),
+                              child: const Text('重新加载'),
+                            ),
+                        ],
+                      ],
                     ),
                   )
                 : ListView.separated(
@@ -768,7 +858,7 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
           HapticFeedback.selectionClick();
           setState(() {
             _tab = id;
-            _subTab = 'all';
+            _subTab = id == 'dir' ? 'direct' : 'all';
           });
         },
         child: Container(

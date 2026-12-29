@@ -14,6 +14,7 @@ import '../services/attachment_drafts.dart';
 import '../services/draft_clipboard.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
+import '../screens/quick_commands_screen.dart';
 import '../widgets/automation_rules_sheet.dart';
 import '../widgets/recent_photos.dart';
 import '../widgets/attachment_widgets.dart';
@@ -38,6 +39,7 @@ class ChatScreen extends StatefulWidget {
   final bool embedded;
   final String? initialAction;
   final bool initialChatGptMode;
+  final bool initialGeminiMode;
   final DraftClip? initialClip;
   final String? initialAnchorId;
   final int? initialAnchorOrdinal;
@@ -50,6 +52,7 @@ class ChatScreen extends StatefulWidget {
     this.embedded = false,
     this.initialAction,
     this.initialChatGptMode = false,
+    this.initialGeminiMode = false,
     this.initialClip,
     this.initialAnchorId,
     this.initialAnchorOrdinal,
@@ -190,7 +193,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   DraftClip _currentClip() {
     final text = _inputCtrl.text;
     final quote = _quotedReplyText;
-    final missingMentions = _pendingMentions.where((m) => !text.contains('@${m.title}')).map((m) => '@${m.title}').join(' ');
+    final missingMentions = _pendingMentions
+        .where((m) =>
+            m.kind != 'skill' &&
+            !text.contains('@${m.title}') &&
+            !text.contains('\$${m.title}'))
+        .map((m) => '@${m.title}')
+        .join(' ');
     return DraftClip(
       source: _title,
       text: [
@@ -398,6 +407,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _draftAutoApproveCommands = true;
   bool _changingCommandApproval = false;
   ContextUsageData? _contextUsage;
+  BranchOrigin? _branchOrigin;
   bool _handoffBannerDismissed = false;
   String? _selectedModel; // null = host default
   String? _selectedEffort; // null = host default
@@ -410,9 +420,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   late String _activeHostId;
   late CodexThread _codexThread;
   late bool _isChatGptDraft;
+  late bool _isGeminiDraft;
   String? _chatGptConvId;
   String? _chatGptParentMsgId;
   bool get _isDraft => _threadId.isEmpty && _chatGptConvId == null;
+  CodexThread? get _owningT3Thread => _threadId.isEmpty || _threadId.startsWith('t3:')
+      ? null
+      : widget.client.findOwningT3Thread(_activeHostId, _threadId);
+  bool get _isReadOnlyDuplicate => _owningT3Thread != null;
 
   @override
   void initState() {
@@ -421,6 +436,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _threadId = widget.thread.id;
     _codexThread = widget.thread;
     _isChatGptDraft = widget.initialChatGptMode;
+    _isGeminiDraft = widget.initialGeminiMode;
+    if (_isGeminiDraft) {
+      _selectedProvider = 'antigravity';
+    } else if (_threadId.isEmpty && !_isChatGptDraft) {
+      _selectedProvider = 't3';
+    }
     _activeHostId = _isChatGptDraft
         ? (widget.client.preferredChatGptHostId(
                 currentHostId: widget.thread.hostId) ??
@@ -428,6 +449,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         : widget.thread.hostId;
     _title = widget.thread.title;
     _status = widget.thread.status;
+    _branchOrigin = widget.thread.forkedFrom;
     if (_status == 'active') {
       _activeSince = _epochToDateTime(widget.thread.activeSince);
     }
@@ -726,6 +748,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _error = null;
       _autoApproveCommands = snap.autoApproveCommands;
       if (snap.contextUsage != null) _contextUsage = snap.contextUsage;
+      if (snap.forkedFrom != null) _branchOrigin = snap.forkedFrom;
       if (_status == 'active') {
         _activeSince = _epochToDateTime(snap.activeSince) ?? _activeSince;
       } else {
@@ -824,6 +847,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
         _autoApproveCommands = cached.autoApproveCommands;
         _contextUsage = cached.contextUsage;
+        if (cached.forkedFrom != null) _branchOrigin = cached.forkedFrom;
         _items
           ..clear()
           ..addAll(cached.items);
@@ -863,6 +887,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
         _autoApproveCommands = snap.autoApproveCommands;
         if (snap.contextUsage != null) _contextUsage = snap.contextUsage;
+        if (snap.forkedFrom != null) _branchOrigin = snap.forkedFrom;
         if (_selectedModel == null &&
             _selectedEffort == null &&
             _selectedProvider == 'codex' &&
@@ -1269,6 +1294,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _openMentionPicker({bool stripTrailingAt = false}) {
+    if (_isReadOnlyDuplicate) return;
     if (stripTrailingAt && _inputCtrl.text.endsWith('@')) {
       _inputCtrl.text =
           _inputCtrl.text.substring(0, _inputCtrl.text.length - 1);
@@ -1286,28 +1312,137 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         currentCwd: _codexThread.cwd,
         currentThreadId: _threadId,
         onSelect: (item) {
-          final insert = '@${item.title} ';
+          final isSkill = item.kind == 'skill';
+          final token = isSkill
+              ? '\$${item.title}'
+              : (item.kind == 'dir' && item.subtitle.isNotEmpty
+                  ? '@${item.subtitle}'
+                  : '@${item.title}');
           final text = _inputCtrl.text;
           final sel = _inputCtrl.selection;
           final start = (sel.isValid && sel.start >= 0) ? sel.start : text.length;
           final end = (sel.isValid && sel.end >= 0) ? sel.end : text.length;
-          final nextText = text.replaceRange(start, end, insert);
+          final before = text.substring(0, start);
+          final after = text.substring(end);
+          final leadingSpace =
+              before.isNotEmpty && !RegExp(r'\s$').hasMatch(before) ? ' ' : '';
+          final trailingSpace =
+              after.isEmpty || !RegExp(r'^\s').hasMatch(after) ? ' ' : '';
+          final insert = '$leadingSpace$token$trailingSpace';
+          final nextText = '$before$insert$after';
           _inputCtrl.value = TextEditingValue(
             text: nextText,
             selection: TextSelection.collapsed(offset: start + insert.length),
           );
-          setState(() {
-            if (!_pendingMentions.any((m) => m.uniqueKey == item.uniqueKey)) {
-              _pendingMentions.add(item);
-            }
-          });
+          if (!isSkill) {
+            setState(() {
+              if (!_pendingMentions.any((m) => m.uniqueKey == item.uniqueKey)) {
+                _pendingMentions.add(item);
+              }
+            });
+          }
           _focusNode.requestFocus();
         },
       ),
     );
   }
 
+  Future<void> _saveQuickCommand(String text) async {
+    final cleaned = text.trim();
+    if (cleaned.isEmpty) return;
+    final saved = await showQuickCommandEditor(
+      context,
+      initialContent: cleaned,
+    );
+    if (mounted && saved != null) {
+      HapticFeedback.lightImpact();
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('已存为快捷指令「${saved.title}」'),
+            duration: const Duration(seconds: 1),
+          ),
+        );
+    }
+  }
+
+  void _insertHandoffPrompt() {
+    if (_isReadOnlyDuplicate) {
+      _notifyReadOnly();
+      return;
+    }
+    const prompt =
+        '请帮我生成一份精简的 Handoff 上下文交接摘要（当前目标、已完成改动、关键文件路径、未完成事项与下一步建议），方便我在新对话无缝继续。';
+    final cur = _inputCtrl.text.trim();
+    final next = cur.isEmpty ? prompt : '$cur\n\n$prompt';
+    _inputCtrl.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    HapticFeedback.lightImpact();
+    _focusNode.requestFocus();
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('已填入 Handoff 指令'),
+            duration: Duration(seconds: 1),
+          ),
+        );
+    }
+  }
+
+  void _notifyReadOnly() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('此原生对话已由 T3 接管，请前往 T3 对话发送'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+  }
+
+  void _openOwningT3Thread(CodexThread target) {
+    HapticFeedback.selectionClick();
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => ChatScreen(client: widget.client, thread: target),
+      ),
+    );
+  }
+
+  void _openBranchOrigin(BranchOrigin origin) {
+    HapticFeedback.selectionClick();
+    final existing = widget.client.hosts[_activeHostId]?.threads[origin.threadId];
+    final target = existing ??
+        CodexThread(
+          id: origin.threadId,
+          hostId: _activeHostId,
+          title: origin.title,
+          preview: '',
+          cwd: _codexThread.cwd,
+          projectId: _codexThread.projectId,
+          pinned: false,
+          status: 'idle',
+          updatedAt: 0,
+          createdAt: 0,
+        );
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChatScreen(client: widget.client, thread: target),
+      ),
+    );
+  }
+
   Future<void> _send([String? overrideText]) async {
+    if (_isReadOnlyDuplicate) {
+      _notifyReadOnly();
+      return;
+    }
     if (_sending || _restoringDraft) return;
     final draftKey = _draftStorageKey;
     final rawText = (overrideText ?? _inputCtrl.text).trim();
@@ -1322,9 +1457,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     HapticFeedback.lightImpact();
     _draftSaveTimer?.cancel();
 
+    final rawLower = rawText.toLowerCase();
     final missingMentions = mentions
-        .where((m) => !rawText.contains('@${m.title}'))
-        .map((m) => '@${m.title}')
+        .where((m) {
+          final t = m.title.toLowerCase();
+          final sub = m.subtitle.toLowerCase();
+          if (m.kind == 'skill') {
+            return !rawLower.contains('\$$t') && !rawLower.contains('@$t');
+          }
+          if (m.kind == 'dir' && sub.isNotEmpty && rawLower.contains('@$sub')) {
+            return false;
+          }
+          return !rawLower.contains('@$t');
+        })
+        .map((m) => m.kind == 'skill'
+            ? '\$${m.title}'
+            : (m.kind == 'dir' && m.subtitle.isNotEmpty
+                ? '@${m.subtitle}'
+                : '@${m.title}'))
         .join(' ');
     final displayBubble = [
       if (missingMentions.isNotEmpty) missingMentions,
@@ -1400,7 +1550,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 model: _selectedModel,
                 reasoningEffort: _selectedEffort,
               )
-            : await widget.client.startThread(
+            : _isGeminiDraft
+                ? await widget.client.startGeminiChatThread(
+                    _activeHostId,
+                    finalText,
+                    attachments: atts,
+                    messageId: messageId,
+                    model: _selectedModel,
+                    reasoningEffort: _selectedEffort,
+                  )
+                : await widget.client.startThread(
                 _activeHostId,
                 _codexThread.cwd,
                 finalText,
@@ -2248,7 +2407,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         timeline.add(item);
       }
     }
-    if (timeline.isEmpty && !_hasMore) {
+    final branchOrigin = _branchOrigin;
+    final hasTopHeader = _hasMore || branchOrigin != null;
+    if (timeline.isEmpty && !hasTopHeader) {
       return const Center(
         child: Text(
           '暂无消息，发一条消息继续会话',
@@ -2259,7 +2420,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
     // Align(topCenter) + shrinkWrap: true + reverse: true:
     // Short threads stack naturally top-down like ChatGPT, while long threads still land at offset 0 (latest) in 0ms!
-    final total = timeline.length + (_hasMore ? 1 : 0);
+    final total = timeline.length + (hasTopHeader ? 1 : 0);
     final chatScale = widget.client.chatScale.clamp(0.5, 1.5);
     final sysScale = View.of(context).platformDispatcher.textScaleFactor;
     return MediaQuery(
@@ -2282,24 +2443,81 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           return index < 0 ? null : timeline.length - 1 - index;
         },
         itemBuilder: (context, revIndex) {
-        if (_hasMore && revIndex == total - 1) {
-          return Center(
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 14, top: 4),
-              child: TextButton(
-                onPressed: _loadingOlder ? null : _loadOlder,
-                style: TextButton.styleFrom(
-                  foregroundColor: const Color(0xFFA1A1AA),
-                  backgroundColor: const Color(0xFF1C1C1E),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(99),
+        if (hasTopHeader && revIndex == total - 1) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (branchOrigin != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2, bottom: 10),
+                  child: Center(
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(99),
+                      onTap: () => _openBranchOrigin(branchOrigin),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 11, vertical: 4.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF18181D),
+                          borderRadius: BorderRadius.circular(99),
+                          border: Border.all(
+                            color: const Color(0xFF2B2B34),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.call_split_rounded,
+                              size: 12,
+                              color: Color(0xFF93C5FD),
+                            ),
+                            const SizedBox(width: 5),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 230),
+                              child: Text(
+                                '分支自「${branchOrigin.title}」',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFFA1A1AA),
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            const Icon(
+                              Icons.chevron_right_rounded,
+                              size: 13,
+                              color: Color(0xFF71717A),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-                child: Text(_loadingOlder ? '加载中…' : '加载更早消息'),
-              ),
-            ),
+              if (_hasMore)
+                Center(
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 14, top: 4),
+                    child: TextButton(
+                      onPressed: _loadingOlder ? null : _loadOlder,
+                      style: TextButton.styleFrom(
+                        foregroundColor: const Color(0xFFA1A1AA),
+                        backgroundColor: const Color(0xFF1C1C1E),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 8),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                      ),
+                      child: Text(_loadingOlder ? '加载中…' : '加载更早消息'),
+                    ),
+                  ),
+                ),
+            ],
           );
         }
         final item = timeline[timeline.length - 1 - revIndex];
@@ -2716,6 +2934,50 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 _focusNode.requestFocus();
               },
               onAddNoteSelection: (picked) => _addThreadNote(picked),
+              onAddQuickCommandSelection: (picked) => _saveQuickCommand(picked),
+              onInsertCodeToInput: (code) {
+                if (_isReadOnlyDuplicate) {
+                  _notifyReadOnly();
+                  return;
+                }
+                final cur = _inputCtrl.text.trim();
+                final next = cur.isEmpty ? code : '$cur\n\n$code';
+                _inputCtrl.value = TextEditingValue(
+                  text: next,
+                  selection: TextSelection.collapsed(offset: next.length),
+                );
+                _focusNode.requestFocus();
+              },
+              onStartNewChatWithCode: (code) {
+                HapticFeedback.lightImpact();
+                final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+                final draft = CodexThread(
+                  id: '',
+                  hostId: _activeHostId,
+                  title: '新对话',
+                  preview: '',
+                  cwd: _codexThread.cwd,
+                  projectId: _codexThread.projectId,
+                  pinned: false,
+                  status: 'idle',
+                  updatedAt: now,
+                  createdAt: now,
+                );
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => ChatScreen(
+                      client: widget.client,
+                      thread: draft,
+                      initialAction: 'focus',
+                      initialClip: DraftClip(
+                        source: _title,
+                        text: code,
+                        attachments: const [],
+                      ),
+                    ),
+                  ),
+                );
+              },
             ),
             if (item.isStreaming)
               const Padding(
@@ -2892,7 +3154,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               buttons.insert(
                                 0,
                                 ContextMenuButtonItem(
-                                  label: '加为笔记',
+                                  label: '存为快捷指令',
+                                  onPressed: () {
+                                    ContextMenuController.removeAny();
+                                    _saveQuickCommand(selected);
+                                  },
+                                ),
+                              );
+                              buttons.insert(
+                                0,
+                                ContextMenuButtonItem(
+                                  label: '加入笔记本',
                                   onPressed: () {
                                     ContextMenuController.removeAny();
                                     _addThreadNote(selected);
@@ -2930,11 +3202,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ListTile(
               leading: const Icon(Icons.bookmark_add_outlined,
                   color: Color(0xFFF59E0B), size: 20),
-              title: const Text('加为笔记',
+              title: const Text('加入笔记本',
                   style: TextStyle(color: Colors.white, fontSize: 15)),
               onTap: () {
                 Navigator.pop(ctx);
                 _addThreadNote(item.text);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.bolt_rounded,
+                  color: Color(0xFFFBBF24), size: 20),
+              title: const Text('存为快捷指令',
+                  style: TextStyle(color: Colors.white, fontSize: 15)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _saveQuickCommand(item.text);
               },
             ),
             ListTile(
@@ -3199,6 +3481,26 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               },
             ),
             ListTile(
+              leading: const Icon(Icons.bookmark_add_outlined,
+                  color: Color(0xFFF59E0B), size: 20),
+              title: const Text('加入笔记本',
+                  style: TextStyle(color: Colors.white, fontSize: 14.5)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _addThreadNote(item.text);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.bolt_rounded,
+                  color: Color(0xFFFBBF24), size: 20),
+              title: const Text('存为快捷指令',
+                  style: TextStyle(color: Colors.white, fontSize: 14.5)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _saveQuickCommand(item.text);
+              },
+            ),
+            ListTile(
               leading: const Icon(Icons.text_fields_rounded,
                   color: Color(0xFFD4D4D8), size: 20),
               title: const Text('自由选择部分文本',
@@ -3222,6 +3524,55 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
                         child: SelectableText(
                           item.text,
+                          contextMenuBuilder: (tctx, editableState) {
+                            final value = editableState.textEditingValue;
+                            final selected = value.selection.isCollapsed
+                                ? ''
+                                : value.selection.textInside(value.text).trim();
+                            final buttons = List<ContextMenuButtonItem>.from(
+                                editableState.contextMenuButtonItems);
+                            if (selected.isNotEmpty) {
+                              buttons.insert(
+                                0,
+                                ContextMenuButtonItem(
+                                  label: '存为快捷指令',
+                                  onPressed: () {
+                                    ContextMenuController.removeAny();
+                                    _saveQuickCommand(selected);
+                                  },
+                                ),
+                              );
+                              buttons.insert(
+                                0,
+                                ContextMenuButtonItem(
+                                  label: '加入笔记本',
+                                  onPressed: () {
+                                    ContextMenuController.removeAny();
+                                    _addThreadNote(selected);
+                                  },
+                                ),
+                              );
+                              buttons.insert(
+                                0,
+                                ContextMenuButtonItem(
+                                  label: '引用',
+                                  onPressed: () {
+                                    ContextMenuController.removeAny();
+                                    Navigator.pop(sctx);
+                                    setState(() {
+                                      _quotedReplyAuthor = '引用片段';
+                                      _quotedReplyText = selected;
+                                    });
+                                    _focusNode.requestFocus();
+                                  },
+                                ),
+                              );
+                            }
+                            return AdaptiveTextSelectionToolbar.buttonItems(
+                              anchors: editableState.contextMenuAnchors,
+                              buttonItems: buttons,
+                            );
+                          },
                           style: const TextStyle(
                             color: Color(0xFFF4F4F5),
                             fontSize: 15,
@@ -4345,6 +4696,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _startVoiceInput() async {
+    if (_isReadOnlyDuplicate) {
+      _notifyReadOnly();
+      return;
+    }
     HapticFeedback.mediumImpact();
     try {
       final result =
@@ -4873,7 +5228,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                     _selectedModel = null;
                                     _selectedEffort = null;
                                   });
-                                  setModalState(() {});
+                                  Navigator.pop(ctx);
                                 },
                               ),
                             if (displayModels.isEmpty)
@@ -4967,7 +5322,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                       _selectedEffort = null;
                                     }
                                   });
-                                  setModalState(() {});
+                                  Navigator.pop(ctx);
                                 },
                               );
                             }),
@@ -5126,8 +5481,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _selectedProvider == 'codex';
     final approved = _isDraft ? _draftAutoApproveCommands : _autoApproveCommands;
 
+    final owningT3 = _owningT3Thread;
+    final readOnlyDup = owningT3 != null;
     final ctx = _contextUsage;
-    final showHandoffHint = ctx != null &&
+    final showHandoffHint = !readOnlyDup &&
+        ctx != null &&
         !_handoffBannerDismissed &&
         _isOverContextThreshold(ctx);
     final ctxColor = ctx != null ? _contextColorFor(ctx) : const Color(0xFF34D399);
@@ -5135,6 +5493,63 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (readOnlyDup)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(11, 7, 8, 7),
+              decoration: BoxDecoration(
+                color: const Color(0xFF2B2111),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: const Color(0xFFF59E0B).withValues(alpha: 0.5),
+                  width: 0.8,
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.lock_outline_rounded,
+                    size: 15,
+                    color: Color(0xFFFBBF24),
+                  ),
+                  const SizedBox(width: 7),
+                  const Expanded(
+                    child: Text(
+                      '此原生对话已由 T3 接管，当前为只读模式',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Color(0xFFFDE68A),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      backgroundColor: const Color(0xFFD97706),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ),
+                    onPressed: () => _openOwningT3Thread(owningT3),
+                    child: const Text(
+                      '打开 T3',
+                      style: TextStyle(
+                          fontSize: 11, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         if (showHandoffHint)
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 5),
@@ -5150,21 +5565,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
               child: Row(
                 children: [
-                  Icon(
-                    Icons.swap_horiz_rounded,
-                    size: 13.5,
-                    color: ctxColor,
-                  ),
-                  const SizedBox(width: 6),
                   Expanded(
-                    child: Text(
-                      '上下文 ${_formatShortTokens(ctx.used)} / ${_formatShortTokens(ctx.limit)} (${ctx.percent}%) · 建议 Handoff',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: ctxColor,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w500,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _insertHandoffPrompt,
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.swap_horiz_rounded,
+                            size: 13.5,
+                            color: ctxColor,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              '上下文 ${_formatShortTokens(ctx.used)} / ${_formatShortTokens(ctx.limit)} (${ctx.percent}%) · 建议 Handoff（点击填入）',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: ctxColor,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -5321,7 +5746,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: TextField(
                     controller: _inputCtrl,
-                    readOnly: _sending || _restoringDraft,
+                    readOnly: _sending || _restoringDraft || readOnlyDup,
                     focusNode: _focusNode,
                     minLines: 1,
                     maxLines: 6,
@@ -5329,7 +5754,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     style: const TextStyle(color: Colors.white, fontSize: 15.5),
                     decoration: InputDecoration(
                       isDense: true,
-                      hintText: _status == 'active' ? '补充指令' : '回复 Codex',
+                      hintText: readOnlyDup
+                          ? '已由 T3 接管，仅可查看'
+                          : (_status == 'active' ? '补充指令' : '回复 Codex'),
                       hintStyle: const TextStyle(
                         color: Color(0xFF8E8E93),
                         fontSize: 15,
@@ -5339,7 +5766,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     ),
                     onChanged: (v) {
                       setState(() {});
-                      if (v == '@' || v.endsWith(' @')) {
+                      if (!readOnlyDup && (v == '@' || v.endsWith(' @'))) {
                         _openMentionPicker(stripTrailingAt: true);
                       }
                     },
@@ -5349,28 +5776,33 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     GestureDetector(
-                      onTap: _sending || _restoringDraft
+                      onTap: _sending || _restoringDraft || readOnlyDup
                           ? null
                           : _openAttachmentMenu,
-                      child: const SizedBox(
+                      child: SizedBox(
                         width: 30,
                         height: 32,
                         child: Icon(Icons.add_rounded,
-                            color: Colors.white, size: 20),
+                            color: readOnlyDup
+                                ? const Color(0xFF52525B)
+                                : Colors.white,
+                            size: 20),
                       ),
                     ),
                     GestureDetector(
-                      onTap: _sending || _restoringDraft
+                      onTap: _sending || _restoringDraft || readOnlyDup
                           ? null
                           : () => _openMentionPicker(),
-                      child: const SizedBox(
+                      child: SizedBox(
                         width: 28,
                         height: 32,
                         child: Center(
                           child: Text(
                             '@',
                             style: TextStyle(
-                              color: Color(0xFFA5B4FC),
+                              color: readOnlyDup
+                                  ? const Color(0xFF52525B)
+                                  : const Color(0xFFA5B4FC),
                               fontSize: 15.5,
                               fontWeight: FontWeight.w700,
                             ),
@@ -5400,8 +5832,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         },
                         enabled: !_sending && !_restoringDraft,
                         readDraft: () => _inputCtrl.text,
-                        onRestore: (text, thread) async =>
-                            _restoreNoteToInput(text),
+                        onRestore: (text, thread) async {
+                          if (readOnlyDup) {
+                            _notifyReadOnly();
+                            return;
+                          }
+                          _restoreNoteToInput(text);
+                        },
                         canClip: () => !_currentClip().isEmpty,
                         onClip: _clipboardAction,
                         readDesktopDraft: _threadId.isNotEmpty &&
@@ -5440,33 +5877,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.end,
                         children: [
-                          Flexible(
-                            child: _composerControl(
-                              label: selectedModelSubText(),
-                              accent: hasCustomModel
-                                  ? (_selectedProvider == 'antigravity'
-                                      ? const Color(0xFF93C5FD)
-                                      : const Color(0xFF6EE7B7))
-                                  : null,
-                              onTap: _sending ? null : _openModelEffortSheet,
-                            ),
-                          ),
-                          if (showAutoApprove) ...[
-                            const SizedBox(width: 5),
-                            _composerControl(
-                              label: '自动批准',
-                              toggled: approved,
-                              accent: approved ? const Color(0xFF6EE7B7) : null,
-                              onTap: _changingCommandApproval || _sending
-                                  ? null
-                                  : () {
-                                      HapticFeedback.selectionClick();
-                                      _setCommandAutoApproval(!approved);
-                                    },
-                            ),
-                          ],
                           if (_contextUsage != null) ...[
-                            const SizedBox(width: 5),
                             GestureDetector(
                               behavior: HitTestBehavior.opaque,
                               onTap: () {
@@ -5483,12 +5894,54 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 ),
                               ),
                             ),
+                            const SizedBox(width: 6),
+                          ],
+                          Flexible(
+                            child: _composerControl(
+                              label: selectedModelSubText(),
+                              accent: hasCustomModel
+                                  ? (_selectedProvider == 'antigravity'
+                                      ? const Color(0xFF93C5FD)
+                                      : const Color(0xFF6EE7B7))
+                                  : null,
+                              onTap: _sending || readOnlyDup
+                                  ? null
+                                  : _openModelEffortSheet,
+                            ),
+                          ),
+                          if (showAutoApprove && !readOnlyDup) ...[
+                            const SizedBox(width: 5),
+                            _composerControl(
+                              label: '自动批准',
+                              toggled: approved,
+                              accent: approved ? const Color(0xFF6EE7B7) : null,
+                              onTap: _changingCommandApproval || _sending
+                                  ? null
+                                  : () {
+                                      HapticFeedback.selectionClick();
+                                      _setCommandAutoApproval(!approved);
+                                    },
+                            ),
                           ],
                         ],
                       ),
                     ),
                     const SizedBox(width: 6),
-                    if (_status == 'active' && !canSend)
+                    if (readOnlyDup)
+                      GestureDetector(
+                        onTap: () => _openOwningT3Thread(owningT3),
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: const BoxDecoration(
+                            color: Color(0xFF2B2B30),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(Icons.lock_outline_rounded,
+                              color: Color(0xFFFBBF24), size: 17),
+                        ),
+                      )
+                    else if (_status == 'active' && !canSend)
                       GestureDetector(
                         onTap: _interrupt,
                         child: Container(
@@ -5576,12 +6029,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return '$n';
   }
 
-  static const int _contextThresholdTokens = 120000;
-  static const int _contextThresholdPercent = 70;
+  int get _contextThresholdTokens => widget.client.contextThresholdTokens;
+  int get _contextThresholdPercent => widget.client.contextThresholdPercent;
 
-  bool _isOverContextThreshold(ContextUsageData ctx) =>
-      ctx.used >= _contextThresholdTokens ||
-      ctx.percent >= _contextThresholdPercent;
+  bool _isOverContextThreshold(ContextUsageData ctx) {
+    final overTokens = _contextThresholdTokens > 0 && ctx.used >= _contextThresholdTokens;
+    final overPercent = _contextThresholdPercent > 0 && ctx.percent >= _contextThresholdPercent;
+    return overTokens || overPercent;
+  }
 
   Color _contextColorFor(ContextUsageData ctx) {
     if (ctx.percent >= 85 || (ctx.limit > 0 && ctx.used >= ctx.limit * 0.85)) {
@@ -5590,11 +6045,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (_isOverContextThreshold(ctx)) {
       return const Color(0xFFF59E0B); // amber-orange: at/over threshold
     }
-    if (ctx.used >= _contextThresholdTokens * 0.8 ||
-        ctx.percent >= _contextThresholdPercent * 0.8) {
+    final nearTokens = _contextThresholdTokens > 0 && ctx.used >= _contextThresholdTokens * 0.8;
+    final nearPercent = _contextThresholdPercent > 0 && ctx.percent >= _contextThresholdPercent * 0.8;
+    if (nearTokens || nearPercent) {
       return const Color(0xFFFBBF24); // yellow: approaching threshold
     }
     return const Color(0xFF34D399); // green: healthy
+  }
+
+  String _contextThresholdLabel() {
+    final parts = <String>[
+      if (_contextThresholdTokens > 0) '≥ ${_formatShortTokens(_contextThresholdTokens)}',
+      if (_contextThresholdPercent > 0) '≥ $_contextThresholdPercent%',
+    ];
+    return parts.isEmpty ? '已关闭（可在设置中开启）' : parts.join(' 或 ');
   }
 
   void _openContextUsageSheet(ContextUsageData ctx) {
@@ -5688,9 +6152,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               if (ctx.sessionTotal > 0)
                 row('会话累计总消耗', _formatShortTokens(ctx.sessionTotal)),
               const Divider(color: Color(0xFF27272A), height: 20),
-              const Text(
-                '规则引擎触发器「上下文达到 Token 阈值」(context.token_threshold) 已就绪，默认 ≥ 120k 或 ≥ 70% 时在输入框上方提示轻量 Handoff。',
-                style: TextStyle(color: Color(0xFF71717A), fontSize: 11.5, height: 1.4),
+              Text(
+                '规则引擎触发器「上下文达到 Token 阈值」(context.token_threshold) 已就绪，当前提醒阈值：${_contextThresholdLabel()}（可在设置中调整 Token 数或百分比，任一设为关闭即可单条件判断）。',
+                style: const TextStyle(color: Color(0xFF71717A), fontSize: 11.5, height: 1.4),
               ),
               const SizedBox(height: 12),
               Row(

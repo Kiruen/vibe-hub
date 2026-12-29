@@ -49,6 +49,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _showHidden = false;
   bool _groupByProject = false;
   bool _onlyChatGpt = false;
+  bool _onlyGemini = false;
   List<Map<String, dynamic>> _cloudChatGptList = [];
   bool _loadingChatGpt = false;
   final Set<String> _collapsedSections = {};
@@ -797,6 +798,10 @@ class _HomeScreenState extends State<HomeScreen> {
           !t.cwd.toLowerCase().contains('chatgpt-chats')) {
         return false;
       }
+      if (_onlyGemini &&
+          !t.cwd.toLowerCase().contains('gemini-chats')) {
+        return false;
+      }
       if (_onlyUnread && !c.isThreadUnread(t)) return false;
       if (_selectedTag != null && !meta.tags.contains(_selectedTag)) {
         return false;
@@ -1536,6 +1541,7 @@ class _HomeScreenState extends State<HomeScreen> {
         !_onlyUnread &&
         !_onlyActive &&
         !_onlyChatGpt &&
+        !_onlyGemini &&
         !_showHidden;
 
     HostProjectRef? activeProjRef;
@@ -1560,6 +1566,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _onlyUnread = false;
               _onlyActive = false;
               _onlyChatGpt = false;
+              _onlyGemini = false;
               _showHidden = false;
             }),
             child: const Text('全部'),
@@ -1684,7 +1691,10 @@ class _HomeScreenState extends State<HomeScreen> {
             selected: _onlyChatGpt,
             onTap: () {
               HapticFeedback.selectionClick();
-              setState(() => _onlyChatGpt = !_onlyChatGpt);
+              setState(() {
+                _onlyChatGpt = !_onlyChatGpt;
+                if (_onlyChatGpt) _onlyGemini = false;
+              });
               if (_onlyChatGpt) _loadCloudChatGpt();
             },
             child: Row(
@@ -1699,6 +1709,31 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(width: 5),
                 const Text('ChatGPT'),
+              ],
+            ),
+          ),
+          const SizedBox(width: 6),
+          _pill(
+            selected: _onlyGemini,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              setState(() {
+                _onlyGemini = !_onlyGemini;
+                if (_onlyGemini) _onlyChatGpt = false;
+              });
+            },
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.auto_awesome_rounded,
+                  size: 13.5,
+                  color: _onlyGemini
+                      ? const Color(0xFF818CF8)
+                      : const Color(0xFFA1A1AA),
+                ),
+                const SizedBox(width: 5),
+                const Text('Gemini'),
               ],
             ),
           ),
@@ -1797,6 +1832,94 @@ class _HomeScreenState extends State<HomeScreen> {
   }) {
     if (!widget.client.initialized) {
       return const Center(child: CodexArcSpinner(size: 26, strokeWidth: 2.4));
+    }
+
+    if (_onlyGemini) {
+      final onlineHost =
+          widget.client.hostList.where((h) => h.online).firstOrNull;
+      final items = sections.expand((s) => s.threads).toList();
+      return ListView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        physics: const BouncingScrollPhysics(
+            parent: AlwaysScrollableScrollPhysics()),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 98),
+        children: [
+          Row(
+            children: [
+              const Text(
+                'Gemini 对话',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: () {
+                  launchUrl(
+                    Uri.parse('https://gemini.google.com'),
+                    mode: LaunchMode.inAppBrowserView,
+                  );
+                },
+                icon: const Icon(Icons.open_in_browser_rounded,
+                    size: 15, color: Color(0xFF60A5FA)),
+                label: const Text(
+                  'Gemini 网页',
+                  style: TextStyle(color: Color(0xFF60A5FA), fontSize: 12.5),
+                ),
+              ),
+              if (onlineHost != null)
+                TextButton.icon(
+                  onPressed: () {
+                    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+                    final draft = CodexThread(
+                      id: '',
+                      hostId: onlineHost.id,
+                      title: '新 Gemini 对话',
+                      preview: '',
+                      cwd: '',
+                      projectId: null,
+                      pinned: false,
+                      status: 'idle',
+                      updatedAt: now,
+                      createdAt: now,
+                      provider: 'antigravity',
+                    );
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => ChatScreen(
+                          client: widget.client,
+                          thread: draft,
+                          initialAction: 'focus',
+                          initialGeminiMode: true,
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.add_rounded,
+                      size: 16, color: Color(0xFF818CF8)),
+                  label: const Text(
+                    '新建 Gemini',
+                    style: TextStyle(color: Color(0xFF818CF8), fontSize: 13),
+                  ),
+                ),
+            ],
+          ),
+          if (items.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 40),
+              child: Center(
+                child: Text(
+                  '还没有 Gemini 对话，点右上角「新建 Gemini」开始纯聊天',
+                  style: TextStyle(color: Color(0xFF71717A), fontSize: 13),
+                ),
+              ),
+            )
+          else
+            ...items.map(_buildThreadRow),
+        ],
+      );
     }
 
     if (_onlyChatGpt) {
@@ -2194,7 +2317,10 @@ class _HomeScreenState extends State<HomeScreen> {
     final hostLabel = c.hostShortLabel(thread.hostId);
     final hostColor = c.hostColor(thread.hostId);
     final relTime = _formatTime(thread.updatedAt);
-    final isActive = thread.isActive &&
+    final owningT3 = c.findOwningT3Thread(thread.hostId, thread.id);
+    final isShadowedNative = owningT3 != null;
+    final isActive = !isShadowedNative &&
+        thread.isActive &&
         c.transportForHost(thread.hostId) != ActiveTransport.disconnected;
 
     return InkWell(
@@ -2230,26 +2356,33 @@ class _HomeScreenState extends State<HomeScreen> {
                     children: [
                       Builder(builder: (_) {
                         final isT3 = thread.id.startsWith('t3:');
-                        final isCg = !isT3 &&
-                            thread.cwd.toLowerCase().contains('chatgpt-chats');
+                        final cwdLower = thread.cwd.toLowerCase();
+                        final isCg = !isT3 && cwdLower.contains('chatgpt-chats');
+                        final isGem = !isT3 && !isCg && cwdLower.contains('gemini-chats');
                         final label = isT3
                             ? 'T3'
-                            : (isCg ? 'GPT' : 'Codex');
+                            : (isCg ? 'GPT' : (isGem ? 'Gemini' : 'Codex'));
                         final bg = isT3
                             ? const Color(0xFF1E293B)
                             : isCg
                                 ? const Color(0xFF064E3B)
-                                : const Color(0xFF1C1C21);
+                                : isGem
+                                    ? const Color(0xFF1E1B4B)
+                                    : const Color(0xFF1C1C21);
                         final border = isT3
                             ? const Color(0xFF38BDF8)
                             : isCg
                                 ? const Color(0xFF34D399)
-                                : const Color(0xFF3F3F46);
+                                : isGem
+                                    ? const Color(0xFF818CF8)
+                                    : const Color(0xFF3F3F46);
                         final fg = isT3
                             ? const Color(0xFF7DD3FC)
                             : isCg
                                 ? const Color(0xFF6EE7B7)
-                                : const Color(0xFFA1A1AA);
+                                : isGem
+                                    ? const Color(0xFFA5B4FC)
+                                    : const Color(0xFFA1A1AA);
                         return Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 5, vertical: 1),
@@ -2269,6 +2402,14 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         );
                       }),
+                      if (isShadowedNative) ...[
+                        _microHostBadge('T3已接管·只读', const Color(0xFFF59E0B)),
+                        const SizedBox(width: 5),
+                      ],
+                      if (thread.forkedFrom != null) ...[
+                        _microHostBadge('分支', const Color(0xFF93C5FD)),
+                        const SizedBox(width: 5),
+                      ],
                       if (isPinned) ...[
                         _microHostBadge('置顶', const Color(0xFFB5B5BD)),
                         const SizedBox(width: 5),
@@ -2279,12 +2420,15 @@ class _HomeScreenState extends State<HomeScreen> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            color: isUnread
-                                ? Colors.white
-                                : const Color(0xFFE4E4E7),
+                            color: isShadowedNative
+                                ? const Color(0xFF9CA3AF)
+                                : (isUnread
+                                    ? Colors.white
+                                    : const Color(0xFFE4E4E7)),
                             fontSize: 16,
-                            fontWeight:
-                                isUnread ? FontWeight.w600 : FontWeight.w400,
+                            fontWeight: isUnread && !isShadowedNative
+                                ? FontWeight.w600
+                                : FontWeight.w400,
                             height: 1.3,
                           ),
                         ),
@@ -2303,11 +2447,12 @@ class _HomeScreenState extends State<HomeScreen> {
                         const SizedBox(width: 5),
                       ],
                       _microHostBadge(hostLabel, hostColor),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          projName ?? '',
-                          maxLines: 1,
+                      if (projName != null && projName.isNotEmpty) ...[
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            projName,
+                            maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             color: Color(0xFF71717A),
@@ -2315,6 +2460,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                       ),
+                      ],
                       if (meta.tags.isNotEmpty) ...[
                         const SizedBox(width: 6),
                         ...meta.tags.take(3).map((tag) {

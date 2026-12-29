@@ -135,6 +135,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
     var changed = false;
     setState(() {
       for (final t in parts) {
+        widget.client.addCustomTag(t);
         if (!_tags.contains(t)) {
           _tags.add(t);
           changed = true;
@@ -394,6 +395,67 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                         )),
               ],
             ),
+            Builder(builder: (_) {
+              final savedExtras = widget.client.allUserTags
+                  .where((t) => !kPresetTags.contains(t) && !_tags.contains(t))
+                  .toList()
+                ..sort();
+              if (savedExtras.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '已保存自定义标签（点击选用，长按删除）',
+                      style: TextStyle(color: Color(0xFF71717A), fontSize: 11),
+                    ),
+                    const SizedBox(height: 5),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: savedExtras
+                          .map(
+                            (tag) => GestureDetector(
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                setState(() {
+                                  if (!_tags.contains(tag)) _tags.add(tag);
+                                });
+                                _persistFlagsAndTags();
+                              },
+                              onLongPress: () async {
+                                HapticFeedback.mediumImpact();
+                                await widget.client.removeCustomTag(tag);
+                                if (mounted) setState(() {});
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 4.5),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF1F1F24),
+                                  borderRadius: BorderRadius.circular(99),
+                                  border: Border.all(
+                                    color: const Color(0xFF3F3F46),
+                                    width: 0.7,
+                                  ),
+                                ),
+                                child: Text(
+                                  '#$tag',
+                                  style: const TextStyle(
+                                    color: Color(0xFFD4D4D8),
+                                    fontSize: 11.5,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  ],
+                ),
+              );
+            }),
             const SizedBox(height: 10),
             const Text(
               '结果与评价',
@@ -460,6 +522,57 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
               }).toList(),
             ),
             const SizedBox(height: 8),
+            SizedBox(
+              height: 28,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: const [
+                  '⭐',
+                  '🔥',
+                  '🐛',
+                  '🚀',
+                  '📌',
+                  '💡',
+                  '✅',
+                  '⚠️',
+                  '❤️',
+                  '🎯',
+                  '🧠',
+                  '📝',
+                ].map((emoji) {
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: GestureDetector(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        final cur = _tagCtrl.text;
+                        final sel = _tagCtrl.selection;
+                        final start =
+                            (sel.isValid && sel.start >= 0) ? sel.start : cur.length;
+                        final end =
+                            (sel.isValid && sel.end >= 0) ? sel.end : cur.length;
+                        final next = cur.replaceRange(start, end, emoji);
+                        _tagCtrl.value = TextEditingValue(
+                          text: next,
+                          selection: TextSelection.collapsed(
+                              offset: start + emoji.length),
+                        );
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1F1F24),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(emoji, style: const TextStyle(fontSize: 13.5)),
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
+            const SizedBox(height: 8),
             Row(
               children: [
                 Expanded(
@@ -467,7 +580,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                     controller: _tagCtrl,
                     style: const TextStyle(color: Colors.white, fontSize: 13),
                     decoration: InputDecoration(
-                      hintText: '添加自定义标签…',
+                      hintText: '添加自定义标签（支持表情符号）…',
                       hintStyle:
                           const TextStyle(color: Color(0xFF71717A), fontSize: 13),
                       filled: true,

@@ -8,6 +8,7 @@ import '../services/floating_ball_service.dart';
 import '../widgets/host_backup_card.dart';
 import '../widgets/update_dialog.dart';
 import 'events_settings_screen.dart';
+import 'quick_commands_screen.dart';
 import 'stats_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -479,6 +480,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _sectionTitle('显示与交互'),
                   _card(
                     children: [
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      ListTile(
+                        leading: const Icon(Icons.bolt_rounded,
+                            color: Color(0xFFFBBF24), size: 21),
+                        title: const Text(
+                          '快捷指令管理',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          '自定义常用提示词，支持分类、排序与划选/笔记本一键保存',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        trailing: const Icon(Icons.chevron_right_rounded,
+                            color: Color(0xFF71717A)),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const QuickCommandsScreen(),
+                            ),
+                          );
+                        },
+                      ),
+                      const Divider(color: Color(0xFF232328), height: 1),
                       SwitchListTile.adaptive(
                         activeColor: const Color(0xFFA5B4FC),
                         title: const Text(
@@ -823,6 +851,73 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                             if (mounted) setState(() {});
                                           },
                                         ),
+                                    ],
+                                  ),
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 6,
+                                        crossAxisAlignment: WrapCrossAlignment.center,
+                                        children: [
+                                          const Text(
+                                            'Handoff 阈值（Token）',
+                                            style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                          ),
+                                          for (final entry in const <int, String>{
+                                            0: '关闭',
+                                            60000: '60k',
+                                            100000: '100k',
+                                            120000: '120k',
+                                            160000: '160k',
+                                            200000: '200k',
+                                          }.entries)
+                                            ChoiceChip(
+                                              label: Text(entry.value, style: const TextStyle(fontSize: 11)),
+                                              visualDensity: VisualDensity.compact,
+                                              selected: widget.client.contextThresholdTokens == entry.key,
+                                              selectedColor: const Color(0xFFF59E0B).withValues(alpha: 0.24),
+                                              onSelected: (_) async {
+                                                await widget.client.setContextThreshold(tokens: entry.key);
+                                                if (mounted) setState(() {});
+                                              },
+                                            ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 6,
+                                        crossAxisAlignment: WrapCrossAlignment.center,
+                                        children: [
+                                          const Text(
+                                            'Handoff 阈值（百分比）',
+                                            style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                          ),
+                                          for (final entry in const <int, String>{
+                                            0: '关闭',
+                                            50: '50%',
+                                            60: '60%',
+                                            70: '70%',
+                                            80: '80%',
+                                            85: '85%',
+                                          }.entries)
+                                            ChoiceChip(
+                                              label: Text(entry.value, style: const TextStyle(fontSize: 11)),
+                                              visualDensity: VisualDensity.compact,
+                                              selected: widget.client.contextThresholdPercent == entry.key,
+                                              selectedColor: const Color(0xFFF59E0B).withValues(alpha: 0.24),
+                                              onSelected: (_) async {
+                                                await widget.client.setContextThreshold(percent: entry.key);
+                                                if (mounted) setState(() {});
+                                              },
+                                            ),
+                                        ],
+                                      ),
                                     ],
                                   ),
                                 ),
