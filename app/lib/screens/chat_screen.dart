@@ -526,6 +526,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   bool _loading = true;
   bool _loadingOlder = false;
+  bool _olderLoadFailed = false;
+  DateTime? _lastOlderErrorAt;
   bool _sending = false;
   bool _releasingWriter = false;
   bool _hasMore = false;
@@ -1058,7 +1060,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
     if (_referenceMode) return;
-    final shouldShow = _scrollCtrl.offset > 24;
+    final pos = _scrollCtrl.position;
+    final shouldShow = pos.pixels > 24;
     if (shouldShow) {
       _reading ??= List.of(_items);
     } else {
@@ -1066,6 +1069,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     if (shouldShow != _showScrollDown) {
       setState(() => _showScrollDown = shouldShow);
+    }
+    // Auto-load older messages when scrolling/pulling toward the oldest edge (no button tap needed).
+    if (_hasMore && !_loadingOlder && _beforeOrdinal != null && _threadId.isNotEmpty) {
+      final nearOldest = pos.maxScrollExtent > 0
+          ? pos.pixels >= pos.maxScrollExtent - 200
+          : pos.pixels > 16;
+      final retryReady = _lastOlderErrorAt == null ||
+          DateTime.now().difference(_lastOlderErrorAt!).inSeconds >= 3;
+      if (nearOldest && retryReady) {
+        unawaited(_loadOlder());
+      }
     }
   }
 
@@ -1337,7 +1351,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Future<void> _loadOlder() async {
     if (_loadingOlder || !_hasMore || _beforeOrdinal == null || _threadId.isEmpty) return;
-    setState(() => _loadingOlder = true);
+    setState(() {
+      _loadingOlder = true;
+      _olderLoadFailed = false;
+    });
     try {
       final res = await widget.client
           .loadOlder(_activeHostId, _threadId, _beforeOrdinal!);
@@ -1348,6 +1365,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           .toList();
       final existingIds = (_referenceMode ? _reading! : _items).map((e) => e.id).toSet();
       final uniqueOlder = older.where((e) => !existingIds.contains(e.id));
+      _lastOlderErrorAt = null;
       setState(() {
         if(!_referenceMode)_items.insertAll(0, uniqueOlder);
         _reading?.insertAll(0, uniqueOlder);
@@ -1356,11 +1374,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _beforeOrdinal =
             (res['before'] is num) ? (res['before'] as num).toInt() : null;
         _loadingOlder = false;
+        _olderLoadFailed = false;
       });
     } catch (e) {
+      _lastOlderErrorAt = DateTime.now();
       if (mounted) {
         setState(() {
           _loadingOlder = false;
+          _olderLoadFailed = true;
           _error = '加载历史消息失败，请重试: $e';
         });
       }
@@ -3230,20 +3251,44 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               if (_hasMore)
                 Center(
                   child: Padding(
-                    padding: const EdgeInsets.only(bottom: 14, top: 4),
-                    child: TextButton(
-                      onPressed: _loadingOlder ? null : _loadOlder,
-                      style: TextButton.styleFrom(
-                        foregroundColor: const Color(0xFFA1A1AA),
-                        backgroundColor: const Color(0xFF1C1C1E),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 16, vertical: 8),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(99),
-                        ),
-                      ),
-                      child: Text(_loadingOlder ? '加载中…' : '加载更早消息'),
-                    ),
+                    padding: const EdgeInsets.only(bottom: 14, top: 6),
+                    child: _loadingOlder
+                        ? const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox.square(
+                                dimension: 12,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.5,
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    Color(0xFFA1A1AA),
+                                  ),
+                                ),
+                              ),
+                              SizedBox(width: 8),
+                              Text(
+                                '正在加载更早消息…',
+                                style: TextStyle(
+                                  color: Color(0xFF94A3B8),
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          )
+                        : GestureDetector(
+                            onTap: _loadOlder,
+                            child: Text(
+                              _olderLoadFailed
+                                  ? '加载失败，继续下拉或点此重试'
+                                  : '继续下拉加载更早消息',
+                              style: TextStyle(
+                                color: _olderLoadFailed
+                                    ? const Color(0xFFFCA5A5)
+                                    : const Color(0xFF71717A),
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
                   ),
                 ),
             ],
