@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:markdown/markdown.dart' as md;
 
 /// Preprocesses AI Markdown + LaTeX math + ChatGPT internal PUA tokens (`\uE200..\uE202`)
 /// so formulas, links, citations, chart widgets, and CJK bold render cleanly.
@@ -432,6 +433,7 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
         data: blocks.first.text,
         selectable: false,
         styleSheet: codexMarkdownStyleSheet(fontSize: widget.fontSize),
+        builders: {'pre': _CopyableCodeBlockBuilder(fontSize: widget.fontSize)},
         onTapLink: widget.onTapLink,
       );
     } else {
@@ -503,6 +505,7 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
           data: b.text,
           selectable: false,
           styleSheet: codexMarkdownStyleSheet(fontSize: widget.fontSize),
+          builders: {'pre': _CopyableCodeBlockBuilder(fontSize: widget.fontSize)},
           onTapLink: widget.onTapLink,
         );
       case RichBlockKind.svg:
@@ -1128,6 +1131,154 @@ class _NativeSliderCardState extends State<_NativeSliderCard> {
             ),
         ],
       ),
+    );
+  }
+}
+
+class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
+  final double fontSize;
+
+  _CopyableCodeBlockBuilder({required this.fontSize});
+
+  @override
+  Widget? visitElementAfterWithContext(
+    BuildContext context,
+    md.Element element,
+    TextStyle? preferredStyle,
+    TextStyle? parentStyle,
+  ) {
+    final raw = element.textContent;
+    final code = raw.endsWith('\n') ? raw.substring(0, raw.length - 1) : raw;
+    String language = '';
+    final children = element.children;
+    if (children != null && children.isNotEmpty) {
+      final first = children.first;
+      if (first is md.Element && first.tag == 'code') {
+        final cls = first.attributes['class'] ?? '';
+        if (cls.startsWith('language-')) {
+          language = cls.substring('language-'.length).trim();
+        }
+      }
+    }
+    return _CopyableCodeBlock(
+      code: code,
+      language: language,
+      fontSize: fontSize - 1.5,
+    );
+  }
+}
+
+class _CopyableCodeBlock extends StatefulWidget {
+  final String code;
+  final String language;
+  final double fontSize;
+
+  const _CopyableCodeBlock({
+    required this.code,
+    required this.language,
+    required this.fontSize,
+  });
+
+  @override
+  State<_CopyableCodeBlock> createState() => _CopyableCodeBlockState();
+}
+
+class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
+  bool _copied = false;
+
+  void _copy() {
+    HapticFeedback.selectionClick();
+    Clipboard.setData(ClipboardData(text: widget.code));
+    setState(() => _copied = true);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('已复制代码块'),
+        duration: Duration(milliseconds: 1100),
+      ),
+    );
+    Future.delayed(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  Widget _copyButton() => GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _copy,
+        child: Tooltip(
+          message: '复制',
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+            child: Icon(
+              _copied ? Icons.check_rounded : Icons.copy_rounded,
+              size: 13.5,
+              color: _copied ? const Color(0xFF34D399) : const Color(0xFF71717A),
+            ),
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final isSingleLine = !widget.code.contains('\n');
+    final showHeader = !isSingleLine || widget.language.isNotEmpty;
+    final codeStyle = TextStyle(
+      color: const Color(0xFFE4E4E7),
+      fontFamily: 'monospace',
+      fontSize: widget.fontSize,
+      height: 1.45,
+    );
+
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: const Color(0xFF141417),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFF27272A)),
+      ),
+      child: showHeader
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 4, 6, 2),
+                  child: Row(
+                    children: [
+                      Text(
+                        widget.language.isEmpty ? 'text' : widget.language,
+                        style: const TextStyle(
+                          color: Color(0xFF71717A),
+                          fontSize: 10.5,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                      const Spacer(),
+                      _copyButton(),
+                    ],
+                  ),
+                ),
+                const Divider(color: Color(0xFF222226), height: 1),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 9),
+                  child: Text(widget.code, style: codeStyle),
+                ),
+              ],
+            )
+          : Row(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+                    child: Text(widget.code, style: codeStyle),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(right: 5),
+                  child: _copyButton(),
+                ),
+              ],
+            ),
     );
   }
 }
