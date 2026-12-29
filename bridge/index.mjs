@@ -103,7 +103,7 @@ const harnessRegistry = createHarnessRegistry([
     composerHint: '回复 Gemini',
     quotaGroup: 'gemini-web',
     capabilities: { multiTurn: true, modelPicker: true, webAuth: true },
-    configured: () => Boolean(gemini.getAuthStatus().configured),
+    configured: () => Boolean(gemini.getStatus().configured),
     available: () => true,
   },
 ]);
@@ -1030,7 +1030,7 @@ function buildDirectSnapshot() {
         name: hostName,
         online: true,
         chatgptLoggedIn: Boolean(chatgpt.readToken()),
-        geminiConfigured: Boolean(gemini.getAuthStatus().configured),
+        geminiConfigured: Boolean(gemini.getStatus().configured),
         harnesses: harnessRegistry.listDescriptors(),
         defaultModel: defs.defaultModel,
         defaultReasoningEffort: defs.defaultReasoningEffort,
@@ -1076,7 +1076,7 @@ function publishCatalog() {
       hostName,
       online: true,
       chatgptLoggedIn: Boolean(chatgpt.readToken()),
-      geminiConfigured: Boolean(gemini.getAuthStatus().configured),
+      geminiConfigured: Boolean(gemini.getStatus().configured),
       totalMessages: totalMsgs,
       upsert,
       remove,
@@ -2494,7 +2494,7 @@ async function handleRequest(method, params, source, clientWs) {
       deliver({ ...params, cwd: ws }, true, messageId));
   }
   if (method === 'gemini.auth.status') {
-    return gemini.getAuthStatus();
+    return gemini.getStatus();
   }
   if (method === 'gemini.auth.save') {
     const status = gemini.saveAuth(params || {});
@@ -2507,7 +2507,7 @@ async function handleRequest(method, params, source, clientWs) {
     return status;
   }
   if (method === 'gemini.models') {
-    const status = gemini.getAuthStatus();
+    const status = gemini.getStatus();
     return {
       available: true,
       loggedIn: Boolean(status.configured),
@@ -2519,7 +2519,7 @@ async function handleRequest(method, params, source, clientWs) {
   }
   if (method === 'gemini.list') {
     const force = params?.force === true;
-    const status = gemini.getAuthStatus();
+    const status = gemini.getStatus();
     let conversations = [];
     let webError = '';
     if (status.configured) {
@@ -2546,7 +2546,7 @@ async function handleRequest(method, params, source, clientWs) {
     harnessRegistry.validateSend('gemini', params);
     const messageId = String(params?.messageId || randomUUID());
     return once(recentMessages, messageId, { method, params }, () =>
-      gemini.sendMessage({
+      gemini.sendDirectMessage({
         conversationId: params?.conversationId ? String(params.conversationId) : undefined,
         responseId: params?.responseId ? String(params.responseId) : undefined,
         choiceId: params?.choiceId ? String(params.choiceId) : undefined,
@@ -2557,13 +2557,13 @@ async function handleRequest(method, params, source, clientWs) {
   if (method === 'gemini.start') {
     harnessRegistry.validateSend('gemini', params);
     // True Gemini Web Chat mode — never silently fall back to Antigravity CLI quota!
-    const status = gemini.getAuthStatus();
+    const status = gemini.getStatus();
     if (!status.configured) {
       throw new Error('尚未配置 Gemini 网页版凭据（__Secure-1PSID），请先在 Bridge 管理页或 App 内配置，不会回退消耗 Antigravity 额度。');
     }
     const messageId = String(params?.messageId || randomUUID());
     return once(recentMessages, messageId, { method, params }, () =>
-      gemini.sendMessage({
+      gemini.sendDirectMessage({
         model: params?.model ? String(params.model) : undefined,
         text: String(params?.text || ''),
       }));
@@ -2807,7 +2807,7 @@ async function handleRequest(method, params, source, clientWs) {
     const force = params?.force === true;
     const codexModels = readCodexModels();
     const agyInfo = await antigravity.listModels(force);
-    const geminiStatus = gemini.getAuthStatus();
+    const geminiStatus = gemini.getStatus();
     const codexDefaults = readCodexDefaults();
     return {
       defaultModel: codexDefaults.defaultModel,
@@ -3566,7 +3566,7 @@ const httpServer = createServer((req, res) => {
   }
   if (url.pathname === '/api/gemini/auth' && req.method === 'GET') {
     if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
-    return sendJson(res, 200, gemini.getAuthStatus());
+    return sendJson(res, 200, gemini.getStatus());
   }
   if (url.pathname === '/api/gemini/auth' && req.method === 'POST') {
     if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
@@ -3592,7 +3592,7 @@ const httpServer = createServer((req, res) => {
     antigravity
       .listModels(force)
       .then((agyInfo) => {
-        const gemStatus = gemini.getAuthStatus();
+        const gemStatus = gemini.getStatus();
         sendJson(res, 200, {
           codex: {
             loggedIn: Boolean(chatgpt.readToken()),
@@ -3729,7 +3729,7 @@ if(d.geminiWeb?.configured){gb.textContent='已配置 ('+(d.geminiWeb.psidMasked
 else{gb.textContent='未配置';gb.className='badge warn';}}catch{}}
 async function saveGemini(){const raw=document.getElementById('gemCookie').value.trim();const el=document.getElementById('gemMsg');
 if(!raw){el.style.color='#fbbf24';el.textContent='请输入 Cookie 或 __Secure-1PSID';return;}
-const body=raw.includes('=')?{cookie:raw}:{psid:raw};
+const body=raw.includes('=')?{cookieHeader:raw}:{psid:raw};
 const r=await fetch('/api/gemini/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json();
 if(!r.ok){el.style.color='#fca5a5';el.textContent='保存失败: '+(d.error||r.status);return;}
 document.getElementById('gemCookie').value='';el.style.color='#34d399';el.textContent='已保存 '+(d.psidMasked||'');refreshAccounts(false);}
