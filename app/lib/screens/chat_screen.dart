@@ -538,7 +538,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   ContextUsageData? _contextUsage;
   BranchOrigin? _branchOrigin;
   bool _handoffBannerDismissed = false;
-  bool _hideNonTextItems = false;
+  bool _draftHideNonTextItems = true;
+  bool _draftHideNonTextTouched = false;
+  bool? _lastSyncedHideNonText;
   String? _selectedModel; // null = host default
   String? _selectedEffort; // null = host default
   String? _quotedReplyText;
@@ -584,6 +586,63 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       : widget.client.findOwningT3Thread(_activeHostId, _threadId);
   bool get _isReadOnlyDuplicate => _owningT3Thread != null;
 
+  String get _threadMetaId {
+    if (_threadId.isNotEmpty) return _threadId;
+    if (_chatGptConvId != null && _chatGptConvId!.isNotEmpty) {
+      return 'chatgpt:$_chatGptConvId';
+    }
+    if (_geminiConvId != null &&
+        _geminiConvId!.isNotEmpty &&
+        _geminiConvId != 'pending') {
+      return 'gemini:$_geminiConvId';
+    }
+    return '';
+  }
+
+  bool get _hideNonTextItems {
+    final id = _threadMetaId;
+    if (id.isEmpty) return _draftHideNonTextItems;
+    return widget.client.getThreadMeta(_activeHostId, id).hideNonTextItems ??
+        true;
+  }
+
+  void _setHideNonTextItems(bool next) {
+    final id = _threadMetaId;
+    if (id.isEmpty) {
+      setState(() {
+        _draftHideNonTextItems = next;
+        _draftHideNonTextTouched = true;
+        _lastSyncedHideNonText = next;
+      });
+      return;
+    }
+    _lastSyncedHideNonText = next;
+    widget.client.setThreadHideNonTextItems(_activeHostId, id, next);
+    setState(() {});
+  }
+
+  void _flushDraftHideNonText() {
+    if (!_draftHideNonTextTouched) return;
+    final id = _threadMetaId;
+    if (id.isEmpty) return;
+    _draftHideNonTextTouched = false;
+    _lastSyncedHideNonText = _draftHideNonTextItems;
+    widget.client
+        .setThreadHideNonTextItems(_activeHostId, id, _draftHideNonTextItems);
+  }
+
+  void _onClientMetaChanged() {
+    if (!mounted) return;
+    final id = _threadMetaId;
+    if (id.isEmpty) return;
+    final next =
+        widget.client.getThreadMeta(_activeHostId, id).hideNonTextItems ?? true;
+    if (next != _lastSyncedHideNonText) {
+      _lastSyncedHideNonText = next;
+      setState(() {});
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -613,6 +672,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (_status == 'active') {
       _activeSince = _epochToDateTime(widget.thread.activeSince);
     }
+    _lastSyncedHideNonText = _hideNonTextItems;
+    widget.client.addListener(_onClientMetaChanged);
     widget.client.addThreadEventListener(_onThreadEvent);
     widget.client.addGeminiDeltaListener(_onGeminiDelta);
     _scrollCtrl.addListener(_onScroll);
@@ -943,6 +1004,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _livenessTimer?.cancel();
     _elapsedTick.dispose();
     _queueRetryDelay?.cancel();
+    widget.client.removeListener(_onClientMetaChanged);
     widget.client.removeThreadEventListener(_onThreadEvent);
     widget.client.removeGeminiDeltaListener(_onGeminiDelta);
     if (_threadId.isNotEmpty) {
@@ -1915,6 +1977,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _geminiConvId = convId.isNotEmpty ? convId : 'pending';
           _geminiResponseId = (res['responseId'] ?? '').toString();
           _geminiChoiceId = (res['choiceId'] ?? '').toString();
+          _flushDraftHideNonText();
           if (mounted) {
             setState(() {
               _status = 'idle';
@@ -1942,6 +2005,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         var snapshotApplied = false;
         if (newId.isNotEmpty) {
           _threadId = newId;
+          _flushDraftHideNonText();
           if (newId.startsWith('t3:')) {
             _selectedProvider = (res['provider'] as String?) ?? 'antigravity';
           }
@@ -3073,7 +3137,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           borderRadius: BorderRadius.circular(9),
           onTap: () {
             HapticFeedback.selectionClick();
-            setState(() => _hideNonTextItems = false);
+            _setHideNonTextItems(false);
           },
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -5051,6 +5115,49 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildFoldNonTextButton({bool compact = false}) {
+    final hidden = _hideNonTextItems;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        _setHideNonTextItems(!hidden);
+      },
+      child: Tooltip(
+        message: hidden ? '展开全部过程记录' : '折叠非文字内容（仅保留最新动静）',
+        child: Container(
+          width: compact ? 25 : 28,
+          height: compact ? 28 : 28,
+          margin: compact ? const EdgeInsets.symmetric(vertical: 2) : null,
+          decoration: compact
+              ? (hidden
+                  ? BoxDecoration(
+                      color: const Color(0xFF38BDF8).withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(8),
+                    )
+                  : null)
+              : BoxDecoration(
+                  color: hidden
+                      ? const Color(0xFF38BDF8).withValues(alpha: 0.16)
+                      : const Color(0xFF1A1A1E),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: hidden
+                        ? const Color(0xFF38BDF8).withValues(alpha: 0.55)
+                        : const Color(0xFF2B2B32),
+                    width: 0.7,
+                  ),
+                ),
+          child: Icon(
+            hidden ? Icons.unfold_more_rounded : Icons.unfold_less_rounded,
+            size: compact ? 17 : 16,
+            color: hidden ? const Color(0xFF38BDF8) : const Color(0xFFA1A1AA),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildRunningTaskStrip() {
     if (_status != 'active') return const SizedBox.shrink();
     final runningTools = <ChatItem>[];
@@ -6989,7 +7096,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         if (_status == 'active')
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 5),
-            child: _buildRunningTaskStrip(),
+            child: Row(
+              children: [
+                _buildFoldNonTextButton(),
+                const SizedBox(width: 6),
+                Expanded(child: _buildRunningTaskStrip()),
+              ],
+            ),
           ),
         _buildPendingMentionsBar(),
         _buildPendingAttachmentsBar(),
@@ -7150,39 +7263,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() => _hideNonTextItems = !_hideNonTextItems);
-                      },
-                      child: Tooltip(
-                        message: _hideNonTextItems
-                            ? '展开全部过程记录'
-                            : '折叠非文字内容（仅保留最新动静）',
-                        child: Container(
-                          width: 25,
-                          height: 28,
-                          margin: const EdgeInsets.symmetric(vertical: 2),
-                          decoration: _hideNonTextItems
-                              ? BoxDecoration(
-                                  color: const Color(0xFF38BDF8)
-                                      .withValues(alpha: 0.16),
-                                  borderRadius: BorderRadius.circular(8),
-                                )
-                              : null,
-                          child: Icon(
-                            _hideNonTextItems
-                                ? Icons.unfold_more_rounded
-                                : Icons.unfold_less_rounded,
-                            size: 17,
-                            color: _hideNonTextItems
-                                ? const Color(0xFF38BDF8)
-                                : const Color(0xFFA1A1AA),
-                          ),
-                        ),
-                      ),
-                    ),
+                    if (_status != 'active' &&
+                        _items.any((it) =>
+                            it.kind != 'user' && it.kind != 'assistant'))
+                      _buildFoldNonTextButton(compact: true),
                     GestureDetector(
                       onTap: _sending || _restoringDraft
                           ? null

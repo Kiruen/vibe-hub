@@ -2142,20 +2142,108 @@ function listWorkspaceFiles(cwd, query = '', limit = 80) {
   return files;
 }
 
-function listWorkspaceDirs(cwd, query = '', limit = 80) {
+const GENERIC_DIR_NAMES = new Set([
+  'src', 'app', 'lib', 'docs', 'doc', 'test', 'tests', 'data', 'bin', 'web',
+  'api', 'core', 'dist', 'ui', 'pkg', 'cmd', 'res', 'out', 'www', 'ops', 'cfg',
+  'scripts', 'tools', 'tool', 'assets', 'public', 'static', 'config', 'server',
+  'client', 'mobile', 'android', 'ios', 'windows', 'linux', 'macos', 'bridge',
+  'build', 'components', 'widgets', 'screens', 'models', 'services', 'utils',
+]);
+
+function isNoiseDirName(name) {
+  const lower = String(name || '').toLowerCase();
+  return (
+    lower.startsWith('_') ||
+    /^%.*%$/.test(lower) ||
+    lower === 'artifacts' ||
+    lower === 'tmp' ||
+    lower === 'temp' ||
+    lower === 'logs' ||
+    lower === 'log' ||
+    lower === 'cache' ||
+    lower === 'dumps'
+  );
+}
+
+let cachedDirUsage = null;
+let cachedDirUsageAt = 0;
+
+function getDirUsageCorpus(force = false) {
+  const now = Date.now();
+  if (!force && cachedDirUsage && now - cachedDirUsageAt < 60_000) {
+    return cachedDirUsage;
+  }
+  const messages = [];
+  try {
+    const rows = history
+      .prepare(
+        "SELECT item_json FROM thread_items WHERE item_type = 'userMessage' ORDER BY rowid DESC LIMIT 400",
+      )
+      .all();
+    for (const r of rows) {
+      let item;
+      try { item = JSON.parse(r.item_json || '{}'); } catch { continue; }
+      const content = Array.isArray(item.content) ? item.content : [];
+      const text = content
+        .filter((c) => c && (c.type === 'text' || c.type === 'input_text') && typeof c.text === 'string')
+        .map((c) => c.text)
+        .join('\n')
+        .trim();
+      if (!text) continue;
+      const tsRaw = Number(item.createdAt || item.created_at || 0);
+      messages.push({
+        lower: text.slice(0, 2000).toLowerCase(),
+        ts: tsRaw > 1e12 ? Math.floor(tsRaw / 1000) : Math.floor(tsRaw || 0),
+      });
+    }
+  } catch {}
+  try {
+    for (const m of t3Store.listRecentUserTexts(400)) {
+      messages.push({
+        lower: m.text.toLowerCase(),
+        ts: m.ts || 0,
+      });
+    }
+  } catch {}
+  const threadCwds = [];
+  for (const t of latestThreads.values()) {
+    if (!t?.cwd) continue;
+    const norm = String(t.cwd).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const tsRaw = Number(t.updatedAt || t.createdAt || 0);
+    threadCwds.push({
+      norm,
+      ts: tsRaw > 1e12 ? Math.floor(tsRaw / 1000) : Math.floor(tsRaw || 0),
+    });
+  }
+  cachedDirUsage = { messages, threadCwds };
+  cachedDirUsageAt = now;
+  return cachedDirUsage;
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function listWorkspaceDirs(cwd, query = '', limit = 160, force = false) {
   if (!isAllowedWorkspaceDir(cwd)) return [];
   const q = String(query || '').trim().toLowerCase();
   const dirs = [];
   const visitedDirs = new Set();
+  const maxScanned = 1200;
   const walk = (dir, depth) => {
-    if (depth > 2 || dirs.length >= limit * 2) return;
+    if (depth > 2 || dirs.length >= maxScanned) return;
     let real;
     try { real = realpathSync(dir); } catch { return; }
     if (visitedDirs.has(real)) return;
     visitedDirs.add(real);
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => {
+      const an = isNoiseDirName(a.name);
+      const bn = isNoiseDirName(b.name);
+      if (an !== bn) return an ? 1 : -1;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
     for (const e of entries) {
       if (!e.isDirectory()) continue;
       if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue;
@@ -2167,15 +2255,74 @@ function listWorkspaceDirs(cwd, query = '', limit = 80) {
           relPath: rel,
           path: full,
           depth,
+          noise: isNoiseDirName(e.name),
+          useCount: 0,
+          lastUsedAt: 0,
         });
       }
       if (depth < 2) walk(full, depth + 1);
     }
   };
   walk(cwd, 0);
+
+  const { messages, threadCwds } = getDirUsageCorpus(force);
+  for (const d of dirs) {
+    const fullNorm = d.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const nameLower = d.name.toLowerCase();
+    const relLower = d.relPath.toLowerCase();
+    let count = 0;
+    let lastTs = 0;
+
+    for (const tc of threadCwds) {
+      if (tc.norm === fullNorm || tc.norm.startsWith(fullNorm + '/')) {
+        count += 2;
+        if (tc.ts > lastTs) lastTs = tc.ts;
+      }
+    }
+
+    const canMatchWord = nameLower.length >= 4 && !GENERIC_DIR_NAMES.has(nameLower);
+    const wordRe = canMatchWord
+      ? new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(nameLower)}(?:$|[^a-z0-9_-])`)
+      : null;
+    const isTopLevel = d.depth === 0;
+    const relBack = relLower.replace(/\//g, '\\');
+    const slashToken = isTopLevel ? `/${nameLower}/` : `/${relLower}`;
+    const backToken = isTopLevel ? `\\${nameLower}\\` : `\\${relBack}`;
+    const atRel = `@${relLower}`;
+
+    for (const m of messages) {
+      const txt = m.lower;
+      let hit = 0;
+      if (txt.includes(atRel)) {
+        hit = 3;
+      } else if (
+        txt.includes(slashToken) ||
+        txt.includes(backToken) ||
+        (relLower.includes('/') && txt.includes(relLower))
+      ) {
+        hit = 2;
+      } else if (isTopLevel && wordRe && wordRe.test(txt)) {
+        hit = 1;
+      }
+      if (hit > 0) {
+        count += hit;
+        if (m.ts > lastTs) lastTs = m.ts;
+      }
+    }
+
+    d.useCount = count;
+    d.lastUsedAt = lastTs;
+  }
+
   dirs.sort((a, b) => {
+    const aUsed = a.useCount > 0 ? 1 : 0;
+    const bUsed = b.useCount > 0 ? 1 : 0;
+    if (aUsed !== bUsed) return bUsed - aUsed;
+    if (a.useCount !== b.useCount) return b.useCount - a.useCount;
+    if (a.lastUsedAt !== b.lastUsedAt) return b.lastUsedAt - a.lastUsedAt;
+    if (a.noise !== b.noise) return a.noise ? 1 : -1;
     if (a.depth !== b.depth) return a.depth - b.depth;
-    return a.relPath.localeCompare(b.relPath);
+    return a.relPath.localeCompare(b.relPath, undefined, { sensitivity: 'base' });
   });
   return dirs.slice(0, limit);
 }
@@ -2447,9 +2594,38 @@ async function handleRequest(method, params, source, clientWs) {
     if (isThreadActive(rawId) && params?.force !== true) {
       throw new Error('该 Codex 会话仍在运行，请先等本轮结束或在桌面端停止后再由 T3 接管，避免两个进程同时写入');
     }
-    const project = t3Store.projectForDirectory(row.cwd);
+    const cleanCwd = String(row.cwd || '')
+      .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+      .replace(/^\\\\\?\\/, '')
+      .trim();
+    let project = t3Store.projectForDirectory(cleanCwd);
+    if (!project && cleanCwd) {
+      const newProjectId = randomUUID();
+      const projTitle =
+        basename(cleanCwd.replace(/[\\/]+$/, '')) || 'Project';
+      try {
+        await callT3Rpc(
+          t3Cli,
+          'projects.mutate',
+          {
+            type: 'project.create',
+            commandId: `takeover-proj-${randomUUID()}`,
+            projectId: newProjectId,
+            title: projTitle,
+            workspaceRoot: cleanCwd,
+          },
+          { timeoutMs: 15_000 },
+        );
+        project = t3Store.projectForDirectory(cleanCwd) || { id: newProjectId };
+      } catch (err) {
+        const reason = String(err?.message || err || '').trim();
+        throw new Error(
+          `请先在 T3 Code 中打开该项目目录：${cleanCwd}${reason ? `（自动添加失败：${reason}）` : ''}`,
+        );
+      }
+    }
     if (!project) {
-      throw new Error(`请先在 T3 Code 中打开该项目目录：${row.cwd || '（未知路径）'}`);
+      throw new Error(`请先在 T3 Code 中打开该项目目录：${cleanCwd || '（未知路径）'}`);
     }
     const imported = await callT3Rpc(
       t3Cli,
@@ -2804,7 +2980,7 @@ async function handleRequest(method, params, source, clientWs) {
       (s) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
     );
     const files = listWorkspaceFiles(cwd, query, 120);
-    const dirs = listWorkspaceDirs(cwd, query, 80);
+    const dirs = listWorkspaceDirs(cwd, query, 160, force);
     const allChatGpt = params?.includeChatGpt === false
       ? []
       : await chatgpt.listConversations(force);

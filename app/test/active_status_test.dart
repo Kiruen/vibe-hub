@@ -430,23 +430,54 @@ void main() {
 
     expect(find.text('用户第一句'), findsOneWidget);
     expect(find.text('AI第一句回复'), findsOneWidget);
-    expect(find.text('older-cmd-1'), findsOneWidget);
-    expect(find.text('older-cmd-2'), findsOneWidget);
-    expect(find.text('latest-cmd-3'), findsWidgets);
-
-    await tester.tap(find.byIcon(Icons.unfold_less_rounded));
-    await tester.pump();
-
-    expect(find.text('用户第一句'), findsOneWidget);
-    expect(find.text('AI第一句回复'), findsOneWidget);
+    // Defaults to collapsed per conversation.
     expect(find.text('older-cmd-1'), findsNothing);
     expect(find.text('older-cmd-2'), findsNothing);
     expect(find.text('已折叠 2 条 · '), findsOneWidget);
     expect(find.text('最新：latest-cmd-3'), findsOneWidget);
+    expect(client.getThreadMeta('h1', 'fold-thread').hideNonTextItems, isNull);
 
+    // Button sits directly to the left of the running task strip.
+    final btnRect = tester.getRect(find.byTooltip('展开全部过程记录'));
+    final stripRect = tester.getRect(find.text('latest-cmd-3').last);
+    expect(btnRect.right, lessThanOrEqualTo(stripRect.left));
+    expect((btnRect.center.dy - stripRect.center.dy).abs(), lessThan(18));
+
+    // Tap to expand -> persists false on this thread only.
+    await tester.tap(find.byTooltip('展开全部过程记录'));
+    await tester.pump();
+
+    expect(find.text('older-cmd-1'), findsOneWidget);
+    expect(find.text('older-cmd-2'), findsOneWidget);
+    expect(find.text('latest-cmd-3'), findsWidgets);
+    expect(find.text('已折叠 2 条 · '), findsNothing);
+    expect(client.getThreadMeta('h1', 'fold-thread').hideNonTextItems, false);
+    expect(client.getThreadMeta('h1', 'other-thread').hideNonTextItems, isNull);
+
+    // Tap to collapse -> persists true on this thread.
+    await tester.tap(find.byTooltip('折叠非文字内容（仅保留最新动静）'));
+    await tester.pump();
+
+    expect(find.text('older-cmd-1'), findsNothing);
+    expect(find.text('older-cmd-2'), findsNothing);
+    expect(find.text('已折叠 2 条 · '), findsOneWidget);
+    expect(client.getThreadMeta('h1', 'fold-thread').hideNonTextItems, true);
+
+    // Tapping the collapsed summary bar expands and persists false.
     await tester.tap(find.text('已折叠 2 条 · '));
     await tester.pump();
 
+    expect(find.text('older-cmd-1'), findsOneWidget);
+    expect(find.text('older-cmd-2'), findsOneWidget);
+    expect(find.text('已折叠 2 条 · '), findsNothing);
+    expect(client.getThreadMeta('h1', 'fold-thread').hideNonTextItems, false);
+
+    // Reopening the same thread preserves its saved expanded state.
+    await tester.pumpWidget(MaterialApp(
+      home: ChatScreen(key: const ValueKey('reopen'), client: client, thread: thread),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 600));
     expect(find.text('older-cmd-1'), findsOneWidget);
     expect(find.text('older-cmd-2'), findsOneWidget);
     expect(find.text('已折叠 2 条 · '), findsNothing);

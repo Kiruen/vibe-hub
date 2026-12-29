@@ -17,6 +17,9 @@ class MentionItem {
   final int updatedAt;
   final String? ext;
   final int depth;
+  final int serverUseCount;
+  final int serverLastUsedAt;
+  final bool isNoise;
 
   const MentionItem({
     required this.kind,
@@ -32,6 +35,9 @@ class MentionItem {
     this.updatedAt = 0,
     this.ext,
     this.depth = 0,
+    this.serverUseCount = 0,
+    this.serverLastUsedAt = 0,
+    this.isNoise = false,
   });
 
   String get uniqueKey => '$kind::$hostId::$id';
@@ -147,6 +153,9 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
           .map((e) {
             final depth = (e['depth'] is num) ? (e['depth'] as num).toInt() : 0;
             final rel = (e['relPath'] ?? e['name'] ?? '').toString();
+            final useCount = (e['useCount'] is num) ? (e['useCount'] as num).toInt() : 0;
+            final lastUsedAt = (e['lastUsedAt'] is num) ? (e['lastUsedAt'] as num).toInt() : 0;
+            final isNoise = e['noise'] == true;
             return MentionItem(
               kind: 'dir',
               hostId: hostId,
@@ -155,10 +164,15 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
               subtitle: rel,
               path: (e['path'] ?? '').toString(),
               badge: depth == 0 ? '子目录' : 'DIR',
-              badgeColor: depth == 0
-                  ? const Color(0xFF38BDF8)
-                  : const Color(0xFF60A5FA),
+              badgeColor: isNoise
+                  ? const Color(0xFF71717A)
+                  : (depth == 0
+                      ? const Color(0xFF38BDF8)
+                      : const Color(0xFF60A5FA)),
               depth: depth,
+              serverUseCount: useCount,
+              serverLastUsedAt: lastUsedAt,
+              isNoise: isNoise,
             );
           })
           .toList();
@@ -483,15 +497,20 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
         }
       }
     }
-    // Float most frequently used @ mentions (threads, skills, ChatGPT, files, projects) to the top!
+    // Float most frequently used @ mentions (including host-sniffed directory usage) to the top!
     final indexed = out.asMap().entries.toList();
     indexed.sort((a, b) {
-      final ca = c.getMentionUsageCount(a.value.kind, a.value.id);
-      final cb = c.getMentionUsageCount(b.value.kind, b.value.id);
-      if (ca != cb) return cb.compareTo(ca);
-      final ta = c.getMentionLastUsedAt(a.value.kind, a.value.id);
-      final tb = c.getMentionLastUsedAt(b.value.kind, b.value.id);
+      final la = c.getMentionUsageCount(a.value.kind, a.value.id);
+      final lb = c.getMentionUsageCount(b.value.kind, b.value.id);
+      final sa = la * 3 + a.value.serverUseCount;
+      final sb = lb * 3 + b.value.serverUseCount;
+      if (sa != sb) return sb.compareTo(sa);
+      final ta = math.max(c.getMentionLastUsedAt(a.value.kind, a.value.id), a.value.serverLastUsedAt * 1000);
+      final tb = math.max(c.getMentionLastUsedAt(b.value.kind, b.value.id), b.value.serverLastUsedAt * 1000);
       if (ta != tb) return tb.compareTo(ta);
+      if (a.value.kind == 'dir' && b.value.kind == 'dir' && a.value.isNoise != b.value.isNoise) {
+        return a.value.isNoise ? 1 : -1;
+      }
       return a.key.compareTo(b.key);
     });
     return indexed.map((e) => e.value).toList();
@@ -706,7 +725,8 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
 
   Widget _buildRow(MentionItem item) {
     final badgeColor = item.badgeColor ?? const Color(0xFFA5B4FC);
-    final useCount = widget.client.getMentionUsageCount(item.kind, item.id);
+    final localUseCount = widget.client.getMentionUsageCount(item.kind, item.id);
+    final totalUseCount = localUseCount + item.serverUseCount;
     return InkWell(
       onTap: () {
         HapticFeedback.selectionClick();
@@ -742,19 +762,25 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
                           ),
                         ),
                       ),
-                      if (useCount > 0) ...[
+                      if (totalUseCount > 0) ...[
                         const SizedBox(width: 6),
                         Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 5, vertical: 1),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF2D2518),
+                            color: localUseCount > 0
+                                ? const Color(0xFF2D2518)
+                                : const Color(0xFF172731),
                             borderRadius: BorderRadius.circular(5),
                           ),
                           child: Text(
-                            '★ 常用 ×$useCount',
-                            style: const TextStyle(
-                              color: Color(0xFFFBBF24),
+                            localUseCount > 0
+                                ? '★ 常用 ×$totalUseCount'
+                                : '常提 ×${item.serverUseCount}',
+                            style: TextStyle(
+                              color: localUseCount > 0
+                                  ? const Color(0xFFFBBF24)
+                                  : const Color(0xFF7DD3FC),
                               fontSize: 10,
                               fontWeight: FontWeight.w600,
                             ),

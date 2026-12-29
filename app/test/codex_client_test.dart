@@ -145,11 +145,20 @@ void main() {
         tags: ['urgent', 'backend'],
         pinned: true,
         hidden: false,
+        hideNonTextItems: false,
       );
       final tm2 = ThreadMeta.fromJson(tm.toJson());
       expect(tm2.alias, 'My Thread');
       expect(tm2.tags, ['urgent', 'backend']);
       expect(tm2.pinned, true);
+      expect(tm2.hideNonTextItems, false);
+
+      final tmCollapsed = ThreadMeta.fromJson(
+          tm.copyWith(hideNonTextItems: true).toJson());
+      expect(tmCollapsed.hideNonTextItems, true);
+
+      final tmDefault = ThreadMeta.fromJson(const {});
+      expect(tmDefault.hideNonTextItems, isNull);
 
       const pm = ProjectMeta(alias: 'Main', note: 'Core repo', pinned: true);
       final pm2 = ProjectMeta.fromJson(pm.toJson());

@@ -620,7 +620,13 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
 
   function projectForDirectory(cwd) {
     if (!ensureDb() || !cwd) return null;
-    const pathKey = path => String(path || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const pathKey = path =>
+      String(path || '')
+        .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+        .replace(/^\\\\\?\\/, '')
+        .replace(/[\\/]+/g, '/')
+        .replace(/\/+$/, '')
+        .toLowerCase();
     const target = pathKey(cwd);
     projectsStmt ??= db.prepare(`
       SELECT project_id, workspace_root, default_model_selection_json
@@ -892,5 +898,38 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  return { listThreads, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, getSeries, close, isLastListOk: () => lastListOk };
+  function listRecentUserTexts(limit = 400) {
+    if (!ensureDb()) return [];
+    try {
+      const lim = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 400)));
+      const rows = db.prepare(`
+        SELECT created_at, payload_json
+        FROM orchestration_v2_projection_messages
+        WHERE role = 'user'
+        ORDER BY created_at DESC
+        LIMIT ?
+      `).all(lim);
+      const out = [];
+      for (const r of rows) {
+        let p;
+        try { p = JSON.parse(r.payload_json || '{}'); } catch { continue; }
+        let text = '';
+        if (typeof p.text === 'string') text = p.text;
+        else if (Array.isArray(p.parts)) {
+          text = p.parts
+            .filter((x) => x && x.type === 'text' && typeof x.text === 'string')
+            .map((x) => x.text)
+            .join('\n');
+        }
+        if (!text.trim()) continue;
+        const tsRaw = Number(Date.parse(String(r.created_at || '')));
+        out.push({ text: text.slice(0, 2000), ts: Number.isFinite(tsRaw) ? Math.floor(tsRaw / 1000) : 0 });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  return { listThreads, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
 }

@@ -928,7 +928,19 @@ class CodexClient extends ChangeNotifier {
       'hidden': next.hidden,
       'lastReadAt': next.lastReadAt,
       'forceUnread': next.forceUnread,
+      'hideNonTextItems': next.hideNonTextItems,
     });
+    notifyListeners();
+  }
+
+  void setThreadHideNonTextItems(String hostId, String threadId, bool hidden) {
+    if (threadId.isEmpty) return;
+    final key = threadMetaKey(hostId, threadId);
+    final cur = threadMeta[key] ?? const ThreadMeta();
+    if (cur.hideNonTextItems == hidden) return;
+    threadMeta[key] = cur.copyWith(hideNonTextItems: hidden);
+    _persistMeta();
+    _sendMetaPatch('threads', key, {'hideNonTextItems': hidden});
     notifyListeners();
   }
 

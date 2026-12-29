@@ -77,7 +77,8 @@ void main() {
     final (host, _, params) = client.calls.singleWhere((c) => c.$2 == 'thread.start');
     expect(host, 'remote');
     expect(params['cwd'], '/remote');
-    expect(find.byIcon(Icons.unfold_more_rounded), findsNothing);
+    expect(find.byIcon(Icons.unfold_more_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.unfold_less_rounded), findsNothing);
   });
 
   for (final destination in ['default', 'local', 'remote', 'cancel']) {

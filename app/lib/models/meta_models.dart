@@ -8,6 +8,7 @@ class ThreadMeta {
   final bool hidden;
   final int? lastReadAt;
   final bool forceUnread;
+  final bool? hideNonTextItems;
 
   const ThreadMeta({
     this.alias,
@@ -17,6 +18,7 @@ class ThreadMeta {
     this.hidden = false,
     this.lastReadAt,
     this.forceUnread = false,
+    this.hideNonTextItems,
   });
 
   ThreadMeta copyWith({
@@ -27,10 +29,12 @@ class ThreadMeta {
     bool? hidden,
     int? lastReadAt,
     bool? forceUnread,
+    bool? hideNonTextItems,
     bool clearAlias = false,
     bool clearNote = false,
     bool clearPinned = false,
     bool clearLastReadAt = false,
+    bool clearHideNonTextItems = false,
   }) {
     return ThreadMeta(
       alias: clearAlias ? null : (alias ?? this.alias),
@@ -40,6 +44,9 @@ class ThreadMeta {
       hidden: hidden ?? this.hidden,
       lastReadAt: clearLastReadAt ? null : (lastReadAt ?? this.lastReadAt),
       forceUnread: forceUnread ?? this.forceUnread,
+      hideNonTextItems: clearHideNonTextItems
+          ? null
+          : (hideNonTextItems ?? this.hideNonTextItems),
     );
   }
 
@@ -58,6 +65,9 @@ class ThreadMeta {
           ? rawLastRead.toInt()
           : null,
       forceUnread: json['forceUnread'] == true,
+      hideNonTextItems: json['hideNonTextItems'] is bool
+          ? json['hideNonTextItems'] as bool
+          : null,
     );
   }
 
@@ -69,6 +79,7 @@ class ThreadMeta {
         if (hidden) 'hidden': true,
         if (lastReadAt != null) 'lastReadAt': lastReadAt,
         if (forceUnread) 'forceUnread': true,
+        if (hideNonTextItems != null) 'hideNonTextItems': hideNonTextItems,
       };
 }
 
