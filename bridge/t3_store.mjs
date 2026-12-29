@@ -385,6 +385,72 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
+  function readExactContextUsage(rawId, activeProviderThreadId = '') {
+    let ctx = null;
+    try {
+      const ptRows = db.prepare(`
+        SELECT provider_thread_id, updated_at,
+          json_extract(payload_json, '$.contextUsage.usedTokens') AS used_tokens,
+          json_extract(payload_json, '$.contextUsage.maxTokens') AS max_tokens
+        FROM orchestration_v2_projection_provider_threads
+        WHERE thread_id = ?
+          AND json_type(payload_json, '$.contextUsage') = 'object'
+        ORDER BY CASE WHEN provider_thread_id = ? THEN 0 ELSE 1 END, updated_at DESC
+        LIMIT 5
+      `).all(rawId, String(activeProviderThreadId || ''));
+      for (const r of ptRows) {
+        const used = Number(r?.used_tokens);
+        const limit = Number(r?.max_tokens);
+        if (Number.isFinite(used) && used >= 0 && Number.isFinite(limit) && limit > 0) {
+          ctx = {
+            used: Math.round(used),
+            limit: Math.round(limit),
+            percent: Math.min(100, Math.round((used / limit) * 100)),
+            input: 0,
+            cachedInput: 0,
+            output: 0,
+            reasoning: 0,
+            sessionTotal: 0,
+            source: 't3-native',
+            estimated: false,
+          };
+          break;
+        }
+      }
+    } catch {}
+    if (!ctx) return null;
+    try {
+      const turnAgg = db.prepare(`
+        SELECT
+          SUM(COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.inputTokens') AS REAL), 0)
+            + COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.outputTokens') AS REAL), 0)) AS session_total
+        FROM orchestration_v2_projection_provider_turns
+        WHERE thread_id = ?
+          AND json_extract(payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
+      `).get(rawId);
+      const lastTurn = db.prepare(`
+        SELECT
+          json_extract(payload_json, '$.turnTokenUsage.inputTokens') AS input_tokens,
+          json_extract(payload_json, '$.turnTokenUsage.cachedInputTokens') AS cached_input_tokens,
+          json_extract(payload_json, '$.turnTokenUsage.outputTokens') AS output_tokens,
+          json_extract(payload_json, '$.turnTokenUsage.reasoningTokens') AS reasoning_tokens
+        FROM orchestration_v2_projection_provider_turns
+        WHERE thread_id = ?
+          AND json_extract(payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
+        ORDER BY ordinal DESC
+        LIMIT 1
+      `).get(rawId);
+      if (lastTurn) {
+        ctx.input = Math.max(0, Math.round(Number(lastTurn.input_tokens) || 0));
+        ctx.cachedInput = Math.max(0, Math.round(Number(lastTurn.cached_input_tokens) || 0));
+        ctx.output = Math.max(0, Math.round(Number(lastTurn.output_tokens) || 0));
+        ctx.reasoning = Math.max(0, Math.round(Number(lastTurn.reasoning_tokens) || 0));
+      }
+      ctx.sessionTotal = Math.max(0, Math.round(Number(turnAgg?.session_total) || 0));
+    } catch {}
+    return ctx;
+  }
+
   function readThread(prefixedId, before = null) {
     const rawId = String(prefixedId || '').replace(/^t3:/, '');
     if (!rawId) return null;
@@ -668,6 +734,15 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       const activeStarts = getActiveThreadStarts(version);
       const isActive = activeStarts.has(rawId);
       const activeSince = isActive ? (activeStarts.get(rawId) || 0) : 0;
+      const activeProviderThreadId = (() => {
+        try {
+          const tp = JSON.parse(row.payload_json || '{}');
+          return String(tp?.activeProviderThreadId || '').trim();
+        } catch {
+          return '';
+        }
+      })();
+      const contextUsage = before === null ? readExactContextUsage(rawId, activeProviderThreadId) : null;
       const value = {
         id: `t3:${rawId}`,
         title: String(row.title || 'T3 对话').slice(0, 300),
@@ -676,6 +751,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         model,
         reasoningEffort,
         ...(forkedFrom ? { forkedFrom } : {}),
+        ...(contextUsage ? { contextUsage } : {}),
         status: isActive ? 'active' : 'idle',
         activeSince: activeSince > 0 ? activeSince : null,
         items,

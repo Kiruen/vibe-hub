@@ -1358,20 +1358,23 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
       if (ta && tb && ta !== tb) return ta - tb;
       return 0;
     });
-    const estimatedContext = estimateContextUsage(mergedItems, {
-      model: t3.model || '',
-      source: 't3-estimate',
-    });
-    let t3ContextUsage = estimatedContext;
-    if (threadId.startsWith('t3:import:codex:')) {
-      const nativeId = threadId.slice('t3:import:codex:'.length);
-      try {
-        const codexRow = byId.get(nativeId);
-        const rolloutCtx = codexRow?.rollout_path ? readRolloutContext(codexRow.rollout_path) : null;
-        if (rolloutCtx && (!estimatedContext || t3.more || rolloutCtx.used >= estimatedContext.used)) {
-          t3ContextUsage = { ...rolloutCtx, source: 'codex-rollout' };
-        }
-      } catch {}
+    let t3ContextUsage = t3.contextUsage || null;
+    if (!t3ContextUsage) {
+      const estimatedContext = estimateContextUsage(mergedItems, {
+        model: t3.model || '',
+        source: 't3-estimate',
+      });
+      t3ContextUsage = estimatedContext;
+      if (threadId.startsWith('t3:import:codex:')) {
+        const nativeId = threadId.slice('t3:import:codex:'.length);
+        try {
+          const codexRow = byId.get(nativeId);
+          const rolloutCtx = codexRow?.rollout_path ? readRolloutContext(codexRow.rollout_path) : null;
+          if (rolloutCtx && (!estimatedContext || t3.more || rolloutCtx.used >= estimatedContext.used)) {
+            t3ContextUsage = { ...rolloutCtx, source: 'codex-rollout' };
+          }
+        } catch {}
+      }
     }
     const fakeRow = { id: threadId, cwd: t3.cwd, title: t3.title };
     return {
@@ -2680,16 +2683,19 @@ async function handleRequest(method, params, source, clientWs) {
       model = t3Read?.model || '';
       reasoningEffort = t3Read?.reasoningEffort || '';
       status = t3Read?.status === 'active' || isAnyCliRunning(threadId) ? 'active' : 'idle';
-      const est = estimateContextUsage(items, { model, source: 't3-estimate' });
-      contextUsage = est;
-      if (threadId.startsWith('t3:import:codex:')) {
-        try {
-          const codexRow = byId.get(threadId.slice('t3:import:codex:'.length));
-          const rolloutCtx = codexRow?.rollout_path ? readRolloutContext(codexRow.rollout_path) : null;
-          if (rolloutCtx && (!est || t3Read?.more || rolloutCtx.used >= est.used)) {
-            contextUsage = { ...rolloutCtx, source: 'codex-rollout' };
-          }
-        } catch {}
+      contextUsage = t3Read?.contextUsage || null;
+      if (!contextUsage) {
+        const est = estimateContextUsage(items, { model, source: 't3-estimate' });
+        contextUsage = est;
+        if (threadId.startsWith('t3:import:codex:')) {
+          try {
+            const codexRow = byId.get(threadId.slice('t3:import:codex:'.length));
+            const rolloutCtx = codexRow?.rollout_path ? readRolloutContext(codexRow.rollout_path) : null;
+            if (rolloutCtx && (!est || t3Read?.more || rolloutCtx.used >= est.used)) {
+              contextUsage = { ...rolloutCtx, source: 'codex-rollout' };
+            }
+          } catch {}
+        }
       }
       const cwd = t3Details?.cwd || t3Read?.cwd || '';
       const focusHints = [title, ...items.slice(-40).flatMap((it) => [it?.title, it?.text, it?.detail])];
