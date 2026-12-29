@@ -1,5 +1,6 @@
 import { basename, extname } from 'node:path';
 import { existsSync } from 'node:fs';
+import { stripContextHandoff } from './providers/handoff.mjs';
 
 const MAX_MESSAGE_CHARS = 16_000;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
@@ -147,6 +148,7 @@ function parseUserTextBlock(rawText) {
   if (typeof rawText !== 'string') {
     return { cleanText: '', parsedAttachments: [], annotations: [] };
   }
+  rawText = stripContextHandoff(rawText);
   const hasFilesHeader = rawText.includes('# Files mentioned by the user:');
   const hasAnnotations = rawText.includes('<response-annotations>');
   const hasSelectedText = rawText.includes('# Selected text:');

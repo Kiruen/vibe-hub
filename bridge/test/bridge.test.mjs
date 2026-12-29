@@ -4,7 +4,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from '../presentation.mjs';
-import { buildContextHandoff } from '../providers/handoff.mjs';
+import {
+  buildContextHandoff,
+  buildHandoffSummaryLine,
+  normalizeHandoffItem,
+  stripContextHandoff,
+} from '../providers/handoff.mjs';
 import { createAntigravityProvider, extractStreamJsonText } from '../providers/antigravity.mjs';
 import { createChatGptModule } from '../chatgpt.mjs';
 
@@ -227,6 +232,52 @@ test('handoff: caps modified files list at 25 files', () => {
   assert.ok(out.includes('file_0.ts'));
   assert.ok(out.includes('file_24.ts'));
   assert.ok(!out.includes('file_30.ts'));
+});
+
+test('handoff: summary line, strip, and legacy normalization never leak XML into reasoning', () => {
+  const xml = buildContextHandoff({
+    fromProvider: 't3',
+    toProvider: 'antigravity',
+    items: [
+      { kind: 'user', text: 'First question' },
+      { kind: 'assistant', text: 'First reply' },
+      { kind: 'fileChange', changes: [{ path: 'a.dart' }, { path: 'b.mjs' }] },
+    ],
+  });
+  const line = buildHandoffSummaryLine({
+    fromProvider: 't3',
+    toProvider: 'antigravity',
+    model: 'gemini-2.5-pro',
+    handoffText: xml,
+  });
+  assert.ok(line.startsWith('↻ 已切换'));
+  assert.ok(line.includes('t3 → antigravity (gemini-2.5-pro)'));
+  assert.ok(line.includes('2 条上下文'));
+  assert.ok(line.includes('2 个改动文件'));
+  assert.ok(!line.includes('<context_handoff'));
+
+  const stripped = stripContextHandoff(`${xml}\n\n[Current User Message]:\n你好世界`);
+  assert.equal(stripped, '你好世界');
+
+  const normalized = normalizeHandoffItem({
+    id: 'handoff-123',
+    kind: 'reasoning',
+    title: 'Context Handoff · t3 → Antigravity',
+    text: xml,
+    status: 'completed',
+  });
+  assert.equal(normalized.kind, 'system');
+  assert.ok(normalized.text.startsWith('↻ 已切换'));
+  assert.ok(!normalized.text.includes('First question'));
+
+  const regularReasoning = {
+    id: 'r-1',
+    kind: 'reasoning',
+    title: '思考过程',
+    text: 'Checking tests first...',
+    status: 'completed',
+  };
+  assert.deepEqual(normalizeHandoffItem(regularReasoning), regularReasoning);
 });
 
 // ============================================================

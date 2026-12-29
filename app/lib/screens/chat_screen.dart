@@ -2552,6 +2552,26 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  bool _isHandoffReasoning(ChatItem item) {
+    if (item.kind != 'reasoning') return false;
+    return item.id.startsWith('handoff-') ||
+        item.text.trimLeft().startsWith('<context_handoff');
+  }
+
+  String _formatHandoffDivider(ChatItem item) {
+    final title = (item.title ?? '').trim();
+    if (title.isNotEmpty) {
+      final clean = title.replaceFirst(RegExp(r'^Context Handoff\s*·\s*', caseSensitive: false), '');
+      return '↻ 已切换 · $clean';
+    }
+    final m = RegExp(r'<context_handoff\s+from="([^"]+)"\s+to="([^"]+)"', caseSensitive: false)
+        .firstMatch(item.text);
+    if (m != null) {
+      return '↻ 已切换 · ${m.group(1)} → ${m.group(2)}';
+    }
+    return '↻ 已切换 · 跨引擎上下文交接';
+  }
+
   Widget _buildItem(ChatItem item) {
     if (item.kind == 'user') {
       final refLinkRe = RegExp(r'\[([^\]]+)\]\(((?:thread|chatgpt|file)://[^)]+)\)');
@@ -2711,12 +2731,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       );
     }
 
-    if (item.kind == 'system') {
+    if (item.kind == 'system' || _isHandoffReasoning(item)) {
+      final dividerText = _isHandoffReasoning(item)
+          ? _formatHandoffDivider(item)
+          : item.text;
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 7),
         child: Center(
           child: Text(
-            item.text,
+            dividerText,
+            textAlign: TextAlign.center,
             style: const TextStyle(color: Color(0xFF71717A), fontSize: 11),
           ),
         ),
@@ -2728,9 +2752,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final isReasoning = item.kind == 'reasoning';
       final hasBody = (isReasoning && item.text.trim().isNotEmpty) ||
           (item.detail?.isNotEmpty ?? false) || item.changes.isNotEmpty;
+      final customTitle = item.title?.trim() ?? '';
       final header = isReasoning
-          ? (item.isStreaming ? '正在思考…' : '思考过程')
-          : (item.title ?? item.text);
+          ? (item.isStreaming
+              ? '正在思考…'
+              : (customTitle.isNotEmpty ? customTitle : '思考过程'))
+          : (customTitle.isNotEmpty ? customTitle : item.text);
       final compact = !isReasoning && !expanded;
       final executable = compact
           ? RegExp(r'^"([^"\r\n]+[\\/](?:pwsh|powershell|cmd|bash|wsl)\.exe)"(?=\s|$)',
@@ -4546,7 +4573,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final it = _items[i];
       if (!isActive || !it.isStreaming) continue;
       if (it.kind == 'tool') runningTools.add(it);
-      if (latestReasoning == null && it.kind == 'reasoning')
+      if (latestReasoning == null &&
+          it.kind == 'reasoning' &&
+          !_isHandoffReasoning(it))
         latestReasoning = it;
       if (latestAssistant == null && it.kind == 'assistant')
         latestAssistant = it;

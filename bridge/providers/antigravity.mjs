@@ -313,12 +313,18 @@ export function createAntigravityProvider({
                 st.includes('think') ||
                 st.includes('reason');
               if (isThinking) {
-                const td = String(
-                  su.text_delta || su.thought_delta || su.thought || su.text || su.summary || '',
-                );
-                if (td) {
-                  fullThinking += td;
-                  onThinkingDelta?.(td, fullThinking);
+                const delta = String(su.text_delta || su.thought_delta || '');
+                const snapshot = String(su.thought || su.text || su.summary || '');
+                if (delta) {
+                  fullThinking += delta;
+                  onThinkingDelta?.(delta, fullThinking);
+                } else if (snapshot && snapshot !== fullThinking) {
+                  const nextDelta =
+                    fullThinking && snapshot.startsWith(fullThinking)
+                      ? snapshot.slice(fullThinking.length)
+                      : snapshot;
+                  fullThinking = snapshot;
+                  if (nextDelta) onThinkingDelta?.(nextDelta, fullThinking);
                 }
               } else {
                 const stepId = String(

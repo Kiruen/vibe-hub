@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createCursorStore } from './history_lag.mjs';
+import { stripContextHandoff } from './providers/handoff.mjs';
 
 function guessAttachmentMime(filePath) {
   const lower = String(filePath || '').toLowerCase();
@@ -418,6 +419,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         }
         let annotations = [];
         if (m.role === 'user') {
+          text = stripContextHandoff(text);
           const extractedAtts = extractInlineT3Attachments(text, {
             fileExists: existsSync,
             onAllowPath: allowMediaPath,

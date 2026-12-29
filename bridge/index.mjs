@@ -23,7 +23,11 @@ import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } fro
 import { readT3DesktopDraft } from './t3_drafts.mjs';
 import { dispatchT3Command, sendT3Attachments } from './providers/t3_attachments.mjs';
 import { branchProject, branchTitle as makeBranchTitle, importBranch } from './branches.mjs';
-import { buildContextHandoff } from './providers/handoff.mjs';
+import {
+  buildContextHandoff,
+  buildHandoffSummaryLine,
+  normalizeHandoffItem,
+} from './providers/handoff.mjs';
 import {
   computeHistoryLag,
   createCursorStore,
@@ -83,8 +87,9 @@ function loadPersistedOverlays() {
     if (raw?.overlays && typeof raw.overlays === 'object') {
       for (const [tid, list] of Object.entries(raw.overlays)) {
         if (Array.isArray(list) && list.length) {
-          // Sanitize orphaned inProgress items left behind if Bridge restarted mid-turn
-          const cleaned = list.map((item) => {
+          // Sanitize orphaned inProgress items and legacy handoff reasoning dumps on startup
+          const cleaned = list.map((rawItem) => {
+            const item = normalizeHandoffItem(rawItem);
             if (!item || typeof item !== 'object' || item.status !== 'inProgress') return item;
             if (item.kind === 'assistant') {
               return item.text
@@ -2868,9 +2873,13 @@ async function handleRequest(method, params, source, clientWs) {
       });
       const handoffItem = {
         id: `handoff-${Date.now()}`,
-        kind: 'reasoning',
-        title: `Context Handoff · ${prevProvider} → Antigravity (${params?.model || 'default'})`,
-        text: handoffContext,
+        kind: 'system',
+        text: buildHandoffSummaryLine({
+          fromProvider: String(threadId || '').startsWith('t3:') ? 't3' : prevProvider,
+          toProvider: 'antigravity',
+          model: params?.model ? String(params.model) : '',
+          handoffText: handoffContext,
+        }),
         status: 'completed',
       };
       overlays.push(handoffItem);
@@ -3092,9 +3101,12 @@ async function handleRequest(method, params, source, clientWs) {
       });
       const handoffItem = {
         id: `handoff-${Date.now()}`,
-        kind: 'reasoning',
-        title: 'Context Handoff · Antigravity → Codex',
-        text: handoffContext,
+        kind: 'system',
+        text: buildHandoffSummaryLine({
+          fromProvider: 'antigravity',
+          toProvider: 'codex',
+          handoffText: handoffContext,
+        }),
         status: 'completed',
       };
       overlays.push(handoffItem);
