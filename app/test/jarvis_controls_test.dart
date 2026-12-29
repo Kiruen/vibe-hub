@@ -111,10 +111,11 @@ void main() {
           return true;
         });
         await voice.recognized('贾维斯，测试跨端检索进展', 1, streaming: true);
-        await tester.pump(const Duration(milliseconds: 1249));
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump(const Duration(milliseconds: 299));
         expect(speaks, isEmpty);
         await tester.pump(const Duration(milliseconds: 1));
-        expect(speaks.single['text'], contains('正在'));
+        expect(speaks.single['text'], '我查一下最新消息。');
         await voice.event(const MethodCall('speechStarted', -1));
         expect(voice.firstSpeechMs, isNull);
         await voice.event(

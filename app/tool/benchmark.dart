@@ -105,6 +105,7 @@ Future<void> main(List<String> args) async {
     'catalog=${entries.length} t3=${entries.where((e) => e.kind == "T3").length}',
   );
   for (final mode in ['full', 'fragment', 'asr']) {
+    final prompts = <String>{};
     final timer = Stopwatch()..start();
     var n = 0, one = 0, five = 0, ambiguous = 0;
     for (final e in entries) {
@@ -116,13 +117,14 @@ Future<void> main(List<String> args) async {
       if (mode == 'asr')
         q = q.replaceRange(q.length ~/ 2, q.length ~/ 2 + 1, '啊');
       final hits = index.find('帮我看看${q}的进展如何', 5);
+      prompts.add(q);
       n++;
       if (hits.isNotEmpty && hits.first == e) one++;
       if (hits.contains(e)) five++;
       if (entries.where((x) => x.name == q).length > 1) ambiguous++;
     }
     print(
-      '$mode n=$n top1=$one top5=$five ambiguous=$ambiguous ms=${timer.elapsedMilliseconds}',
+      '$mode n=$n top1=$one top5=$five distinct=${prompts.length} ambiguous=$ambiguous ms=${timer.elapsedMilliseconds}',
     );
   }
 }

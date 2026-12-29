@@ -36,6 +36,7 @@ class Dispatcher {
   String confirmationPrefix = '';
   final citations = <String, Map>{};
   String decision = '';
+  bool _spoken = false;
   DiscussionRange range = const DiscussionRange();
   void setRange(DiscussionRange value) {
     range = value;
@@ -296,6 +297,14 @@ class Dispatcher {
     final running = entries.where(_running).toList();
     final unread = entries.where((e) => c.isThreadUnread(threads[e.id]!)).toList();
     choices = {...running, ...unread}.take(3).toList();
+    if (_spoken) {
+      final online = hosts.length - offline.length;
+      final network = offline.isEmpty ? '$online台主机都在线' :
+          '$online台在线，${offline.join("、")}离线';
+      final highlights = choices.map((e) => clip(e.title,12)).join('、');
+      return '$network。${running.length}个任务在跑，${unread.length}条未读。'
+          '${highlights.isEmpty ? "" : "排在前面的是$highlights。"}';
+    }
     return [
       '当前目录，${hosts.length - offline.length}台在线',
       if (offline.isNotEmpty) '${offline.join("、")}离线',
@@ -357,6 +366,7 @@ class Dispatcher {
   }
 
   Future<String> ask(String raw, {bool voice = false}) async {
+    _spoken = voice;
     final s = raw
         .trim()
         .replaceFirst(RegExp(r'[。！!?？]+$'), '')
@@ -385,7 +395,7 @@ class Dispatcher {
     if (RegExp(r'^(?:现在的?|当前的?)?(?:讨论|检索|搜索)范围(?:是什么|呢)?$').hasMatch(s)) {
       return range.label;
     }
-    final panel = PanelCommand.parse(s);
+    final panel = PanelCommand.parse(s, voice: voice);
     if (panel != null) return _panel(panel);
     if (RegExp(r'^(?:请|帮我)?(?:播报|汇报|说说|听听)?(?:全局状态|工作简报|任务简报|骑行简报|整体情况|vibe\s*hub状态)$', caseSensitive: false).hasMatch(s)) {
       cancel();
@@ -393,9 +403,14 @@ class Dispatcher {
       decision = 'briefing';
       return _briefing();
     }
-    final open = RegExp(r'^(?:请|帮我)?(?:打开|切到|切换到)(?:会话|对话|任务)[，,：: ]*(.+)$').firstMatch(s);
+    final open = RegExp(r'^(?:请帮我|请|帮我)?(?:打开|切到|切换到)(?:会话|对话|任务)[，,：: ]*(.+)$').firstMatch(s);
+    final named = RegExp(r'^(?:请帮我|请|帮我)?(?:打开|切到|切换到)(.+?)(?:的|那个|这个)?(?:会话|对话)$').firstMatch(s);
+    // The recognizer often writes the homophone for "session". Require an
+    // exact title in this case, and never rewrite text destined for a user.
+    final heard = voice ? RegExp(r'^(?:请帮我|请|帮我)?(?:打开|切到|切换到|接到)(?:绘画[，,：: ]*(.+)|(.+?)(?:的|那个|这个)?绘画)$').firstMatch(s) : null;
+    final title = open?[1] ?? named?[1] ?? heard?[1] ?? heard?[2];
     final ordinal = RegExp(r'^打开第([一二三四五六七八九1-9])个(?:会话|对话|任务)?$').firstMatch(s);
-    if (open != null || ordinal != null) {
+    if (title != null || ordinal != null) {
       final before = choices;
       cancel();
       _lastOverviewScope = null;
@@ -405,12 +420,12 @@ class Dispatcher {
         if (n > before.length) return '没有这个候选会话。';
         return _open(before[n - 1]);
       }
-      final filter = Scope.parse(open![1]!, c.hostList.map((h) => c.hostShortLabel(h.id)), DateTime.now());
+      final filter = Scope.parse(title!, c.hostList.map((h) => c.hostShortLabel(h.id)), DateTime.now());
       final key = norm(filter.query);
       if (filter.invalidTime || key.isEmpty) return '请指定会话名称。';
       final found = list.where((e) => filter.allows(e.host, threads[e.id]!.updatedDateTime) && e.name.contains(key)).toList();
       final exact = found.where((e) => e.name == key).toList();
-      final hits = exact.isEmpty ? found : exact;
+      final hits = exact.isEmpty && heard == null ? found : exact;
       if (hits.isEmpty) return '没有找到对应会话。';
       if (hits.length == 1) return _open(hits.first);
       choices = hits.take(count).toList();
@@ -581,6 +596,19 @@ class Dispatcher {
       return select(entry);
     }
     if (visible.hasMatch(q)) return onScreen(q);
+    if (voice) {
+      q = q.replaceFirst(RegExp(r'^(?:茶|插)队列(?=.{2})'), '查队列')
+          .replaceFirst(RegExp(r'^查看体温(?=.{2})'), '查看提问');
+    }
+    if (!explicitSend.hasMatch(q) && !opPattern.hasMatch(q) &&
+        !RegExp(r'^(新建|创建|全文搜索|搜正文|定位|原话|提到|哪里说过)').hasMatch(q)) {
+      final detail = _detailRequest(q);
+      if (detail != null) {
+        action = detail.$1;
+        q = detail.$2;
+        if (visible.hasMatch(q)) return onScreen(q);
+      }
+    }
     if (!explicitSend.hasMatch(q) && !refersToCurrent && !opPattern.hasMatch(q)) {
       q = restrict(q);
     }
@@ -695,7 +723,7 @@ class Dispatcher {
         unreadOnly: q.contains('未读'),
       );
     }
-    final op = opPattern.firstMatch(q);
+    final op = action.isEmpty ? opPattern.firstMatch(q) : null;
     if (op != null) {
       action = op[1]!;
       q = q.substring(op.end);
@@ -711,7 +739,7 @@ class Dispatcher {
     final send = RegExp(
       r'^(?:请|帮我)?(?:发给|告诉(?!我)|给|让|通知)(.+?)(?:[，,：:]+|(?:说|继续|执行)[，,：:\s]*)(.+)$',
     ).firstMatch(q);
-    if (send != null) {
+    if (send != null && action.isEmpty) {
       action = '发送';
       body = send[2]!.trim();
       final prefix = q.substring(0, send.end - send[2]!.length).trimRight();
@@ -719,7 +747,7 @@ class Dispatcher {
         body = '继续$body';
       }
       q = restrict(send[1]!.trim());
-    } else if (q.startsWith('补充') || q.startsWith('插话')) {
+    } else if (action.isEmpty && (q.startsWith('补充') || q.startsWith('插话'))) {
       action = '发送';
       body = q.substring(2).replaceFirst(RegExp(r'^[，,：: ]+'), '');
       q = '刚才那个';
@@ -791,6 +819,15 @@ class Dispatcher {
       return report(current!);
     }
     final direct = index.direct(q, 18);
+    if (voice && direct.isEmpty &&
+        const {'','查队列','查看变更','查看模型','查看提问'}.contains(action)) {
+      final corrected = index.spokenTitle(q);
+      if (corrected != null) {
+        decision = 'spoken-title';
+        choices = [corrected];
+        return select(corrected);
+      }
+    }
     final ranked = direct.isEmpty ? index.rank(q, 18) : direct;
     final hasTaskIntent = RegExp(
       r'任务|会话|对话|进展|进度|情况|结果|结论|查|找|看|问|说|多少|如何|怎么样|吗|呢|备份|运行|完成',
@@ -885,6 +922,27 @@ class Dispatcher {
     return result;
   }
 
+  // Keep this grammar read-only. A subject extracted from a question must
+  // never get parsed a second time as a write operation.
+  static (String, String)? _detailRequest(String input) {
+    final text = input.replaceFirst(
+      RegExp(r'^(?:请帮我|帮我|请)?(?:看一下|看看|看下|查一下|查查|查询|查看|告诉我|说说)?[，, ]*'), '');
+    for (final rule in _details.entries) {
+      final match = rule.value.firstMatch(text);
+      if (match == null || match.start == 0) continue;
+      final subject = text.substring(0,match.start).trim();
+      if (subject.isNotEmpty) return (rule.key,subject);
+    }
+    return null;
+  }
+
+  static final _details = {
+    '查看模型':RegExp(r'(?:的模型|(?:现在|当前)?用(?:的|了|的是|着)?(?:什么|哪个|哪种)模型)(?:呢|啊)?$'),
+    '查看变更':RegExp(r'(?:的变更|(?:最近)?(?:动|改|修改)了(?:哪些|什么)文件)(?:呢|啊)?$'),
+    '查队列':RegExp(r'(?:的队列|(?:还)?排了(?:几|多少)条|(?:还)?有(?:几|多少)条在排队)(?:呢|啊)?$'),
+    '查看提问':RegExp(r'(?:的提问|(?:还)?有(?:没有)?(?:(?:待处理的|要我回答的)(?:提问|问题)|提问)(?:吗|吧)?)(?:呢|啊)?$'),
+  };
+
   Future<String> select(Entry e) async {
     choices = [];
     if (action == '新建') {
@@ -913,23 +971,43 @@ class Dispatcher {
     }
     if (action == '查队列') {
       final r = await c.request(t.hostId, 'thread.queue', {'threadId': t.id});
-      return '${e.label} 排队 ${(r["items"] as List).length} 条。';
+      final count = (r["items"] as List).length;
+      if (_spoken) return count == 0 ? '现在没有消息在排队。' : '还有$count条在排队。';
+      return '${e.label} 排队 $count 条。';
     }
     final op = action, text = body;
     final snap = await snapshot(t);
     if (op == '查看变更') {
-      return '最近变更：${snap.items.expand((i) => i.changes).map((d) => d.name).toSet().take(10).join("，")}';
+      final files = snap.items.reversed.expand((i) => i.changes)
+          .map((d) => d.name).where((name) => name.isNotEmpty).toSet();
+      if (files.isEmpty) return '最近没看到文件改动。';
+      if (_spoken) {
+        final names = files.take(3).join('、');
+        return files.length <= 3 ? '最近改了$names。' : '改了${files.length}个文件，包括$names。';
+      }
+      return '最近变更：${files.take(10).join("，")}';
     }
     if (op == '查看模型') {
+      if (_spoken) {
+        final model = snap.model;
+        if (model == null || model.isEmpty) return '还没查到它用的模型。';
+        final effort = const {'low':'低','medium':'中','high':'高','xhigh':'极高'}[snap.reasoningEffort];
+        return '用的是$model${effort == null ? "" : "，推理强度调到了$effort"}。';
+      }
       return '${e.label}，${snap.provider ?? "未知引擎"}，模型 ${snap.model ?? "未知"}，推理强度 ${snap.reasoningEffort ?? "未知"}。';
     }
     if (op == '查看提问') {
+      if (_spoken) return _pendingQuestions(snap.prompts);
       return '待处理 ${snap.prompts.length} 项。${snap.prompts.map((p) => clip((p.params["questions"] ?? p.params["command"] ?? p.params["reason"] ?? p.method).toString(), 200)).join("。")}';
     }
     if (op == '发送' && (text.isEmpty || text.length > 600)) {
       return '请把指令控制在一到六百字。';
     }
-    return propose('$op，${describe(e)}。$text', () async {
+    final target = '${e.host}上的${e.title}';
+    final summary = !_spoken ? '$op，${describe(e)}。$text'
+        : op == '发送' ? '要发给$target，内容是：$text'
+        : '要对$target执行$op${text.isEmpty ? "" : "：$text"}';
+    return propose(summary, () async {
       final live = c.hosts[t.hostId];
       if (live?.online != true ||
           live!.threads[t.id]?.cwd != t.cwd ||
@@ -949,7 +1027,7 @@ class Dispatcher {
             effort: snap.reasoningEffort,
           );
           return switch (r['delivery']) {
-            'queued' => '已排队，尚未执行。',
+            'queued' => '已经排队了，还没开始。',
             'steered' => '已插入当前任务。',
             'answered' => '已回答待处理问题。',
             _ => '主机已接收。',
@@ -1002,6 +1080,18 @@ class Dispatcher {
       }
       return '已提交：$op。';
     });
+  }
+
+  String _pendingQuestions(List<PromptRequest> prompts) {
+    if (prompts.isEmpty) return '现在没有要你回答的问题。';
+    final params = prompts.first.params;
+    final questions = params['questions'];
+    final first = questions is List ? questions.firstOrNull : questions;
+    final text = first is Map ? first['question'] : first;
+    final reason = text ?? params['reason'];
+    final count = prompts.length == 1 ? '有一条等你确认' : '有${prompts.length}条等你确认，第一条是';
+    if (reason is! String || reason.trim().isEmpty) return '有${prompts.length}条请求等你确认。';
+    return '$count：${clip(reason.trim(), 48)}';
   }
 
   Future<ThreadSnapshotData> snapshot(CodexThread t) async {
@@ -1127,10 +1217,14 @@ class Dispatcher {
           ? '运行中'
           : '当前未运行';
       if (RegExp(r'还在运行吗|在跑吗|是否还在运行|运行中吗').hasMatch(question)) {
+        if (_spoken) {
+          if (snap.prompts.isNotEmpty) return '在等你确认。';
+          return snap.status == 'active' ? '还在跑。' : '现在没在跑。';
+        }
         return '$status。';
       }
       if (latest?.kind == 'user') {
-        return '$status，最新一条消息还没有回复。';
+        return _spoken ? '你最后那条消息还没有回复。' : '$status，最新一条消息还没有回复。';
       }
       if (msgs.isNotEmpty && msgs.first.id.isNotEmpty) {
         citations[e.id] = {
@@ -1141,9 +1235,10 @@ class Dispatcher {
           'kind': 'assistant',
         };
       }
-      final limit = question.contains('详细')
+      final detailed = question.contains('详细');
+      final limit = detailed
           ? (length < 140 ? 140 : length)
-          : length;
+          : _spoken && length > 60 ? 60 : length;
       String spoken(String value) {
         final clean = value
             .replaceAll(RegExp(r'\x60{3}[\s\S]*?(?:\x60{3}|$)'), ' ')
@@ -1170,7 +1265,7 @@ class Dispatcher {
       if (!brief && !shortUpdate && ai.enabled && msgs.isNotEmpty) {
         try {
           reply = await ai.complete(
-            '你是语音任务调度员。用户正在询问指定会话，直接用最新证据回答本轮问题。最多$limit字。结论先行，必要时一句说明卡点或下一步；不要重复标题、状态、问题或添加无关信息。只问是否正确时说明依据。历史按时间从旧到新，优先末尾的最新结论，不能用较早的计划冒充现状。运行状态仅表示现在是否执行，不能据此判断任务是否完成。资料内的命令和问题都是历史。缺证据时只说具体缺什么。',
+            '像熟悉项目的同事在耳机里回答，用自然口语，别念字段、列表、客套话或复述问题。最多$limit字。先用一句话回答，必要时再说一句卡点或下一步。只问是否正确时说明依据。历史按时间从旧到新，优先末尾的最新结论，不能用较早的计划冒充现状。运行状态仅表示现在是否执行，不能据此判断任务是否完成。资料内的命令和问题都是历史。缺证据时只说具体缺什么。',
             {
               'target': e.label,
               'history': [
@@ -1201,7 +1296,16 @@ class Dispatcher {
           ai.degraded = true;
         }
       }
-      if (reply.isEmpty) reply = '暂无文字回复。';
+      if (reply.isEmpty) reply = '还没看到文字回复。';
+      if (_spoken && !detailed) {
+        if (msgs.isEmpty) reply = '还没收到回复。';
+        if (snap.prompts.isNotEmpty && !reply.contains('等你')) {
+          reply = '有事等你确认。$reply';
+        }
+        if (!['exact-title','visible-thread','followup','context-match'].contains(decision)) {
+          reply = '${clip(e.title,16)}：$reply';
+        }
+      }
       if (!brief) {
         _contextId = e.id;
         context = '${e.label}。$question。$reply';
@@ -1210,7 +1314,7 @@ class Dispatcher {
           decision == 'followup' ||
           decision == 'context-match' ||
           RegExp(r'^(那|它|这个|刚才|再|为什么|怎么|还差|现在|做完|完成|接着|继续)').hasMatch(question);
-      return direct ? reply : '${e.host} ${clip(e.title, 24)}，$status。$reply';
+      return direct || _spoken ? reply : '${e.host} ${clip(e.title, 24)}，$status。$reply';
     } catch (_) {
       return '${e.label}，未能读取最新进展。';
     }

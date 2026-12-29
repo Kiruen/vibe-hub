@@ -956,12 +956,14 @@ class JarvisSession extends ChangeNotifier {
     firstSpeechMs = null;
     _progressTimer?.cancel();
     if (active && tts != 'mute' && voiceInput) {
-      _progressTimer = Timer(const Duration(milliseconds: 750), () {
+      _progressTimer = Timer(const Duration(milliseconds: 300), () {
         if (epoch != _epoch || serial != _requestSerial || !busy || !active ||
             tts == 'mute' || partial.isNotEmpty || !_utterance.isEmpty) return;
-        reply = confirming ? '正在等待主机回执。'
-            : RegExp('任务|主机|机器|项目').hasMatch(s) ? '正在核对任务状态。'
-            : '正在查询会话。';
+        reply = confirming ? '我在等主机回复。'
+            : RegExp('变更|文件').hasMatch(s) ? '我查一下改了哪些文件。'
+            : RegExp('队列|排队').hasMatch(s) ? '我看看还有几条在等。'
+            : RegExp('任务|主机|机器|项目').hasMatch(s) ? '我看看哪些还在跑。'
+            : '我查一下最新消息。';
         speaking = true;
         changed();
         unawaited(_speak(reply, serial, duplex));

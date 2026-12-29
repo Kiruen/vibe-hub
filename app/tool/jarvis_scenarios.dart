@@ -37,14 +37,15 @@ const tasks = [
 String host(int i) => i.isEven ? '201' : '202';
 String id(int i) => i % 4 == 0 ? 't3:$i' : 'job$i';
 
-class _Rig extends CodexClient {
+class OutdoorRig extends CodexClient {
+  final List<(String, String, String, String)> fixtures;
   final sent = <String>[];
   int reads = 0;
   @override
   String hostShortLabel(String hostId) => hostId;
   final pages = <PanelCommand>[];
   String? visible;
-  _Rig() {
+  OutdoorRig({this.fixtures = tasks}) {
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     for (final h in ['201', '202']) {
       hosts[h] = CodexHost(
@@ -55,12 +56,12 @@ class _Rig extends CodexClient {
         threads: {},
       );
     }
-    for (var i = 0; i < tasks.length; i++) {
+    for (var i = 0; i < fixtures.length; i++) {
       final h = host(i);
       hosts[h]!.threads[id(i)] = CodexThread(
         id: id(i),
         hostId: h,
-        title: tasks[i].$1,
+        title: fixtures[i].$1,
         preview: '',
         cwd: 'workspace/app$i',
         projectId: 'p$i',
@@ -88,7 +89,7 @@ class _Rig extends CodexClient {
     Duration timeout = const Duration(seconds: 25),
   }) async {
     if (method == 'thread.queue' || method == 'thread.read') {
-      final i = List.generate(tasks.length, id).indexOf(p['threadId']);
+      final i = List.generate(fixtures.length, id).indexOf(p['threadId']);
       expect(h, host(i));
       if (method == 'thread.queue') return {'items': List.filled(i, {})};
       reads++;
@@ -104,9 +105,9 @@ class _Rig extends CodexClient {
             {
               'kind': 'assistant',
               'id': 'answer$i',
-              'text': tasks[i].$2,
+              'text': fixtures[i].$2,
               'changes': [
-                {'path': tasks[i].$3, 'name': tasks[i].$3},
+                {'path': fixtures[i].$3, 'name': fixtures[i].$3},
               ],
             },
           ],
@@ -143,7 +144,7 @@ class OutdoorSuite {
   }
 
   OutdoorSuite() {
-    late _Rig c;
+    late OutdoorRig c;
     late Dispatcher d;
     late Attention attention;
     Future<String> speak(String text) async {
@@ -167,7 +168,7 @@ class OutdoorSuite {
       if (cases.containsKey(name))
         throw StateError('Duplicate scenario: $name');
       cases[name] = () async {
-        c = _Rig();
+        c = OutdoorRig();
         d = Dispatcher(c);
         attention = Attention();
         try {
@@ -185,8 +186,8 @@ class OutdoorSuite {
         '帮我看看${title}的进度如何': evidence,
         '查看模型$title': 'local-$i',
         '查看变更$title': file,
-        '查队列$title': '排队 $i 条',
-        '查看提问$title': i.isOdd ? '核对项目$i' : '待处理 0 项',
+        '查队列$title': i == 0 ? '没有消息在排队' : '有$i条在排队',
+        '查看提问$title': i.isOdd ? '核对项目$i' : '没有要你回答的问题',
       }.entries) {
         scenario('read ${entry.key}', () async {
           final answer = await speak(entry.key);
@@ -215,7 +216,7 @@ class OutdoorSuite {
       scenario('write $title $follow', () async {
         expect(await speak('给$title，$follow'), contains('确认执行'));
         expect(c.sent, isEmpty);
-        expect(await speak('确认执行'), contains('尚未执行'));
+        expect(await speak('确认执行'), contains('还没开始'));
         expect(c.sent, ['${host(i)}:${id(i)}:$follow']);
         expect(d.pending, isFalse);
       });
@@ -287,7 +288,7 @@ class OutdoorSuite {
     }
     for (final command in ['全局状态', '汇报任务简报', '播报骑行简报']) {
       scenario('briefing $command', () async {
-        expect(await speak(command), contains('运行中6项，未读8项'));
+        expect(await speak(command), contains('6个任务在跑，8条未读'));
         expect(c.reads, 0);
         await speak('打开第二个');
         expect(c.pages.single.thread?.id, id(3));
@@ -346,7 +347,7 @@ class OutdoorSuite {
         projects: [],
         threads: c.hosts['201']!.threads,
       );
-      expect(await speak('任务简报'), contains('201离线。运行中3项'));
+      expect(await speak('任务简报'), contains('201离线。3个任务在跑'));
     });
     scenario('screen send pinned even after switching windows', () async {
       c.visible = '201::job2';

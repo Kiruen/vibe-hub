@@ -35,7 +35,7 @@ class PanelCommand {
   const PanelCommand(this.action, {this.text = '', this.thread});
 
   // Only whole user utterances can trigger navigation, never model output.
-  static PanelCommand? parse(String raw) {
+  static PanelCommand? parse(String raw, {bool voice = false}) {
     final s = raw
         .trim()
         .replaceFirst(RegExp(r'[。！？!?]+$'), '')
@@ -44,7 +44,18 @@ class PanelCommand {
     if (search != null && search[1]!.trim().isNotEmpty) {
       return PanelCommand(PanelAction.search, text: search[1]!.trim());
     }
-    final action = switch (s.toLowerCase().replaceAll(' ', '')) {
+    final key = s.toLowerCase().replaceAll(' ', '');
+    if (voice) {
+      final heard = const {
+        '网上翻一页': PanelAction.up,
+        '显示未读绘画': PanelAction.unread,
+        '显示运行中绘画': PanelAction.active,
+        '打开绘画列表': PanelAction.threads,
+        '问我现在在哪个窗口': PanelAction.location,
+      }[key];
+      if (heard != null) return PanelCommand(heard);
+    }
+    final action = switch (key) {
       '返回' || '返回上一页' || '返回上一级' || '关闭弹窗' || '关掉弹窗' => PanelAction.back,
       '回首页' || '返回首页' || '回到首页' || '回大厅' || '返回大厅' => PanelAction.home,
       '展开侧栏' || '打开侧边栏' || '打开菜单' => PanelAction.drawer,

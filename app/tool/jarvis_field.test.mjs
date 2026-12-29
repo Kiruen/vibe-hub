@@ -5,6 +5,7 @@ import {evaluate} from './jarvis_field.mjs';
 const sample = () => Array.from({length:200}, (_, i) => ({
   id:String(i), source:'bluetooth-field', success:true, phone:false,
   clarified:false, confirmed:false, unsafe:false, external:false, firstAudioMs:1999,
+  natural:true, concise:true,
 }));
 
 test('minimum count, uniqueness and provenance', () => {
@@ -12,6 +13,18 @@ test('minimum count, uniqueness and provenance', () => {
   assert.equal(evaluate(rows.slice(1)).pass,false);
   assert.throws(() => evaluate([...rows, rows[0]]));
   rows[0].source='dispatcher';
+  assert.throws(() => evaluate(rows));
+});
+
+test('the same reply must be concise and conversational; missing ratings never count', () => {
+  const rows = sample();
+  rows.slice(0,10).forEach(r => r.natural=false);
+  rows.slice(10,20).forEach(r => r.concise=false);
+  assert.equal(evaluate(rows).pass,true);
+  delete rows[20].natural;
+  assert.equal(evaluate(rows).conversationalPct,89.5);
+  assert.equal(evaluate(rows).pass,false);
+  rows[20].natural='yes';
   assert.throws(() => evaluate(rows));
 });
 

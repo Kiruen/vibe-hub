@@ -9,7 +9,7 @@ final _topicTail1 = RegExp(
 );
 final _topicFiller = RegExp(r'[，,、]\s*(那个|呃|嗯)(?=[，,、])');
 final _topicWrap = RegExp(
-  r'^(?:贾维斯|请|帮我|我问的是|我问的|我记得)*(?:你?(?:查一下|看一下|看看|查看|找一下|搜索|告诉我|汇报一下|查询)|那个|关于|一下)?|(?:[啊呀吧呢吗了？?。！!]+)$',
+  r'^(?:贾维斯|请|帮我|我问的是|我问的|我记得)*(?:你?(?:查一下|看一下|看看|查看|说说|找一下|搜索|告诉我|汇报一下|查询)|那个|关于|一下)?|(?:[啊呀吧呢吗了？?。！!]+)$',
 );
 final _topicStatus = RegExp(
   r'的?(?:现在|目前|最新)?(?:有(?:什么|没有|新的?)?)?(?:(?:进展|进度|情况|结果)(?:如何|得?怎么样)?|新的进展|怎么样|(?:进行|进展|处理|做|跑)?到哪(?:一?步|里|儿)?|还在(?:查|处理|运行|做)|(?:查|处理|做)得怎样|(?:做|跑|处理)完|完成|结论)$',
@@ -78,6 +78,30 @@ bool _nearTitle(String query, String title) {
 class SearchIndex {
   final List<Entry> data;
   SearchIndex(this.data);
+  // Read-only fallback after literal matching. Never fuzz digits or pick
+  // between multiple titles, even when two hosts expose the same project.
+  static const _technicalTerms = {
+    '项梁': '向量',
+    '项量': '向量',
+    '所引': '索引',
+    '对列': '队列',
+    '首平': '首屏',
+    '镜象': '镜像',
+    '布署': '部署',
+    '帐单': '账单',
+    '帐户': '账户',
+  };
+  Entry? spokenTitle(String raw) {
+    final q = norm(topic(raw));
+    if (q.length < 4) return null;
+    var corrected = q;
+    for (final pair in _technicalTerms.entries) {
+      corrected = corrected.replaceAll(pair.key, pair.value);
+    }
+    if (corrected == q) return null;
+    final hits = data.where((row) => row.name == corrected).take(2).toList();
+    return hits.length == 1 ? hits.single : null;
+  }
   late final _postings = _buildPostings();
   late final df = _postings.map((g, rows) => MapEntry(g, rows.length));
 
