@@ -789,7 +789,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     style: TextStyle(color: Color(0xFF71717A), fontSize: 11),
                                   ),
                                   value: widget.client.quotaAutoRefresh,
-                                  activeThumbColor: const Color(0xFF2DD4BF),
+                                  activeColor: const Color(0xFF2DD4BF),
                                   onChanged: (v) async {
                                     await widget.client.setQuotaAutoRefresh(v);
                                     if (mounted) setState(() {});
