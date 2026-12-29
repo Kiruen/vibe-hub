@@ -249,6 +249,10 @@ async function ensureT3Project({ cleanCwd, t3Store, t3Cli, callRpc }) {
 }
 
 async function importAndWait({ t3Cli, t3Store, callRpc, projectId, nativeId, findOwned }) {
+  // T3's AgentSessionScanner caches discovered candidate files in memory across
+  // agentSessions.import calls; calling scan first forces a fresh disk scan so
+  // a newly forked Codex rollout is discovered immediately.
+  await callRpc(t3Cli, 'agentSessions.scan', {}, { timeoutMs: 30_000 }).catch(() => {});
   const imported = await callRpc(
     t3Cli,
     'agentSessions.import',
@@ -306,26 +310,54 @@ export async function resolveCodexTakeover({
     ? aliases[sourceId].trim()
     : null;
 
-  // Prefer a previously forked unlocked target if one already exists in T3.
+  // Prefer a previously forked unlocked target if one already exists in T3,
+  // or retry importing an existing unlocked alias before creating another fork.
   if (aliasedId && aliasedId !== sourceId) {
-    const aliasedOwner = findOwned(aliasedId);
-    if (aliasedOwner) {
-      let locked = isLocked(codexHome, aliasedId);
-      if (locked && typeof releaseWriter === 'function') {
-        await Promise.resolve(releaseWriter(aliasedId)).catch(() => {});
-        locked = !(await waitForCodexUnlock(codexHome, aliasedId, { timeoutMs: unlockTimeoutMs, isLocked }));
-      }
-      if (!locked) {
-        return {
-          threadId: aliasedOwner.id,
-          nativeThreadId: aliasedId,
-          sourceThreadId: sourceId,
-          alreadyTakenOver: true,
-          forked: true,
-          writerUnlocked: true,
-          title: aliasedOwner.title,
-          projectTitle: aliasedOwner.projectTitle,
-        };
+    let aliasedOwner = findOwned(aliasedId);
+    let aliasedLocked = isLocked(codexHome, aliasedId);
+    if (aliasedLocked && typeof releaseWriter === 'function') {
+      await Promise.resolve(releaseWriter(aliasedId)).catch(() => {});
+      aliasedLocked = !(await waitForCodexUnlock(codexHome, aliasedId, { timeoutMs: unlockTimeoutMs, isLocked }));
+    }
+    if (aliasedOwner && !aliasedLocked) {
+      return {
+        threadId: aliasedOwner.id,
+        nativeThreadId: aliasedId,
+        sourceThreadId: sourceId,
+        alreadyTakenOver: true,
+        forked: true,
+        writerUnlocked: true,
+        title: aliasedOwner.title,
+        projectTitle: aliasedOwner.projectTitle,
+      };
+    }
+    if (!aliasedOwner && !aliasedLocked) {
+      const cleanCwdForAlias = cleanWindowsPath(row?.cwd);
+      const aliasProject = t3Store.projectForDirectory(cleanCwdForAlias);
+      if (aliasProject) {
+        const retried = await importAndWait({
+          t3Cli,
+          t3Store,
+          callRpc,
+          projectId: aliasProject.id,
+          nativeId: aliasedId,
+          findOwned,
+        });
+        aliasedOwner = retried.owner;
+        if (aliasedOwner) {
+          return {
+            threadId: aliasedOwner.id,
+            nativeThreadId: aliasedId,
+            sourceThreadId: sourceId,
+            alreadyTakenOver: false,
+            forked: true,
+            writerUnlocked: true,
+            importedCount: retried.imported?.importedCount ?? 0,
+            skippedCount: retried.imported?.skippedCount ?? 0,
+            title: aliasedOwner.title,
+            projectTitle: aliasedOwner.projectTitle,
+          };
+        }
       }
     }
   }

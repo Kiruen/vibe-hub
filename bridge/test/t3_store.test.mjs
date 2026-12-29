@@ -271,3 +271,44 @@ test('t3_store finds import:codex takeover threads via findThreadByNativeId and 
     cleanup();
   }
 });
+
+test('t3_store surfaces error turn items and ignores deleted/archived fallback imports', () => {
+  const { dir, db, cleanup } = makeTempT3Db();
+  const store = createT3Store(dir);
+  try {
+    const ts = '2026-12-29T11:59:26.396Z';
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-err', 'p1', 'Error Thread', 'codex', ?, ?, NULL, NULL, '{}')`).run(ts, ts);
+    db.prepare(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-err', 't-err', 'error', 'failed', 1, ?, ?)`).run(
+      ts,
+      JSON.stringify({
+        title: 'Provider turn failed to start',
+        startedAt: ts,
+        completedAt: ts,
+        failure: {
+          class: 'provider_error',
+          message: 'This conversation is open in another Codex client.',
+          code: 'THREAD_LOCKED',
+        },
+      }),
+    );
+
+    const detail = store.readThread('t3:t-err');
+    assert.ok(detail);
+    const errItem = detail.items.find((it) => it.id === 'ti-err');
+    assert.ok(errItem);
+    assert.equal(errItem.kind, 'error');
+    assert.equal(errItem.status, 'failed');
+    assert.equal(errItem.title, 'Provider turn failed to start');
+    assert.match(errItem.text, /another Codex client/);
+    assert.match(errItem.detail, /THREAD_LOCKED/);
+
+    // Fallback findThreadByNativeId must ignore deleted or archived import rows.
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('import:codex:dead-1', 'p1', 'Deleted Import', 'codex', ?, ?, ?, NULL, '{}')`).run(ts, ts, ts);
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('import:codex:arch-1', 'p1', 'Archived Import', 'codex', ?, ?, NULL, ?, '{}')`).run(ts, ts, ts);
+    assert.equal(store.findThreadByNativeId('dead-1'), null);
+    assert.equal(store.findThreadByNativeId('arch-1'), null);
+  } finally {
+    store.close();
+    cleanup();
+  }
+});

@@ -183,6 +183,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           t.default_provider,
           t.created_at,
           t.updated_at,
+          t.deleted_at,
+          t.archived_at,
           t.payload_json,
           parent.title AS parent_title,
           p.title AS project_title,
@@ -215,7 +217,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
                  't:' || turn_item_id
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ?
-            AND type IN ('reasoning', 'command_execution', 'dynamic_tool', 'file_change', 'web_search', 'file_search')
+            AND type IN ('reasoning', 'command_execution', 'dynamic_tool', 'file_change', 'web_search', 'file_search', 'error')
         )
         SELECT * FROM timeline WHERE (sort_key, item_key) < (?, ?)
         ORDER BY sort_key DESC, item_key DESC LIMIT ?
@@ -522,7 +524,24 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           ti.status === 'running' || ti.status === 'in_progress' || ti.status === 'waiting'
             ? 'inProgress'
             : (ti.status === 'failed' || ti.status === 'error' ? 'failed' : 'completed');
-        if (tType === 'reasoning') {
+        if (tType === 'error') {
+          const errTitle = String(p.title || '运行失败').trim();
+          const errMsg = String(p.failure?.message || p.message || p.error || '').trim();
+          const errCode = p.failure?.code ? `错误码: ${p.failure.code}` : '';
+          if (!errTitle && !errMsg) continue;
+          timeline.push({
+            order: order.get(ti.item_key),
+            item: {
+              id: String(ti.turn_item_id),
+              kind: 'error',
+              title: errTitle,
+              text: errMsg || errTitle,
+              detail: errCode,
+              status: 'failed',
+              createdAt: toEpochSec(p.completedAt || p.startedAt || ti.updated_at),
+            },
+          });
+        } else if (tType === 'reasoning') {
           const rText = String(p.text || p.summary || p.content || '').trim();
           if (!rText) continue;
           timeline.push({
@@ -990,7 +1009,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     try {
       const importedId = `import:codex:${clean}`;
       const row = threadStmt.get(importedId);
-      if (!row) return null;
+      if (!row || row.deleted_at || row.archived_at) return null;
       return {
         id: `t3:${importedId}`,
         rawId: importedId,

@@ -3020,7 +3020,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         baseTimeline.add(item);
       }
     }
-    bool isNonText(ChatItem it) => it.kind != 'user' && it.kind != 'assistant';
+    bool isNonText(ChatItem it) =>
+        it.kind != 'user' && it.kind != 'assistant' && it.kind != 'error';
     final rows = <({
       String key,
       ChatItem? item,
@@ -3573,6 +3574,113 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 ),
               ),
           ],
+        ),
+      );
+    }
+
+    if (item.kind == 'error') {
+      final errTitle = (item.title?.trim().isNotEmpty ?? false)
+          ? item.title!.trim()
+          : '运行失败';
+      final errBody = item.text.trim();
+      final errDetail = item.detail?.trim() ?? '';
+      final copyText = [
+        errTitle,
+        if (errBody.isNotEmpty && errBody != errTitle) errBody,
+        if (errDetail.isNotEmpty) errDetail,
+      ].join('\n');
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF2B1215),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: const Color(0xFFEF4444).withValues(alpha: 0.45),
+              width: 0.9,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.error_outline_rounded,
+                    size: 15,
+                    color: Color(0xFFF87171),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      errTitle,
+                      style: const TextStyle(
+                        color: Color(0xFFFCA5A5),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (item.createdAt > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Text(
+                        _formatItemTime(item.createdAt),
+                        style: const TextStyle(
+                          color: Color(0xFFF87171),
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: copyText));
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('已复制错误信息'),
+                            duration: Duration(seconds: 1),
+                          ),
+                        );
+                      }
+                    },
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(
+                        Icons.copy_rounded,
+                        size: 13.5,
+                        color: Color(0xFFFCA5A5),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (errBody.isNotEmpty && errBody != errTitle) ...[
+                const SizedBox(height: 5),
+                SelectableText(
+                  errBody,
+                  style: const TextStyle(
+                    color: Color(0xFFFEE2E2),
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
+                ),
+              ],
+              if (errDetail.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(
+                  errDetail,
+                  style: const TextStyle(
+                    color: Color(0xFFFCA5A5),
+                    fontSize: 10.5,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ],
+            ],
+          ),
         ),
       );
     }

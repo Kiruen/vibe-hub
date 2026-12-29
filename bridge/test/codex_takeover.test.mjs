@@ -259,3 +259,39 @@ test('resolveCodexTakeover auto-forks active thread pinning lastCompletedTurnId 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('resolveCodexTakeover scans before importing and retries existing unlocked alias before forking again', async () => {
+  const dir = makeTempDir();
+  try {
+    writeFileSync(join(dir, 'vibe-hub-takeovers.json'), JSON.stringify({ 'src-6': 'alias-6' }), 'utf8');
+    const threads = {};
+    const rpcCalls = [];
+    const appCalls = [];
+    const res = await resolveCodexTakeover({
+      rawId: 'src-6',
+      codexHome: dir,
+      row: { cwd: 'C:\\repo', title: 'Retry Alias' },
+      app: makeFakeApp(appCalls, { forkId: 'must-not-fork' }),
+      t3Cli: {},
+      t3Store: makeFakeStore({ threads }),
+      callRpc: async (_cli, method) => {
+        rpcCalls.push(method);
+        if (method === 'agentSessions.import') {
+          assert.ok(rpcCalls.includes('agentSessions.scan'), 'must call agentSessions.scan before import');
+          threads['alias-6'] = { id: 't3:import:codex:alias-6', rawId: 'import:codex:alias-6', nativeThreadIds: ['alias-6'], title: 'Retry Alias · T3接管', projectTitle: 'repo' };
+          return { importedCount: 1, skippedCount: 0 };
+        }
+        return {};
+      },
+      isLocked: (_h, id) => id === 'src-6',
+      readOwner: () => null,
+    });
+    assert.deepEqual(rpcCalls, ['agentSessions.scan', 'agentSessions.import']);
+    assert.equal(appCalls.length, 0);
+    assert.equal(res.threadId, 't3:import:codex:alias-6');
+    assert.equal(res.nativeThreadId, 'alias-6');
+    assert.equal(res.forked, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
