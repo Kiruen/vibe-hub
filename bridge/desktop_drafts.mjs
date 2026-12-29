@@ -43,12 +43,20 @@ export function readDesktopDraftFromDatabase(path, threadId) {
   try {
     const get = db.prepare('SELECT value FROM settings WHERE scope = ? AND key = ?');
     const ownerValue = get.get('global', 'electron-renderer-content-owner')?.value;
-    const owner = ownerValue == null ? null : JSON.parse(ownerValue);
+    let owner = null;
+    if (ownerValue != null) {
+      try { owner = JSON.parse(ownerValue); } catch {}
+    }
     const scoped = typeof owner === 'string' && owner
       ? get.get(`electron-owner-atoms:${owner}`, draftKey)
       : undefined;
     const entry = scoped ?? get.get('atom', draftKey);
-    return entry ? desktopDraftText(JSON.parse(entry.value), threadId) : null;
+    if (!entry) return null;
+    try {
+      return desktopDraftText(JSON.parse(entry.value), threadId);
+    } catch {
+      return null;
+    }
   } finally {
     db.close();
   }

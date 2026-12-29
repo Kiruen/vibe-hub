@@ -37,22 +37,45 @@ export function isLiveLagging(lag, nowMs = Date.now()) {
  * app-server 的分页游标是长 JSON 字符串，而手机端的 `before` 约定为整数。
  * 这里把游标映射成一个整数令牌（起点 1e9，避免和数据库 rollout_ordinal 冲突）。
  */
-export function createCursorStore(capacity = 400) {
-  const map = new Map();
+export function createCursorStore(capacity = 400, perThreadCap = 40) {
+  const byThread = new Map();
+  let total = 0;
   let seq = 1_000_000_000;
   return {
     remember(threadId, cursor) {
       if (!cursor) return null;
+      const tid = String(threadId);
+      let threadMap = byThread.get(tid);
+      if (threadMap) {
+        byThread.delete(tid);
+      } else {
+        threadMap = new Map();
+      }
+      byThread.set(tid, threadMap);
       const token = ++seq;
-      map.set(`${threadId}#${token}`, cursor);
-      while (map.size > capacity) map.delete(map.keys().next().value);
+      threadMap.set(token, cursor);
+      total++;
+      while (threadMap.size > perThreadCap) {
+        threadMap.delete(threadMap.keys().next().value);
+        total--;
+      }
+      while (total > capacity && byThread.size > 0) {
+        const oldestTid = byThread.keys().next().value;
+        const oldestMap = byThread.get(oldestTid);
+        oldestMap.delete(oldestMap.keys().next().value);
+        total--;
+        if (oldestMap.size === 0) byThread.delete(oldestTid);
+      }
       return token;
     },
     resolve(threadId, token) {
-      return map.get(`${threadId}#${Number(token)}`) ?? null;
+      const tid = String(threadId);
+      const threadMap = byThread.get(tid);
+      if (!threadMap) return null;
+      return threadMap.get(Number(token)) ?? null;
     },
     get size() {
-      return map.size;
+      return total;
     },
   };
 }
@@ -61,26 +84,34 @@ export function createCursorStore(capacity = 400) {
  * 带 TTL 与并发合并的异步缓存：snapshotThread 被 250~650ms 轮询，
  * 不能每次都打到 app-server。失败时回退到上一次成功的结果。
  */
-export function createTtlLoader(fetcher, { ttlMs, now = () => Date.now() }) {
+export function createTtlLoader(fetcher, { ttlMs, now = () => Date.now(), maxEntries = 500 }) {
   const cache = new Map();
+  function setCached(key, entry) {
+    cache.delete(key);
+    while (cache.size >= maxEntries) cache.delete(cache.keys().next().value);
+    cache.set(key, entry);
+  }
   return async function load(key, ...args) {
     const entry = cache.get(key);
     if (entry?.pending) return entry.pending;
     const ttl = typeof ttlMs === 'function' ? ttlMs(key, ...args) : ttlMs;
-    if (entry?.value !== undefined && now() - entry.at < ttl) return entry.value;
+    if (entry?.value !== undefined && now() - entry.at < ttl) {
+      setCached(key, entry);
+      return entry.value;
+    }
     const stale = entry?.value;
     const pending = (async () => {
       try {
         const value = await fetcher(key, ...args);
-        cache.set(key, { at: now(), value });
+        setCached(key, { at: now(), value });
         return value;
       } catch {
-        if (stale !== undefined) cache.set(key, { at: now(), value: stale });
+        if (stale !== undefined) setCached(key, { at: now(), value: stale });
         else cache.delete(key);
         return stale ?? null;
       }
     })();
-    cache.set(key, { at: entry?.at ?? 0, value: stale, pending });
+    setCached(key, { at: entry?.at ?? 0, value: stale, pending });
     return pending;
   };
 }

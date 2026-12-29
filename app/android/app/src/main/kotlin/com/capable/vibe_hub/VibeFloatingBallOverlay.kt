@@ -31,7 +31,7 @@ class VibeFloatingBallOverlay(
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val handler = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences("vibe_floating_ball", Context.MODE_PRIVATE)
-    private val density = context.resources.displayMetrics.density
+    private var density = context.resources.displayMetrics.density
     private val touchSlop = (ViewConfiguration.get(context).scaledTouchSlop * 1.15f).coerceAtLeast(dp(10).toFloat())
     private val cancelSlidePx = dp(56).toFloat()
 
@@ -194,6 +194,16 @@ class VibeFloatingBallOverlay(
             runCatching { wm.updateViewLayout(v, ballParams) }
         }
         renderBall()
+        if (panelExpanded) {
+            positionPanel()
+            renderPanelContent()
+        }
+    }
+
+    fun onConfigurationChanged() {
+        density = context.resources.displayMetrics.density
+        restorePosition()
+        ballView?.let { runCatching { wm.updateViewLayout(it, ballParams) } }
         if (panelExpanded) {
             positionPanel()
             renderPanelContent()

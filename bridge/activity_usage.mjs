@@ -15,35 +15,40 @@ export function activityDay(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
-export function readRolloutUsage(path) {
+function readTailMatch(path, cacheMap, parser) {
   let fd;
   try {
     fd = openSync(path, 'r');
     const { size, mtimeMs, ino } = fstatSync(fd);
     const stamp = `${size}:${mtimeMs}:${ino}`;
-    const previous = cache.get(path);
-    if (previous?.stamp === stamp) return previous.usage;
-    let usage = null;
+    const previous = cacheMap.get(path);
+    if (previous?.stamp === stamp) {
+      cacheMap.delete(path);
+      cacheMap.set(path, previous);
+      return previous.value;
+    }
+    let value = null;
     let remainder = Buffer.alloc(0);
-    for (let end = size; end > 0 && size - end < maxTailBytes && !usage;) {
+    for (let end = size; end > 0 && size - end < maxTailBytes && !value;) {
       const start = Math.max(0, size - maxTailBytes, end - 65536);
       const chunk = Buffer.allocUnsafe(end - start);
       const bytes = readSync(fd, chunk, 0, chunk.length, start);
       if (bytes !== chunk.length) break;
       const combined = Buffer.concat([chunk, remainder]);
       let lineEnd = combined.length;
-      for (let i = combined.length - 1; i >= 0 && !usage; i--) {
+      for (let i = combined.length - 1; i >= 0 && !value; i--) {
         if (combined[i] !== 10) continue;
-        usage = parseUsage(combined.subarray(i + 1, lineEnd));
+        value = parser(combined.subarray(i + 1, lineEnd));
         lineEnd = i;
       }
       remainder = combined.subarray(0, lineEnd);
       end = start;
-      if (start === 0 && !usage) usage = parseUsage(remainder);
+      if (start === 0 && !value) value = parser(remainder);
     }
-    if (cache.size >= 2000) cache.delete(cache.keys().next().value);
-    cache.set(path, { stamp, usage });
-    return usage;
+    cacheMap.delete(path);
+    if (cacheMap.size >= 2000) cacheMap.delete(cacheMap.keys().next().value);
+    cacheMap.set(path, { stamp, value });
+    return value;
   } catch {
     return null;
   } finally {
@@ -51,44 +56,16 @@ export function readRolloutUsage(path) {
   }
 }
 
+export function readRolloutUsage(path) {
+  return readTailMatch(path, cache, parseUsage);
+}
+
 const usageMarker = Buffer.from('total_token_usage');
 const contextMarker = Buffer.from('model_context_window');
 const contextCache = new Map();
 
 export function readRolloutContext(path) {
-  let fd;
-  try {
-    fd = openSync(path, 'r');
-    const { size, mtimeMs, ino } = fstatSync(fd);
-    const stamp = `${size}:${mtimeMs}:${ino}`;
-    const previous = contextCache.get(path);
-    if (previous?.stamp === stamp) return previous.context;
-    let context = null;
-    let remainder = Buffer.alloc(0);
-    for (let end = size; end > 0 && size - end < maxTailBytes && !context;) {
-      const start = Math.max(0, size - maxTailBytes, end - 65536);
-      const chunk = Buffer.allocUnsafe(end - start);
-      const bytes = readSync(fd, chunk, 0, chunk.length, start);
-      if (bytes !== chunk.length) break;
-      const combined = Buffer.concat([chunk, remainder]);
-      let lineEnd = combined.length;
-      for (let i = combined.length - 1; i >= 0 && !context; i--) {
-        if (combined[i] !== 10) continue;
-        context = parseContext(combined.subarray(i + 1, lineEnd));
-        lineEnd = i;
-      }
-      remainder = combined.subarray(0, lineEnd);
-      end = start;
-      if (start === 0 && !context) context = parseContext(remainder);
-    }
-    if (contextCache.size >= 2000) contextCache.delete(contextCache.keys().next().value);
-    contextCache.set(path, { stamp, context });
-    return context;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
+  return readTailMatch(path, contextCache, parseContext);
 }
 
 function parseContext(line) {

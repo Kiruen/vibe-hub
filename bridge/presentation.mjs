@@ -5,11 +5,19 @@ import { stripContextHandoff } from './providers/handoff.mjs';
 const MAX_MESSAGE_CHARS = 16_000;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 
+function safeSlice(text, max) {
+  if (text.length <= max) return text;
+  let end = max;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end--;
+  return text.slice(0, end);
+}
+
 function clampText(text) {
   if (typeof text !== 'string') return '';
   return text.length <= MAX_MESSAGE_CHARS
     ? text
-    : text.slice(0, MAX_MESSAGE_CHARS) + '\n…（内容已截短）';
+    : safeSlice(text, MAX_MESSAGE_CHARS) + '\n…（内容已截短）';
 }
 
 function statusFor(item, hint) {
@@ -169,12 +177,16 @@ function parseUserTextBlock(rawText) {
 
   const parsedAttachments = [];
   if (hasFilesHeader) {
+    const filesStart = headerPart.indexOf('# Files mentioned by the user:');
+    const filesTail = filesStart >= 0 ? headerPart.slice(filesStart) : '';
+    const nextSectionMatch = filesTail.slice(1).search(/\r?\n(?:# [^#]|<response-annotations>)/);
+    const filesSection = nextSectionMatch >= 0 ? filesTail.slice(0, nextSectionMatch + 1) : filesTail;
     const regex = /^##\s+(.+?):\s+(.+?)\s*$/gm;
     let match;
-    while ((match = regex.exec(headerPart)) !== null) {
+    while ((match = regex.exec(filesSection)) !== null) {
       const name = match[1].trim();
       const filePath = match[2].trim();
-      const afterSection = headerPart.slice(regex.lastIndex);
+      const afterSection = filesSection.slice(regex.lastIndex);
       const isImage =
         /^\s*Image attachment:\s*true\b/i.test(afterSection) ||
         IMAGE_EXTS.has(extname(filePath || name).toLowerCase());
@@ -232,6 +244,9 @@ export function toMobileItem(item, hint, onMediaPath) {
   let detail = '';
   let attachments = [];
   let annotations = [];
+  let parsedChanges = null;
+  let totalAdditions = 0;
+  let totalDeletions = 0;
 
   switch (item.type) {
     case 'userMessage': {
@@ -280,7 +295,8 @@ export function toMobileItem(item, hint, onMediaPath) {
               mobileImageIndex++;
               if (!existsSync(uploaded.path)) {
                 uploaded.url = url;
-                uploaded.mime = url.slice(5, url.indexOf(';'));
+                const semi = url.indexOf(';');
+                uploaded.mime = semi > 5 ? url.slice(5, semi) : 'image/png';
               }
               continue;
             }
@@ -378,9 +394,9 @@ export function toMobileItem(item, hint, onMediaPath) {
       text = title;
       detail = changes.map((c) => c.path).filter(Boolean).join('\n');
       if (changes.length) {
-        item._parsedChanges = changes;
-        item._totalAdd = totalAdd;
-        item._totalDel = totalDel;
+        parsedChanges = changes;
+        totalAdditions = totalAdd;
+        totalDeletions = totalDel;
       }
       break;
     }
@@ -400,7 +416,12 @@ export function toMobileItem(item, hint, onMediaPath) {
           parts.push('--- 结果 ---\n' + (typeof item.result === 'string' ? item.result : JSON.stringify(item.result, null, 2)).slice(0, 8000));
         } catch {}
       }
-      if (item.error) parts.push('--- 错误 ---\n' + String(item.error).slice(0, 2000));
+      if (item.error) {
+        const errText = typeof item.error === 'string'
+          ? item.error
+          : (() => { try { return JSON.stringify(item.error); } catch { return String(item.error); } })();
+        parts.push('--- 错误 ---\n' + errText.slice(0, 2000));
+      }
       detail = parts.join('\n\n');
       break;
     }
@@ -446,10 +467,10 @@ export function toMobileItem(item, hint, onMediaPath) {
   if (detail) result.detail = clampText(detail);
   if (attachments.length) result.attachments = attachments;
   if (annotations.length) result.annotations = annotations.map(clampText);
-  if (item._parsedChanges) {
-    result.changes = item._parsedChanges;
-    result.additions = item._totalAdd || 0;
-    result.deletions = item._totalDel || 0;
+  if (parsedChanges) {
+    result.changes = parsedChanges;
+    result.additions = totalAdditions;
+    result.deletions = totalDeletions;
   }
   return result;
 }
@@ -470,5 +491,5 @@ export const visibleItemTypes = [
 export function boundDelta(existing, text) {
   if (typeof text !== 'string' || existing.length >= MAX_MESSAGE_CHARS) return '';
   const remaining = MAX_MESSAGE_CHARS - existing.length;
-  return text.length <= remaining ? text : text.slice(0, remaining) + '\n…（内容已截短）';
+  return text.length <= remaining ? text : safeSlice(text, remaining) + '\n…（内容已截短）';
 }

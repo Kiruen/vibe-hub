@@ -75,6 +75,17 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let nativeThreadsStmt = null;
   let threadStmt = null;
   let timelineStmt = null;
+  let htmlRendersStmt = null;
+  let queuedRowsMsgIdsStmt = null;
+  let projectsStmt = null;
+  let lastSelectionStmt = null;
+  let countMessagesStmt = null;
+  let statsRolesStmt = null;
+  let statsDailyStmt = null;
+  let statsHourlyStmt = null;
+  let listQueuedRunsStmt = null;
+  let activeRunOneStmt = null;
+  let msgByIdStmt = null;
   const cursors = createCursorStore();
   const pageSize = 120;
   let cachedListVersion = '';
@@ -207,7 +218,24 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       `);
       return true;
     } catch {
+      try { db?.close(); } catch {}
       db = null;
+      listStmt = null;
+      activeRunsStmt = null;
+      nativeThreadsStmt = null;
+      threadStmt = null;
+      timelineStmt = null;
+      htmlRendersStmt = null;
+      queuedRowsMsgIdsStmt = null;
+      projectsStmt = null;
+      lastSelectionStmt = null;
+      countMessagesStmt = null;
+      statsRolesStmt = null;
+      statsDailyStmt = null;
+      statsHourlyStmt = null;
+      listQueuedRunsStmt = null;
+      activeRunOneStmt = null;
+      msgByIdStmt = null;
       return false;
     }
   }
@@ -215,7 +243,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   function listHtmlRenders(rawId) {
     if (!ensureDb()) return [];
     try {
-      const stmt = db.prepare(`
+      htmlRendersStmt ??= db.prepare(`
         SELECT turn_item_id, updated_at, payload_json
         FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ?
@@ -223,7 +251,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           AND payload_json LIKE '%htmlRender%'
         ORDER BY ordinal ASC
       `);
-      const rows = stmt.all(rawId);
+      const rows = htmlRendersStmt.all(rawId);
       const renders = [];
       for (const r of rows) {
         try {
@@ -355,7 +383,11 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     if (!rawId) return null;
     const version = getDbVersion();
     const hit = cachedThreads.get(rawId);
-    if (before === null && version && hit && hit.version === version) return hit.value;
+    if (before === null && version && hit && hit.version === version) {
+      cachedThreads.delete(rawId);
+      cachedThreads.set(rawId, hit);
+      return hit.value;
+    }
     if (!ensureDb()) return null;
     try {
       const row = threadStmt.get(rawId);
@@ -369,11 +401,12 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       const order = new Map(visible.map((entry, index) => [entry.item_key, index]));
       const queuedMessageIds = new Set();
       try {
-        const queuedRows = db.prepare(`
+        queuedRowsMsgIdsStmt ??= db.prepare(`
           SELECT json_extract(payload_json, '$.userMessageId') AS msg_id
           FROM orchestration_v2_projection_runs
           WHERE thread_id = ? AND status = 'queued' AND completed_at IS NULL
-        `).all(rawId);
+        `);
+        const queuedRows = queuedRowsMsgIdsStmt.all(rawId);
         for (const qr of queuedRows) {
           if (qr?.msg_id) queuedMessageIds.add(String(qr.msg_id));
         }
@@ -420,6 +453,11 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         let annotations = [];
         if (m.role === 'user') {
           text = stripContextHandoff(text);
+          const extractedCitations = extractInlineT3Citations(text);
+          if (extractedCitations.annotations.length) {
+            text = extractedCitations.text;
+            annotations = extractedCitations.annotations;
+          }
           const extractedAtts = extractInlineT3Attachments(text, {
             fileExists: existsSync,
             onAllowPath: allowMediaPath,
@@ -427,11 +465,6 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           if (extractedAtts.attachments.length) {
             text = extractedAtts.text;
             attachments.push(...extractedAtts.attachments);
-          }
-          const extractedCitations = extractInlineT3Citations(text);
-          if (extractedCitations.annotations.length) {
-            text = extractedCitations.text;
-            annotations = extractedCitations.annotations;
           }
         }
         if (!text && attachments.length === 0 && annotations.length === 0) continue;
@@ -472,7 +505,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
               id: String(ti.turn_item_id),
               kind: 'reasoning',
               title: '思考过程',
-              text: rText.length > 2500 ? `${rText.slice(0, 2500)}\n…` : rText,
+              text: rText.length > 16000 ? `${rText.slice(0, 16000)}\n…` : rText,
               status: tStatus,
               createdAt: toEpochSec(p.createdAt || ti.updated_at),
             },
@@ -499,7 +532,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
               id: String(ti.turn_item_id),
               kind: 'tool',
               title: toolTitle || tType,
-              text: detailStr,
+              text: toolTitle || tType,
               detail: detailStr,
               status: tStatus,
               createdAt: toEpochSec(p.createdAt || ti.updated_at),
@@ -572,40 +605,48 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         before: more ? cursors.remember(rawId, { sortKey: oldest.sort_key, itemKey: oldest.item_key }) : null,
       };
       if (version && before === null) {
+        cachedThreads.delete(rawId);
         if (cachedThreads.size >= 40) {
           cachedThreads.delete(cachedThreads.keys().next().value);
         }
         cachedThreads.set(rawId, { version, value });
       }
       return value;
-    } catch {
+    } catch (err) {
+      logReadError('readThread', err);
       return null;
     }
   }
 
   function projectForDirectory(cwd) {
     if (!ensureDb() || !cwd) return null;
-    const pathKey = path => String(path).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const pathKey = path => String(path || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     const target = pathKey(cwd);
-    const rows = db.prepare(`
+    projectsStmt ??= db.prepare(`
       SELECT project_id, workspace_root, default_model_selection_json
       FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL
-    `).all().sort((a, b) => b.workspace_root.length - a.workspace_root.length);
+    `);
+    const rows = projectsStmt.all().sort((a, b) => String(b.workspace_root || '').length - String(a.workspace_root || '').length);
     const project = rows.find(row => {
       const root = pathKey(row.workspace_root);
       return root && (target === root || target.startsWith(root + '/'));
     });
     if (!project) return null;
-    const last = db.prepare(`
+    lastSelectionStmt ??= db.prepare(`
       SELECT json_extract(payload_json, '$.modelSelection') AS selection
       FROM orchestration_v2_projection_threads
       WHERE project_id = ? AND deleted_at IS NULL AND archived_at IS NULL
         AND json_type(payload_json, '$.modelSelection') = 'object'
       ORDER BY updated_at DESC LIMIT 1
-    `).get(project.project_id);
+    `);
+    const last = lastSelectionStmt.get(project.project_id);
+    let modelSelection = null;
+    try {
+      modelSelection = JSON.parse(project.default_model_selection_json || last?.selection || 'null');
+    } catch {}
     return {
       id: project.project_id,
-      modelSelection: JSON.parse(project.default_model_selection_json || last?.selection || 'null'),
+      modelSelection,
     };
   }
 
@@ -613,12 +654,13 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let cachedMsgCountAt = 0;
   function countMessages() {
     const now = Date.now();
-    if (cachedMsgCount > 0 && now - cachedMsgCountAt < 60_000) return cachedMsgCount;
+    if (cachedMsgCountAt > 0 && now - cachedMsgCountAt < 60_000) return cachedMsgCount;
     if (!ensureDb()) return cachedMsgCount;
     try {
-      const row = db.prepare(
+      countMessagesStmt ??= db.prepare(
         "SELECT COUNT(*) AS cnt FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant')"
-      ).get();
+      );
+      const row = countMessagesStmt.get();
       cachedMsgCount = Number(row?.cnt) || 0;
       cachedMsgCountAt = now;
     } catch {}
@@ -632,22 +674,15 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     if (cachedStats && now - cachedStatsAt < 60_000) return cachedStats;
     if (!ensureDb()) return { user: 0, assistant: 0, total: 0, daily: [], hourly: new Array(24).fill(0) };
     try {
-      const roles = db.prepare(
-        "SELECT role, COUNT(*) AS cnt FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant') GROUP BY role"
-      ).all();
-      let user = 0;
-      let assistant = 0;
-      for (const r of roles) {
-        if (r.role === 'user') user = Number(r.cnt) || 0;
-        if (r.role === 'assistant') assistant = Number(r.cnt) || 0;
-      }
-      const cutoff = 0; // all-time
       const epochExpr = `CASE
         WHEN typeof(created_at) IN ('integer','real') AND created_at > 100000000000 THEN created_at / 1000
         WHEN typeof(created_at) IN ('integer','real') THEN created_at
         ELSE CAST(strftime('%s', created_at) AS INTEGER)
       END`;
-      const dailyRows = db.prepare(`
+      statsRolesStmt ??= db.prepare(
+        "SELECT role, COUNT(*) AS cnt FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant') GROUP BY role"
+      );
+      statsDailyStmt ??= db.prepare(`
         SELECT
           strftime('%Y-%m-%d', ${epochExpr}, 'unixepoch', 'localtime') AS day,
           role,
@@ -656,8 +691,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         WHERE role IN ('user','assistant')
           AND (${epochExpr}) >= ?
         GROUP BY day, role
-      `).all(cutoff);
-      const hourlyRows = db.prepare(`
+      `);
+      statsHourlyStmt ??= db.prepare(`
         SELECT
           CAST(strftime('%H', ${epochExpr}, 'unixepoch', 'localtime') AS INTEGER) AS hr,
           SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
@@ -667,7 +702,17 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         WHERE role IN ('user','assistant')
           AND (${epochExpr}) > 0
         GROUP BY hr
-      `).all();
+      `);
+      const roles = statsRolesStmt.all();
+      let user = 0;
+      let assistant = 0;
+      for (const r of roles) {
+        if (r.role === 'user') user = Number(r.cnt) || 0;
+        if (r.role === 'assistant') assistant = Number(r.cnt) || 0;
+      }
+      const cutoff = Math.floor(now / 1000) - 366 * 86400;
+      const dailyRows = statsDailyStmt.all(cutoff);
+      const hourlyRows = statsHourlyStmt.all();
       const hourly = new Array(24).fill(0);
       const hourlyUser = new Array(24).fill(0);
       let latestActivityAt = 0;
@@ -709,27 +754,30 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       return { items: [], activeRunId: null, canStart: false, canSteer: false, canCancel: false, canWait: false, isHeld: false };
     }
     try {
-      const queuedRows = db.prepare(`
+      listQueuedRunsStmt ??= db.prepare(`
         SELECT run_id, ordinal, provider, requested_at, payload_json
         FROM orchestration_v2_projection_runs
         WHERE thread_id = ? AND status = 'queued' AND completed_at IS NULL
         ORDER BY COALESCE(json_extract(payload_json, '$.queuePosition'), ordinal) ASC, ordinal ASC
-      `).all(rawId);
-      const activeRow = db.prepare(`
+      `);
+      activeRunOneStmt ??= db.prepare(`
         SELECT run_id
         FROM orchestration_v2_projection_runs
         WHERE thread_id = ? AND completed_at IS NULL
-          AND status IN ('preparing', 'starting', 'running', 'waiting', 'in_progress', 'pending')
+          AND status IN ('preparing', 'running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
         ORDER BY ordinal DESC
         LIMIT 1
-      `).get(rawId);
-      const activeRunId = activeRow?.run_id ? String(activeRow.run_id) : null;
-      const msgStmt = db.prepare(`
+      `);
+      msgByIdStmt ??= db.prepare(`
         SELECT message_id, created_at, payload_json
         FROM orchestration_v2_projection_messages
         WHERE message_id = ?
         LIMIT 1
       `);
+      const queuedRows = listQueuedRunsStmt.all(rawId);
+      const activeRow = activeRunOneStmt.get(rawId);
+      const activeRunId = activeRow?.run_id ? String(activeRow.run_id) : null;
+      const msgStmt = msgByIdStmt;
       const items = [];
       let isHeld = false;
       for (const r of queuedRows) {

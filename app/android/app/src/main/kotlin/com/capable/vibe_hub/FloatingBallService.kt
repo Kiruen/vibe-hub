@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -19,11 +20,11 @@ class FloatingBallService : Service() {
         const val ACTION_TOGGLE_PANEL = "toggle_panel"
         const val ACTION_STOP = "stop"
 
-        var instance: FloatingBallService? = null
-        var onEvent: ((String, Map<String, Any?>?) -> Unit)? = null
-        var screenInteractive: Boolean = true
-        var lastSnapshot: Map<*, *> = emptyMap<Any, Any>()
-        var lastJarvisState: Map<*, *> = emptyMap<Any, Any>()
+        @Volatile var instance: FloatingBallService? = null
+        @Volatile var onEvent: ((String, Map<String, Any?>?) -> Unit)? = null
+        @Volatile var screenInteractive: Boolean = true
+        @Volatile var lastSnapshot: Map<*, *> = emptyMap<Any, Any>()
+        @Volatile var lastJarvisState: Map<*, *> = emptyMap<Any, Any>()
     }
 
     private var overlay: VibeFloatingBallOverlay? = null
@@ -47,16 +48,21 @@ class FloatingBallService : Service() {
         jarvisOverlay = JarvisCaptionOverlay(this) {
             launchMain(openJarvis = true)
         }
-        startForegroundNotification()
+        if (!startForegroundNotification()) {
+            stopSelf()
+            return
+        }
         screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive != false
         overlay?.setScreenInteractive(screenInteractive)
         registerScreenReceiver()
-        overlay?.show()
-        jarvisOverlay?.show()
-        if (lastSnapshot.isNotEmpty()) overlay?.updateSnapshot(lastSnapshot)
-        if (lastJarvisState.isNotEmpty()) {
-            overlay?.setJarvisState(lastJarvisState)
-            jarvisOverlay?.updateState(lastJarvisState)
+        if (Settings.canDrawOverlays(this)) {
+            overlay?.show()
+            jarvisOverlay?.show()
+            if (lastSnapshot.isNotEmpty()) overlay?.updateSnapshot(lastSnapshot)
+            if (lastJarvisState.isNotEmpty()) {
+                overlay?.setJarvisState(lastJarvisState)
+                jarvisOverlay?.updateState(lastJarvisState)
+            }
         }
     }
 
@@ -65,6 +71,9 @@ class FloatingBallService : Service() {
             ACTION_STOP -> {
                 getSharedPreferences("vibe_floating_ball", MODE_PRIVATE)
                     .edit().putBoolean("enabled", false).apply()
+                lastSnapshot = emptyMap<Any, Any>()
+                lastJarvisState = emptyMap<Any, Any>()
+                onEvent?.invoke("onFloatingBallStopped", null)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -72,11 +81,22 @@ class FloatingBallService : Service() {
                 overlay?.togglePanel()
             }
             else -> {
-                if (Settings.canDrawOverlays(this)) overlay?.show()
-                else stopSelf()
+                if (Settings.canDrawOverlays(this)) {
+                    overlay?.show()
+                    jarvisOverlay?.show()
+                } else {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
             }
         }
         return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlay?.onConfigurationChanged()
+        jarvisOverlay?.onConfigurationChanged()
     }
 
     fun updateSnapshot(snapshot: Map<*, *>) {
@@ -107,7 +127,7 @@ class FloatingBallService : Service() {
         jarvisOverlay = null
         overlay?.hide()
         overlay = null
-        instance = null
+        if (instance === this) instance = null
         super.onDestroy()
     }
 
@@ -151,7 +171,7 @@ class FloatingBallService : Service() {
         runCatching { startActivity(intent) }
     }
 
-    private fun startForegroundNotification() {
+    private fun startForegroundNotification(): Boolean {
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
@@ -189,10 +209,16 @@ class FloatingBallService : Service() {
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "关闭", stopPi)
             .build()
 
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        return try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("VibeHub", "FloatingBall startForeground failed", e)
+            false
         }
     }
 }

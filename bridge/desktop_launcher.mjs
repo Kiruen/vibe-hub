@@ -14,7 +14,8 @@ const binary = resolveCodexBinary();
 const codexDir = process.env.CODEX_HOME || join(homedir(), '.codex');
 // Preserve the desktop's startup arguments and environment, including its
 // dynamic MCP bindings. Only intercept its ordinary stdio app-server.
-const index = args.indexOf('app-server');
+const FLAGS_WITH_VALUE = new Set(['--config', '-c', '--profile', '-p', '--model', '-m', '--cd', '-C', '--sandbox', '-s', '--ask-for-approval', '-a', '--listen']);
+const index = args.findIndex((arg, i) => arg === 'app-server' && (i === 0 || !FLAGS_WITH_VALUE.has(args[i - 1])));
 const subcommand = args[index + 1];
 const stdio = index >= 0 && (!subcommand || subcommand.startsWith('-')) &&
   !args.some(arg => ['--help', '-h', '--version', '-V'].includes(arg)) &&
@@ -96,8 +97,12 @@ async function launchShared() {
     const opened = await new Promise(resolve => {
       socket.once('open', () => resolve(true));
       socket.once('error', () => resolve(false));
+      socket.once('close', () => resolve(false));
     });
     if (opened) { connected = true; break; }
+    socket.removeAllListeners();
+    try { socket.terminate(); } catch {}
+    socket = null;
     await new Promise(resolve => setTimeout(resolve, 150));
   }
   if (!connected || stopped) {
@@ -131,13 +136,14 @@ async function launchShared() {
   });
   process.stdout.on('error', () => stop(1));
   function publish() {
+    const temporary = manifest + '.' + process.pid + '.tmp';
     try {
       mkdirSync(codexDir, { recursive: true });
-      const temporary = manifest + '.' + process.pid + '.tmp';
       writeFileSync(temporary, JSON.stringify({ url, token, pid: process.pid,
         activeTurns: Object.fromEntries(activeTurns) }), { mode: 0o600 });
       renameSync(temporary, manifest);
     } catch (error) {
+      try { rmSync(temporary, { force: true }); } catch {}
       console.error('[desktop-owner] could not publish local endpoint:', error.code);
     }
   }
@@ -147,7 +153,10 @@ async function launchShared() {
     if (socket.readyState !== WebSocket.OPEN || !line.trim()) return;
     try {
       const { id, method, params } = JSON.parse(line);
-      if (method === 'turn/start' && params?.threadId) startingTurns.set(id, params.threadId);
+      if (method === 'turn/start' && params?.threadId && id != null) {
+        if (startingTurns.size >= 200) startingTurns.delete(startingTurns.keys().next().value);
+        startingTurns.set(id, params.threadId);
+      }
     } catch {}
     socket.send(line);
   });

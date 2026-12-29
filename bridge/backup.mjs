@@ -272,34 +272,59 @@ export function createBackupManager({
       });
     }
 
-    // 3. Atomic replace into this host's own harness directories (enables cross-device restore).
+    // 3. Atomic replace into this host's own harness directories (enables cross-device restore)
+    // with rollback support if any file replace fails.
     const restored = [];
-    for (const item of toRestore) {
-      const spec = resolveTargetSpecByRel(item.rel);
-      const src = assertInside(dir, join(dir, normalize(item.rel)));
-      mkdirSync(dirname(spec.targetPath), { recursive: true });
-      const tmp = `${spec.targetPath}.restore-${Date.now()}-${randomBytes(3).toString('hex')}`;
-      try {
-        copyFileSync(src, tmp);
-        if (spec.kind === 'sqlite') {
-          for (const suffix of ['-wal', '-shm']) {
-            const sidecar = `${spec.targetPath}${suffix}`;
-            if (existsSync(sidecar)) {
-              try { rmSync(sidecar, { force: true }); } catch {}
+    const rollbacks = [];
+    const restoreStamp = `${Date.now()}-${randomBytes(3).toString('hex')}`;
+    try {
+      for (const item of toRestore) {
+        const spec = resolveTargetSpecByRel(item.rel);
+        const src = assertInside(dir, join(dir, normalize(item.rel)));
+        mkdirSync(dirname(spec.targetPath), { recursive: true });
+        const tmp = `${spec.targetPath}.restore-${restoreStamp}`;
+        try {
+          copyFileSync(src, tmp);
+          const moved = [];
+          const pathsToSave = spec.kind === 'sqlite'
+            ? [spec.targetPath, `${spec.targetPath}-wal`, `${spec.targetPath}-shm`]
+            : [spec.targetPath];
+          for (const p of pathsToSave) {
+            if (existsSync(p)) {
+              const bak = `${p}.bak-${restoreStamp}`;
+              renameSync(p, bak);
+              moved.push({ orig: p, bak });
             }
           }
+          rollbacks.push(moved);
+          renameSync(tmp, spec.targetPath);
+        } catch (err) {
+          try { rmSync(tmp, { force: true }); } catch {}
+          throw err;
         }
-        renameSync(tmp, spec.targetPath);
-      } catch (err) {
-        try { rmSync(tmp, { force: true }); } catch {}
-        throw err;
+        restored.push({
+          harness: spec.harness,
+          rel: spec.rel,
+          targetPath: spec.targetPath,
+          sizeBytes: item.sizeBytes,
+        });
       }
-      restored.push({
-        harness: spec.harness,
-        rel: spec.rel,
-        targetPath: spec.targetPath,
-        sizeBytes: item.sizeBytes,
-      });
+      // All replacements succeeded; clean up rollback backups.
+      for (const moved of rollbacks) {
+        for (const { bak } of moved) {
+          try { rmSync(bak, { force: true }); } catch {}
+        }
+      }
+    } catch (err) {
+      // Roll back in reverse order.
+      for (let i = rollbacks.length - 1; i >= 0; i--) {
+        for (const { orig, bak } of rollbacks[i]) {
+          try {
+            if (existsSync(bak)) renameSync(bak, orig);
+          } catch {}
+        }
+      }
+      throw err;
     }
 
     return {

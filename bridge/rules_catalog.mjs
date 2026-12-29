@@ -1,5 +1,5 @@
 /**
- * Catalog of automation rule triggers (36), actions (26), and quick recipe templates.
+ * Catalog of automation rule triggers (37), actions (48), and quick recipe templates.
  * Shared as metadata over RPC (`rules.meta`) so desktop and mobile UIs stay in sync.
  */
 
@@ -273,7 +273,7 @@ export const TRIGGER_TYPES = [
     defaultConfig: { criteria: '代码变更风险评分（0=无风险，10=高危）', operator: '>=', threshold: 7 },
   },
 
-  // 5. Thread & Execution Lifecycle (7)
+  // 5. Thread & Execution Lifecycle (8)
   {
     type: 'turn.completed',
     category: 'lifecycle',

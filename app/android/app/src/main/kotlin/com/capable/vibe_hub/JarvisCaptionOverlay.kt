@@ -28,7 +28,7 @@ class JarvisCaptionOverlay(
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val handler = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences("vibe_floating_ball", Context.MODE_PRIVATE)
-    private val density = context.resources.displayMetrics.density
+    private var density = context.resources.displayMetrics.density
     private val touchSlop = (ViewConfiguration.get(context).scaledTouchSlop * 1.1f).coerceAtLeast(dp(8).toFloat())
 
     private var rootView: LinearLayout? = null
@@ -41,6 +41,8 @@ class JarvisCaptionOverlay(
     private var windowEnabled = true
     private var windowPinned = false
     private var dismissedManually = false
+    private var wasActive = false
+    private var autoHideScheduled = false
 
     private var status = "待命"
     private var listening = false
@@ -51,7 +53,7 @@ class JarvisCaptionOverlay(
     private var reply = ""
     private var feedback = ""
 
-    private val winWidth = dp(248)
+    private var winWidth = dp(248)
     private val params = WindowManager.LayoutParams(
         winWidth,
         WindowManager.LayoutParams.WRAP_CONTENT,
@@ -67,27 +69,41 @@ class JarvisCaptionOverlay(
     }
 
     private val autoHideRunnable = Runnable {
+        autoHideScheduled = false
         if (!windowPinned && !isCurrentlyActive()) {
             detach()
         }
     }
 
+    fun onConfigurationChanged() {
+        density = context.resources.displayMetrics.density
+        winWidth = dp(248)
+        params.width = winWidth
+        restorePosition()
+        rootView?.let { runCatching { wm.updateViewLayout(it, params) } }
+    }
+
     fun applySettings() {
+        val wasPinned = windowPinned
         windowEnabled = prefs.getBoolean("jarvisWindowEnabled", true)
         windowPinned = prefs.getBoolean("jarvisWindowPinned", false)
         if (!windowEnabled) {
             dismissedManually = false
-            handler.removeCallbacks(autoHideRunnable)
+            cancelAutoHide()
             detach()
             return
         }
         if (windowPinned) {
             dismissedManually = false
-            handler.removeCallbacks(autoHideRunnable)
+            cancelAutoHide()
             ensureAttached()
             render()
         } else if (!isCurrentlyActive()) {
-            scheduleAutoHide(2500L)
+            if (wasPinned) dismissedManually = false
+            if (rootView != null) {
+                render()
+                scheduleAutoHide(2500L)
+            }
         }
     }
 
@@ -108,6 +124,8 @@ class JarvisCaptionOverlay(
         feedback = state["feedback"]?.toString().orEmpty().trim()
 
         if (!windowEnabled) {
+            wasActive = false
+            cancelAutoHide()
             detach()
             return
         }
@@ -115,17 +133,21 @@ class JarvisCaptionOverlay(
         val activeNow = isCurrentlyActive()
         if (activeNow) {
             dismissedManually = false
-            handler.removeCallbacks(autoHideRunnable)
+            cancelAutoHide()
             ensureAttached()
             render()
         } else if (windowPinned && !dismissedManually) {
-            handler.removeCallbacks(autoHideRunnable)
+            cancelAutoHide()
             ensureAttached()
             render()
         } else if (rootView != null) {
             render()
-            scheduleAutoHide(5500L)
+            // Only restart auto-hide when transitioning from active->idle or none is pending.
+            if (wasActive || !autoHideScheduled) {
+                scheduleAutoHide(5500L)
+            }
         }
+        wasActive = activeNow
     }
 
     fun show() {
@@ -133,15 +155,21 @@ class JarvisCaptionOverlay(
     }
 
     fun hide() {
-        handler.removeCallbacks(autoHideRunnable)
+        cancelAutoHide()
         detach()
     }
 
     private fun isCurrentlyActive(): Boolean =
         listening || speaking || busy || partial.isNotEmpty()
 
+    private fun cancelAutoHide() {
+        handler.removeCallbacks(autoHideRunnable)
+        autoHideScheduled = false
+    }
+
     private fun scheduleAutoHide(delayMs: Long) {
         handler.removeCallbacks(autoHideRunnable)
+        autoHideScheduled = true
         handler.postDelayed(autoHideRunnable, delayMs)
     }
 
@@ -202,16 +230,19 @@ class JarvisCaptionOverlay(
 
         val closeTv = TextView(context).apply {
             text = "×"
-            textSize = 15f
+            textSize = 18f
+            gravity = Gravity.CENTER
+            minWidth = dp(48)
+            minHeight = dp(48)
+            contentDescription = "关闭字幕窗"
             setTextColor(Color.rgb(161, 161, 170))
-            setPadding(dp(10), dp(4), dp(4), dp(4))
             setOnClickListener {
                 dismissedManually = true
-                handler.removeCallbacks(autoHideRunnable)
+                cancelAutoHide()
                 detach()
             }
         }
-        header.addView(closeTv)
+        header.addView(closeTv, LinearLayout.LayoutParams(dp(48), dp(48)))
         root.addView(header)
 
         // Live user transcript / heard line
@@ -265,7 +296,8 @@ class JarvisCaptionOverlay(
         var startWinY = 0
         var dragging = false
 
-        view.setOnTouchListener { _, e ->
+        view.isClickable = true
+        view.setOnTouchListener { v, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = e.rawX
@@ -284,11 +316,11 @@ class JarvisCaptionOverlay(
                     }
                     if (dragging) {
                         val (sw, sh) = screenSize()
-                        // Allow dragging well past all screen boundaries, keeping a 28dp handle reachable
+                        // Allow dragging horizontally to edge, but keep header below status bar.
                         val minX = -winWidth + dp(28)
                         val maxX = sw - dp(28)
-                        val minY = -dp(24)
-                        val maxY = sh - dp(28)
+                        val minY = statusBarInset()
+                        val maxY = (sh - dp(48)).coerceAtLeast(minY)
                         params.x = (startWinX + dx).toInt().coerceIn(minX, maxX)
                         params.y = (startWinY + dy).toInt().coerceIn(minY, maxY)
                         runCatching { wm.updateViewLayout(view, params) }
@@ -300,6 +332,7 @@ class JarvisCaptionOverlay(
                     if (dragging) {
                         savePosition(params.x, params.y)
                     } else {
+                        v.performClick()
                         onOpenJarvis()
                     }
                     true
@@ -347,9 +380,9 @@ class JarvisCaptionOverlay(
         }
 
         val subtitle = when {
+            listening -> "正在收音，松开发送…"
             reply.isNotEmpty() -> reply
             feedback.isNotEmpty() -> feedback
-            listening -> "正在收音，松开发送…"
             busy -> "正在思考回复…"
             else -> "待命中 · 可自由拖动到边缘，点击打开"
         }
@@ -365,14 +398,19 @@ class JarvisCaptionOverlay(
         if (prefs.contains("jarvisWinX") && prefs.contains("jarvisWinY")) {
             val minX = -winWidth + dp(28)
             val maxX = sw - dp(28)
-            val minY = -dp(24)
-            val maxY = sh - dp(28)
+            val minY = statusBarInset()
+            val maxY = (sh - dp(48)).coerceAtLeast(minY)
             params.x = prefs.getInt("jarvisWinX", dp(16)).coerceIn(minX, maxX)
             params.y = prefs.getInt("jarvisWinY", dp(120)).coerceIn(minY, maxY)
         } else {
             params.x = ((sw - winWidth) / 2).coerceAtLeast(dp(12))
-            params.y = dp(104)
+            params.y = dp(104).coerceAtLeast(statusBarInset())
         }
+    }
+
+    private fun statusBarInset(): Int {
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) context.resources.getDimensionPixelSize(resId) else dp(24)
     }
 
     private fun screenSize(): Pair<Int, Int> {

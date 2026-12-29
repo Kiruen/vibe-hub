@@ -14,8 +14,14 @@ package com.capable.vibe_hub
  */
 class FloatingBallPressGesture(
     val tapWindowMs: Long = 180L,
-    var holdActivationMs: Long = 520L,
+    holdActivationMs: Long = 520L,
 ) {
+    private var _holdActivationMs: Long = holdActivationMs.coerceAtLeast(tapWindowMs + 1L)
+    var holdActivationMs: Long
+        get() = _holdActivationMs
+        set(value) {
+            _holdActivationMs = value.coerceAtLeast(tapWindowMs + 1L)
+        }
     enum class State {
         IDLE,
         WAITING,
@@ -80,10 +86,8 @@ class FloatingBallPressGesture(
 
     fun onUp(nowMs: Long, cancelledBySlide: Boolean = false): ReleaseAction {
         val action = when (state) {
-            State.WAITING -> {
-                if (nowMs - startedAtMs < tapWindowMs) ReleaseAction.TAP
-                else ReleaseAction.NONE
-            }
+            // Treat WAITING as TAP even if main-thread jank delayed ringShowRunnable.
+            State.WAITING -> ReleaseAction.TAP
             State.RING_VISIBLE -> ReleaseAction.NONE // Never fall back to tap after ring appeared
             State.HOLD_ACTIVE -> if (cancelledBySlide) ReleaseAction.HOLD_CANCEL else ReleaseAction.HOLD_COMMIT
             State.DRAGGING -> ReleaseAction.DRAG_END

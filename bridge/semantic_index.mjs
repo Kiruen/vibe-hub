@@ -8,9 +8,11 @@ export class SemanticIndex {
     this.pauseFile = join(home,'jarvis-index.pause');
     this.config = JSON.parse(readFileSync(join(home,'jarvis-model.json'),'utf8'));
     this.db = new DatabaseSync(join(home,'jarvis-vectors.sqlite'));
+    try { this.db.exec('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL;'); } catch {}
     this.db.exec('CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, hash TEXT NOT NULL, model TEXT NOT NULL, vector BLOB NOT NULL)');
     this.db.exec('CREATE INDEX IF NOT EXISTS vectors_content ON vectors(model,hash)');
     this.db.exec('CREATE TABLE IF NOT EXISTS rejected_vectors (model TEXT NOT NULL, hash TEXT NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY(model,hash))');
+    this.pruneRejected = this.db.prepare('DELETE FROM rejected_vectors WHERE retry_at <= ?');
     this.read = this.db.prepare('SELECT hash,model,vector FROM vectors WHERE key=?');
     this.write = this.db.prepare('INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)');
     this.byHash = this.db.prepare('SELECT vector FROM vectors WHERE model=? AND hash=? LIMIT 1');
@@ -39,6 +41,7 @@ export class SemanticIndex {
       throw error;
     }
     const result=await response.json();
+    if(!Array.isArray(result?.data))throw Error('Invalid embedding response');
     const vectors=result.data.sort((a,b)=>a.index-b.index).map(x=>Float32Array.from(x.embedding));
     if(vectors.length!==input.length||vectors.some(v=>!v.length||!v.every(Number.isFinite)))throw Error('Invalid vectors');
     return vectors.map(v=>{
@@ -49,6 +52,7 @@ export class SemanticIndex {
   }
 
   update(rows) {
+    try { this.pruneRejected.run(Date.now()); } catch {}
     this.total=rows.length;
     this.queue=[];
     this.failed.clear();
@@ -130,6 +134,7 @@ export class SemanticIndex {
         this.db.exec('COMMIT');
         }catch(e){this.db.exec('ROLLBACK');throw e;}
         this.queue.splice(0,batch.length);
+        if(this.batchSize<48)this.batchSize=Math.min(48,this.batchSize+6);
         this.lastError=this.failed.size?'Some inputs were rejected; retry is scheduled':'';
         await new Promise(resolve=>setTimeout(resolve,350));
       }
@@ -142,6 +147,8 @@ export class SemanticIndex {
       }
     }
   }
+
+  close(){try{this.db?.close();}catch{}}
 
   status(){return {indexed:this.rows.size,total:this.total,failed:this.failed.size,running:this.running,paused:this.paused,error:this.lastError};}
 
@@ -173,11 +180,17 @@ export function semanticRows(catalog,messages){
   // User messages are most useful for recovering the user's earlier requests.
   for(const row of [...messages].sort((a,b)=>Number(b.kind==='user')-Number(a.kind==='user'))){
     if(!allowed.has(row.threadId))continue;
+    let line = 1;
+    let prevOffset = 0;
     for(let offset=0;offset<row.text.length;offset+=640){
+      if(offset>prevOffset){
+        for(let i=prevOffset;i<offset;i++)if(row.text.charCodeAt(i)===10)line++;
+        prevOffset=offset;
+      }
       const excerpt=row.text.slice(offset,offset+760);
       if(excerpt.trim().length<10)continue;
-    result.push({threadId:row.threadId,itemId:row.itemId,kind:row.kind,ordinal:row.ordinal,
-        offset,line:row.text.slice(0,offset).split('\n').length,mark:0,excerpt});
+      result.push({threadId:row.threadId,itemId:row.itemId,kind:row.kind,ordinal:row.ordinal,
+        offset,line,mark:0,excerpt});
     }
   }
   return result.filter(x=>x.excerpt.trim());

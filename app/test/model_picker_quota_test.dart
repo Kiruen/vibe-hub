@@ -19,6 +19,15 @@ class _QuotaClient extends Fake implements CodexClient {
   bool refreshed = false;
 
   @override
+  void addListener(VoidCallback listener) {}
+
+  @override
+  void removeListener(VoidCallback listener) {}
+
+  @override
+  int? getCachedHostQuotaAgeSeconds(String hostId) => null;
+
+  @override
   Map<String, dynamic>? getCachedHostQuota(String hostId) {
     expect(hostId, 'host-1');
     return data;

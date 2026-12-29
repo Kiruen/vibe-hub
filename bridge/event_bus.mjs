@@ -35,6 +35,22 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
   const sseClients = new Set();
   const recent = [];
   let seq = 0;
+  let jsonlDirReady = false;
+  let jsonlBytes = -1;
+  const heartbeatTimer = setInterval(() => {
+    for (const res of sseClients) {
+      try {
+        if (res.destroyed || res.writableEnded) {
+          sseClients.delete(res);
+          continue;
+        }
+        res.write(': ping\n\n');
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }, 30_000);
+  heartbeatTimer.unref?.();
 
   let config = loadConfig();
   const stats = {
@@ -93,12 +109,16 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
     return getState();
   }
 
-  function rotateIfNeeded() {
+  function rotateIfNeeded(addBytes = 0) {
     try {
-      if (!existsSync(jsonlPath)) return;
-      const st = statSync(jsonlPath);
-      if (st.size > 20 * 1024 * 1024) {
+      if (jsonlBytes < 0) {
+        jsonlBytes = existsSync(jsonlPath) ? statSync(jsonlPath).size : 0;
+      }
+      if (jsonlBytes + addBytes > 20 * 1024 * 1024 && existsSync(jsonlPath)) {
+        try { if (existsSync(`${jsonlPath}.2`)) renameSync(`${jsonlPath}.2`, `${jsonlPath}.3`); } catch {}
+        try { if (existsSync(`${jsonlPath}.1`)) renameSync(`${jsonlPath}.1`, `${jsonlPath}.2`); } catch {}
         renameSync(jsonlPath, `${jsonlPath}.1`);
+        jsonlBytes = 0;
       }
     } catch {}
   }
@@ -182,11 +202,20 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
     // 1. Append to JSONL file (CapClip file sniffer / tailer)
     if (config.jsonlEnabled || force) {
       try {
-        mkdirSync(dirname(jsonlPath), { recursive: true });
-        rotateIfNeeded();
-        appendFileSync(jsonlPath, `${JSON.stringify(event)}\n`, 'utf8');
+        if (!jsonlDirReady) {
+          mkdirSync(dirname(jsonlPath), { recursive: true });
+          jsonlDirReady = true;
+        }
+        const line = `${JSON.stringify(event)}\n`;
+        const lineBytes = Buffer.byteLength(line, 'utf8');
+        rotateIfNeeded(lineBytes);
+        appendFileSync(jsonlPath, line, 'utf8');
+        jsonlBytes = Math.max(0, jsonlBytes) + lineBytes;
         stats.jsonlWritten++;
-      } catch {}
+      } catch {
+        jsonlDirReady = false;
+        jsonlBytes = -1;
+      }
     }
 
     // 2. Broadcast to live SSE subscribers

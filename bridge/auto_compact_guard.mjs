@@ -1,5 +1,18 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
+
+function writeFileAtomic(filePath, content) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${randomBytes(3).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, content, 'utf8');
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
+}
 
 export const GUARD_SCRIPT_RELATIVE = 'scripts/block-auto-compact.mjs';
 export const GUARD_STATE_FILE = 'auto_compact_guard.json';
@@ -100,8 +113,12 @@ export function createAutoCompactGuardManager({ codexHome, nodePath = process.ex
 
   function ensureHookInstalled() {
     mkdirSync(dirname(scriptPath), { recursive: true });
-    if (!existsSync(scriptPath)) {
-      writeFileSync(scriptPath, GUARD_SCRIPT_SOURCE, 'utf8');
+    let existingScript = '';
+    try {
+      if (existsSync(scriptPath)) existingScript = readFileSync(scriptPath, 'utf8');
+    } catch {}
+    if (existingScript !== GUARD_SCRIPT_SOURCE) {
+      writeFileAtomic(scriptPath, GUARD_SCRIPT_SOURCE);
     }
     const hooksJson = readJsonSafe(hooksPath, { hooks: {} });
     if (!hooksJson.hooks || typeof hooksJson.hooks !== 'object') {
@@ -121,8 +138,7 @@ export function createAutoCompactGuardManager({ codexHome, nodePath = process.ex
         ],
       });
       hooksJson.hooks.PreCompact = list;
-      mkdirSync(dirname(hooksPath), { recursive: true });
-      writeFileSync(hooksPath, `${JSON.stringify(hooksJson, null, 2)}\n`, 'utf8');
+      writeFileAtomic(hooksPath, `${JSON.stringify(hooksJson, null, 2)}\n`);
     }
   }
 
@@ -131,12 +147,7 @@ export function createAutoCompactGuardManager({ codexHome, nodePath = process.ex
     if (blockAutoCompact) {
       ensureHookInstalled();
     }
-    mkdirSync(dirname(statePath), { recursive: true });
-    writeFileSync(
-      statePath,
-      `${JSON.stringify({ blockAutoCompact }, null, 2)}\n`,
-      'utf8',
-    );
+    writeFileAtomic(statePath, `${JSON.stringify({ blockAutoCompact }, null, 2)}\n`);
     return getStatus();
   }
 

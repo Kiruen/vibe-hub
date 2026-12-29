@@ -225,15 +225,17 @@ export function readCodexRelayConfig(codexHome) {
         const kv = line.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
         if (!kv) continue;
         const key = kv[1];
-        let val = kv[2].trim();
+        let val = stripTomlInlineComment(kv[2]);
         const quoted = val.match(/^(['"])(.*)\1$/);
         if (quoted) val = quoted[2];
         if (!section && key === 'model_provider') {
           providerName = val;
         } else if (section.startsWith('model_providers.')) {
-          const pName = section.slice('model_providers.'.length).replace(/^['"]|['"]$/g, '');
-          providers[pName] ||= {};
-          providers[pName][key] = val;
+          const pName = parseExactProviderName(section);
+          if (pName) {
+            providers[pName] ||= {};
+            providers[pName][key] = val;
+          }
         }
       }
       const chosen = providers[providerName] || Object.values(providers)[0] || {};
@@ -245,6 +247,30 @@ export function readCodexRelayConfig(codexHome) {
   } catch {}
 
   return { hasOAuthToken, apiKey, baseUrl, providerName };
+}
+
+function stripTomlInlineComment(raw) {
+  let quote = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') i++;
+      else if (ch === quote) quote = '';
+    } else {
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '#') return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
+function parseExactProviderName(section) {
+  if (!section.startsWith('model_providers.')) return null;
+  const rest = section.slice('model_providers.'.length).trim();
+  const quoted = rest.match(/^(['"])([^'"]+)\1$/);
+  if (quoted) return quoted[2];
+  if (rest.includes('.')) return null; // skip sub-tables like model_providers.foo.http_headers
+  return rest || null;
 }
 
 function deriveSub2ApiUsageUrl(rawUrl) {
@@ -592,10 +618,12 @@ export async function sendCapclipNotify({
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let ackTimer = null;
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (ackTimer) clearTimeout(ackTimer);
       try {
         ws.close();
       } catch {}
@@ -612,16 +640,24 @@ export async function sendCapclipNotify({
       finish(new Error(`Capclip 推送失败: ${err?.message || err}`));
     });
 
+    ws.once('close', () => {
+      finish(new Error('Capclip 连接已关闭'));
+    });
+
     ws.on('open', () => {
-      ws.send(JSON.stringify({
-        type: 'hello',
-        v: 1,
-        group_id: gid,
-        client_id: String(clientId || 'vibe-hub-bridge'),
-        last_seq: 0,
-        receive_history: false,
-        ...(userId ? { user_id: String(userId) } : {}),
-      }));
+      try {
+        ws.send(JSON.stringify({
+          type: 'hello',
+          v: 1,
+          group_id: gid,
+          client_id: String(clientId || 'vibe-hub-bridge'),
+          last_seq: 0,
+          receive_history: false,
+          ...(userId ? { user_id: String(userId) } : {}),
+        }));
+      } catch (err) {
+        finish(new Error(`Capclip 发送失败: ${err?.message || err}`));
+      }
     });
 
     ws.on('message', (raw) => {
@@ -633,16 +669,21 @@ export async function sendCapclipNotify({
       }
       if (msg.type === 'welcome') {
         const ts = Date.now();
-        ws.send(JSON.stringify({
-          type: 'event',
-          event: {
-            kind: 'notify',
-            ts,
-            payload,
-          },
-        }));
+        try {
+          ws.send(JSON.stringify({
+            type: 'event',
+            event: {
+              kind: 'notify',
+              ts,
+              payload,
+            },
+          }));
+        } catch (err) {
+          finish(new Error(`Capclip 发送失败: ${err?.message || err}`));
+          return;
+        }
         // Give the server a brief tick to persist and broadcast before closing.
-        setTimeout(() => {
+        ackTimer = setTimeout(() => {
           finish(null, { ok: true, endpoint, groupId: gid, ts, payload });
         }, 120);
       } else if (msg.type === 'error') {
@@ -680,10 +721,47 @@ export function isInTimeWindow(nowMs, startStr, endStr) {
 /**
  * Safe regex compile with length bound to avoid crashing or trivial ReDoS.
  */
+function isLikelyReDoS(pattern) {
+  let inClass = false;
+  let escaped = false;
+  const groupStack = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\') { escaped = true; continue; }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === '(') {
+      groupStack.push({ hasQuant: false });
+      continue;
+    }
+    if (ch === ')') {
+      const grp = groupStack.pop();
+      if (!grp) continue;
+      const next = pattern[i + 1];
+      const isQuantified = next === '+' || next === '*' || (next === '{' && /^\{\d*,?\d*\}/.test(pattern.slice(i + 1)));
+      if (isQuantified && grp.hasQuant) return true;
+      if (isQuantified && groupStack.length) groupStack[groupStack.length - 1].hasQuant = true;
+      if (grp.hasQuant && groupStack.length) groupStack[groupStack.length - 1].hasQuant = true;
+      continue;
+    }
+    if (ch === '+' || ch === '*') {
+      if (groupStack.length) groupStack[groupStack.length - 1].hasQuant = true;
+    } else if (ch === '{' && /^\{\d+,\d*\}/.test(pattern.slice(i))) {
+      if (groupStack.length) groupStack[groupStack.length - 1].hasQuant = true;
+    }
+  }
+  return false;
+}
+
 export function compileSafeRegex(pattern, flags = 'i') {
   const p = String(pattern || '');
   if (!p) return null;
   if (p.length > 500) throw new Error('正则表达式过长（上限 500 字符）');
+  if (isLikelyReDoS(p)) throw new Error('正则表达式存在嵌套量词风险（可能导致回溯卡死）');
   const safeFlags = [...new Set(String(flags || '').replace(/[^gimsu]/g, ''))].join('');
   return new RegExp(p, safeFlags);
 }

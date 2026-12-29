@@ -15,6 +15,8 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
   bool _loading = true;
   bool _saving = false;
   bool _testing = false;
+  bool _obscureSecret = true;
+  int _loadSeq = 0;
   String? _error;
 
   Map<String, dynamic> _config = {};
@@ -40,19 +42,35 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
   @override
   void initState() {
     super.initState();
+    widget.client.addListener(_onClientChanged);
+    _autoSelectHostIfNeeded(initial: true);
+  }
+
+  void _onClientChanged() {
+    if (!mounted) return;
+    _autoSelectHostIfNeeded(initial: false);
+  }
+
+  void _autoSelectHostIfNeeded({required bool initial}) {
     final hosts = widget.client.hostList;
-    if (hosts.isNotEmpty) {
-      _selectedHostId = hosts
-          .firstWhere((h) => h.online, orElse: () => hosts.first)
-          .id;
-      _load();
-    } else {
+    if (_selectedHostId.isEmpty && hosts.isNotEmpty) {
+      final picked = hosts.firstWhere((h) => h.online, orElse: () => hosts.first).id;
+      if (initial) {
+        _selectedHostId = picked;
+      } else {
+        setState(() => _selectedHostId = picked);
+      }
+      _load(syncControllers: true);
+    } else if (initial) {
       _loading = false;
+    } else {
+      setState(() {});
     }
   }
 
   @override
   void dispose() {
+    widget.client.removeListener(_onClientChanged);
     _webhookUrlCtrl.dispose();
     _webhookSecretCtrl.dispose();
     super.dispose();
@@ -69,7 +87,7 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
       ));
   }
 
-  void _applyState(Map<String, dynamic> res) {
+  void _applyState(Map<String, dynamic> res, {bool syncControllers = false}) {
     final cfg = res['config'] is Map
         ? Map<String, dynamic>.from(res['config'] as Map)
         : <String, dynamic>{};
@@ -87,24 +105,34 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
       _jsonlPath = (res['jsonlPath'] ?? '').toString();
       _pollUrl = (res['pollUrl'] ?? '').toString();
       _sseUrl = (res['sseUrl'] ?? '').toString();
-      _webhookUrlCtrl.text = (cfg['webhookUrl'] ?? '').toString();
-      _webhookSecretCtrl.text = (cfg['webhookSecret'] ?? '').toString();
+      if (syncControllers) {
+        _webhookUrlCtrl.text = (cfg['webhookUrl'] ?? '').toString();
+        _webhookSecretCtrl.text = (cfg['webhookSecret'] ?? '').toString();
+      }
       _loading = false;
       _error = null;
     });
   }
 
-  Future<void> _load() async {
-    if (_selectedHostId.isEmpty) return;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _load({bool silent = false, bool syncControllers = false}) async {
+    final hid = _selectedHostId;
+    if (hid.isEmpty) return;
+    final seq = ++_loadSeq;
+    if (!silent) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
-      final res = await widget.client.getEventsConfig(_selectedHostId);
-      if (mounted) _applyState(res);
+      final res = await widget.client.getEventsConfig(hid);
+      if (!mounted || seq != _loadSeq || hid != _selectedHostId) return;
+      _applyState(res, syncControllers: syncControllers);
     } catch (e) {
-      if (mounted) {
+      if (!mounted || seq != _loadSeq || hid != _selectedHostId) return;
+      if (silent) {
+        _toast('刷新失败: ${e.toString().replaceFirst('Exception: ', '')}');
+      } else {
         setState(() {
           _loading = false;
           _error = e.toString().replaceFirst('Exception: ', '');
@@ -113,25 +141,35 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
     }
   }
 
-  Future<void> _patchConfig(Map<String, dynamic> patch) async {
-    if (_selectedHostId.isEmpty) return;
+  Future<bool> _patchConfig(
+    Map<String, dynamic> patch, {
+    bool syncControllers = false,
+  }) async {
+    final hid = _selectedHostId;
+    if (hid.isEmpty || _saving) return false;
+    final seq = ++_loadSeq;
     setState(() => _saving = true);
     try {
-      final res = await widget.client.setEventsConfig(_selectedHostId, patch);
-      if (mounted) {
-        _applyState(res);
-        setState(() => _saving = false);
+      final res = await widget.client.setEventsConfig(hid, patch);
+      if (!mounted || seq != _loadSeq || hid != _selectedHostId) {
+        if (mounted) setState(() => _saving = false);
+        return false;
       }
+      _applyState(res, syncControllers: syncControllers);
+      setState(() => _saving = false);
+      return true;
     } catch (e) {
       if (mounted) {
         setState(() => _saving = false);
         _toast('保存失败: ${e.toString().replaceFirst('Exception: ', '')}');
       }
+      return false;
     }
   }
 
   Future<void> _sendTest() async {
     if (_selectedHostId.isEmpty || _testing) return;
+    HapticFeedback.selectionClick();
     setState(() => _testing = true);
     try {
       final res = await widget.client.sendTestEvent(_selectedHostId);
@@ -143,7 +181,7 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
             : ' · Webhook 失败 (${wh['error'] ?? wh['status']})';
       }
       _toast(msg);
-      await _load();
+      await _load(silent: true);
     } catch (e) {
       _toast('测试失败: ${e.toString().replaceFirst('Exception: ', '')}');
     } finally {
@@ -177,25 +215,33 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
   }
 
   Widget _copyRow(String title, String value, IconData icon) {
+    final hasValue = value.isNotEmpty;
     return ListTile(
       dense: true,
       leading: Icon(icon, color: const Color(0xFF60A5FA), size: 19),
       title: Text(title,
           style: const TextStyle(color: Colors.white, fontSize: 13.5)),
       subtitle: Text(
-        value.isEmpty ? '—' : value,
+        hasValue ? value : '—',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(
             color: Color(0xFF9CA3AF), fontSize: 11.5, fontFamily: 'monospace'),
       ),
-      trailing: const Icon(Icons.copy_rounded,
-          color: Color(0xFF9CA3AF), size: 16),
-      onTap: () {
-        if (value.isEmpty) return;
-        Clipboard.setData(ClipboardData(text: value));
-        _toast('已复制 $title');
-      },
+      trailing: hasValue
+          ? const Icon(Icons.copy_rounded, color: Color(0xFF9CA3AF), size: 16)
+          : null,
+      onTap: hasValue
+          ? () async {
+              HapticFeedback.selectionClick();
+              try {
+                await Clipboard.setData(ClipboardData(text: value));
+                _toast('已复制 $title');
+              } catch (e) {
+                _toast('复制失败: $e');
+              }
+            }
+          : null,
     );
   }
 
@@ -222,7 +268,7 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
         actions: [
           IconButton(
             tooltip: '刷新状态',
-            onPressed: _load,
+            onPressed: _loading || _selectedHostId.isEmpty ? null : () => _load(),
             icon: const Icon(Icons.refresh_rounded, color: Color(0xFFA1A1AA)),
           ),
         ],
@@ -251,15 +297,39 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
                       backgroundColor: const Color(0xFF1A1A1F),
                       side: BorderSide.none,
                       onSelected: (_) {
+                        if (h.id == _selectedHostId) return;
                         setState(() => _selectedHostId = h.id);
-                        _load();
+                        _load(syncControllers: true);
                       },
                     ),
                   );
                 }).toList(),
               ),
             ),
-          if (_loading)
+          if (_selectedHostId.isEmpty && !_loading)
+            Padding(
+              padding: const EdgeInsets.all(32),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.cloud_off_rounded,
+                      color: Color(0xFF71717A), size: 36),
+                  const SizedBox(height: 10),
+                  const Text(
+                    '暂未检测到已连接主机，连接后将自动加载事件配置',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 13.5),
+                  ),
+                  const SizedBox(height: 14),
+                  OutlinedButton.icon(
+                    onPressed: () => _autoSelectHostIfNeeded(initial: false),
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('重试连接'),
+                  ),
+                ],
+              ),
+            )
+          else if (_loading)
             const Padding(
               padding: EdgeInsets.all(48),
               child: Center(
@@ -270,10 +340,25 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
           else if (_error != null)
             Padding(
               padding: const EdgeInsets.all(20),
-              child: Text(
-                '无法读取主机事件配置：$_error',
-                style:
-                    const TextStyle(color: Color(0xFFF87171), fontSize: 13.5),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '无法读取主机事件配置：$_error',
+                    style: const TextStyle(
+                        color: Color(0xFFF87171), fontSize: 13.5),
+                  ),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: () => _load(syncControllers: true),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF60A5FA),
+                      side: const BorderSide(color: Color(0xFF60A5FA)),
+                    ),
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('重试'),
+                  ),
+                ],
               ),
             )
           else ...[
@@ -289,19 +374,31 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
                     '对话有任何实质性动静时自动产生完整上下文事件，供 CapClip 嗅探与 CapRecord 归档处理',
                     style: TextStyle(color: Color(0xFF71717A), fontSize: 12),
                   ),
-                  onChanged: (v) => _patchConfig({'enabled': v}),
+                  onChanged: _saving
+                      ? null
+                      : (v) {
+                          HapticFeedback.selectionClick();
+                          _patchConfig({'enabled': v});
+                        },
                 ),
                 const Divider(color: Color(0xFF232328), height: 1),
                 Padding(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      _statPill('累计产生', '${_stats['totalEmitted'] ?? 0}'),
-                      _statPill('JSONL 落盘', '${_stats['jsonlWritten'] ?? 0}'),
-                      _statPill('Webhook 成功', '${_stats['webhookSent'] ?? 0}'),
-                      _statPill('SSE 订阅', '${_stats['sseClients'] ?? 0}'),
+                      Expanded(
+                          child: _statPill(
+                              '累计产生', '${_stats['totalEmitted'] ?? 0}')),
+                      Expanded(
+                          child: _statPill(
+                              'JSONL 落盘', '${_stats['jsonlWritten'] ?? 0}')),
+                      Expanded(
+                          child: _statPill(
+                              'Webhook', '${_stats['webhookSent'] ?? 0}')),
+                      Expanded(
+                          child: _statPill(
+                              'SSE 订阅', '${_stats['sseClients'] ?? 0}')),
                     ],
                   ),
                 ),
@@ -319,7 +416,12 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
                     '每条事件追加一行完整 JSON，CapClip 可直接监听文件变化',
                     style: TextStyle(color: Color(0xFF71717A), fontSize: 12),
                   ),
-                  onChanged: (v) => _patchConfig({'jsonlEnabled': v}),
+                  onChanged: _saving
+                      ? null
+                      : (v) {
+                          HapticFeedback.selectionClick();
+                          _patchConfig({'jsonlEnabled': v});
+                        },
                 ),
                 const Divider(color: Color(0xFF232328), height: 1),
                 _copyRow('JSONL 文件路径', _jsonlPath, Icons.description_outlined),
@@ -350,7 +452,12 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
                       fontSize: 12,
                     ),
                   ),
-                  onChanged: (v) => _patchConfig({'webhookEnabled': v}),
+                  onChanged: _saving
+                      ? null
+                      : (v) {
+                          HapticFeedback.selectionClick();
+                          _patchConfig({'webhookEnabled': v});
+                        },
                 ),
                 const Divider(color: Color(0xFF232328), height: 1),
                 Padding(
@@ -381,7 +488,7 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
                       const SizedBox(height: 10),
                       TextField(
                         controller: _webhookSecretCtrl,
-                        obscureText: true,
+                        obscureText: _obscureSecret,
                         style: const TextStyle(
                             color: Colors.white,
                             fontSize: 13,
@@ -390,6 +497,18 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
                           labelText: '可选密钥 (Bearer / X-Hub-Secret)',
                           labelStyle: const TextStyle(
                               color: Color(0xFF8E8E93), fontSize: 12.5),
+                          suffixIcon: IconButton(
+                            tooltip: _obscureSecret ? '显示密钥' : '隐藏密钥',
+                            icon: Icon(
+                              _obscureSecret
+                                  ? Icons.visibility_off_outlined
+                                  : Icons.visibility_outlined,
+                              size: 18,
+                              color: const Color(0xFF8E8E93),
+                            ),
+                            onPressed: () => setState(
+                                () => _obscureSecret = !_obscureSecret),
+                          ),
                           filled: true,
                           fillColor: const Color(0xFF1C1C20),
                           border: OutlineInputBorder(
@@ -406,12 +525,26 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
                               onPressed: _saving
                                   ? null
                                   : () async {
-                                      await _patchConfig({
-                                        'webhookUrl': _webhookUrlCtrl.text,
-                                        'webhookSecret':
-                                            _webhookSecretCtrl.text,
-                                      });
-                                      _toast('Webhook 配置已保存');
+                                      HapticFeedback.selectionClick();
+                                      final url = _webhookUrlCtrl.text.trim();
+                                      final secret =
+                                          _webhookSecretCtrl.text.trim();
+                                      if (url.isNotEmpty) {
+                                        final uri = Uri.tryParse(url);
+                                        if (uri == null ||
+                                            (uri.scheme != 'http' &&
+                                                uri.scheme != 'https') ||
+                                            uri.host.isEmpty) {
+                                          _toast(
+                                              'Webhook URL 无效，请输入 http(s):// 地址');
+                                          return;
+                                        }
+                                      }
+                                      final ok = await _patchConfig({
+                                        'webhookUrl': url,
+                                        'webhookSecret': secret,
+                                      }, syncControllers: true);
+                                      if (ok) _toast('Webhook 配置已保存');
                                     },
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: const Color(0xFF2563EB),
@@ -448,26 +581,27 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
             _sectionTitle('触发事件类型'),
             _card(
               children: [
-                for (int i = 0; i < _eventLabels.length; i++) ...[
+                for (final (i, entry) in _eventLabels.entries.indexed) ...[
                   if (i > 0) const Divider(color: Color(0xFF232328), height: 1),
-                  Builder(builder: (_) {
-                    final entry = _eventLabels.entries.elementAt(i);
-                    final isOn = eventTypes[entry.key] != false;
-                    return SwitchListTile(
-                      dense: true,
-                      value: isOn,
-                      activeColor: const Color(0xFF60A5FA),
-                      title: Text(entry.value.$1,
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 13.5)),
-                      subtitle: Text(entry.value.$2,
-                          style: const TextStyle(
-                              color: Color(0xFF71717A), fontSize: 11.5)),
-                      onChanged: (v) => _patchConfig({
-                        'eventTypes': {entry.key: v},
-                      }),
-                    );
-                  }),
+                  SwitchListTile(
+                    dense: true,
+                    value: eventTypes[entry.key] != false,
+                    activeColor: const Color(0xFF60A5FA),
+                    title: Text(entry.value.$1,
+                        style: const TextStyle(
+                            color: Colors.white, fontSize: 13.5)),
+                    subtitle: Text(entry.value.$2,
+                        style: const TextStyle(
+                            color: Color(0xFF71717A), fontSize: 11.5)),
+                    onChanged: _saving
+                        ? null
+                        : (v) {
+                            HapticFeedback.selectionClick();
+                            _patchConfig({
+                              'eventTypes': {entry.key: v},
+                            });
+                          },
+                  ),
                 ],
               ],
             ),
@@ -542,12 +676,16 @@ class _EventsSettingsScreenState extends State<EventsSettingsScreen> {
     return Column(
       children: [
         Text(val,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(
                 color: Colors.white,
                 fontSize: 15,
                 fontWeight: FontWeight.w700)),
         const SizedBox(height: 2),
         Text(label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(color: Color(0xFF71717A), fontSize: 11)),
       ],
     );

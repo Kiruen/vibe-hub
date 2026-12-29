@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 const FALLBACK_MODELS = [
   { slug: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
@@ -115,6 +115,8 @@ export function createAntigravityProvider({
   killProcess = null,
   idleMs = 180_000,
   backgroundIdleMs = 10 * 60_000,
+  skipPermissions = process.env.VIBEHUB_AGY_SKIP_PERMISSIONS !== '0',
+  directPort = Number(process.env.DIRECT_PORT || 17880),
 } = {}) {
   const terminateChild =
     typeof killProcess === 'function'
@@ -128,25 +130,37 @@ export function createAntigravityProvider({
   const activeProcs = new Map(); // threadId -> ChildProcess
   const threadConvMap = new Map(); // threadId -> agy conversationId
 
-  function findBinary() {
-    const candidates = [
-      process.env.AGY_BIN,
-      join(homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
-      'agy',
-    ].filter(Boolean);
-    for (const c of candidates) {
-      if (c === 'agy' || existsSync(c)) return c;
+  function findBinaryOnPath(name) {
+    const pathEnv = process.env.PATH || process.env.Path || '';
+    const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+    for (const dir of pathEnv.split(delimiter)) {
+      if (!dir) continue;
+      for (const ext of exts) {
+        const candidate = join(dir, `${name}${ext}`);
+        if (existsSync(candidate)) return candidate;
+      }
     }
     return '';
   }
 
+  function findBinary() {
+    const candidates = [
+      process.env.AGY_BIN,
+      join(homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (existsSync(c)) return c;
+    }
+    return findBinaryOnPath('agy');
+  }
+
   function isAvailable() {
-    const bin = findBinary();
-    return Boolean(bin && (bin !== 'agy' || process.platform !== 'win32'));
+    return Boolean(findBinary());
   }
 
   async function listModels(force = false) {
-    if (!force && cachedModels && Date.now() - cachedAt < 600_000) {
+    const ttl = cachedLoggedIn ? 600_000 : 60_000;
+    if (!force && cachedModels && Date.now() - cachedAt < ttl) {
       return {
         available: isAvailable(),
         loggedIn: cachedLoggedIn,
@@ -244,7 +258,8 @@ export function createAntigravityProvider({
       ? `${handoffContext}\n\n[Current User Message]:\n${text}`
       : text;
 
-    const args = ['--output-format', 'stream-json', '--dangerously-skip-permissions'];
+    const args = ['--output-format', 'stream-json'];
+    if (skipPermissions) args.push('--dangerously-skip-permissions');
     const norm = normalizeAgyModelAndEffort(model, effort);
     if (norm.model) args.push('--model', norm.model);
     if (norm.effort) args.push('--effort', norm.effort);
@@ -301,6 +316,8 @@ export function createAntigravityProvider({
             ev.step_update?.conversation_id ||
             ev.result?.conversation_id;
           if (cid) {
+            threadConvMap.delete(threadId);
+            if (threadConvMap.size >= 1000) threadConvMap.delete(threadConvMap.keys().next().value);
             threadConvMap.set(threadId, String(cid));
           }
           // Stream live thinking & tool execution steps from agy step_update events
@@ -472,7 +489,7 @@ export function createAntigravityProvider({
 
       child.stderr.on('data', (chunk) => {
         const s = chunk.toString('utf8');
-        stderrText += s;
+        stderrText = (stderrText + s).slice(-16_384);
         if (!waitingForBackground && /root agent idle;\s*waiting for \d+ background task\(s\) to finish/i.test(stderrText.slice(-1024))) {
           waitingForBackground = true;
           const notice = '\n正在等待 Antigravity 后台任务完成，请稍候。\n';
@@ -503,9 +520,10 @@ export function createAntigravityProvider({
           const msg = operation.stopReason || stderrText.trim() || `Antigravity 退出码 ${code}`;
           if (/sign in|authentication required/i.test(msg)) {
             cachedLoggedIn = false;
-            reject(new Error('当前主机 Antigravity CLI 尚未登录，请打开主机管理页 http://127.0.0.1:17880/ 点「登录 Antigravity」'));
+            reject(new Error(`当前主机 Antigravity CLI 尚未登录，请打开主机管理页 http://127.0.0.1:${directPort}/ 点「登录 Antigravity」`));
           } else {
-            reject(new Error(msg.slice(0, 260)));
+            const retrySafe = !operation.stopReason && !fullReply && !fullThinking && isTransientAgyError(msg);
+            reject(Object.assign(new Error(msg.slice(0, 260)), { retrySafe }));
           }
           return;
         }
@@ -546,7 +564,7 @@ export function createAntigravityProvider({
           .filter((l) => l && !/^fetching/i.test(l) && !/^error:/i.test(l));
         resolve({
           available: true,
-          loggedIn: !err || lines.length > 0,
+          loggedIn: !err,
           lines: lines.slice(0, 12),
         });
       });

@@ -1,4 +1,5 @@
 import { Worker, parentPort, workerData } from 'node:worker_threads';
+import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { toMobileItem } from './presentation.mjs';
@@ -17,22 +18,34 @@ export function recall(home, ids, text, catalog = null, mode = 'lexical') {
     w.on('message', ({ id, hits, status }) => {
       const p = pending.get(id);
       if (!p) return;
+      clearTimeout(p.timer);
       pending.delete(id);
       if (hits) p.resolve({ hits, status });
       else p.reject(Error('历史读取失败'));
     });
-    w.on('error', () => {});
+    w.on('error', (err) => {
+      try { console.error('[recall] worker error:', err?.message || err); } catch {}
+    });
     w.on('exit', () => {
       if (worker !== w) return;
       worker = null;
-      for (const p of pending.values()) p.reject(Error('历史检索退出'));
+      for (const p of pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(Error('历史检索退出'));
+      }
       pending.clear();
     });
     w.unref();
   }
   const id = ++serial;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!pending.has(id)) return;
+      pending.delete(id);
+      reject(Error('历史检索超时'));
+    }, 15_000);
+    timer.unref?.();
+    pending.set(id, { resolve, reject, timer });
     worker.postMessage({ id, ids, query, catalog, mode });
   });
 }
@@ -40,7 +53,7 @@ export function recall(home, ids, text, catalog = null, mode = 'lexical') {
 export function locate(rows, allowed, query) {
   const q = query.toLowerCase().trim();
   const parts = [...new Set(q.match(/[a-z0-9]+|[\u3400-\u9fff]+/g)?.flatMap(s =>
-    /^[a-z0-9]+$/.test(s) ? [s] : Array.from({length:s.length-1}, (_,i)=>s.slice(i,i+2))) || [])];
+    /^[a-z0-9]+$/.test(s) || s.length === 1 ? [s] : Array.from({length:s.length-1}, (_,i)=>s.slice(i,i+2))) || [])];
   if (!parts.length) return [];
   const best = new Map();
   for (const row of rows) {
@@ -75,11 +88,28 @@ export function locate(rows, allowed, query) {
 }
 
 if (parentPort && workerData?.home) {
-  const db = new DatabaseSync(join(workerData.home,'thread_history_1.sqlite'),{readOnly:true,timeout:1200});
-  const stmt=db.prepare("SELECT thread_id, rollout_ordinal, item_json FROM thread_items WHERE item_type IN ('userMessage','agentMessage') ORDER BY rowid DESC");
-  const t3=createT3Store(undefined,()=>{});
+  const historyPath = join(workerData.home, 'thread_history_1.sqlite');
+  let db = null;
+  let stmt = null;
+  const openHistory = () => {
+    if (stmt || !existsSync(historyPath)) return;
+    try {
+      db = new DatabaseSync(historyPath, { readOnly: true, timeout: 1200 });
+      stmt = db.prepare("SELECT thread_id, rollout_ordinal, item_json FROM thread_items WHERE item_type IN ('userMessage','agentMessage') ORDER BY rowid DESC");
+    } catch {
+      try { db?.close(); } catch {}
+      db = null;
+      stmt = null;
+    }
+  };
+  const t3=createT3Store(workerData.t3UserDataDir || undefined,()=>{});
   let rows=[], refreshed=0;
   let semantic, semanticRefreshed=0;
+  parentPort.on('close', () => {
+    try { semantic?.close?.(); } catch {}
+    try { t3.close?.(); } catch {}
+    try { db?.close(); } catch {}
+  });
   function collect(id,item,ordinal) {
     if (!item?.text || !item.id || !['user','assistant'].includes(item.kind)) return;
     rows.push({threadId:id,itemId:item.id,kind:item.kind,ordinal,text:item.text,lower:item.text.toLowerCase()});
@@ -92,8 +122,11 @@ if (parentPort && workerData?.home) {
       }
       if(Date.now()-refreshed>60000){
         rows=[];
-        for(const r of stmt.iterate()){
-          try{collect(r.thread_id,toMobileItem(JSON.parse(r.item_json)),r.rollout_ordinal);}catch{}
+        openHistory();
+        if (stmt) {
+          for(const r of stmt.iterate()){
+            try{collect(r.thread_id,toMobileItem(JSON.parse(r.item_json)),r.rollout_ordinal);}catch{}
+          }
         }
         for(const t of t3.listThreads()){
           try{
@@ -106,7 +139,7 @@ if (parentPort && workerData?.home) {
       if (mode !== 'lexical') {
         semantic ??= new SemanticIndex(workerData.home);
         if (Date.now()-semanticRefreshed>60000 && !semantic.running) {
-          semantic.update(semanticRows(catalog,rows));
+          semantic.update(semanticRows(Array.isArray(catalog) ? catalog : [],rows));
           semanticRefreshed=Date.now();
         }
         semantic.resume();

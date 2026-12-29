@@ -29,6 +29,8 @@ export async function readT3DesktopDraft(threadId, source = process.env.VIBEHUB_
   try {
     // Read a private snapshot. Opening the live database would compete with Chromium's lock.
     const before = await filesWithVersions(source);
+    const totalBytes = before.reduce((sum, f) => sum + (f.size || 0), 0);
+    if (totalBytes > 256 * 1024 * 1024) throw new Error('T3 本地存储超出快照上限');
     await Promise.all(before.map(({ name }) => copyFile(join(source, name), join(snapshot, name))));
     if (JSON.stringify(before) !== JSON.stringify(await filesWithVersions(source))) {
       throw new Error('T3 正在保存草稿，请重试');
@@ -41,7 +43,9 @@ export async function readT3DesktopDraft(threadId, source = process.env.VIBEHUB_
         if (!storageKey.startsWith('_t3code://') || !storageKey.endsWith(`\0\x01${draftStorageKey}`)) continue;
         const raw = await db.get(key);
         if (raw?.[0] !== 0 && raw?.[0] !== 1) throw new Error('不支持的 T3 草稿编码');
-        const json = raw.subarray(1).toString(raw[0] === 0 ? 'utf16le' : 'latin1');
+        const payload = raw.subarray(1);
+        if (raw[0] === 0 && payload.length % 2 !== 0) throw new Error('T3 草稿 UTF-16LE 数据长度异常');
+        const json = payload.toString(raw[0] === 0 ? 'utf16le' : 'latin1');
         return t3DraftText(JSON.parse(json), threadId);
       }
       return null;
@@ -49,6 +53,8 @@ export async function readT3DesktopDraft(threadId, source = process.env.VIBEHUB_
       await db.close();
     }
   } finally {
-    await rm(snapshot, { recursive: true, force: true });
+    try {
+      await rm(snapshot, { recursive: true, force: true });
+    } catch {}
   }
 }
