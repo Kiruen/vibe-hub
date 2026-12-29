@@ -216,3 +216,58 @@ test('t3_store listQueuedRuns picks running run as activeRunId, not newer queued
     cleanup();
   }
 });
+
+test('t3_store finds import:codex takeover threads via findThreadByNativeId and lists only started ones', () => {
+  const { dir, db, cleanup } = makeTempT3Db();
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_provider_threads (
+      thread_id TEXT,
+      provider TEXT,
+      payload_json TEXT
+    );
+  `);
+  const store = createT3Store(dir);
+  try {
+    const ts = '2026-12-29T10:00:00.000Z';
+    const nativeUntouched = 'codex-untouched-1';
+    const nativeStarted = 'codex-started-2';
+
+    // Untouched imported thread (no runs): hidden from listThreads, found by findThreadByNativeId.
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES (?, 'p1', 'Imported Untouched', 'codex', ?, ?, NULL, NULL, '{}')`).run(`import:codex:${nativeUntouched}`, ts, ts);
+    db.prepare(`INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 'codex', ?)`).run(
+      `import:codex:${nativeUntouched}`,
+      JSON.stringify({ nativeThreadRef: { driver: 'codex', nativeId: nativeUntouched } }),
+    );
+    // Non-import copy pointing to same native ID should lose to import:codex: canonical thread.
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('copy-uuid', 'p1', 'Copy Thread', 'codex', ?, ?, NULL, NULL, '{}')`).run(ts, '2026-12-29T11:00:00.000Z');
+    db.prepare(`INSERT INTO orchestration_v2_projection_provider_threads VALUES ('copy-uuid', 'codex', ?)`).run(
+      JSON.stringify({ nativeThreadRef: { driver: 'codex', nativeId: nativeUntouched } }),
+    );
+
+    // Imported thread with a T3 run: visible in listThreads and found by findThreadByNativeId.
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES (?, 'p1', 'Imported Started', 'codex', ?, ?, NULL, NULL, '{}')`).run(`import:codex:${nativeStarted}`, ts, ts);
+    db.prepare(`INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 'codex', ?)`).run(
+      `import:codex:${nativeStarted}`,
+      JSON.stringify({ nativeThreadRef: { driver: 'codex', nativeId: nativeStarted } }),
+    );
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('run-imp-1', ?, 'completed', ?, ?)`).run(`import:codex:${nativeStarted}`, ts, ts);
+
+    const listIds = store.listThreads().map((t) => t.id);
+    assert.ok(!listIds.includes(`t3:import:codex:${nativeUntouched}`));
+    assert.ok(listIds.includes(`t3:import:codex:${nativeStarted}`));
+
+    const foundUntouched = store.findThreadByNativeId(nativeUntouched);
+    assert.ok(foundUntouched);
+    assert.equal(foundUntouched.id, `t3:import:codex:${nativeUntouched}`);
+    assert.deepEqual(foundUntouched.nativeThreadIds, [nativeUntouched]);
+
+    const foundStarted = store.findThreadByNativeId(nativeStarted);
+    assert.ok(foundStarted);
+    assert.equal(foundStarted.id, `t3:import:codex:${nativeStarted}`);
+
+    assert.equal(store.findThreadByNativeId('non-existent-id'), null);
+  } finally {
+    store.close();
+    cleanup();
+  }
+});

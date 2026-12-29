@@ -73,6 +73,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let listStmt = null;
   let activeRunsStmt = null;
   let nativeThreadsStmt = null;
+  let findByNativeIdStmt = null;
   let threadStmt = null;
   let timelineStmt = null;
   let htmlRendersStmt = null;
@@ -154,7 +155,10 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         LEFT JOIN projection_projects p ON t.project_id = p.project_id
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL
-          AND t.thread_id NOT LIKE 'import:codex:%'
+          AND (
+            t.thread_id NOT LIKE 'import:codex:%'
+            OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id)
+          )
           AND t.thread_id NOT LIKE 'thread:subagent:%'
         ORDER BY CASE WHEN json_extract(t.payload_json, '$.pinnedAt') IS NOT NULL THEN 0 ELSE 1 END, activity_at DESC
         LIMIT 500
@@ -223,6 +227,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       listStmt = null;
       activeRunsStmt = null;
       nativeThreadsStmt = null;
+      findByNativeIdStmt = null;
       threadStmt = null;
       timelineStmt = null;
       htmlRendersStmt = null;
@@ -952,5 +957,53 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  return { listThreads, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
+  function findThreadByNativeId(nativeId) {
+    const clean = String(nativeId || '').trim();
+    if (!clean || !ensureDb()) return null;
+    try {
+      findByNativeIdStmt ??= db.prepare(`
+        SELECT t.thread_id, t.title, t.default_provider, p.title AS project_title, p.workspace_root AS workspace_root
+        FROM orchestration_v2_projection_provider_threads pt
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
+        LEFT JOIN projection_projects p ON p.project_id = t.project_id
+        WHERE pt.provider = 'codex'
+          AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = ?
+          AND t.deleted_at IS NULL
+          AND t.archived_at IS NULL
+        ORDER BY CASE WHEN t.thread_id LIKE 'import:codex:%' THEN 0 ELSE 1 END, t.updated_at DESC
+        LIMIT 1
+      `);
+      const row = findByNativeIdStmt.get(clean);
+      if (row) {
+        const rawId = String(row.thread_id);
+        return {
+          id: `t3:${rawId}`,
+          rawId,
+          nativeThreadIds: [clean],
+          title: String(row.title || 'T3 对话').slice(0, 300),
+          cwd: String(row.workspace_root || ''),
+          projectTitle: String(row.project_title || ''),
+          defaultProvider: String(row.default_provider || 'codex'),
+        };
+      }
+    } catch {} // Older T3 stores may not have provider thread projections.
+    try {
+      const importedId = `import:codex:${clean}`;
+      const row = threadStmt.get(importedId);
+      if (!row) return null;
+      return {
+        id: `t3:${importedId}`,
+        rawId: importedId,
+        nativeThreadIds: [clean],
+        title: String(row.title || 'T3 对话').slice(0, 300),
+        cwd: String(row.workspace_root || ''),
+        projectTitle: String(row.project_title || ''),
+        defaultProvider: String(row.default_provider || 'codex'),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return { listThreads, findThreadByNativeId, readThread, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
 }

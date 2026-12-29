@@ -1207,8 +1207,8 @@ function threadEntryEqual(a, b) {
     && a.provider === b.provider
     && a.forkedFrom?.threadId === b.forkedFrom?.threadId
     && a.forkedFrom?.itemId === b.forkedFrom?.itemId
-    && a.nativeThreadIds?.codex === b.nativeThreadIds?.codex
-    && a.nativeThreadIds?.antigravity === b.nativeThreadIds?.antigravity;
+    && (Array.isArray(a.nativeThreadIds) ? a.nativeThreadIds.join(',') : '') ===
+      (Array.isArray(b.nativeThreadIds) ? b.nativeThreadIds.join(',') : '');
 }
 
 function publishCatalog() {
@@ -2580,6 +2580,7 @@ async function handleRequest(method, params, source, clientWs) {
     }
     const row = getRow(rawId);
     const findOwned = () =>
+      t3Store.findThreadByNativeId?.(rawId) ||
       t3Store.listThreads().find((t) => Array.isArray(t.nativeThreadIds) && t.nativeThreadIds.includes(rawId));
     const existing = findOwned();
     if (existing) {
