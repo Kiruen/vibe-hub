@@ -112,9 +112,30 @@ List<AudioCase> scenarios() {
   return result;
 }
 
+const uiPrompts = [
+  '展开全部过程记录',
+  '折叠当前对话的非文字消息内容',
+  '现在折叠了吗',
+  '展开这个会话的非文字消息',
+  '帮我把当前对话的过程记录折叠起来',
+  '这个页面有哪些操作',
+  '让T3接管当前对话',
+  '取消',
+  '打开目录用量排行',
+  '刷新统计',
+  '播报模型排行',
+  '返回上一页',
+];
+
 void main() {
   final cases = [...probes, ...scenarios()];
   final dir = Directory('build/jarvis-audio')..createSync(recursive: true);
+  File('${dir.path}/ui-manifest.json').writeAsStringSync(
+    jsonEncode([
+      for (final (i, text) in uiPrompts.indexed)
+        {'id': 1000 + i, 'text': '贾维斯，$text。', 'pilot': false},
+    ]),
+  );
   File('${dir.path}/manifest.json').writeAsStringSync(
     jsonEncode([
       for (var i = 0; i < cases.length; i++)

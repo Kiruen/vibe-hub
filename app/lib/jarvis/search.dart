@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'package:lpinyin/lpinyin.dart';
 
 String clip(String s, int n) =>
     s.length <= n ? s : String.fromCharCodes(s.runes.take(n));
@@ -75,33 +76,96 @@ bool _nearTitle(String query, String title) {
   return edits + (query.length - i) + (title.length - j) <= 1;
 }
 
+// Only cache pronunciation, never a host list or past search result. Each
+// lookup still sees exactly the rows allowed by the current catalog scope.
+class _Reading {
+  static final _cache = <String, _Reading>{};
+  static final _han = RegExp(r'[\u3400-\u9fff]+');
+  static final _letters = RegExp(r'^[a-z]+$');
+  static final _retroflex = RegExp(r'^(zh|ch|sh)');
+  static final _nasal = RegExp(r'([aei]n)g$');
+  final String name;
+  final List<String> syllables;
+  late final String joined = syllables.join();
+  late final String delimited = ' ${syllables.join(" ")} ';
+
+  static String _convert(Match m) {
+    try {
+      return ' ${PinyinHelper.getPinyin(m[0]!)} ';
+    } on PinyinException {
+      return ' ${m[0]} ';
+    }
+  }
+
+  _Reading(this.name)
+    : syllables = name
+          .replaceAllMapped(_han, _convert)
+          .trim()
+          .split(RegExp(r'\s+'));
+
+  static _Reading of(String name) {
+    final hit = _cache[name];
+    if (hit != null) return hit;
+    if (_cache.length >= 2048) _cache.remove(_cache.keys.first);
+    return _cache[name] = _Reading(name);
+  }
+
+  static String _soft(String s) => s
+      .replaceFirstMapped(_retroflex, (m) => m[0]![0])
+      .replaceFirstMapped(_nasal, (m) => m[1]!);
+
+  // Full homophones > syllable-aligned fragment > one regional sound shift.
+  // Never allow a near match to change an identifier or version.
+  int match(_Reading title) {
+    if (_letters.hasMatch(name)) {
+      return name.length >= 6 && name == title.joined ? 3 : 0;
+    }
+    if (delimited == title.delimited) return 3;
+    if (syllables.length < 4) return 0;
+    if (title.delimited.contains(delimited) &&
+        !RegExp(r'[0-9]').hasMatch(title.name))
+      return 2;
+    if (syllables.length != title.syllables.length) return 0;
+    var changed = 0;
+    for (var i = 0; i < syllables.length; i++) {
+      final a = syllables[i], b = title.syllables[i];
+      if (a == b) continue;
+      if (++changed > 1 || _soft(a) != _soft(b)) return 0;
+    }
+    return 1;
+  }
+}
+
 class SearchIndex {
   final List<Entry> data;
   SearchIndex(this.data);
-  // Read-only fallback after literal matching. Never fuzz digits or pick
-  // between multiple titles, even when two hosts expose the same project.
-  static const _technicalTerms = {
-    '项梁': '向量',
-    '项量': '向量',
-    '所引': '索引',
-    '对列': '队列',
-    '首平': '首屏',
-    '镜象': '镜像',
-    '布署': '部署',
-    '帐单': '账单',
-    '帐户': '账户',
-  };
-  Entry? spokenTitle(String raw) {
+  List<Entry> spokenTitles(String raw, {bool near = true}) {
     final q = norm(topic(raw));
-    if (q.length < 4) return null;
-    var corrected = q;
-    for (final pair in _technicalTerms.entries) {
-      corrected = corrected.replaceAll(pair.key, pair.value);
+    if (q.length < 3 || q.length > 96) return [];
+    final key = _Reading.of(q);
+    var best = near ? 1 : 3;
+    final hits = <Entry>[];
+    for (final row in data) {
+      if (row.name.length < 3 ||
+          row.name.length > 160 ||
+          !_Reading._han.hasMatch(row.name))
+        continue;
+      final score = key.match(_Reading.of(row.name));
+      if (score < best) continue;
+      if (score > best) {
+        best = score;
+        hits.clear();
+      }
+      hits.add(row);
     }
-    if (corrected == q) return null;
-    final hits = data.where((row) => row.name == corrected).take(2).toList();
+    return hits;
+  }
+
+  Entry? spokenTitle(String raw) {
+    final hits = spokenTitles(raw);
     return hits.length == 1 ? hits.single : null;
   }
+
   late final _postings = _buildPostings();
   late final df = _postings.map((g, rows) => MapEntry(g, rows.length));
 

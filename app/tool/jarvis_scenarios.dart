@@ -365,6 +365,55 @@ class OutdoorSuite {
         isFalse,
       );
     });
+    scenario('full pinyin routes to a unique session', () async {
+      expect(await speak('打开会话li xian di tu'), '收到界面动作');
+      expect(c.pages.single.thread?.id, id(4));
+    });
+    scenario('homophone title reads the right file', () async {
+      expect(await speak('查看变更帐单导出'), contains('bill.rb'));
+      expect(c.sent, isEmpty);
+    });
+    scenario('discover and invoke a newly mounted action', () async {
+      var calls = 0;
+      final controls = JarvisControls.of(c);
+      controls.bind(
+        c,
+        () => [
+          PageAction('预览测试报告', () {
+            calls++;
+            return '已打开报告。';
+          }),
+        ],
+      );
+      expect(await speak('这个页面有哪些操作'), contains('预览测试报告'));
+      expect(await speak('帮我点一下预览测试报告按钮'), '已打开报告。');
+      controls.unbind(c);
+      expect(controls.available, isEmpty);
+      expect(calls, 1);
+    });
+    scenario('changing windows invalidates a guarded page action', () async {
+      var calls = 0;
+      c.visible = '201::job2';
+      JarvisControls.of(c).bind(
+        c,
+        () => [
+          PageAction(
+            '由T3接管对话',
+            () {
+              calls++;
+              return '已接管';
+            },
+            confirmation: '让T3接管',
+            target: c.visible,
+          ),
+        ],
+      );
+      expect(await speak('由T3接管对话'), contains('确认执行'));
+      c.visible = '202::job1';
+      expect(await speak('确认执行'), contains('没执行'));
+      expect(calls, 0);
+      expect(d.pending, isFalse);
+    });
     expect(cases.length, greaterThanOrEqualTo(200));
   }
 }

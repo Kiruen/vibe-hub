@@ -21,6 +21,7 @@ import '../widgets/rich_markdown.dart';
 import '../widgets/update_dialog.dart';
 import 'chat_screen.dart';
 import 'settings_screen.dart';
+import 'stats_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   final CodexClient client;
@@ -73,7 +74,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     JarvisSession.of(widget.client).openScreen = _openJarvis;
-    JarvisControls.of(widget.client).attach(_handlePanel);
+    JarvisControls.of(widget.client).attach(_handlePanel, actions: _pageActions);
     final fb = FloatingBallService.of(widget.client);
     fb.onOpenJarvis = _openJarvis;
     fb.onOpenThread = (hostId, threadId) {
@@ -239,6 +240,12 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       }
     }
+  }
+
+  Iterable<PageAction> _pageActions() sync* {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
+        (_scaffoldKey.currentState?.isDrawerOpen ?? false) || _desktopSelectedThread != null) return;
+    yield* StatsScreen.navigation(context, widget.client);
   }
 
   Future<String?> _handlePanel(PanelCommand cmd) async {

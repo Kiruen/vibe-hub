@@ -1,3 +1,4 @@
+import 'dart:async';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 
@@ -86,6 +87,43 @@ class PanelCommand {
 
 typedef PanelHandler = Future<String?> Function(PanelCommand command);
 
+/// A page owns the label, availability and implementation. Never use model
+/// output or user data (titles, messages) as action names.
+class PageAction {
+  final String label;
+  final List<String> aliases;
+  final FutureOr<String> Function() run;
+  final String? confirmation;
+  final String? target;
+  const PageAction(
+    this.label,
+    this.run, {
+    this.aliases = const [],
+    this.confirmation,
+    this.target,
+  });
+
+  static String _key(String text) => text
+      .toLowerCase()
+      .replaceAll(RegExp(r'[，,。！？!?\s]'), '')
+      .replaceFirst(
+        RegExp(r'^(?:请帮我|请|帮我|麻烦你|麻烦|给我)(?:点一下|点击|按一下)?|^(?:点一下|点击|按一下)'),
+        '',
+      )
+      .replaceFirstMapped(
+        RegExp(r'^(折叠|展开|收起|把)(?:当前|这个)(?:对话|会话|绘画|窗口)(?:里|中)?的?'),
+        (m) => m[1]!,
+      )
+      .replaceFirst(RegExp(r'这个按钮$|按钮$'), '');
+
+  bool matches(String text) {
+    final key = _key(text);
+    return key.isNotEmpty && [label, ...aliases].any((s) => _key(s) == key);
+  }
+}
+
+typedef ActionSource = Iterable<PageAction> Function();
+
 /// Pages register while mounted. A covered page declines a command, so a
 /// sheet or a second chat cannot accidentally drive the chat beneath it.
 class JarvisControls {
@@ -93,10 +131,32 @@ class JarvisControls {
   static JarvisControls of(CodexClient client) =>
       _instances[client] ??= JarvisControls();
   final _pages = <PanelHandler, String? Function()?>{};
+  final _sources = <Object, ActionSource>{};
 
-  void attach(PanelHandler handler, {String? Function()? visibleThread}) =>
-      _pages[handler] = visibleThread;
-  void detach(PanelHandler handler) => _pages.remove(handler);
+  void bind(Object owner, ActionSource actions) => _sources[owner] = actions;
+  void unbind(Object owner) => _sources.remove(owner);
+
+  Iterable<(Object, PageAction)> get available sync* {
+    for (final source in _sources.entries.toList().reversed) {
+      for (final action in source.value()) {
+        yield (source.key, action);
+      }
+    }
+  }
+
+  void attach(
+    PanelHandler handler, {
+    String? Function()? visibleThread,
+    ActionSource? actions,
+  }) {
+    _pages[handler] = visibleThread;
+    if (actions != null) bind(handler, actions);
+  }
+
+  void detach(PanelHandler handler) {
+    _pages.remove(handler);
+    unbind(handler);
+  }
 
   String? get visibleThread {
     for (final lookup in _pages.values.toList().reversed) {

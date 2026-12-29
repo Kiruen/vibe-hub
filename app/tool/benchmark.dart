@@ -73,6 +73,20 @@ Future<void> main(List<String> args) async {
   }
   if (updated.isEmpty) throw StateError('Empty corpus');
   final index = SearchIndex(entries);
+  final phonetic = Stopwatch()..start();
+  index.spokenTitles('多端同步进度检查');
+  final cold = phonetic.elapsedMicroseconds;
+  final lookup = <int>[];
+  for (final e in entries.where((e) => e.name.length >= 4).take(200)) {
+    phonetic.reset();
+    index.spokenTitles(e.name);
+    lookup.add(phonetic.elapsedMicroseconds);
+  }
+  lookup.sort();
+  if (lookup.isNotEmpty)
+    print(
+      'pinyin cold_us=$cold n=${lookup.length} warm_p95_us=${lookup[lookup.length * 95 ~/ 100]}',
+    );
   final labels = entries.map((e) => e.host).toSet();
   final durations = <int>[];
   var top = 0, wrongScope = 0, top5 = 0;

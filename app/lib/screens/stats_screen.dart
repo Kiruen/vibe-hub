@@ -2,12 +2,26 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/codex_client.dart';
+import '../jarvis/controls.dart';
+import '../widgets/page_action_button.dart';
 
 enum _Granularity { minute, hour, day, week, month }
 
 class StatsScreen extends StatefulWidget {
   final CodexClient client;
-  const StatsScreen({super.key, required this.client});
+  final int initialTab;
+  const StatsScreen({super.key, required this.client, this.initialTab = 0});
+
+  static Iterable<PageAction> navigation(BuildContext context, CodexClient client) sync* {
+    String open(int tab) {
+      Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => StatsScreen(client: client, initialTab: tab),
+      ));
+      return tab == 2 ? '已打开用量排行。' : '已打开活动统计。';
+    }
+    yield PageAction('打开活动统计', () => open(0), aliases: const ['打开统计','查看用量统计']);
+    yield PageAction('打开用量排行', () => open(2), aliases: const ['打开目录用量排行','打开项目排行','打开模型排行']);
+  }
 
   @override
   State<StatsScreen> createState() => _StatsScreenState();
@@ -82,7 +96,26 @@ class _StatsScreenState extends State<StatsScreen> {
   @override
   void initState() {
     super.initState();
+    JarvisControls.of(widget.client).bind(this, _actions);
     _loadStats();
+  }
+
+  @override
+  void dispose() {
+    JarvisControls.of(widget.client).unbind(this);
+    super.dispose();
+  }
+
+  Iterable<PageAction> _actions() sync* {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    String rank(List<_RankItem> rows) {
+      if (_loading) return '还在加载统计。';
+      if (rows.isEmpty) return '这次没查到用量数据。';
+      return '按用量排，${rows.take(3).map((e) => "${e.name}，${_fmtNum(e.tokens)}个Token").join("；")}。';
+    }
+    yield PageAction('播报目录用量排行', () => rank(_topProjects),
+        aliases: const ['项目排行','哪个目录用量最高','目录用量排行']);
+    yield PageAction('播报模型排行', () => rank(_models), aliases: const ['模型排行','哪个模型用得最多']);
   }
 
   Future<void> _loadStats() async {
@@ -645,6 +678,7 @@ class _StatsScreenState extends State<StatsScreen> {
 
     return DefaultTabController(
       length: 4,
+      initialIndex: widget.initialTab,
       child: Scaffold(
         backgroundColor: Colors.black,
         appBar: AppBar(
@@ -659,8 +693,10 @@ class _StatsScreenState extends State<StatsScreen> {
             style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600),
           ),
           actions: [
-            IconButton(
+            PageActionButton(
+              client: widget.client,
               tooltip: '刷新统计',
+              response: '正在刷新统计。',
               icon: const Icon(Icons.refresh_rounded, color: Color(0xFFA1A1AA)),
               onPressed: _loading ? null : _loadStats,
             ),

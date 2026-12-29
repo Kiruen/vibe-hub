@@ -9,8 +9,8 @@ const dir = new URL('../build/jarvis-audio/', import.meta.url);
 const file = name => new URL(name, dir);
 const uuid = () => randomUUID().replaceAll('-', '');
 const batch = process.argv[2];
-if (!['pilot', 'outdoor'].includes(batch)) throw Error('Specify pilot or outdoor');
-let cases = JSON.parse(readFileSync(file('manifest.json')))
+if (!['pilot', 'outdoor', 'ui'].includes(batch)) throw Error('Specify pilot, outdoor or ui');
+let cases = JSON.parse(readFileSync(file(batch === 'ui' ? 'ui-manifest.json' : 'manifest.json')))
   .filter(c => c.pilot === (batch === 'pilot'));
 const output = file(batch + '.jsonl');
 async function credentials() {

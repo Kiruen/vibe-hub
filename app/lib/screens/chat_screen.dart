@@ -1071,8 +1071,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       : null;
 
   String _foldActivity(bool hide) {
-    if (_hideNonTextItems != hide) _setHideNonTextItems(hide);
-    return hide ? '已折叠，只留最新一条过程记录。' : '过程记录都展开了。';
+    if (_hideNonTextItems != hide || _expandedFoldBlocks.isNotEmpty || _collapsedFoldBlocks.isNotEmpty) {
+      _setHideNonTextItems(hide);
+    }
+    return hide ? '过程记录已按段折叠。' : '过程记录都展开了。';
   }
 
   PageAction _foldAction(bool hide) {
@@ -1082,7 +1084,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         '$verb$what', '把$what$verb',
         if (hide) '把${what}折叠起来',
       ],
-      if (hide) ...['折叠非文字内容（仅保留最新动静）','收起过程记录','只看文字'],
+      if (hide) ...['折叠非文字内容（仅保留最新动静）','收起过程记录','只看文字','折叠全部非文字消息'],
       if (!hide) '显示全部过程记录',
     ]);
   }
@@ -1091,8 +1093,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (!_panelVisible) return;
     yield _foldAction(true);
     yield _foldAction(false);
-    yield PageAction('查看折叠状态', () => _hideNonTextItems
-        ? '过程记录已折叠，只留最新一条。' : '过程记录都展开着。', aliases: const ['现在折叠了吗','过程记录折叠了吗']);
+    yield PageAction('查看折叠状态', () {
+      if (_expandedFoldBlocks.isNotEmpty) return '默认折叠，有${_expandedFoldBlocks.length}段单独展开了。';
+      if (_collapsedFoldBlocks.isNotEmpty) return '默认展开，有${_collapsedFoldBlocks.length}段单独收起来了。';
+      return _hideNonTextItems ? '过程记录已按段折叠。' : '过程记录都展开着。';
+    }, aliases: const ['现在折叠了吗','过程记录折叠了吗']);
     final usage = _contextUsage;
     if (usage != null) {
       yield PageAction('查看上下文用量', () => '上下文用了百分之${usage.percent}，上限是${usage.limit}。',
@@ -1104,7 +1109,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _openOwningT3Thread(owner);
         return '正在切到接管这个对话的T3。';
       });
-    } else if (_canTakeOver && widget.client.hosts[_activeHostId]?.online == true) {
+    } else if (_canTakeOver && widget.client.hosts[_activeHostId]?.online == true &&
+        HarnessRegistry.classifyThread(threadId: _threadId, provider: _codexThread.provider, cwd: _codexThread.cwd).id == HarnessRegistry.codex.id) {
       yield PageAction('由T3接管对话', _runTakeover, target: _visibleThread(),
         aliases: const ['让T3接管当前对话','T3接管当前会话','让T3接管这个会话','让T三接管当前对话'],
         confirmation: '${_status == "active" ? "任务还在跑。" : ""}要让T3接管${widget.client.hostShortLabel(_activeHostId)}上的$_title，原窗口会变成只读');

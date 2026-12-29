@@ -6,6 +6,20 @@ Entry _row(String id, String title, [String preview = '']) =>
     Entry(id, '126', title, preview, '', 'Codex');
 
 void main() {
+  test('local pinyin: new vocabulary, tone, initials, finals and IDs', () {
+    final log = _row('a', '日志存储');
+    final net = _row('b', '网络重连');
+    final api = _row('c', '接口限流2');
+    final index = SearchIndex([log, net, api]);
+    expect(index.spokenTitle('ri zhi cun chu'), log);
+    expect(index.spokenTitle('日制存储'), log);
+    expect(index.spokenTitle('日子存储'), log);
+    expect(index.spokenTitle('网洛重连'), net);
+    expect(index.spokenTitle('借口限流2'), api);
+    expect(index.spokenTitle('借口限流3'), isNull);
+    expect(index.spokenTitles('日子存储', near: false), isEmpty);
+    expect(SearchIndex([log, _row('d', '日制存储')]).spokenTitle('日治存储'), isNull);
+  });
   final now = DateTime.utc(2026, 1, 1, 15, 26);
   const hosts = ['126', '168'];
   Scope parse(String input) => Scope.parse(input, hosts, now);

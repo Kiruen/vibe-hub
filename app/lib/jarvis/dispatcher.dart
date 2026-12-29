@@ -321,6 +321,43 @@ class Dispatcher {
     return JarvisControls.of(c).dispatch(command);
   }
 
+  Future<String?> _pageAction(String input) async {
+    final controls = JarvisControls.of(c);
+    final list = controls.available.toList();
+    final discover = RegExp(r'^(?:当前|这个|这)(?:页面|页|界面|窗口)(?:能做什么|能做啥|有哪些操作|有什么功能|有哪些按钮)$').hasMatch(input);
+    final matches = list.where((item) => item.$2.matches(input)).toList();
+    if (!discover && matches.isEmpty) return null;
+    cancel();
+    _lastOverviewScope = null;
+    if (discover) {
+      final names = list.map((item) => item.$2.label).toSet();
+      if (names.isEmpty) return '这页暂时没有可用的快捷操作。';
+      return '这页可以${names.join("、")}。';
+    }
+    if (matches.length != 1) return '这页有几个同名按钮，没替你点。';
+    final (owner, action) = matches.single;
+    decision = 'page-action';
+    final target = action.target;
+    if (target != null && (controls.visibleThread != target ||
+        !catalog().any((e) => e.id == target))) {
+      return '当前会话不在讨论范围里。';
+    }
+    final prompt = action.confirmation;
+    if (prompt == null) return action.run();
+    return propose(prompt, () async {
+      // Resolve again after the confirmation: the page may have been covered,
+      // replaced or rebound to another conversation in the meantime.
+      final live = controls.available.where((a) =>
+          a.$1 == owner && a.$2.label == action.label &&
+          a.$2.target == target && a.$2.confirmation == prompt).toList();
+      if (live.length != 1 || (target != null &&
+          (controls.visibleThread != target || !catalog().any((e) => e.id == target)))) {
+        return '页面或会话变了，这次没执行。';
+      }
+      return live.single.$2.run();
+    });
+  }
+
   Future<String> _open(Entry entry) async {
     final thread = threads[entry.id];
     if (thread == null || _cloud(entry)) return '无法打开该会话。';
@@ -397,6 +434,8 @@ class Dispatcher {
     }
     final panel = PanelCommand.parse(s, voice: voice);
     if (panel != null) return _panel(panel);
+    final page = await _pageAction(s);
+    if (page != null) return page;
     if (RegExp(r'^(?:请|帮我)?(?:播报|汇报|说说|听听)?(?:全局状态|工作简报|任务简报|骑行简报|整体情况|vibe\s*hub状态)$', caseSensitive: false).hasMatch(s)) {
       cancel();
       _lastOverviewScope = null;
@@ -423,9 +462,13 @@ class Dispatcher {
       final filter = Scope.parse(title!, c.hostList.map((h) => c.hostShortLabel(h.id)), DateTime.now());
       final key = norm(filter.query);
       if (filter.invalidTime || key.isEmpty) return '请指定会话名称。';
-      final found = list.where((e) => filter.allows(e.host, threads[e.id]!.updatedDateTime) && e.name.contains(key)).toList();
+      final scoped = list.where((e) => filter.allows(e.host, threads[e.id]!.updatedDateTime)).toList();
+      final found = scoped.where((e) => e.name.contains(key)).toList();
       final exact = found.where((e) => e.name == key).toList();
-      final hits = exact.isEmpty && heard == null ? found : exact;
+      var hits = exact.isEmpty && heard == null ? found : exact;
+      if (hits.isEmpty && voice) {
+        hits = SearchIndex(scoped).spokenTitles(key, near:false);
+      }
       if (hits.isEmpty) return '没有找到对应会话。';
       if (hits.length == 1) return _open(hits.first);
       choices = hits.take(count).toList();
@@ -821,11 +864,16 @@ class Dispatcher {
     final direct = index.direct(q, 18);
     if (voice && direct.isEmpty &&
         const {'','查队列','查看变更','查看模型','查看提问'}.contains(action)) {
-      final corrected = index.spokenTitle(q);
-      if (corrected != null) {
+      final phonetic = index.spokenTitles(q);
+      if (phonetic.length > 1) {
+        choices = phonetic.take(count).toList();
+        decision = 'ambiguous-sound';
+        return '有几个读音一样，选哪个？${choices.map(describe).join("。")}';
+      }
+      if (phonetic.isNotEmpty) {
         decision = 'spoken-title';
-        choices = [corrected];
-        return select(corrected);
+        choices = phonetic;
+        return select(phonetic.single);
       }
     }
     final ranked = direct.isEmpty ? index.rank(q, 18) : direct;
