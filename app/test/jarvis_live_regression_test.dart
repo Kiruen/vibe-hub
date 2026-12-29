@@ -22,6 +22,18 @@ class _Client extends OutdoorRig {
 }
 
 void main() {
+  test('time scoped digest reads recent results and preserves ordinals', () async {
+    final c=_Client();
+    addTearDown(c.dispose);
+    final d=Dispatcher(c);
+    final answer=await d.ask('我看一下最近1个小时有哪些项目的运行，他们的结果',voice:true);
+    expect(answer,contains('6个'));
+    expect(answer,contains('重放验证已通过'));
+    expect(answer,contains('命中率升至九成'));
+    expect(c.reads,3);
+    expect(await d.fork().ask('那第二个吧',voice:true),contains('命中率升至九成'));
+    expect(c.sent,isEmpty);
+  });
   test(
     'spoken project status, clarification and incomplete active list',
     () async {

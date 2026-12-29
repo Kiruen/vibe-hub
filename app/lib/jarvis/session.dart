@@ -53,6 +53,8 @@ class JarvisSession extends ChangeNotifier {
   int _earlyBytes = 0;
   bool _pressFailed = false;
   int _pressBytes = 0, _pressPeak = 0;
+  final _pressClock = Stopwatch();
+  int? _firstFrameMs, _firstSignalMs, _routeMs;
   void _endOpening(bool ok) {
     final pending = _opening;
     _opening = null;
@@ -574,6 +576,8 @@ class JarvisSession extends ChangeNotifier {
     _pttMode = true;
     _pressFailed = false;
     _pressBytes = _pressPeak = 0;
+    _pressClock..reset()..start();
+    _firstFrameMs = _firstSignalMs = _routeMs = null;
     clips?.beginPress();
     final resumeCapture = _pttDispatching;
     _pttWasActive = active && !_pttStopAfterReply;
@@ -611,6 +615,14 @@ class JarvisSession extends ChangeNotifier {
   /// Waits briefly for trailing final ASR output so the end of the sentence is not lost.
   Future<void> finishPushToTalk() async {
     if (!_pttMode || _pttFinalizing) return;
+    // A late permission/start callback must not turn a released press into
+    // continuous listening. There is no authorized audio to flush yet.
+    if (!active) {
+      journal.record('recognized', reason:'ptt-before-ready',
+          elapsedMs:_pressClock.elapsedMilliseconds);
+      stop('麦克风还没就绪，请再说一次。');
+      return;
+    }
     final mySeq = ++_pttSeq;
     _pttFinalizing = true;
     final stopAfter = !_pttWasActive;
@@ -654,15 +666,18 @@ class JarvisSession extends ChangeNotifier {
 
     if (!_pttMode || _pttSeq != mySeq) return;
 
-    final silent = streaming && _pressBytes > 0 && _pressPeak == 0;
+    final silent = streaming && _pressPeak == 0;
     final captured = streaming ? (completed && !silent ? _pttBuffer.trim() : '') : _combinePttText(_pttBuffer, partial);
     if (streaming) clips?.keepPress(captured);
     if (streaming) {
-      journal.record('recognized', reason: 'pcm:${_pressBytes ~/ 32}ms:peak=$_pressPeak');
+      journal.record('recognized', reason: 'pcm:${_pressBytes ~/ 32}ms:peak=$_pressPeak'
+          ':frame=${_firstFrameMs??-1}:signal=${_firstSignalMs??-1}:route=${_routeMs??-1}',
+          elapsedMs:_pressClock.elapsedMilliseconds);
     }
     journal.record('recognized', request:captured,
-      reason: !streaming ? 'ptt-native' : silent ? 'ptt-silent' :
-          !completed ? 'ptt-unconfirmed' : captured.isEmpty ? 'ptt-empty' : 'ptt-final',
+        reason: !streaming ? 'ptt-native' : !completed ? 'ptt-unconfirmed' :
+            _pressBytes==0 ? 'ptt-no-frames' : silent ? 'ptt-silent' :
+            captured.isEmpty ? 'ptt-empty' : 'ptt-final',
       elapsedMs:clock.elapsedMilliseconds);
     _pttMode = false;
     _pttFinalizing = false;
@@ -672,8 +687,8 @@ class JarvisSession extends ChangeNotifier {
     _utterance.clear();
 
     if (captured.isEmpty) {
-      final message = silent ? '麦克风没收到声音，请再说一次。'
-          : !completed ? '连接断了，这句没执行。'
+      final message = !completed ? '连接断了，这句没执行。'
+          : silent ? '麦克风没收到声音，请再说一次。'
           : '没听清，请再说一次。';
       if (active && tts != 'mute') {
         _pttStopAfterReply = stopAfter;
@@ -939,6 +954,7 @@ class JarvisSession extends ChangeNotifier {
     }
     switch (call.method) {
       case 'microphone':
+        if (_pttMode) _routeMs ??= _pressClock.elapsedMilliseconds;
         microphone = call.arguments.toString();
         changed();
       case 'pcm':
@@ -965,6 +981,8 @@ class JarvisSession extends ChangeNotifier {
             if (amp > peak) peak = amp;
           }
           if (_pttMode) {
+            _firstFrameMs ??= _pressClock.elapsedMilliseconds;
+            if (peak > 0) _firstSignalMs ??= _pressClock.elapsedMilliseconds;
             _pressBytes += bytes.length;
             if (peak > _pressPeak) _pressPeak = peak;
           }

@@ -22,7 +22,7 @@ class Utterance {
 
   static bool shouldAnnounce(String text) =>
       !isIncomplete(text) &&
-      RegExp(r'任务|会话|对话|项目|主机|机器|进展|进度|额度|用量|配额|变更|文件|队列|排队|运行|确认执行|^(?:请|帮我)?(?:查|看|找|打开|播报|汇报)').hasMatch(text);
+      RegExp(r'任务|会话|对话|项目|主机|机器|进展|进度|额度|用量|配额|变更|文件|队列|排队|运行|确认执行|效果怎么样|^(?:请|帮我)?(?:查|看|找|打开|播报|汇报)').hasMatch(text);
 
   void add(String value, {double confidence = -1}) {
     final next = value.trim();
@@ -82,6 +82,8 @@ class Utterance {
     if (previous.isEmpty ||
         cancels(next) ||
         next.startsWith('我问的是') ||
+        next.startsWith('我说的是') ||
+        next.startsWith('不对，') ||
         next.startsWith('不是这个') ||
         next.startsWith('换一个')) {
       return next;

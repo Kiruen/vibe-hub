@@ -279,7 +279,7 @@ void main() {
           if (call.method == 'speak') speaks.add(call.arguments as Map);
           return true;
         });
-        await voice.recognized('贾维斯，测试跨端检索进展', 1, streaming: true);
+        await voice.recognized('贾维斯，201上的测试跨端检索进展', 1, streaming: true);
         await tester.pump(const Duration(milliseconds: 500));
         await tester.pump(const Duration(milliseconds: 299));
         expect(speaks, isEmpty);

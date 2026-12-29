@@ -136,7 +136,7 @@ void main() {
     }
   }
 
-  for (final mode in ['silence', 'failure', 'cancel']) {
+  for (final mode in ['silence', 'no-frames', 'failure', 'cancel']) {
     testWidgets('PTT $mode never dispatches a stale phrase', (tester) async {
       session.dispose();
       final c = CodexClient();
@@ -148,9 +148,11 @@ void main() {
       session.tts = 'mute';
       await session.startPushToTalk();
       await tester.pump(const Duration(milliseconds: 1));
-      await session.event(
-        MethodCall('pcm', Uint8List(9600)..first = mode == 'silence' ? 0 : 5),
-      );
+      if (mode!='no-frames') {
+        await session.event(
+          MethodCall('pcm', Uint8List(9600)..first = mode == 'silence' ? 0 : 5),
+        );
+      }
       if (mode == 'cancel') {
         session.cancelPushToTalk();
         fake.handshake!.complete();
@@ -163,7 +165,7 @@ void main() {
         fake.ack.complete(true);
         await tester.pump(const Duration(milliseconds: 200));
         await result;
-        expect(session.status, contains(mode == 'silence' ? '没收到声音' : '连接断了'));
+        expect(session.status, contains(mode == 'failure' ? '连接断了' : '没收到声音'));
       }
       expect(session.log, isEmpty);
       expect(methods, isNot(contains('listen')));
@@ -171,6 +173,29 @@ void main() {
       c.dispose();
     });
   }
+  test('release before native start invalidates late callback',()async{
+    await session.init();
+    final starting=Completer<void>();
+    final gate=Completer<bool>();
+    messenger.setMockMethodCallHandler(JarvisSession.voice,(call)async{
+      methods.add(call.method);
+      if(call.method=='start') {
+        starting.complete();
+        return gate.future;
+      }
+      return true;
+    });
+    final opening=session.startPushToTalk();
+    await starting.future.timeout(const Duration(seconds:2));
+    expect(methods,contains('start'));
+    await session.finishPushToTalk();
+    gate.complete(true);
+    await opening.timeout(const Duration(seconds:2));
+    expect(session.active,isFalse);
+    expect(methods, isNot(contains('listen')));
+    expect(session.log,isEmpty);
+  });
+
   for (final ok in [true, false]) {
     testWidgets(
       'PTT never submits a partial before the stream acknowledgement: $ok',
@@ -187,6 +212,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 1));
         expect(methods, contains('pcmStart'));
         fake.update('多少项目正在运？');
+        await session.event(MethodCall('pcm',Uint8List(3200)..first=1));
         final result = session.finishPushToTalk();
         await tester.pump(const Duration(milliseconds: 700));
         expect(session.log, isEmpty);

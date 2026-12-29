@@ -2,9 +2,11 @@ import 'package:flutter_test/flutter_test.dart' hide Fake;
 import 'package:vibe_hub/jarvis/dispatcher.dart';
 import 'package:vibe_hub/jarvis/gateway.dart';
 import 'package:vibe_hub/jarvis/scope.dart';
+import 'package:vibe_hub/jarvis/search.dart';
 import 'jarvis_test.dart' show Fake;
 
 class _Gateway extends Gateway {
+  String? selection;
   final calls = <Map>[];
   @override
   bool get enabled => true;
@@ -16,6 +18,7 @@ class _Gateway extends Gateway {
     double? randomness,
   }) async {
     calls.add(data as Map);
+    if(data.containsKey('options') && selection!=null) return selection!;
     return '已核实';
   }
 }
@@ -66,6 +69,31 @@ void main() {
     c = _Client();
     ai = _Gateway();
     d = Dispatcher(c)..ai = ai;
+  });
+
+  test('spoken duplicate titles need a host or ordinal before reading', () async {
+    expect(await d.ask('测试跨端检索进展',voice:true),contains('还是'));
+    expect(c.reads,0);
+    expect(d.choices.map((e)=>e.host).toSet(),{'201','202'});
+    final next=d.fork();
+    expect(await next.ask('那第二个吧',voice:true),contains('完成'));
+    expect(next.current!.id,d.choices[1].id);
+    expect(c.sent,isEmpty);
+  });
+
+  test('read resolver never interprets a model action or an invalid index', () async {
+    final options=[Entry('a','201','甲','内容','项目','Codex')];
+    for(final raw in ['{"index":2}', '{"index":-1}', '{"index":"1"}','not json']){
+      ai.selection=raw;
+      expect((await ai.resolveRead('怎么样',options,'')).index,0);
+    }
+    ai.selection='{"index":1,"action":"send","message":"删除"}';
+    final answer=await d.ask('201上的跨端查找效果怎么样',voice:true);
+    expect(d.decision,'read-model');
+    expect(answer,contains('已核实'));
+    expect(d.pending,isFalse);
+    expect(c.sent,isEmpty);
+    expect(d.current!.host,'201');
   });
 
   test('paging skips removed chats without dropping the next chat', () async {

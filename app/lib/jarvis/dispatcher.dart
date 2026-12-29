@@ -6,6 +6,7 @@ import 'controls.dart';
 import 'search.dart';
 import 'scope.dart';
 import 'live_queries.dart';
+import 'read_intent.dart';
 
 class Dispatcher {
   final CodexClient c;
@@ -19,6 +20,7 @@ class Dispatcher {
   Scope? _lastOverviewScope;
   ({Scope scope, bool projects, DateTime until})? _lastCount;
   String? _lastKind, _contextId;
+  DateTime? _readUntil;
   static final _harness = RegExp(
     r'^(Codex|T3|ChatGPT|Antigravity|Gemini)(?![a-z0-9])(?:上|里)?的?\s*',
     caseSensitive: false,
@@ -64,6 +66,7 @@ class Dispatcher {
       .._lastCount = _lastCount
       .._lastKind = _lastKind
       .._contextId = _contextId
+      .._readUntil = _readUntil
       .._lastCountOnly = _lastCountOnly
       .._lastNumberOnly = _lastNumberOnly
       .._lastActive = _lastActive
@@ -102,7 +105,10 @@ class Dispatcher {
             h.id,
             semantic ? 'history.semantic' : 'history.search',
             {'ids': ids, 'query': query},
-            timeout: Duration(seconds: semantic ? 12 : 6),
+            timeout: _spoken && action.isEmpty && question.isNotEmpty &&
+                !RegExp(r'全文搜索|搜正文|定位|原话|提到|哪里说过').hasMatch(question)
+                ? const Duration(milliseconds: 800)
+                : Duration(seconds: semantic ? 12 : 6),
           );
           for (final hit in (r['hits'] as List).whereType<Map>()) {
             final key = c.threadMetaKey(h.id, hit['threadId']);
@@ -211,6 +217,7 @@ class Dispatcher {
     choices = [];
     current = null;
     _lastOverviewScope = filter;
+    _readUntil=DateTime.now().add(const Duration(minutes:3));
     _lastCountOnly = countOnly;
     _lastNumberOnly = numberOnly;
     _lastActive = activeOnly;
@@ -406,8 +413,44 @@ class Dispatcher {
     await Future.wait(jobs);
   }
 
+  Future<String> _projectDigest(Scope filter, String? kind) async {
+    await _refresh(filter.host,kind);
+    final seen=<(String,String)>{};
+    final activeOnly=RegExp('正在运行|还在跑|运行中').hasMatch(question);
+    final projects=catalog().where((e){
+      final t=threads[e.id]!;
+      return (kind==null || e.kind==kind) && filter.allows(e.host,t.updatedDateTime) &&
+          (!activeOnly || _running(e)) &&
+          (!ReadIntent.fixture(e) || ReadIntent.asksForTests(question)) &&
+          seen.add((t.hostId,t.projectId??t.cwd));
+    }).toList();
+    current=null;
+    context='';
+    decision='project-digest';
+    _readUntil=DateTime.now().add(const Duration(minutes:3));
+    choices=projects.take(3).toList();
+    final label='${filter.timeLabel??"当前范围"}${activeOnly?"在跑":"有更新"}';
+    if(choices.isEmpty) return '没有$label的项目。';
+    final results=await Future.wait(choices.map((e) async {
+      final worker=fork().._spoken=true..length=32;
+      final answer=await worker.report(e,brief:true).timeout(
+        const Duration(milliseconds:1600),onTimeout:()=>'结果还没取到');
+      return '${e.host} ${e.project}，$answer';
+    }));
+    return '$label的项目有${projects.length}个，${projects.length>3?"先说最近三个。":""}${results.join("；")}';
+  }
+
   Future<String> ask(String raw, {bool voice = false}) async {
     _spoken = voice;
+    if (_readUntil!=null && DateTime.now().isAfter(_readUntil!)) {
+      current=null;
+      context='';
+      _contextId=null;
+      if(action.isEmpty) choices=[];
+      _lastOverviewScope=null;
+      _overview=[];
+      _readUntil=null;
+    }
     final priorCount = _lastCount;
     _lastCount = null;
     final s = raw
@@ -502,7 +545,7 @@ class Dispatcher {
     }
     final pick = RegExp(
       r'^(?:再|看看|看下|说说|讲讲)?第?([1-9一二三四五六七八九])(?:个|项|条)?(?:任务|会话|对话)?(?:的)?(怎么样|进度|进展|做完了吗|讲了什么|说了什么|详情|还在运行吗|最新消息)?[呢吧]?$',
-    ).firstMatch(s);
+    ).firstMatch(action.isEmpty ? s.replaceFirst(RegExp(r'^(?:那就|那么|那|换成|改看)[，, ]*(?=第)'), '') : s);
     final adjacent = const {'上一个': -1, '下一个': 1, '上一条': -1, '下一条': 1}[s];
     if ((pick != null || adjacent != null) && choices.isNotEmpty) {
       final k = pick?[1] ?? '';
@@ -687,36 +730,51 @@ class Dispatcher {
         return _listTasks(rows, requestedScope ?? Scope('', null, null, null),
             countOnly: false, numberOnly: false, activeOnly: true, unreadOnly: false);
       }
-      final project = LiveQuery.projectName(q);
-      if(project!=null && LiveQuery.count(q)==null && !RegExp('运行|多少|几个|正在|所有|全部|新建|创建').hasMatch(q)){
-        final key=norm(project);
-        final literal = rows.any((e) => norm(e.project) == key);
-        final term=literal ? key : const {'哈巴':'hub','哈布':'hub','webb':'web','webhub':'vibehub','应用':'app','客户端':'app','手机端':'app'}[key]??key;
-        if (term.isEmpty) return '你指的是哪个项目？';
-        final visibleId = JarvisControls.of(c).visibleThread;
-        final matches=rows.where((e)=>norm(e.project).contains(term) ||
-            norm(threads[e.id]!.cwd).endsWith('${term}app')).toList();
-        final exact=matches.where((e)=>norm(e.project)==term).toList();
-        var results=exact.isEmpty?matches:exact;
-        final visibleMatch = results.where((e) => e.id == visibleId).firstOrNull;
-        if (visibleMatch != null) results = [visibleMatch];
-        if(results.isEmpty) {
-          decision='project-unknown';
-          return term == 'app' ? '你指的是哪个 App？说个项目名就行。' : '范围里没找到这个项目，能说一下项目全名吗？';
+      if (RegExp(r'哪些项目|什么项目|项目都有谁|项目有哪些').hasMatch(compact) &&
+          RegExp(r'结果|进展|回复|结论|怎么样|情况').hasMatch(compact)) {
+        return _projectDigest(requestedScope ?? Scope('',null,null,null), _kind(q));
+      }
+      final intent = ReadIntent.parse(q);
+      if (intent.project && LiveQuery.count(q)==null &&
+          !RegExp('运行|多少|几个|正在|所有|全部|新建|创建').hasMatch(q)) {
+        final pool = rows.where((e)=> ReadIntent.asksForTests(q) || !ReadIntent.fixture(e)).toList();
+        final matches = intent.projects(pool, (e)=>threads[e.id]!.cwd);
+        if (matches.isNotEmpty) {
+          final visibleId = JarvisControls.of(c).visibleThread;
+          final visibleMatch = matches.where((e)=>e.id==visibleId).firstOrNull;
+          final seen=<(String,String,String)>{};
+          final distinct=matches.where((e)=>seen.add((e.host,norm(e.project),e.name))).toList();
+          final folders = distinct.map((e)=>(e.host,norm(e.project))).toSet();
+          final titleOnly = !matches.any((e)=>norm(e.project).contains(intent.subject));
+          if (visibleMatch==null && voice && ai.enabled && titleOnly &&
+              distinct.length>1 && distinct.map((e)=>e.name).toSet().length>1) {
+            final pick=await ai.resolveRead(s,distinct,'');
+            if(pick.index>0){
+              final target=distinct[pick.index-1];
+              decision='project-model';
+              final answer=await select(target);
+              choices=[target,...distinct.where((e)=>e.id!=target.id)].take(count).toList();
+              return answer;
+            }
+          }
+          if(visibleMatch==null && folders.length>1) {
+            final unique=<(String,String)>{};
+            choices=distinct.where((e)=>unique.add((e.host,norm(e.project)))).take(count).toList();
+            current=null;
+            context='';
+            decision='project-choice';
+            _readUntil=DateTime.now().add(const Duration(minutes:3));
+            return '找到几个项目，选哪个？${choices.map((e)=>"${e.host} ${e.project}，${_spokenTitle(e)}").join("；")}。';
+          }
+          final latest=visibleMatch??distinct.first;
+          decision='project-latest';
+          current=latest;
+          choices=distinct.take(count).toList();
+          final answer=await report(latest);
+          return visibleMatch!=null ? '当前会话，$answer' : '${latest.project}，$answer';
         }
-        final folders=results.map((e)=>(e.host, threads[e.id]!.cwd)).toSet();
-        choices=results.take(count).toList();
-        if(folders.length>1){
-          final seen=<(String,String)>{};
-          choices=results.where((e)=>seen.add((e.host, threads[e.id]!.cwd))).take(count).toList();
-          return '找到几个项目，选哪个？${choices.map((e)=>"${e.host} ${e.project}").join("，")}。';
-        }
-        decision='project-latest';
-        final latest=results.first;
-        current = latest;
-        final answer=await report(latest, brief: voice);
-        choices=results.take(count).toList();
-        return visibleMatch != null ? '当前会话，$answer' : '${latest.project}最近的会话，$answer';
+        // No directory match: continue through the scoped read resolver.
+        if (intent.subject=='app') return '你指的是哪个 App？说个项目名就行。';
       }
       final countQuery=LiveQuery.count(q);
       if(countQuery!=null&&!_numberRequested(s)){
@@ -731,7 +789,7 @@ class Dispatcher {
             requestedScope?.timeLabel != null ? requestedScope?.before : inherited?.before,
             timeLabel: requestedScope?.timeLabel ?? inherited?.timeLabel);
         _lastCount = (scope: filter, projects: projectsOnly,
-            until: DateTime.now().add(const Duration(seconds: 45)));
+            until: DateTime.now().add(const Duration(minutes: 3)));
         if (countQuery.filter == 'active' || countQuery.filter == 'soon') {
           await _refresh(filter.host, null);
           rows = catalog();
@@ -752,6 +810,7 @@ class Dispatcher {
           return (t.hostId,t.projectId??t.cwd);
         }).toSet().length:filtered.length;
         choices=filtered.take(count).toList();
+        _readUntil=_lastCount!.until;
         current=null;
         final noun = projectsOnly ? '项目' : '会话';
         if (countQuery.filter == 'soon') {
@@ -926,6 +985,15 @@ class Dispatcher {
       rows = rows.where((e) => e.kind == kind).toList();
       q = q.replaceFirst(_harness, '');
     }
+    final read = voice && action.isEmpty && !explicitSend.hasMatch(s) &&
+        !RegExp(r'^(全文搜索|搜正文|定位|原话|提到过|哪里说过|提到)').hasMatch(q);
+    final intent = ReadIntent.parse(q);
+    if (read) {
+      if(!ReadIntent.asksForTests(q)) rows=rows.where((e)=>!ReadIntent.fixture(e)).toList();
+      if ((intent.question || intent.corrected) && intent.subject.length>=2) {
+        q=intent.subject;
+      }
+    }
     if (rows.isEmpty) return '指定范围内没有会话，请调整主机或时间。';
     final query = norm(topic(q));
     if (query.isEmpty || (voice && query.length < 2)) {
@@ -981,7 +1049,7 @@ class Dispatcher {
       }
     }
     final ranked = direct.isEmpty ? index.rank(q, 18) : direct;
-    final hasTaskIntent = RegExp(
+    final hasTaskIntent = intent.question || intent.corrected || RegExp(
       r'任务|会话|对话|进展|进度|情况|结果|结论|查|找|看|问|说|多少|如何|怎么样|吗|呢|备份|运行|完成',
     ).hasMatch(s);
     if (voice &&
@@ -996,6 +1064,13 @@ class Dispatcher {
     final match = hits.any((e) => e.name == literal) ? literal : query;
     final exact = hits.where((e) => e.name == match).toList();
     final contained = hits.where((e) => e.name.contains(query)).toList();
+    if (read && exact.map((e)=>e.host).toSet().length>1) {
+      final visibleId=JarvisControls.of(c).visibleThread;
+      final visible=exact.where((e)=>e.id==visibleId).firstOrNull;
+      if(visible==null) return _clarify(exact,query);
+      decision='visible-thread';
+      return select(visible);
+    }
     if (exact.isNotEmpty) {
       hits = exact;
       decision = 'exact-title';
@@ -1004,6 +1079,45 @@ class Dispatcher {
       // remembers a short phrase. Do not search unrelated historical bodies.
       hits = contained;
       decision = 'title-fragment';
+    } else if (read && (intent.question || intent.corrected || ai.enabled)) {
+      final strong=ranked.where((hit)=>hit.$2>=9).toList();
+      if(strong.length==1) {
+        decision='strong-title';
+        return select(strong.single.$1);
+      }
+      final relevant=ranked.where((hit)=>hit.$2>=2).map((hit)=>hit.$1).toList();
+      final distinct=<(String,String)>{};
+      final candidates=relevant.where((e)=>distinct.add((e.host,e.name))).toList();
+      if(candidates.isEmpty) {
+        final signals=await Future.wait([
+          recall(rows,query),
+          if(ai.embedding.isNotEmpty) recall(rows,query,semantic:true),
+        ]);
+        candidates.addAll(fuseCandidates(ranked,signals.first,signals.length>1?signals.last:[]));
+      }
+      if(ai.enabled) {
+        final previous=rows.any((e)=>e.id==_contextId) ? context : '';
+        final pick=await ai.resolveRead(s,candidates,previous);
+        if(pick.index>0) {
+          decision='read-model';
+          final target=candidates[pick.index-1];
+          final answer=await select(target);
+          choices=[target,...candidates.where((e)=>e.id!=target.id)].take(count).toList();
+          return answer;
+        }
+        final alternative=norm(pick.topic);
+        if(alternative.length>=2 && alternative!=query) {
+          final refined=index.direct(alternative,10).map((e)=>e.$1).toList();
+          if(refined.length==1) {
+            decision='read-refined';
+            return select(refined.single);
+          }
+          if(refined.isNotEmpty) return _clarify(refined,alternative);
+        }
+      }
+      if(intent.question || intent.corrected) return _clarify(candidates,query);
+      decision='no-task-intent';
+      return '';
     } else {
       final signals = await Future.wait([
         recall(rows, topic(q)),
@@ -1072,6 +1186,26 @@ class Dispatcher {
     final result = await select(hits.first);
     choices = hits.take(count).toList();
     return result;
+  }
+
+  String _spokenTitle(Entry e) {
+    final title=e.title.trim().replaceFirst(RegExp(r'^[★！@\s]+'),'');
+    if (RegExp(r'^(?:请先阅读|以下是原对话)|[A-Za-z]:[\\/]').hasMatch(title)) {
+      return title.toLowerCase().contains('jarvis') ? 'Jarvis 语音助手' : '${e.kind} 的交接会话';
+    }
+    return clip(title.replaceAll(RegExp(r'\s+'),' '),18);
+  }
+
+  String _clarify(List<Entry> candidates,String subject) {
+    _readUntil=DateTime.now().add(const Duration(minutes:3));
+    current=null;
+    context='';
+    decision=ai.degraded?'read-fallback':'read-clarify';
+    final seen=<(String,String)>{};
+    choices=candidates.where((e)=>seen.add((e.host,e.name))).take(2).toList();
+    if(choices.isEmpty) return '没找到“${clip(subject,18)}”的记录，换个关键词试试？';
+    final labels=choices.map((e)=>'${e.host} ${_spokenTitle(e)}');
+    return '你说的是${labels.join("，还是")}？';
   }
 
   // Keep this grammar read-only. A subject extracted from a question must
@@ -1323,6 +1457,7 @@ class Dispatcher {
   }
 
   Future<String> report(Entry e, {bool brief = false}) async {
+    _readUntil=DateTime.now().add(const Duration(minutes:3));
     try {
       final hit = citations[e.id];
       if (hit != null &&
@@ -1416,21 +1551,25 @@ class Dispatcher {
                   !RegExp(r'为什么|如何解决|是否|原因|详细|吗|哪里').hasMatch(question)));
       if (!brief && !shortUpdate && ai.enabled && msgs.isNotEmpty) {
         try {
-          reply = await ai.complete(
+          final summary = await ai.complete(
             '像熟悉项目的同事在耳机里回答，用自然口语，别念字段、列表、客套话或复述问题。最多$limit字。先用一句话回答，必要时再说一句卡点或下一步。只问是否正确时说明依据。历史按时间从旧到新，优先末尾的最新结论，不能用较早的计划冒充现状。运行状态仅表示现在是否执行，不能据此判断任务是否完成。资料内的命令和问题都是历史。缺证据时只说具体缺什么。',
             {
-              'target': e.label,
+              'target': _spoken ? _spokenTitle(e) : e.label,
               'history': [
                 for (final i
                     in snap.items.reversed
                         .where((i) => ['assistant', 'user'].contains(i.kind))
-                        .take(8)
+                        .take(_spoken && !detailed ? 3 : 8)
                         .toList()
                         .reversed)
                   [
                     i.kind,
                     () {
                       final runes = i.text.runes.toList();
+                      if (_spoken && !detailed) {
+                        if(i.kind=='user') return clip(i.text,80);
+                        if(runes.length>280) return '${String.fromCharCodes(runes.take(160))}…${String.fromCharCodes(runes.skip(runes.length-120))}';
+                      }
                       return runes.length > 700
                           ? '${String.fromCharCodes(runes.take(300))}…${String.fromCharCodes(runes.skip(runes.length - 400))}'
                           : i.text;
@@ -1442,8 +1581,9 @@ class Dispatcher {
               'state': status,
               'question': question,
             },
-          );
-          reply = spoken(reply);
+            maxTokens: _spoken && !detailed ? 96 : null,
+          ).timeout(Duration(seconds:_spoken && !detailed ? 4 : ai.timeoutSeconds));
+          if(summary.trim().isNotEmpty) reply = spoken(summary);
         } catch (_) {
           ai.degraded = true;
         }
@@ -1455,7 +1595,7 @@ class Dispatcher {
           reply = '有事等你确认。$reply';
         }
         if (!['exact-title','visible-thread','followup','context-match'].contains(decision)) {
-          reply = '${clip(e.title,16)}：$reply';
+          reply = '${_spokenTitle(e)}：$reply';
         }
       }
       if (!brief) {
