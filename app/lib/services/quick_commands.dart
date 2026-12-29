@@ -76,6 +76,10 @@ class QuickCommandsStore extends ChangeNotifier {
 
   static const _kStorageKey = 'vibe_hub_quick_commands_v1';
   static const _kInitKey = 'vibe_hub_quick_commands_init_v1';
+  static const _kLegacyHandoffContent =
+      '请帮我生成一份精简的 Handoff 上下文交接摘要（当前目标、已完成改动、关键文件路径、未完成事项与下一步建议），方便我在新对话无缝继续。';
+  static const defaultHandoffProContent =
+      '请使用 handoff-pro 技能（\$handoff-pro），基于当前对话与仓库实时状态生成一份高信号、可追溯的 Handoff 交接文档（保存到 .handoffs/，严格脱敏，区分已验证事实与未验证项，记录踩坑与死胡同，并在结尾给出下一会话推荐模型档位和单行续接提示）。';
 
   List<QuickCommand> _items = [];
   bool _loaded = false;
@@ -106,20 +110,35 @@ class QuickCommandsStore extends ChangeNotifier {
       if (raw != null && raw.isNotEmpty) {
         final decoded = jsonDecode(raw);
         if (decoded is List) {
+          var migrated = false;
           _items = decoded
               .whereType<Map>()
               .map((e) => QuickCommand.fromJson(Map<String, dynamic>.from(e)))
               .where((e) => e.id.isNotEmpty && e.content.trim().isNotEmpty)
+              .map((e) {
+                if (e.id == 'qc-handoff' &&
+                    e.content.trim() == _kLegacyHandoffContent) {
+                  migrated = true;
+                  return e.copyWith(
+                    title: 'Handoff Pro 交接文档',
+                    content: defaultHandoffProContent,
+                    updatedAt: DateTime.now().millisecondsSinceEpoch,
+                  );
+                }
+                return e;
+              })
               .toList();
+          if (migrated) {
+            await _persist(prefs);
+          }
         }
       } else if (!initialized) {
         final now = DateTime.now().millisecondsSinceEpoch;
         _items = [
           QuickCommand(
             id: 'qc-handoff',
-            title: 'Handoff 交接摘要',
-            content:
-                '请帮我生成一份精简的 Handoff 上下文交接摘要（当前目标、已完成改动、关键文件路径、未完成事项与下一步建议），方便我在新对话无缝继续。',
+            title: 'Handoff Pro 交接文档',
+            content: defaultHandoffProContent,
             category: '工作流',
             createdAt: now,
             updatedAt: now,
@@ -141,14 +160,14 @@ class QuickCommandsStore extends ChangeNotifier {
             updatedAt: now,
           ),
         ];
-        await prefs.setBool(_kInitKey, true);
         await _persist(prefs);
       }
       _loaded = true;
       notifyListeners();
     } catch (_) {
-      _loaded = true;
+      _loaded = false;
       _loadingFuture = null;
+      notifyListeners();
     }
   }
 
@@ -161,10 +180,15 @@ class QuickCommandsStore extends ChangeNotifier {
     );
   }
 
+  static int _idSeq = 0;
+
   static String deriveTitle(String content) {
     final cleaned = content.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (cleaned.isEmpty) return '快捷指令';
-    return cleaned.length <= 20 ? cleaned : '${cleaned.substring(0, 20)}…';
+    final runes = cleaned.runes.toList();
+    return runes.length <= 20
+        ? cleaned
+        : '${String.fromCharCodes(runes.take(20))}…';
   }
 
   Future<QuickCommand?> add({
@@ -177,7 +201,7 @@ class QuickCommandsStore extends ChangeNotifier {
     if (trimmed.isEmpty) return null;
     final now = DateTime.now().millisecondsSinceEpoch;
     final item = QuickCommand(
-      id: 'qc-$now-${_items.length}',
+      id: 'qc-$now-${++_idSeq}',
       title: (title?.trim().isNotEmpty == true)
           ? title!.trim()
           : deriveTitle(trimmed),

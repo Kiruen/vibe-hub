@@ -104,7 +104,7 @@ export async function steer(app, params, turnId, refresh) {
     if (writerBusy(err)) return queue(app, params);
     // An unloaded thread and a desktop-owned thread both report "thread not found".
     // Try resume first; only a confirmed conflicting writer should force a queue.
-    if (/thread not found|thread .*not loaded|no active turn/i.test(err.message)) return null;
+    if (/thread not found|thread .*not loaded/i.test(err.message)) return null;
     if (/no active turn|turn.*(?:mismatch|not found|not active|completed)|expected.*turn/i.test(err.message)) {
       const current = refresh();
       if (!current) return null;
@@ -130,9 +130,18 @@ export function validateUploads(files = []) {
 }
 
 export function once(messages, id, params, send) {
+  const now = Date.now();
+  if (messages.size > 500) {
+    for (const [k, v] of messages) {
+      if (v.expires < now) messages.delete(k);
+    }
+    while (messages.size > 1000) {
+      messages.delete(messages.keys().next().value);
+    }
+  }
   const signature = createHash('sha256').update(JSON.stringify(params)).digest('hex');
   const old = messages.get(id);
-  if (old && old.expires > Date.now()) {
+  if (old && old.expires > now) {
     if (old.signature !== signature) throw new Error('消息标识重复');
     return old.result;
   }

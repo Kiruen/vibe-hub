@@ -40,6 +40,7 @@ class DraftClipboard {
 
   static final shared = DraftClipboard();
   static const _field = 'vibe_draft_clipboard';
+  static const _maxItems = 50;
   final AttachmentDrafts _attachments;
   Future<void> _tail = Future.value();
 
@@ -53,16 +54,21 @@ class DraftClipboard {
     final prefs = await SharedPreferences.getInstance();
     final result = <DraftClip>[];
     for (final row in prefs.getStringList(_field) ?? []) {
-      final data = jsonDecode(row) as Map<String, dynamic>;
-      final id = data['id'] as String;
-      result.add(
-        DraftClip(
+      try {
+        final decoded = jsonDecode(row);
+        if (decoded is! Map) continue;
+        final id = decoded['id'];
+        final source = decoded['source'];
+        final text = decoded['text'];
+        if (id is! String || id.isEmpty) continue;
+        final clip = DraftClip(
           id: id,
-          source: data['source'] as String,
-          text: data['text'] as String,
+          source: source is String ? source : '',
+          text: text is String ? text : '',
           attachments: await _attachments.load('clip:$id'),
-        ),
-      );
+        );
+        if (!clip.isEmpty) result.add(clip);
+      } catch (_) {}
     }
     return result;
   });
@@ -74,24 +80,53 @@ class DraftClipboard {
         '${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 30)}';
     await _attachments.save('clip:$id', clip.copyAttachments());
     final rows = prefs.getStringList(_field) ?? [];
-    final ok = await prefs.setStringList(_field, [
+    final all = [
       jsonEncode({'id': id, 'text': clip.text, 'source': clip.source}),
       ...rows,
-    ]);
-    if (!ok) {
-      await _attachments.save('clip:$id', []);
-      throw StateError('剪贴板保存失败');
+    ];
+    final kept = all.take(_maxItems).toList();
+    final dropped = all.skip(_maxItems).toList();
+    try {
+      final ok = await prefs.setStringList(_field, kept);
+      if (!ok) throw StateError('剪贴板保存失败');
+    } catch (_) {
+      await _attachments.save('clip:$id', []).catchError((_) {});
+      rethrow;
+    }
+    for (final row in dropped) {
+      try {
+        final decoded = jsonDecode(row);
+        final oldId = decoded is Map ? decoded['id'] : null;
+        if (oldId is String && oldId.isNotEmpty) {
+          await _attachments.save('clip:$oldId', []).catchError((_) {});
+        }
+      } catch (_) {}
     }
   });
 
   Future<void> remove(String id) => _serial(() async {
     final prefs = await SharedPreferences.getInstance();
     final rows = prefs.getStringList(_field) ?? [];
-    final ok = await prefs.setStringList(
-      _field,
-      rows.where((row) => jsonDecode(row)['id'] != id).toList(),
-    );
+    var matched = false;
+    final next = <String>[];
+    for (final row in rows) {
+      try {
+        final decoded = jsonDecode(row);
+        if (decoded is Map && decoded['id'] == id) {
+          matched = true;
+          continue;
+        }
+        next.add(row);
+      } catch (_) {
+        next.add(row);
+      }
+    }
+    final ok = next.isEmpty
+        ? await prefs.remove(_field)
+        : await prefs.setStringList(_field, next);
     if (!ok) throw StateError('剪贴板删除失败');
-    await _attachments.save('clip:$id', []);
+    if (matched) {
+      await _attachments.save('clip:$id', []).catchError((_) {});
+    }
   });
 }

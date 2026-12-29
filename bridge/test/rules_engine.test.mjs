@@ -386,7 +386,9 @@ test('LLM judge, intent classify, score threshold, and extract_json actions', as
     assert.equal(fired.length, 3);
     assert.equal(h.calls.sent[0].text, '状态=ready, 原因=all tests green');
     assert.equal(h.calls.events.some((e) => e.type === 'custom.blocked' && e.summary === 'blocked:needs token'), true);
-    assert.equal(h.calls.journal[0].text, '风险分=8');
+    assert.equal(h.calls.journal[0].response, '风险分=8');
+    assert.equal(h.calls.journal[0].kind, 'result');
+    assert.ok(h.calls.journal[0].id);
   } finally {
     h.cleanup();
   }

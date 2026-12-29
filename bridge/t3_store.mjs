@@ -153,13 +153,13 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         SELECT thread_id, requested_at AS started_at
         FROM orchestration_v2_projection_runs
         WHERE completed_at IS NULL
-          AND status IN ('running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
+          AND status IN ('preparing', 'running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
         UNION ALL
         SELECT thread_id, COALESCE(json_extract(payload_json, '$.startedAt'), updated_at) AS started_at
         FROM orchestration_v2_projection_turn_items
         WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
           AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
-          AND status IN ('running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
+          AND status IN ('preparing', 'running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
       `);
       threadStmt = db.prepare(`
         SELECT
@@ -719,7 +719,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         SELECT run_id
         FROM orchestration_v2_projection_runs
         WHERE thread_id = ? AND completed_at IS NULL
-          AND status IN ('preparing', 'starting', 'running', 'waiting')
+          AND status IN ('preparing', 'starting', 'running', 'waiting', 'in_progress', 'pending')
         ORDER BY ordinal DESC
         LIMIT 1
       `).get(rawId);
@@ -740,7 +740,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         const msgRow = userMessageId ? msgStmt.get(userMessageId) : null;
         let msgPayload = {};
         try { msgPayload = JSON.parse(msgRow?.payload_json || '{}'); } catch {}
-        let text = String(msgPayload?.context?.guest?.text || msgPayload?.text || '').trim();
+        let text = stripContextHandoff(String(msgPayload?.context?.guest?.text || msgPayload?.text || '')).trim();
         text = text
           .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/g, '')
           .replace(/\[User attached one or more files without additional text\.[^\]]*\]/g, '')

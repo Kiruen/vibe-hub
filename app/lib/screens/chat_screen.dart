@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../models/chat_timeline.dart';
+import '../models/harness_spec.dart';
 import '../services/codex_client.dart';
 import '../services/floating_ball_service.dart';
 import '../services/attachment_drafts.dart';
@@ -424,7 +425,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   late bool _isGeminiDraft;
   String? _chatGptConvId;
   String? _chatGptParentMsgId;
-  bool get _isDraft => _threadId.isEmpty && _chatGptConvId == null;
+  String? _geminiConvId;
+  String? _geminiResponseId;
+  String? _geminiChoiceId;
+  bool get _isDraft =>
+      _threadId.isEmpty && _chatGptConvId == null && _geminiConvId == null;
   CodexThread? get _owningT3Thread => _threadId.isEmpty || _threadId.startsWith('t3:')
       ? null
       : widget.client.findOwningT3Thread(_activeHostId, _threadId);
@@ -439,7 +444,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _isChatGptDraft = widget.initialChatGptMode;
     _isGeminiDraft = widget.initialGeminiMode;
     if (_isGeminiDraft) {
-      _selectedProvider = 'antigravity';
+      _selectedProvider = 'gemini';
     } else if (_threadId.isEmpty && !_isChatGptDraft) {
       _selectedProvider = 't3';
     }
@@ -447,7 +452,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ? (widget.client.preferredChatGptHostId(
                 currentHostId: widget.thread.hostId) ??
             widget.thread.hostId)
-        : widget.thread.hostId;
+        : _isGeminiDraft
+            ? (widget.client.preferredGeminiHostId(
+                    currentHostId: widget.thread.hostId) ??
+                widget.thread.hostId)
+            : widget.thread.hostId;
     _title = widget.thread.title;
     _status = widget.thread.status;
     _branchOrigin = widget.thread.forkedFrom;
@@ -1544,7 +1553,33 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             );
       unawaited(widget.client
           .recordModelUsage(_selectedProvider, _selectedModel, _selectedEffort));
-      if (_isDraft) {
+      if (_geminiConvId != null) {
+        final gRes = await widget.client.sendGeminiDirect(
+          _activeHostId,
+          finalText,
+          conversationId: _geminiConvId,
+          responseId: _geminiResponseId,
+          choiceId: _geminiChoiceId,
+          model: _selectedModel,
+          messageId: messageId,
+        );
+        final reply = (gRes['reply'] ?? '').toString();
+        _geminiConvId = (gRes['conversationId'] ?? _geminiConvId)?.toString();
+        _geminiResponseId = (gRes['responseId'] ?? '')?.toString();
+        _geminiChoiceId = (gRes['choiceId'] ?? '')?.toString();
+        if (mounted) {
+          setState(() {
+            _status = 'idle';
+            _items.add(ChatItem(
+              id: 'gem-a-${DateTime.now().microsecondsSinceEpoch}',
+              kind: 'assistant',
+              text: reply.isEmpty ? '（Gemini 未返回文本内容）' : reply,
+              status: 'completed',
+            ));
+          });
+          _scrollToLatest();
+        }
+      } else if (_isDraft) {
         final res = _isChatGptDraft
             ? await widget.client.startChatGptThread(
                 _activeHostId,
@@ -1574,6 +1609,35 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 reasoningEffort: _selectedEffort,
                 autoApproveCommands: _draftAutoApproveCommands,
               );
+        if (_isGeminiDraft) {
+          final convId = (res['conversationId'] ?? '').toString();
+          final reply = (res['reply'] ?? '').toString();
+          if (convId.isEmpty && reply.isEmpty) {
+            throw Exception('未收到 Gemini 网页版回复，请检查 Cookie 凭据');
+          }
+          _geminiConvId = convId.isNotEmpty ? convId : 'pending';
+          _geminiResponseId = (res['responseId'] ?? '').toString();
+          _geminiChoiceId = (res['choiceId'] ?? '').toString();
+          if (mounted) {
+            setState(() {
+              _status = 'idle';
+              if ((_title.isEmpty || _title == '新对话' || _title == '新 Gemini 对话') &&
+                  rawText.isNotEmpty) {
+                _title = rawText.runes.length > 36
+                    ? '${String.fromCharCodes(rawText.runes.take(36))}…'
+                    : rawText;
+              }
+              _items.add(ChatItem(
+                id: 'gem-a-${DateTime.now().microsecondsSinceEpoch}',
+                kind: 'assistant',
+                text: reply.isEmpty ? '（Gemini 未返回文本内容）' : reply,
+                status: 'completed',
+              ));
+            });
+            _scrollToLatest();
+          }
+          return;
+        }
         final newId = (res['threadId'] ?? '').toString();
         final targetHost = _activeHostId;
         if (newId.isEmpty) throw Exception('未收到新会话 ID，请检查连接');
@@ -2160,7 +2224,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Widget _draftBackendChip(String id, String label, Color activeColor) {
-    final selected = _isChatGptDraft ? id == 'chatgpt' : id == _selectedProvider;
+    final selected = _isChatGptDraft
+        ? id == 'chatgpt'
+        : _isGeminiDraft
+            ? id == 'gemini'
+            : id == _selectedProvider;
     return Padding(
       padding: const EdgeInsets.only(right: 5),
       child: InkWell(
@@ -2169,9 +2237,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           HapticFeedback.selectionClick();
           _switchDraft(() {
             _isChatGptDraft = id == 'chatgpt';
+            _isGeminiDraft = id == 'gemini';
             _activeHostId = _isChatGptDraft
                 ? widget.client.preferredChatGptHostId(currentHostId: _activeHostId) ?? _activeHostId
-                : _codexThread.hostId;
+                : _isGeminiDraft
+                    ? widget.client.preferredGeminiHostId(currentHostId: _activeHostId) ?? _activeHostId
+                    : _codexThread.hostId;
             _selectedProvider = _isChatGptDraft ? 'codex' : id;
             _selectedModel = null;
             _selectedEffort = null;
@@ -2265,13 +2336,38 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         runSpacing: 4,
                         children: [
-                          for (final backend in const [
-                            ('codex', 'Codex', Color(0xFF2563EB)),
-                            ('chatgpt', 'ChatGPT', Color(0xFF10B981)),
-                            ('antigravity', 'Antigravity', Color(0xFF2563EB)),
-                            ('t3', 'T3', Color(0xFF7C3AED)),
-                          ])
-                            _draftBackendChip(backend.$1, backend.$2, backend.$3),
+                          for (final spec in HarnessRegistry.draftPills)
+                            _draftBackendChip(spec.id, spec.label, spec.accent),
+                          if (_isGeminiDraft) ...[
+                            const SizedBox(width: 6),
+                            Builder(builder: (_) {
+                              final h = c.hosts[_activeHostId];
+                              final ok = h?.geminiConfigured == true;
+                              return GestureDetector(
+                                onTap: _openGeminiAuthDialog,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 7, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: ok
+                                        ? const Color(0xFF172554)
+                                        : const Color(0xFF3F2A0D),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    '${c.hostShortLabel(_activeHostId)} · ${ok ? "网页已配置" : "配置凭据"} ▾',
+                                    style: TextStyle(
+                                      color: ok
+                                          ? const Color(0xFF60A5FA)
+                                          : const Color(0xFFFBBF24),
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }),
+                          ],
                           if (_isChatGptDraft) ...[
                             const SizedBox(width: 6),
                             Builder(builder: (_) {
@@ -2305,7 +2401,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ],
                       ),
                     ),
-                  if (!_isChatGptDraft || !_isDraft)
+                  if ((!_isChatGptDraft && !_isGeminiDraft) || !_isDraft)
                     InkWell(
                       onTap: _isDraft && !_sending && !_restoringDraft ? _chooseDraftTarget : null,
                       child: Padding(
@@ -5037,6 +5133,94 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 style: const TextStyle(color: Color(0xFFFEE2E2))),
             backgroundColor: const Color(0xFF3B1A1F),
           ),
+        );
+      }
+    }
+  }
+
+  Future<void> _openGeminiAuthDialog() async {
+    final hostId = _activeHostId;
+    final ctrl = TextEditingController();
+    final current = await widget.client.getGeminiAuthStatus(hostId).catchError(
+        (_) => <String, dynamic>{'configured': false});
+    if (!mounted) {
+      ctrl.dispose();
+      return;
+    }
+    final configured = current['configured'] == true;
+    final masked = (current['psidMasked'] ?? '').toString();
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF18181B),
+        title: Text(
+          'Gemini 网页版凭据 (${widget.client.hostShortLabel(hostId)})',
+          style: const TextStyle(color: Colors.white, fontSize: 15.5),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              configured
+                  ? '当前已配置 ($masked)。消耗 gemini.google.com 网页版额度，不会回退到 Antigravity。'
+                  : '粘贴 gemini.google.com 请求头 Cookie 或 __Secure-1PSID=...; __Secure-1PSIDTS=...',
+              style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: ctrl,
+              maxLines: 3,
+              style: const TextStyle(color: Colors.white, fontSize: 12.5),
+              decoration: const InputDecoration(
+                hintText: '__Secure-1PSID=...; __Secure-1PSIDTS=...',
+                hintStyle: TextStyle(color: Color(0xFF52525B)),
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          if (configured)
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'clear'),
+              child: const Text('清除', style: TextStyle(color: Color(0xFFF87171))),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    final raw = ctrl.text.trim();
+    ctrl.dispose();
+    if (!mounted || action == null) return;
+    try {
+      if (action == 'clear') {
+        await widget.client.clearGeminiAuth(hostId);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已清除 Gemini 网页版凭据')),
+          );
+        }
+      } else if (action == 'save' && raw.isNotEmpty) {
+        await widget.client.saveGeminiAuth(hostId, cookieHeader: raw);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已保存 Gemini 网页版凭据')),
+          );
+        }
+      }
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('操作失败：$e')),
         );
       }
     }

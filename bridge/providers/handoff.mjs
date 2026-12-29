@@ -2,6 +2,9 @@
  * Structured Context Handoff builder for cross-provider turns
  * (e.g. Codex <-> Antigravity within the same conversation thread).
  */
+const escAttr = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const escHandoffBody = (v) => String(v ?? '').replace(/<\/context_handoff\b/gi, '&lt;/context_handoff');
+
 export function buildContextHandoff({
   fromProvider,
   toProvider,
@@ -38,15 +41,15 @@ export function buildContextHandoff({
   }
 
   const lines = [
-    `<context_handoff from="${fromProvider}" to="${toProvider}">`,
-    `Thread: ${threadTitle || 'Untitled'}`,
-    cwd ? `Workspace: ${cwd}` : '',
+    `<context_handoff from="${escAttr(fromProvider)}" to="${escAttr(toProvider)}">`,
+    `Thread: ${escHandoffBody(threadTitle || 'Untitled')}`,
+    cwd ? `Workspace: ${escHandoffBody(cwd)}` : '',
     filesTouched.size
-      ? `Modified Files: ${[...filesTouched].slice(0, 25).join(', ')}`
+      ? `Modified Files: ${escHandoffBody([...filesTouched].slice(0, 25).join(', '))}`
       : '',
     '',
     'Recent conversation summary (take over seamlessly without asking the user to repeat context):',
-    ...recent,
+    ...recent.map(escHandoffBody),
     '</context_handoff>',
   ].filter((l) => l !== undefined && l !== null);
 

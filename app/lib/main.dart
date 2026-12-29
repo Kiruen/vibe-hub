@@ -31,12 +31,21 @@ class _CodexMobileAppState extends State<CodexMobileApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _client.init();
+    _client.init().catchError((Object err, StackTrace st) {
+      debugPrint('CodexClient init error: $err');
+    });
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _client.setPowerState(appResumed: state == AppLifecycleState.resumed);
+    // Only throttle/flush when truly backgrounded; shade pulls / dialogs fire `inactive`.
+    if (state == AppLifecycleState.resumed) {
+      _client.setPowerState(appResumed: true);
+    } else if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _client.setPowerState(appResumed: false);
+    }
   }
 
   @override
@@ -185,12 +194,15 @@ class _UiScaleMediaQueryState extends State<_UiScaleMediaQuery> {
 
   @override
   Widget build(BuildContext context) {
-    final sysScale = View.of(context).platformDispatcher.textScaleFactor;
-    return MediaQuery(
-      data: MediaQuery.of(context).copyWith(
-        textScaler: TextScaler.linear(sysScale * _scale),
+    final parentScaler = MediaQuery.textScalerOf(context);
+    final baseFactor = parentScaler.scale(1.0);
+    return MediaQuery.withNoTextScaling(
+      child: MediaQuery(
+        data: MediaQuery.of(context).copyWith(
+          textScaler: TextScaler.linear((baseFactor * _scale).clamp(0.5, 2.0)),
+        ),
+        child: widget.child,
       ),
-      child: widget.child,
     );
   }
 }

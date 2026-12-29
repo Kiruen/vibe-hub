@@ -215,6 +215,7 @@ class CodexHost {
   final String name;
   final bool online;
   final bool chatgptLoggedIn;
+  final bool geminiConfigured;
   final String defaultModel;
   final String defaultReasoningEffort;
   final int messageCount;
@@ -226,6 +227,7 @@ class CodexHost {
     required this.name,
     required this.online,
     this.chatgptLoggedIn = false,
+    this.geminiConfigured = false,
     this.defaultModel = '',
     this.defaultReasoningEffort = '',
     this.messageCount = 0,
@@ -235,15 +237,15 @@ class CodexHost {
 
   factory CodexHost.fromJson(Map<String, dynamic> json) {
     final hostId = (json['id'] ?? '').toString();
-    final projects = ((json['projects'] as List?) ?? const [])
+    final projects = (json['projects'] is List ? json['projects'] as List : const [])
         .whereType<Map>()
         .map((e) => CodexProject.fromJson(Map<String, dynamic>.from(e)))
         .toList();
     final threads = <String, CodexThread>{};
-    for (final raw in (json['threads'] as List?) ?? const []) {
+    for (final raw in (json['threads'] is List ? json['threads'] as List : const [])) {
       if (raw is Map) {
         final t = CodexThread.fromJson(Map<String, dynamic>.from(raw), hostId);
-        threads[t.id] = t;
+        if (t.id.isNotEmpty) threads[t.id] = t;
       }
     }
     final rawMsgCount = json['totalMessages'] ?? json['messages'] ?? json['messageCount'];
@@ -252,9 +254,10 @@ class CodexHost {
       name: (json['name'] ?? hostId).toString(),
       online: json['online'] == true,
       chatgptLoggedIn: json['chatgptLoggedIn'] == true,
+      geminiConfigured: json['geminiConfigured'] == true,
       defaultModel: (json['defaultModel'] ?? '').toString(),
       defaultReasoningEffort: (json['defaultReasoningEffort'] ?? '').toString(),
-      messageCount: (rawMsgCount is num) ? rawMsgCount.toInt() : 0,
+      messageCount: (rawMsgCount is num && rawMsgCount.isFinite) ? rawMsgCount.toInt() : 0,
       projects: projects,
       threads: threads,
     );
@@ -265,6 +268,7 @@ class CodexHost {
         'name': name,
         'online': online,
         'chatgptLoggedIn': chatgptLoggedIn,
+        'geminiConfigured': geminiConfigured,
         'defaultModel': defaultModel,
         'defaultReasoningEffort': defaultReasoningEffort,
         'totalMessages': messageCount,
@@ -488,20 +492,23 @@ class ContextUsageData {
 
   static ContextUsageData? fromJson(dynamic raw) {
     if (raw is! Map) return null;
-    final used = (raw['used'] as num?)?.toInt() ?? 0;
-    final limit = (raw['limit'] as num?)?.toInt() ?? 0;
+    int toSafeInt(dynamic v) => (v is num && v.isFinite) ? v.toInt() : 0;
+    final used = toSafeInt(raw['used']);
+    final limit = toSafeInt(raw['limit']);
     if (limit <= 0) return null;
-    final percent = (raw['percent'] as num?)?.toInt() ??
-        ((used / limit) * 100).round().clamp(0, 100);
+    final rawPct = raw['percent'];
+    final percent = (rawPct is num && rawPct.isFinite)
+        ? rawPct.toInt().clamp(0, 100)
+        : ((used / limit) * 100).round().clamp(0, 100);
     return ContextUsageData(
       used: used,
       limit: limit,
       percent: percent,
-      input: (raw['input'] as num?)?.toInt() ?? 0,
-      cachedInput: (raw['cachedInput'] as num?)?.toInt() ?? 0,
-      output: (raw['output'] as num?)?.toInt() ?? 0,
-      reasoning: (raw['reasoning'] as num?)?.toInt() ?? 0,
-      sessionTotal: (raw['sessionTotal'] as num?)?.toInt() ?? 0,
+      input: toSafeInt(raw['input']),
+      cachedInput: toSafeInt(raw['cachedInput']),
+      output: toSafeInt(raw['output']),
+      reasoning: toSafeInt(raw['reasoning']),
+      sessionTotal: toSafeInt(raw['sessionTotal']),
       source: (raw['source'] ?? '').toString(),
     );
   }

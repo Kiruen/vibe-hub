@@ -22,6 +22,7 @@ class FloatingBallService extends ChangeNotifier {
   final JarvisSession jarvis;
 
   bool _attached = false;
+  bool _disposed = false;
   bool allowed = false;
   bool enabled = false;
   bool jarvisHoldEnabled = true;
@@ -52,7 +53,7 @@ class FloatingBallService extends ChangeNotifier {
   Map<String, String> _threadAliases(List<CodexThread> threads) {
     final aliases = <String, String>{};
     final ambiguous = <String>{};
-    for (final thread in threads.where((t) => t.id.startsWith('t3:'))) {
+    for (final thread in threads.where((t) => t.id.startsWith('t3:') && !t.isArchived)) {
       final key = threadKey(thread.hostId, thread.id);
       for (final nativeId in thread.nativeThreadIds) {
         final nativeKey = threadKey(thread.hostId, nativeId);
@@ -87,12 +88,16 @@ class FloatingBallService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _syncTimer?.cancel();
     if (_attached) {
       client.removeListener(_scheduleSync);
       jarvis.removeListener(_onJarvisChanged);
       _attached = false;
     }
+    try {
+      _channel.setMethodCallHandler(null);
+    } catch (_) {}
     super.dispose();
   }
 
@@ -393,12 +398,13 @@ class FloatingBallService extends ChangeNotifier {
       }
       final nextSig = sig.toString();
       if (!force && nextSig == _lastSnapshotSig) return;
-      _lastSnapshotSig = nextSig;
       await _channel.invokeMethod<void>('updateSnapshot', snap);
+      _lastSnapshotSig = nextSig;
     } catch (_) {}
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
+    if (_disposed) return;
     switch (call.method) {
       case 'onScreenInteractive':
         final map = call.arguments;

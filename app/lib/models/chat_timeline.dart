@@ -10,30 +10,59 @@ String bubbleText(ChatItem item) {
       : item.text;
 }
 
-bool _echo(ChatItem local, ChatItem remote) {
+String? _normClientId(String? id) {
+  final trimmed = id?.trim();
+  return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+}
+
+bool _echo(ChatItem local, ChatItem remote, {bool exactOnly = false}) {
   if (!local.id.startsWith('local-') || remote.kind != 'user') return false;
-  if (local.clientId != null && remote.clientId != null) {
-    return local.clientId == remote.clientId;
+  final lCid = _normClientId(local.clientId);
+  final rCid = _normClientId(remote.clientId);
+  if (lCid != null && rCid != null) {
+    return lCid == rCid;
   }
-  if (
-      bubbleText(local).trim() != bubbleText(remote).trim() ||
+  if (exactOnly || (lCid != null && rCid != null)) return false;
+  if (lCid != null && rCid == null) {
+    // Allow fuzzy fallback only when server omitted clientId completely.
+  }
+  if (bubbleText(local).trim() != bubbleText(remote).trim() ||
       local.attachments.length != remote.attachments.length ||
-      local.annotations.join('\n') != remote.annotations.join('\n')) return false;
+      local.annotations.join('\n') != remote.annotations.join('\n')) {
+    return false;
+  }
   for (var i = 0; i < local.attachments.length; i++) {
     if (local.attachments[i].name != remote.attachments[i].name) return false;
   }
   return true;
 }
 
-// Match known IDs first: replaying an old identical message is not an acknowledgement.
+// Match known IDs and exact clientIds first (newest-first on fuzzy fallback):
+// replaying an old identical message is not an acknowledgement.
 void mergeItems(List<ChatItem> items, List<ChatItem> updates) {
   final byId = {for (final item in items) item.id: item};
   final incoming = {for (final item in updates) item.id: item};
   for (final item in incoming.values) {
     if (byId.containsKey(item.id) || item.kind != 'user') continue;
-    final index = items.indexWhere((local) => _echo(local, item));
-    if (index >= 0) {
-      items[index] = item;
+    final exactIdx = items.indexWhere((local) => _echo(local, item, exactOnly: true));
+    if (exactIdx >= 0) {
+      items[exactIdx] = item;
+      byId[item.id] = item;
+      continue;
+    }
+    var fuzzyIdx = -1;
+    final rCid = _normClientId(item.clientId);
+    for (var i = items.length - 1; i >= 0; i--) {
+      final local = items[i];
+      if (!local.id.startsWith('local-')) continue;
+      if (rCid != null && _normClientId(local.clientId) != null) continue;
+      if (_echo(local, item)) {
+        fuzzyIdx = i;
+        break;
+      }
+    }
+    if (fuzzyIdx >= 0) {
+      items[fuzzyIdx] = item;
       byId[item.id] = item;
     }
   }
@@ -51,10 +80,15 @@ void mergeItems(List<ChatItem> items, List<ChatItem> updates) {
 // The queue and the history are read independently. A delivered message
 // can remain in a slightly older queue response, so history takes precedence.
 List<ChatItem> pendingQueueItems(List<ChatItem> history, List<ChatItem> queued) {
-  final delivered = history.where((item) => item.kind == 'user' &&
-      !item.id.startsWith('local-')).map((item) => item.clientId).whereType<String>().toSet();
+  final delivered = history
+      .where((item) => item.kind == 'user' && !item.id.startsWith('local-'))
+      .map((item) => _normClientId(item.clientId))
+      .whereType<String>()
+      .toSet();
   final seen = <String>{};
-  return queued.where((item) =>
-      !delivered.contains(item.clientId) &&
-      seen.add(item.clientId ?? item.id)).toList();
+  return queued.where((item) {
+    final cid = _normClientId(item.clientId);
+    if (cid != null && delivered.contains(cid)) return false;
+    return seen.add(cid ?? item.id);
+  }).toList();
 }

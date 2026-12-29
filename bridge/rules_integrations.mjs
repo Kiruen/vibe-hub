@@ -6,13 +6,15 @@ import { WebSocket } from 'ws';
  * Safely interpolates {{path.to.value}} placeholders against a context object.
  * Missing values render as empty strings to avoid leaking template syntax.
  */
+const FORBIDDEN_TEMPLATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function interpolateTemplate(template, ctx = {}) {
   if (typeof template !== 'string' || !template.includes('{{')) return String(template ?? '');
   return template.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_, keyPath) => {
     const parts = keyPath.split('.');
     let cur = ctx;
     for (const part of parts) {
-      if (cur == null || typeof cur !== 'object') return '';
+      if (FORBIDDEN_TEMPLATE_KEYS.has(part) || cur == null || typeof cur !== 'object' || !Object.hasOwn(cur, part)) return '';
       cur = cur[part];
     }
     if (cur == null) return '';
@@ -166,7 +168,8 @@ export function parseTimestampToUnixSeconds(raw) {
  * or falls back to local system midnight.
  */
 export function computeNextMidnightUnixSeconds(nowMs = Date.now(), tzRefIso = '') {
-  const m = String(tzRefIso || '').match(/([+-])(\d{2}):(\d{2})$/);
+  const isoStr = String(tzRefIso || '').trim();
+  const m = isoStr.endsWith('Z') ? ['', '+', '00', '00'] : isoStr.match(/([+-])(\d{2}):(\d{2})$/);
   if (m) {
     const sign = m[1] === '-' ? -1 : 1;
     const offsetMs = sign * (Number(m[2]) * 60 + Number(m[3])) * 60_000;
@@ -285,9 +288,14 @@ export async function fetchSub2ApiQuota({
   headers[authHeader] = `${authPrefix}${key}`;
 
   try {
-    const resp = await fetchImpl(endpoint, {
+    const parsedUrl = new URL(endpoint);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return { loggedIn: false, source: 'sub2api', endpoint, error: '不支持的协议' };
+    }
+    const resp = await fetchImpl(parsedUrl, {
       method: 'GET',
       headers,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!resp.ok) {
@@ -376,9 +384,14 @@ export async function fetchCustomHttpQuota({
     headers[authHeader] = `${authPrefix}${key}`;
   }
   try {
-    const resp = await fetchImpl(endpoint, {
+    const parsedUrl = new URL(endpoint);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return { loggedIn: false, source: 'custom_http', endpoint, error: '不支持的协议' };
+    }
+    const resp = await fetchImpl(parsedUrl, {
       method: 'GET',
       headers,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!resp.ok) {
@@ -395,8 +408,9 @@ export async function fetchCustomHttpQuota({
     const weeklyLimit = numAt(sourceConfig.weeklyLimitPath);
     const pPctRaw = numAt(sourceConfig.primaryUsedPctPath);
     const sPctRaw = numAt(sourceConfig.secondaryUsedPctPath);
-    const primaryUsedPct = pPctRaw !== null ? pPctRaw : roundPct(dailyUsed, dailyLimit);
-    const secondaryUsedPct = sPctRaw !== null ? sPctRaw : roundPct(weeklyUsed, weeklyLimit);
+    const clampPct = (v) => Math.max(0, Math.min(100, Math.round(v)));
+    const primaryUsedPct = pPctRaw !== null ? clampPct(pPctRaw) : roundPct(dailyUsed, dailyLimit);
+    const secondaryUsedPct = sPctRaw !== null ? clampPct(sPctRaw) : roundPct(weeklyUsed, weeklyLimit);
     const primaryResetAt = parseTimestampToUnixSeconds(sourceConfig.primaryResetAtPath ? getByPath(d, sourceConfig.primaryResetAtPath) : null);
     const secondaryResetAt = parseTimestampToUnixSeconds(sourceConfig.secondaryResetAtPath ? getByPath(d, sourceConfig.secondaryResetAtPath) : null);
     const allowedRaw = sourceConfig.allowedPath ? getByPath(d, sourceConfig.allowedPath) : undefined;
@@ -711,12 +725,12 @@ export function matchesCron(cronExpr, nowMs) {
   if (fields.length !== 5) return false;
   const d = new Date(nowMs);
   const dow = d.getDay(); // 0=Sun..6=Sat
-  const normalizedDow = fields[4].replace(/\b7\b/g, '0');
+  const dowMatches = matchCronField(fields[4], dow, 0, 7) || (dow === 0 && matchCronField(fields[4], 7, 0, 7));
   return (
     matchCronField(fields[0], d.getMinutes(), 0, 59) &&
     matchCronField(fields[1], d.getHours(), 0, 23) &&
     matchCronField(fields[2], d.getDate(), 1, 31) &&
     matchCronField(fields[3], d.getMonth() + 1, 1, 12) &&
-    matchCronField(normalizedDow, dow, 0, 6)
+    dowMatches
   );
 }

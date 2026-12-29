@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -7,9 +8,9 @@ function entryExists(entryPath, fileExists) {
   if (!entryPath) return false;
   if (fileExists(entryPath)) return true;
   // Electron .asar archives are virtual directories to Electron, not plain Node.js fs.
-  const asarIdx = entryPath.toLowerCase().indexOf('.asar');
-  if (asarIdx > 0) {
-    const asarFile = entryPath.slice(0, asarIdx + 5);
+  const asarMatch = entryPath.match(/\.asar(?:[\\/]|$)/i);
+  if (asarMatch && asarMatch.index > 0) {
+    const asarFile = entryPath.slice(0, asarMatch.index + 5);
     return fileExists(asarFile);
   }
   return false;
@@ -102,6 +103,9 @@ export function createT3CliClient({
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
+      const MAX_OUTPUT = 256 * 1024;
+      const outDec = new StringDecoder('utf8');
+      const errDec = new StringDecoder('utf8');
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -109,12 +113,23 @@ export function createT3CliClient({
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        try { child.kill(); } catch {}
+        try {
+          if (process.platform === 'win32' && child.pid) {
+            spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          } else {
+            child.kill();
+          }
+        } catch {}
         reject(new Error(`调用 T3 CLI 超时（${Math.round(timeout / 1000)} 秒）`));
       }, timeout);
 
-      child.stdout?.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
-      child.stderr?.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+      child.stdout?.on('data', (chunk) => {
+        if (stdout.length < MAX_OUTPUT) stdout += outDec.write(chunk).slice(0, MAX_OUTPUT - stdout.length);
+      });
+      child.stderr?.on('data', (chunk) => {
+        if (stderr.length < MAX_OUTPUT) stderr += errDec.write(chunk).slice(0, MAX_OUTPUT - stderr.length);
+      });
+      child.stdin?.on('error', () => {});
 
       child.on('error', (err) => {
         if (settled) return;
@@ -127,6 +142,8 @@ export function createT3CliClient({
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        stdout += outDec.end();
+        stderr += errDec.end();
         if (code !== 0) {
           const detail = (stderr || stdout || `退出码 ${code}`).trim().slice(0, 300);
           reject(new Error(`T3 发送失败：${detail}`));

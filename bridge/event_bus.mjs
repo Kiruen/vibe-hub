@@ -77,7 +77,13 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
         : {}),
       eventTypes: {
         ...config.eventTypes,
-        ...(patch.eventTypes && typeof patch.eventTypes === 'object' ? patch.eventTypes : {}),
+        ...(patch.eventTypes && typeof patch.eventTypes === 'object'
+          ? Object.fromEntries(
+              Object.entries(patch.eventTypes).filter(
+                ([k, v]) => Object.hasOwn(DEFAULT_CONFIG.eventTypes, k) && typeof v === 'boolean',
+              ),
+            )
+          : {}),
       },
     };
     try {
@@ -100,34 +106,42 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
   async function deliverWebhook(event) {
     if (!config.webhookEnabled || !config.webhookUrl) return { skipped: true };
     try {
+      const targetUrl = new URL(config.webhookUrl);
+      if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+        throw new Error('Unsupported webhook protocol');
+      }
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), 8000);
-      const headers = {
-        'Content-Type': 'application/json; charset=utf-8',
-        'User-Agent': 'CodexHub-EventBus/1.0',
-        'X-Hub-Event': event.type,
-        'X-Hub-Host': hostId,
-      };
-      if (config.webhookSecret) {
-        headers.Authorization = `Bearer ${config.webhookSecret}`;
-        headers['X-Hub-Secret'] = config.webhookSecret;
-      }
-      const resp = await fetch(config.webhookUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(event),
-        signal: ac.signal,
-      });
-      clearTimeout(timer);
-      stats.lastWebhookStatus = resp.status;
-      if (resp.ok) {
-        stats.webhookSent++;
-        stats.lastWebhookError = '';
-        return { ok: true, status: resp.status };
-      } else {
-        stats.webhookFailed++;
-        stats.lastWebhookError = `HTTP ${resp.status}`;
-        return { ok: false, status: resp.status, error: `HTTP ${resp.status}` };
+      try {
+        const headers = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'User-Agent': 'CodexHub-EventBus/1.0',
+          'X-Hub-Event': event.type,
+          'X-Hub-Host': hostId,
+        };
+        if (config.webhookSecret) {
+          headers.Authorization = `Bearer ${config.webhookSecret}`;
+          headers['X-Hub-Secret'] = config.webhookSecret;
+        }
+        const resp = await fetch(targetUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(event),
+          redirect: 'error',
+          signal: ac.signal,
+        });
+        stats.lastWebhookStatus = resp.status;
+        if (resp.ok) {
+          stats.webhookSent++;
+          stats.lastWebhookError = '';
+          return { ok: true, status: resp.status };
+        } else {
+          stats.webhookFailed++;
+          stats.lastWebhookError = `HTTP ${resp.status}`;
+          return { ok: false, status: resp.status, error: `HTTP ${resp.status}` };
+        }
+      } finally {
+        clearTimeout(timer);
       }
     } catch (err) {
       stats.webhookFailed++;
@@ -137,7 +151,7 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
     }
   }
 
-  function emit(type, payload = {}, { force = false } = {}) {
+  function emit(type, payload = {}, { force = false, skipWebhook = false } = {}) {
     if (!force) {
       if (!config.enabled) return null;
       if (type !== 'system.test' && config.eventTypes[type] === false) return null;
@@ -148,6 +162,7 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
     }
 
     const event = {
+      ...payload,
       schema: 'vibe-hub.event.v1',
       seq: ++seq,
       id: `evt-${Date.now()}-${seq}`,
@@ -157,7 +172,6 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
       source: 'vibe-hub',
       hostId,
       hostName,
-      ...payload,
     };
 
     stats.totalEmitted++;
@@ -188,7 +202,7 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
     }
 
     // 3. Push to configured Webhook asynchronously
-    if (config.webhookEnabled && config.webhookUrl) {
+    if (!skipWebhook && config.webhookEnabled && config.webhookUrl) {
       deliverWebhook(event).catch(() => {});
     }
 
@@ -204,7 +218,7 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
         provider: 'system',
         summary: '这是一条来自 VibeHub 的测试事件，用于验证 CapClip / CapRecord 嗅探与 Webhook 联动。',
       },
-      { force: true },
+      { force: true, skipWebhook: true },
     );
     const webhookResult =
       config.webhookEnabled && config.webhookUrl
@@ -214,6 +228,11 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
   }
 
   function addSseClient(res) {
+    if (sseClients.size >= 32) {
+      res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Too many SSE clients');
+      return;
+    }
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -221,7 +240,9 @@ export function createEventBus({ codexHome, hostId, hostName, directPort = 17880
     });
     res.write(`: connected to vibe-hub event stream (${hostId})\n\n`);
     sseClients.add(res);
-    res.on('close', () => sseClients.delete(res));
+    const cleanup = () => sseClients.delete(res);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
   }
 
   function listRecent(sinceSeq = 0, limit = 50) {

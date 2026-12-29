@@ -62,6 +62,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   static const _kHomeDraftKey = 'vibe_draft_home_quick_ask';
   Timer? _quickDraftTimer;
+  Timer? _updateCheckTimer;
   Set<String> _draftThreadKeys = const {};
   Set<String> _noteThreadKeys = const {};
   SharedPreferences? _draftPrefs;
@@ -92,7 +93,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     };
     fb.attach();
-    Future<void>.delayed(const Duration(seconds: 3), () async {
+    _updateCheckTimer = Timer(const Duration(seconds: 3), () async {
       if (!mounted) return;
       final info = await AppUpdater.checkForUpdate();
       if (info != null && mounted) {
@@ -187,6 +188,7 @@ class _HomeScreenState extends State<HomeScreen> {
     fb.onOpenJarvis = null;
     fb.onOpenThread = null;
     _quickDraftTimer?.cancel();
+    _updateCheckTimer?.cancel();
     _quickAskCtrl.removeListener(_onQuickDraftChanged);
     _searchCtrl.dispose();
     _quickAskCtrl.dispose();
@@ -1884,7 +1886,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       status: 'idle',
                       updatedAt: now,
                       createdAt: now,
-                      provider: 'antigravity',
+                      provider: 'gemini',
                     );
                     Navigator.of(context).push(
                       MaterialPageRoute(

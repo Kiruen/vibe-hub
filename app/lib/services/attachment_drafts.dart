@@ -16,7 +16,11 @@ class AttachmentDrafts {
 
   Future<String> _root() async {
     if (root != null) return root!;
-    if (Platform.isAndroid) return (await mediaChannel.invokeMethod<String>('draftDir'))!;
+    if (Platform.isAndroid) {
+      final dir = await mediaChannel.invokeMethod<String>('draftDir');
+      if (dir != null && dir.isNotEmpty) return dir;
+      throw const FileSystemException('无法获取附件缓存目录');
+    }
     final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path;
     final base = Platform.isWindows ? (Platform.environment['LOCALAPPDATA'] ?? home)
         : Platform.isMacOS ? '$home/Library/Application Support'
@@ -35,20 +39,51 @@ class AttachmentDrafts {
     final result = <PendingAttachment>[];
     if (rows.isEmpty) return result;
     final dir = await _root();
+    final validRows = <String>[];
+    var pruned = false;
     for (final row in rows) {
-      final data = jsonDecode(row);
-      final id = data['id'] as String;
-      if (!RegExp(r'^vh-[0-9]+-[0-9]+$').hasMatch(id)) continue;
-      final file = File('$dir/$id');
-      if (!await file.exists()) continue;
-      final att = PendingAttachment(
-        kind: data['kind'],
-        name: data['name'],
-        mime: data['mime'],
-        bytes: await file.readAsBytes(),
-      );
-      _ids[att] = id;
-      result.add(att);
+      try {
+        final decoded = jsonDecode(row);
+        if (decoded is! Map) {
+          pruned = true;
+          continue;
+        }
+        final id = decoded['id'];
+        final kind = decoded['kind'];
+        final name = decoded['name'];
+        final mime = decoded['mime'];
+        if (id is! String ||
+            kind is! String ||
+            name is! String ||
+            mime is! String ||
+            !RegExp(r'^vh-[0-9]+-[0-9]+$').hasMatch(id)) {
+          pruned = true;
+          continue;
+        }
+        final file = File('$dir/$id');
+        if (!await file.exists()) {
+          pruned = true;
+          continue;
+        }
+        final att = PendingAttachment(
+          kind: kind,
+          name: name,
+          mime: mime,
+          bytes: await file.readAsBytes(),
+        );
+        _ids[att] = id;
+        result.add(att);
+        validRows.add(row);
+      } catch (_) {
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      if (validRows.isEmpty) {
+        await prefs.remove('attachments:$key');
+      } else {
+        await prefs.setStringList('attachments:$key', validRows);
+      }
     }
     return result;
   });
@@ -59,9 +94,13 @@ class AttachmentDrafts {
     if (rows == null || rows.isEmpty || from == to) return;
     if (prefs.getStringList('attachments:$to')?.isNotEmpty == true ||
         !await prefs.setStringList('attachments:$to', rows)) {
-      throw FileSystemException('无法写入目标项目');
+      throw const FileSystemException('无法写入目标项目');
     }
-    await prefs.remove('attachments:$from');
+    final removed = await prefs.remove('attachments:$from');
+    if (!removed) {
+      await prefs.remove('attachments:$to');
+      throw const FileSystemException('清理原附件索引失败');
+    }
   });
 
   Future<void> save(String key, List<PendingAttachment> items) {
@@ -74,36 +113,56 @@ class AttachmentDrafts {
       final dir = await _root();
       final rows = <String>[];
       final retained = <String>{};
-      for (final att in snapshot) {
-        var id = _ids[att];
-        if (id == null || !await File('$dir/$id').exists()) {
-          id =
-              'vh-${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 30)}';
-          await File('$dir/$id').writeAsBytes(att.bytes, flush: true);
-          _ids[att] = id;
+      final newlyCreated = <String>[];
+      try {
+        for (final att in snapshot) {
+          var id = _ids[att];
+          if (id == null || !await File('$dir/$id').exists()) {
+            id =
+                'vh-${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 30)}';
+            final tmp = File('$dir/$id.tmp');
+            await tmp.writeAsBytes(att.bytes, flush: true);
+            await tmp.rename('$dir/$id');
+            newlyCreated.add(id);
+            _ids[att] = id;
+          }
+          retained.add(id);
+          rows.add(
+            jsonEncode({
+              'id': id,
+              'kind': att.kind,
+              'name': att.name,
+              'mime': att.mime,
+            }),
+          );
         }
-        retained.add(id);
-        rows.add(
-          jsonEncode({
-            'id': id,
-            'kind': att.kind,
-            'name': att.name,
-            'mime': att.mime,
-          }),
-        );
+        // Publish only after the files are durable, then remove unreferenced copies.
+        final ok = rows.isEmpty
+            ? await prefs.remove(field)
+            : await prefs.setStringList(field, rows);
+        if (!ok) throw const FileSystemException('保存附件失败');
+      } catch (_) {
+        for (final id in newlyCreated) {
+          final f = File('$dir/$id');
+          if (await f.exists()) {
+            await f.delete().catchError((_) => f);
+          }
+        }
+        rethrow;
       }
-      // Publish only after the files are durable, then remove unreferenced copies.
-      final ok = rows.isEmpty
-          ? await prefs.remove(field)
-          : await prefs.setStringList(field, rows);
-      if (!ok) throw FileSystemException('保存附件失败');
       for (final row in old) {
-        final id = jsonDecode(row)['id'] as String;
-        if (!retained.contains(id) &&
-            RegExp(r'^vh-[0-9]+-[0-9]+$').hasMatch(id)) {
-          final file = File('$dir/$id');
-          if (await file.exists()) await file.delete();
-        }
+        try {
+          final decoded = jsonDecode(row);
+          final id = decoded is Map ? decoded['id'] : null;
+          if (id is String &&
+              !retained.contains(id) &&
+              RegExp(r'^vh-[0-9]+-[0-9]+$').hasMatch(id)) {
+            final file = File('$dir/$id');
+            if (await file.exists()) {
+              await file.delete().catchError((_) => file);
+            }
+          }
+        } catch (_) {}
       }
     });
   }

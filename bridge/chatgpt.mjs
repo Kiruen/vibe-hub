@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 /**
  * Modular ChatGPT integration for VibeHub Bridge.
@@ -37,14 +37,14 @@ export function createChatGptModule(codexHome) {
   }
 
   async function listConversations(force = false) {
-    if (!force && Date.now() - cachedAt < 30_000 && cachedConversations.length) {
+    if (!force && cachedAt > 0 && Date.now() - cachedAt < 30_000) {
       return cachedConversations;
     }
     const token = readToken();
     if (!token) return [];
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 8000);
     try {
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), 8000);
       const resp = await fetch(
         'https://chatgpt.com/backend-api/conversations?offset=0&limit=50',
         {
@@ -55,7 +55,6 @@ export function createChatGptModule(codexHome) {
           signal: ac.signal,
         },
       );
-      clearTimeout(timer);
       if (!resp.ok) return cachedConversations;
       const data = await resp.json();
       const items = Array.isArray(data?.items) ? data.items : [];
@@ -74,6 +73,8 @@ export function createChatGptModule(codexHome) {
       return cachedConversations;
     } catch {
       return cachedConversations;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -82,25 +83,42 @@ export function createChatGptModule(codexHome) {
     if (!token) throw new Error('当前主机未登录 ChatGPT 账号');
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 10000);
-    const resp = await fetch(
-      `https://chatgpt.com/backend-api/conversation/${encodeURIComponent(convId)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'User-Agent': 'CodexDesktop/1.0',
+    let data;
+    try {
+      const resp = await fetch(
+        `https://chatgpt.com/backend-api/conversation/${encodeURIComponent(convId)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'User-Agent': 'CodexDesktop/1.0',
+          },
+          signal: ac.signal,
         },
-        signal: ac.signal,
-      },
-    );
-    clearTimeout(timer);
-    if (!resp.ok) {
-      throw new Error(`拉取 ChatGPT 对话失败 (HTTP ${resp.status})`);
+      );
+      if (!resp.ok) {
+        throw new Error(`拉取 ChatGPT 对话失败 (HTTP ${resp.status})`);
+      }
+      data = await resp.json();
+    } finally {
+      clearTimeout(timer);
     }
-    const data = await resp.json();
     const mapping = data?.mapping || {};
-    const nodes = Object.values(mapping)
-      .filter((n) => n && n.message && n.message.author)
-      .sort((a, b) => (a.message.create_time || 0) - (b.message.create_time || 0));
+    let nodes = [];
+    if (data?.current_node && mapping[data.current_node]) {
+      const visited = new Set();
+      let cur = data.current_node;
+      while (cur && mapping[cur] && !visited.has(cur)) {
+        visited.add(cur);
+        const node = mapping[cur];
+        if (node.message?.author) nodes.push(node);
+        cur = node.parent;
+      }
+      nodes.reverse();
+    } else {
+      nodes = Object.values(mapping)
+        .filter((n) => n && n.message && n.message.author)
+        .sort((a, b) => (a.message.create_time || 0) - (b.message.create_time || 0));
+    }
     const messages = [];
     const assets = [];
     const seenAssets = new Set();
@@ -111,14 +129,17 @@ export function createChatGptModule(codexHome) {
         ? n.message.content.parts
         : [];
       const textParts = [];
+      let msgHasAsset = false;
       for (const p of parts) {
         if (typeof p === 'string') {
           textParts.push(p);
         } else if (p && typeof p === 'object') {
+          if (typeof p.text === 'string' && p.text.trim()) textParts.push(p.text);
           const ptr = String(p.asset_pointer || '');
           const m = ptr.match(/(?:file-service|sediment):\/\/(file[_-][A-Za-z0-9_-]+)/);
           if (m && !seenAssets.has(m[1])) {
             seenAssets.add(m[1]);
+            msgHasAsset = true;
             const ct = String(p.content_type || '');
             const kind = ct.includes('image')
               ? 'image'
@@ -138,6 +159,7 @@ export function createChatGptModule(codexHome) {
         const fid = String(att?.id || '').trim();
         if (fid && !seenAssets.has(fid)) {
           seenAssets.add(fid);
+          msgHasAsset = true;
           const name = String(att?.name || fid).trim();
           const mime = String(att?.mimeType || att?.mime_type || '').toLowerCase();
           const kind = mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(name)
@@ -147,10 +169,10 @@ export function createChatGptModule(codexHome) {
         }
       }
       const text = textParts.join('\n').trim();
-      if (!text) continue;
+      if (!text && !msgHasAsset) continue;
       messages.push({
         role,
-        text,
+        text: text || '[附件]',
         ts: n.message.create_time ? Math.floor(n.message.create_time) : 0,
       });
     }
@@ -160,6 +182,18 @@ export function createChatGptModule(codexHome) {
       messages,
       assets,
     };
+  }
+
+  function safeAssetName(raw, fallback) {
+    const cleaned = basename(String(raw || fallback || 'file.bin').replace(/[\\/:*?"<>|]/g, '_').trim());
+    return !cleaned || cleaned === '.' || cleaned === '..' ? fallback : cleaned;
+  }
+
+  function resolveInsideDir(dir, name) {
+    const root = resolve(dir);
+    const out = resolve(root, name);
+    const sep = process.platform === 'win32' ? '\\' : '/';
+    return out.startsWith(root + sep) ? out : null;
   }
 
   async function downloadAsset(fileId, destDir, fallbackName) {
@@ -173,19 +207,16 @@ export function createChatGptModule(codexHome) {
       if (existsSync(cacheMetaPath) && existsSync(cacheBinPath)) {
         try {
           const cached = JSON.parse(readFileSync(cacheMetaPath, 'utf8'));
-          const rawName = String(cached?.name || fallbackName || `${safeId}.bin`)
-            .replace(/[\\/:*?"<>|]/g, '_')
-            .trim();
+          const rawName = safeAssetName(cached?.name || fallbackName, `${safeId}.bin`);
           mkdirSync(destDir, { recursive: true });
-          const outPath = join(destDir, rawName);
+          const outPath = resolveInsideDir(destDir, rawName);
+          if (!outPath) return null;
           const buf = readFileSync(cacheBinPath);
           writeFileSync(outPath, buf);
           return { path: outPath, name: rawName, size: buf.length, cached: true };
         } catch {}
       }
 
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), 12_000);
       const metaResp = await fetch(
         `https://chatgpt.com/backend-api/files/${encodeURIComponent(fileId)}/download`,
         {
@@ -193,28 +224,55 @@ export function createChatGptModule(codexHome) {
             Authorization: `Bearer ${token}`,
             'User-Agent': 'CodexDesktop/1.0',
           },
-          signal: ac.signal,
+          signal: AbortSignal.timeout(12_000),
         },
       );
-      clearTimeout(timer);
       if (!metaResp.ok) return null;
       const meta = await metaResp.json();
       const dlUrl = String(meta?.download_url || '').trim();
       if (!dlUrl) return null;
-      const rawName = String(meta?.file_name || fallbackName || `${fileId}.bin`)
-        .replace(/[\\/:*?"<>|]/g, '_')
-        .trim();
-      const dlHeaders = dlUrl.includes('chatgpt.com')
+      let parsedUrl;
+      try { parsedUrl = new URL(dlUrl); } catch { return null; }
+      if (parsedUrl.protocol !== 'https:') return null;
+      const host = parsedUrl.hostname.toLowerCase();
+      const isChatGptHost = host === 'chatgpt.com' || host.endsWith('.chatgpt.com');
+      const rawName = safeAssetName(meta?.file_name || fallbackName, `${fileId}.bin`);
+      const dlHeaders = isChatGptHost
         ? { Authorization: `Bearer ${token}`, 'User-Agent': 'CodexDesktop/1.0' }
         : { 'User-Agent': 'CodexDesktop/1.0' };
-      const fileResp = await fetch(dlUrl, { headers: dlHeaders });
+      const fileResp = await fetch(parsedUrl.href, {
+        headers: dlHeaders,
+        redirect: 'error',
+        signal: AbortSignal.timeout(20_000),
+      });
       if (!fileResp.ok) return null;
-      const buf = Buffer.from(await fileResp.arrayBuffer());
-      if (buf.length > 25 * 1024 * 1024) return null; // 25MB safety cap
+      const maxCap = 25 * 1024 * 1024;
+      const cl = Number(fileResp.headers.get('content-length') || 0);
+      if (cl > maxCap) return null;
+      const chunks = [];
+      let total = 0;
+      const reader = fileResp.body?.getReader?.();
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxCap) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } else {
+        const ab = Buffer.from(await fileResp.arrayBuffer());
+        if (ab.length > maxCap) return null;
+        chunks.push(ab);
+      }
+      const buf = Buffer.concat(chunks);
       mkdirSync(destDir, { recursive: true });
-      const outPath = join(destDir, rawName);
+      const outPath = resolveInsideDir(destDir, rawName);
+      if (!outPath) return null;
       writeFileSync(outPath, buf);
-      // Persist in local asset cache so repeated @ references are instant (0ms)
       try {
         mkdirSync(cacheDir, { recursive: true });
         writeFileSync(cacheBinPath, buf);
@@ -227,14 +285,14 @@ export function createChatGptModule(codexHome) {
   }
 
   async function listModels(force = false) {
-    if (!force && Date.now() - cachedModelsAt < 60_000 && cachedModels.length) {
+    if (!force && cachedModelsAt > 0 && Date.now() - cachedModelsAt < 60_000) {
       return cachedModels;
     }
     const token = readToken();
     if (!token) return [];
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 8000);
     try {
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), 8000);
       const resp = await fetch('https://chatgpt.com/backend-api/models', {
         headers: {
           Authorization: `Bearer ${token}`,
@@ -242,7 +300,6 @@ export function createChatGptModule(codexHome) {
         },
         signal: ac.signal,
       });
-      clearTimeout(timer);
       if (!resp.ok) return cachedModels;
       const data = await resp.json();
       const rawModels = Array.isArray(data?.models) ? data.models : [];
@@ -266,6 +323,8 @@ export function createChatGptModule(codexHome) {
       return cachedModels;
     } catch {
       return cachedModels;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -297,12 +356,32 @@ export function createChatGptModule(codexHome) {
         'User-Agent': 'CodexDesktop/1.0',
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(90_000),
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
       throw new Error(`ChatGPT 接口返回 HTTP ${resp.status}${errText ? `: ${errText.slice(0, 160)}` : ''}`);
     }
-    const raw = await resp.text();
+    const maxSseBytes = 4 * 1024 * 1024;
+    let raw = '';
+    const reader = resp.body?.getReader?.();
+    if (reader) {
+      const chunks = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxSseBytes) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(Buffer.from(value));
+      }
+      raw = Buffer.concat(chunks).toString('utf8');
+    } else {
+      raw = (await resp.text()).slice(0, maxSseBytes);
+    }
     let finalConvId = conversationId || '';
     let finalAssistantText = '';
     let lastMsgId = msgId;
@@ -339,9 +418,9 @@ export function createChatGptModule(codexHome) {
     if (!token) {
       return { loggedIn: false };
     }
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 8000);
     try {
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), 8000);
       const resp = await fetch('https://chatgpt.com/backend-api/wham/usage', {
         headers: {
           Authorization: `Bearer ${token}`,
@@ -349,7 +428,6 @@ export function createChatGptModule(codexHome) {
         },
         signal: ac.signal,
       });
-      clearTimeout(timer);
       if (!resp.ok) {
         return cachedQuota || { loggedIn: true, error: `HTTP ${resp.status}` };
       }
@@ -371,6 +449,8 @@ export function createChatGptModule(codexHome) {
       return cachedQuota;
     } catch (err) {
       return cachedQuota || { loggedIn: true, error: err.message };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

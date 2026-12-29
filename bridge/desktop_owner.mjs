@@ -17,7 +17,11 @@ export function readDesktopOwner(home) {
         !url.port || url.pathname !== '/' || url.username || url.password || url.search || url.hash ||
         !Number.isSafeInteger(value.pid) || value.pid <= 0 ||
         typeof value.token !== 'string' || !/^[a-f0-9]{64}$/.test(value.token)) return null;
-    process.kill(value.pid, 0);
+    try {
+      process.kill(value.pid, 0);
+    } catch (err) {
+      if (err?.code !== 'EPERM') return null;
+    }
     return { url: url.href, token: value.token, activeTurns: value.activeTurns ?? {} };
   } catch {
     return null;
@@ -72,14 +76,17 @@ export async function connectDesktopOwner(endpoint) {
   }
   try {
     await new Promise((resolve, reject) => {
-      socket.once('open', resolve);
-      socket.once('error', reject);
+      const onErr = (err) => { socket.off('close', onClose); reject(err); };
+      const onClose = () => { socket.off('error', onErr); reject(new Error('桌面连接在握手期间关闭')); };
+      socket.once('open', () => { socket.off('error', onErr); socket.off('close', onClose); resolve(); });
+      socket.once('error', onErr);
+      socket.once('close', onClose);
     });
     await call('initialize', {
       clientInfo: { name: 'vibe_hub_desktop_steer', title: 'VibeHub', version: '2.4.5' },
       capabilities: { experimentalApi: true },
     });
-    socket.send(JSON.stringify({ method: 'initialized' }));
+    try { socket.send(JSON.stringify({ method: 'initialized' })); } catch {}
     return { call, close: () => socket.terminate() };
   } catch (error) {
     socket.terminate();
@@ -98,7 +105,12 @@ export async function startDesktopQueue(home, params, connect = connectDesktopOw
   const endpoint = readDesktopOwner(home);
   if (!endpoint) return null;
   if (endpoint.activeTurns[params.threadId]) return { delivery: 'waiting' };
-  const client = await connect(endpoint);
+  let client;
+  try {
+    client = await connect(endpoint);
+  } catch {
+    return null;
+  }
   try {
     const {thread} = await client.call('thread/read', { threadId: params.threadId, includeTurns: false });
     if (thread?.status?.type === 'active') return { delivery: 'waiting' };

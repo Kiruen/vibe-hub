@@ -1152,7 +1152,14 @@ export function createRulesEngine({
         if (cfg.autoSend && targetThreadId) {
           await sendMessage({ threadId: targetThreadId, text: llmRes.content });
         } else {
-          jarvisJournal?.append?.([{ role: 'assistant', text: `[规则建议 · ${rule.name}] ${llmRes.content}`, ts: nowFn() }]);
+          jarvisJournal?.append?.([{
+            id: `rfollow-${randomUUID()}`,
+            kind: 'result',
+            at: nowFn(),
+            request: rule.name,
+            response: llmRes.content,
+            target: targetThreadId || '',
+          }]);
         }
         return { ok: true, followup: llmRes.content, sent: Boolean(cfg.autoSend && targetThreadId) };
       }
@@ -1173,7 +1180,14 @@ export function createRulesEngine({
       }
       case 'thread.set_note': {
         const text = render(cfg.text || `[${rule.name}] ${ctx.event.summary}`);
-        jarvisJournal?.append?.([{ role: 'system', text, threadId: targetThreadId, ts: nowFn() }]);
+        jarvisJournal?.append?.([{
+          id: `rnote-${randomUUID()}`,
+          kind: 'result',
+          at: nowFn(),
+          request: rule.name,
+          response: text,
+          target: targetThreadId || '',
+        }]);
         return { ok: true, text };
       }
       case 'meta.set_tag': {
@@ -1261,6 +1275,9 @@ export function createRulesEngine({
       case 'dev.git_pull':
       case 'dev.npm_run':
       case 'dev.open_terminal': {
+        if (!enableSystemCommands) {
+          throw new Error('系统命令执行已禁用（需开启 enableSystemCommands）');
+        }
         const { execFile } = await import('node:child_process');
         const runPs = (script) => new Promise((resolve, reject) => {
           execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script], { timeout: 20000 }, (err, stdout, stderr) => {

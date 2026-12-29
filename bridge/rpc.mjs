@@ -109,7 +109,10 @@ export class AppServer extends EventEmitter {
     // Serialize callers behind the replacement handshake. Closing a stdio server
     // at idle also releases its writers before the new server resumes a thread.
     try {
-      const exited = await new Promise(resolveExit => {
+      const exited = (previous.exitCode !== null && previous.exitCode !== undefined) ||
+          (previous.signalCode !== null && previous.signalCode !== undefined)
+        ? true
+        : await new Promise(resolveExit => {
         const onExit = () => {
           clearTimeout(timer);
           resolveExit(true);
@@ -181,7 +184,10 @@ export class AppServer extends EventEmitter {
       env,
     });
     this.child = child;
-    child.stderr.resume();
+    this.stderrTail = '';
+    child.stderr.on('data', (chunk) => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-8192);
+    });
     child.stdin.on('error', () => {});
     const stream = createInterface({ input: child.stdout });
     stream.on('line', (line) => {
@@ -257,7 +263,12 @@ export class AppServer extends EventEmitter {
         this.write({ id: record.id, result });
       };
       for (const handler of this.listeners('clientRequest')) {
-        if (handler(record, reply) !== false) return;
+        try {
+          if (handler(record, reply) !== false) return;
+        } catch (err) {
+          this.write({ id: record.id, error: { code: -32603, message: String(err?.message || err) } });
+          return;
+        }
       }
 
       const approvals = {

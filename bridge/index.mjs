@@ -13,6 +13,8 @@ import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, startQu
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
 import { inspectFileForPreview, parseByteRange, readFileChunk, resolvePreviewFile } from './file_preview.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
+import { createGeminiWebModule, GEMINI_WEB_MODELS } from './gemini.mjs';
+import { createHarnessRegistry } from './harness_registry.mjs';
 import { createT3Store } from './t3_store.mjs';
 import { activityDay, readRolloutContext, readRolloutUsage } from './activity_usage.mjs';
 import { createEventBus } from './event_bus.mjs';
@@ -46,7 +48,65 @@ const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
 const jarvisJournal = createJarvisJournal(codexHome);
 const chatgpt = createChatGptModule(codexHome);
+const gemini = createGeminiWebModule(codexHome);
 const antigravity = createAntigravityProvider();
+const harnessRegistry = createHarnessRegistry([
+  {
+    id: 'codex',
+    label: 'Codex',
+    kind: 'coding-agent',
+    accentColor: '#2563EB',
+    composerHint: '回复 Codex',
+    quotaGroup: 'codex',
+    capabilities: { streaming: true, multiTurn: true, resume: true, attachments: true, projectScoped: true, handoffIn: true, handoffOut: true, queue: true, rollback: true, fork: true, modelPicker: true, reasoningEffort: true, autoApprove: true, localCwd: true },
+    configured: () => true,
+    available: () => true,
+  },
+  {
+    id: 'antigravity',
+    label: 'Antigravity',
+    kind: 'coding-agent',
+    accentColor: '#0EA5E9',
+    composerHint: '回复 Antigravity',
+    quotaGroup: 'antigravity',
+    capabilities: { streaming: true, multiTurn: true, resume: true, attachments: false, projectScoped: true, handoffIn: true, handoffOut: true, queue: true, rollback: true, fork: true, modelPicker: true, reasoningEffort: true, localCwd: true },
+    configured: () => antigravity.isAvailable(),
+    available: () => antigravity.isAvailable(),
+  },
+  {
+    id: 't3',
+    label: 'T3',
+    kind: 'desktop-bridge',
+    accentColor: '#8B5CF6',
+    composerHint: '回复 T3',
+    quotaGroup: 'antigravity',
+    capabilities: { streaming: true, multiTurn: true, resume: true, attachments: true, projectScoped: true, handoffOut: true, queue: true, fork: true, modelPicker: true, localCwd: true },
+    configured: () => t3Cli.isAvailable(),
+    available: () => t3Cli.isAvailable(),
+  },
+  {
+    id: 'chatgpt',
+    label: 'ChatGPT',
+    kind: 'web-chat',
+    accentColor: '#10A37F',
+    composerHint: '回复 ChatGPT',
+    quotaGroup: 'codex',
+    capabilities: { multiTurn: true, modelPicker: true, reasoningEffort: true, webAuth: true },
+    configured: () => Boolean(chatgpt.readToken()),
+    available: () => true,
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    kind: 'web-chat',
+    accentColor: '#4285F4',
+    composerHint: '回复 Gemini',
+    quotaGroup: 'gemini-web',
+    capabilities: { multiTurn: true, modelPicker: true, webAuth: true },
+    configured: () => Boolean(gemini.getAuthStatus().configured),
+    available: () => true,
+  },
+]);
 const allowedMediaPaths = new Set();
 function allowMediaPath(p) {
   if (typeof p === 'string' && p.length > 0) {
@@ -131,7 +191,9 @@ function persistOverlaysNow() {
       metaObj[tid] = m;
     }
     mkdirSync(codexHome, { recursive: true });
-    writeFileSync(overlayStorePath, JSON.stringify({ overlays: overlaysObj, meta: metaObj }));
+    const tmpPath = `${overlayStorePath}.${process.pid}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify({ overlays: overlaysObj, meta: metaObj }));
+    renameSync(tmpPath, overlayStorePath);
   } catch {}
 }
 function persistOverlaysSoon() {
@@ -218,15 +280,29 @@ function emitConversationEvent(type, threadId, extra = {}) {
       .filter((x) => x && (x.kind === 'user' || x.kind === 'assistant') && x.text)
       .slice(-4)
       .map((x) => ({ role: x.kind, text: String(x.text).slice(0, 1200) }));
+    const resolvedProvider = extra.provider || threadLastProvider.get(threadId) || harnessRegistry.classifyThread({ id: threadId, cwd });
+    const envelope = harnessRegistry.normalizeEvent(type, {
+      threadId,
+      harnessId: resolvedProvider,
+      turnId: extra.turnId || '',
+      itemId: extra.itemId || '',
+      role: extra.role || '',
+      text: extra.text || '',
+      summary: extra.summary || '',
+      model: extra.model || '',
+      reasoningEffort: extra.reasoningEffort || '',
+      error: extra.error || '',
+    });
     const payload = {
-      threadId: threadId || '',
+      ...envelope,
       threadTitle: extra.threadTitle || meta?.title || '未命名会话',
       projectId: projectId || proj?.id || null,
       projectName: proj?.name || '',
       cwd,
-      provider: extra.provider || threadLastProvider.get(threadId) || (String(threadId || '').startsWith('t3:') ? 't3' : 'codex'),
       ...(recentItems.length ? { recentContext: recentItems } : {}),
       ...extra,
+      provider: envelope.provider,
+      providerLabel: envelope.providerLabel,
     };
     eventBus.emit(type, payload);
     if (rulesEngine && !String(type).startsWith('rule.')) {
@@ -370,9 +446,12 @@ function canAcceptCommand(method, params) {
 }
 
 function resolvePrompt(promptId, entry, result) {
-  entry.reply(result);
   pendingPrompts.delete(promptId);
-  emitThreadEvent(entry.threadId, { kind: 'prompt.resolved', promptId });
+  try {
+    entry.reply(result);
+  } finally {
+    emitThreadEvent(entry.threadId, { kind: 'prompt.resolved', promptId });
+  }
 }
 
 function acceptPendingCommands(threadId) {
@@ -737,8 +816,10 @@ function buildActivityStats() {
 
   try {
     const buckets = history.prepare(`
-      SELECT item_type, strftime('%Y-%m-%d %H', created_at_ms / 1000.0, 'unixepoch', 'localtime') AS bucket,
-             MAX(created_at_ms) AS latest, COUNT(*) AS cnt
+      SELECT item_type,
+             strftime('%Y-%m-%d %H', CASE WHEN created_at_ms > 100000000000 THEN created_at_ms / 1000.0 ELSE created_at_ms END, 'unixepoch', 'localtime') AS bucket,
+             MAX(CASE WHEN created_at_ms > 100000000000 THEN created_at_ms ELSE created_at_ms * 1000 END) AS latest,
+             COUNT(*) AS cnt
       FROM thread_items WHERE item_type IN ('userMessage','agentMessage')
       GROUP BY item_type, bucket
     `).all();
@@ -949,6 +1030,8 @@ function buildDirectSnapshot() {
         name: hostName,
         online: true,
         chatgptLoggedIn: Boolean(chatgpt.readToken()),
+        geminiConfigured: Boolean(gemini.getAuthStatus().configured),
+        harnesses: harnessRegistry.listDescriptors(),
         defaultModel: defs.defaultModel,
         defaultReasoningEffort: defs.defaultReasoningEffort,
         totalMessages: totalMessagesCount(),
@@ -968,15 +1051,16 @@ function publishCatalog() {
   const projectsJson = JSON.stringify(projects);
   const projectsChanged = announcedProjects !== projectsJson;
 
+  const totalMsgs = totalMessagesCount();
   // Relay channel
   if (relaySocket?.readyState === WebSocket.OPEN) {
     if (!relayCatalogReady) {
-      sendRelay({ type: 'catalog', totalMessages: totalMessagesCount(), projects, threads: [...all.values()] });
+      sendRelay({ type: 'catalog', totalMessages: totalMsgs, projects, threads: [...all.values()] });
       relayCatalogReady = true;
     } else if (upsert.length || remove.length || projectsChanged) {
       sendRelay({
         type: 'catalog.patch',
-        totalMessages: totalMessagesCount(),
+        totalMessages: totalMsgs,
         upsert,
         remove,
         ...(projectsChanged ? { projects } : {}),
@@ -992,7 +1076,8 @@ function publishCatalog() {
       hostName,
       online: true,
       chatgptLoggedIn: Boolean(chatgpt.readToken()),
-      totalMessages: totalMessagesCount(),
+      geminiConfigured: Boolean(gemini.getAuthStatus().configured),
+      totalMessages: totalMsgs,
       upsert,
       remove,
       ...(projectsChanged ? { projects } : {}),
@@ -1187,7 +1272,9 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
     const bucket = `${threadId}:${Math.floor(contextUsage.used / 10000)}`;
     if (!emittedContextBuckets.has(bucket)) {
       emittedContextBuckets.add(bucket);
-      if (emittedContextBuckets.size > 500) emittedContextBuckets.clear();
+      if (emittedContextBuckets.size > 500) {
+        emittedContextBuckets.delete(emittedContextBuckets.values().next().value);
+      }
       eventBus.emit('context.usage', {
         threadId,
         contextUsed: contextUsage.used,
@@ -1231,7 +1318,7 @@ function syncOpenThreads() {
       : (hasDirect ? 650 : 1200);
     if (sub.syncing || now - sub.lastPoll < intervalMs) continue;
     if (String(threadId).startsWith('t3:')) {
-      const dbVer = t3Store.getDbVersion();
+      const dbVer = `${t3Store.getDbVersion()}:${threadOverlayMeta.get(threadId)?.updatedAt || 0}:${(threadProviderOverlays.get(threadId) || []).length}`;
       if (dbVer && sub.t3Version === dbVer) {
         sub.lastPoll = now;
         continue;
@@ -1330,13 +1417,13 @@ app.on('notification', (method, params) => {
     const started = method === 'turn/started';
     if (!turn?.id) return;
     if (!started) {
+      if (activeTurns.has(threadId) && activeTurns.get(threadId) !== turn.id) return;
       for (const [promptId, entry] of pendingPrompts) {
         if (entry.threadId === threadId && entry.params.turnId === turn.id) {
           pendingPrompts.delete(promptId);
           emitThreadEvent(threadId, { kind: 'prompt.resolved', promptId });
         }
       }
-      if (activeTurns.has(threadId) && activeTurns.get(threadId) !== turn.id) return;
     }
     if (started) activeTurns.set(threadId, turn.id);
     else activeTurns.delete(threadId);
@@ -1422,6 +1509,7 @@ app.on('notification', (method, params) => {
   }
 
   if (method === 'item/agentMessage/delta' || method === 'item/plan/delta' || method === 'item/reasoning/summaryTextDelta') {
+    if (typeof params?.itemId !== 'string' || !params.itemId) return;
     const kind =
       method === 'item/reasoning/summaryTextDelta'
         ? 'reasoning'
@@ -1477,6 +1565,9 @@ app.on('clientRequest', (record, reply) => {
 app.on('disconnect', () => {
   diagnostics.record('rpc.disconnect', {result: 'disconnected'});
   activeTurns.clear();
+  for (const [promptId, entry] of pendingPrompts) {
+    emitThreadEvent(entry.threadId, { kind: 'prompt.resolved', promptId });
+  }
   pendingPrompts.clear();
 });
 
@@ -1527,7 +1618,7 @@ function userInput(params, savedAttachments = []) {
   }
   if (Array.isArray(params.localImagePaths)) {
     for (const p of params.localImagePaths) {
-      if (typeof p === 'string' && p && existsSync(p)) {
+      if (typeof p === 'string' && p && existsSync(p) && isAllowedLocalFilePath(p)) {
         input.push({ type: 'localImage', path: p });
       }
     }
@@ -1656,85 +1747,94 @@ const SKIP_DIRS = new Set([
 
 let cachedSkills = [];
 let cachedSkillsAt = 0;
-let cachedChatGpt = [];
-let cachedChatGptAt = 0;
 
-function readChatGptToken() {
-  try {
-    const authPath = join(codexHome, 'auth.json');
-    if (!existsSync(authPath)) return '';
-    const auth = JSON.parse(readFileSync(authPath, 'utf8'));
-    return String(auth?.tokens?.access_token || auth?.access_token || '').trim();
-  } catch {
-    return '';
+function isSensitiveLocalPath(p) {
+  const norm = normalize(p);
+  const name = basename(norm).toLowerCase();
+  if (name === '.env.example') return false;
+  if (name === '.env' || name.startsWith('.env.') ||
+      name === 'auth.json' || name === 'gemini-auth.json' ||
+      name === 'jarvis-model.json' || name === 'id_rsa' ||
+      name === 'id_ed25519' || name === 'id_ecdsa' ||
+      name.endsWith('.pem') || name.endsWith('.key') ||
+      name.endsWith('.pfx') || name.endsWith('.p12')) {
+    return true;
   }
+  if (norm.includes('/.ssh/') || norm.endsWith('/.git/config')) return true;
+  return false;
 }
 
-async function listChatGptConversations(force = false) {
-  if (!force && Date.now() - cachedChatGptAt < 30_000 && cachedChatGpt.length) return cachedChatGpt;
-  const token = readChatGptToken();
-  if (!token) return [];
-  try {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 6000);
-    const resp = await fetch('https://chatgpt.com/backend-api/conversations?offset=0&limit=50', {
-      headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'CodexDesktop/1.0' },
-      signal: ac.signal,
-    });
-    clearTimeout(timer);
-    if (!resp.ok) return cachedChatGpt;
-    const data = await resp.json();
-    const items = Array.isArray(data?.items) ? data.items : [];
-    cachedChatGpt = items
-      .filter((x) => x && x.id)
-      .map((x) => ({
-        id: String(x.id),
-        title: String(x.title || '未命名 ChatGPT 对话').replace(/\s+/g, ' ').trim(),
-        updatedAt: x.update_time ? Math.floor(new Date(x.update_time).getTime() / 1000) : 0,
-      }));
-    cachedChatGptAt = Date.now();
-    return cachedChatGpt;
-  } catch {
-    return cachedChatGpt;
+function isAllowedLocalFilePath(rawPath, { includeProjectRoots = true } = {}) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+  const fullPath = resolve(rawPath);
+  const norm = normalize(fullPath);
+  if (isSensitiveLocalPath(norm)) return false;
+  let realNorm = norm;
+  if (existsSync(fullPath)) {
+    try { realNorm = normalize(realpathSync(fullPath)); } catch { return false; }
+    if (isSensitiveLocalPath(realNorm)) return false;
   }
-}
-
-async function readChatGptConversation(convId) {
-  const token = readChatGptToken();
-  if (!token) throw new Error('当前主机未登录 ChatGPT 账号');
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 10000);
-  const resp = await fetch(`https://chatgpt.com/backend-api/conversation/${encodeURIComponent(convId)}`, {
-    headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'CodexDesktop/1.0' },
-    signal: ac.signal,
-  });
-  clearTimeout(timer);
-  if (!resp.ok) throw new Error(`拉取 ChatGPT 对话失败 (HTTP ${resp.status})`);
-  const data = await resp.json();
-  const mapping = data?.mapping || {};
-  const nodes = Object.values(mapping)
-    .filter((n) => n?.message?.content?.parts && ['user', 'assistant'].includes(n.message?.author?.role))
-    .sort((a, b) => (a.message.create_time || 0) - (b.message.create_time || 0));
-  const messages = nodes
-    .map((n) => ({
-      role: n.message.author.role,
-      text: n.message.content.parts
-        .map((p) => (typeof p === 'string' ? p : p?.text || ''))
-        .filter(Boolean)
-        .join('\n')
-        .trim(),
-    }))
-    .filter((m) => m.text.length > 0)
-    .slice(-10);
-  return {
-    id: convId,
-    title: String(data?.title || 'ChatGPT 对话').trim(),
-    messages,
+  const matches = (candidate) => {
+    if (allowedMediaPaths.has(candidate)) return true;
+    const roots = [
+      normalize(resolve(codexHome, 'attachments')),
+      normalize(resolve(codexHome, 'context-bundles')),
+      normalize(resolve(codexHome, 'skills')),
+      normalize(resolve(codexHome, 'gemini-chats')),
+      normalize(resolve(codexHome, 'chatgpt-chats')),
+    ];
+    for (const r of roots) {
+      if (r && (candidate === r || candidate.startsWith(r + '/'))) return true;
+    }
+    const tempRoot = normalize(resolve(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Temp'));
+    if (tempRoot && candidate.startsWith(tempRoot + '/codex-')) return true;
+    if (includeProjectRoots) {
+      for (const proj of projectData) {
+        for (const r of proj.roots || []) {
+          if (r && (candidate === r || candidate.startsWith(r + '/'))) return true;
+        }
+      }
+    }
+    return false;
   };
+  return matches(norm) && matches(realNorm);
+}
+
+function isAllowedWorkspaceDir(cwd) {
+  if (!cwd || typeof cwd !== 'string') return false;
+  const norm = normalize(resolve(cwd));
+  if (!existsSync(cwd)) return false;
+  let realNorm = norm;
+  try { realNorm = normalize(realpathSync(cwd)); } catch { return false; }
+  const roots = [
+    ...projectData.flatMap((p) => p.roots || []),
+    normalize(resolve(codexHome, 'gemini-chats')),
+    normalize(resolve(codexHome, 'chatgpt-chats')),
+  ].filter(Boolean);
+  return roots.some((r) => (norm === r || norm.startsWith(r + '/')) && (realNorm === r || realNorm.startsWith(r + '/')));
+}
+
+function readCodexModels() {
+  const cachePath = join(codexHome, 'models_cache.json');
+  if (!existsSync(cachePath)) return [];
+  try {
+    const data = JSON.parse(readFileSync(cachePath, 'utf8'));
+    return (Array.isArray(data?.models) ? data.models : [])
+      .filter((m) => m && m.slug && m.visibility !== 'hide')
+      .map((m) => ({
+        slug: String(m.slug),
+        name: String(m.display_name || m.slug),
+        efforts: Array.isArray(m.supported_reasoning_levels)
+          ? m.supported_reasoning_levels.map((e) => String(e.effort || '')).filter(Boolean)
+          : ['low', 'medium', 'high'],
+      }));
+  } catch {
+    return [];
+  }
 }
 
 function listSkills() {
-  if (Date.now() - cachedSkillsAt < 30_000 && cachedSkills.length) return cachedSkills;
+  if (cachedSkillsAt > 0 && Date.now() - cachedSkillsAt < 30_000) return cachedSkills;
   const skillsDir = join(codexHome, 'skills');
   const results = [];
   if (existsSync(skillsDir)) {
@@ -1772,11 +1872,16 @@ function listSkills() {
 }
 
 function listWorkspaceFiles(cwd, query = '', limit = 80) {
-  if (!cwd || !existsSync(cwd)) return [];
+  if (!isAllowedWorkspaceDir(cwd)) return [];
   const q = String(query || '').trim().toLowerCase();
   const files = [];
+  const visitedDirs = new Set();
   const walk = (dir, depth) => {
     if (depth > 4 || files.length >= limit) return;
+    let real;
+    try { real = realpathSync(dir); } catch { return; }
+    if (visitedDirs.has(real)) return;
+    visitedDirs.add(real);
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
@@ -1812,11 +1917,16 @@ function listWorkspaceFiles(cwd, query = '', limit = 80) {
 }
 
 function listWorkspaceDirs(cwd, query = '', limit = 80) {
-  if (!cwd || !existsSync(cwd)) return [];
+  if (!isAllowedWorkspaceDir(cwd)) return [];
   const q = String(query || '').trim().toLowerCase();
   const dirs = [];
+  const visitedDirs = new Set();
   const walk = (dir, depth) => {
-    if (depth > 3 || dirs.length >= limit * 2) return;
+    if (depth > 2 || dirs.length >= limit * 2) return;
+    let real;
+    try { real = realpathSync(dir); } catch { return; }
+    if (visitedDirs.has(real)) return;
+    visitedDirs.add(real);
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -1898,11 +2008,18 @@ async function handleRequest(method, params, source, clientWs) {
   if (method === 'jarvis.config') {
     const path = join(codexHome, 'jarvis-model.json');
     if (!existsSync(path)) return {};
-    const { base, model, embedding } = JSON.parse(readFileSync(path, 'utf8'));
-    return { base, model, embedding };
+    try {
+      const { base, model, embedding } = JSON.parse(readFileSync(path, 'utf8'));
+      return { base, model, embedding };
+    } catch {
+      return {};
+    }
   }
   if (method === 'jarvis.infer') {
-    const cfg = JSON.parse(readFileSync(join(codexHome, 'jarvis-model.json'), 'utf8'));
+    const cfgPath = join(codexHome, 'jarvis-model.json');
+    if (!existsSync(cfgPath)) throw Error('Jarvis model not configured');
+    let cfg;
+    try { cfg = JSON.parse(readFileSync(cfgPath, 'utf8')); } catch { throw Error('Invalid Jarvis config'); }
     const path = params?.path;
     const body = params?.body;
     if (!['embeddings','chat/completions'].includes(path) || !body ||
@@ -1911,11 +2028,15 @@ async function handleRequest(method, params, source, clientWs) {
       throw Error('Model not configured');
     if (path === 'chat/completions' && !(body.max_tokens > 0 && body.max_tokens <= 512))
       throw Error('Invalid token budget');
-    const result = await fetch(cfg.base.replace(/\/$/, '') + '/' + path, {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(body), signal:AbortSignal.timeout(30000),redirect:'error'
+    const headers = { 'Content-Type': 'application/json' };
+    if (cfg.apiKey && String(cfg.apiKey).trim()) {
+      headers.Authorization = `Bearer ${String(cfg.apiKey).trim()}`;
+    }
+    const result = await fetch(String(cfg.base || '').replace(/\/$/, '') + '/' + path, {
+      method: 'POST', headers,
+      body: JSON.stringify(body), signal: AbortSignal.timeout(30000), redirect: 'error',
     });
-    if (!result.ok) throw Error('Inference HTTP '+result.status);
+    if (!result.ok) throw Error('Inference HTTP ' + result.status);
     return result.json();
   }
   if (method === 'history.search') {
@@ -1932,8 +2053,8 @@ async function handleRequest(method, params, source, clientWs) {
     return {};
   }
   if (method === 'thread.releaseWriter') {
-    getRow(threadId);
     if (String(threadId).startsWith('t3:')) throw new Error('此会话由 T3 管理');
+    getRow(threadId);
     const result = await releaseWriter(threadId);
     if (result.deferred) diagnostics.record('writer.release', {threadId, result: 'deferred'});
     if (result.deferred) releaseAfterTurn(threadId);
@@ -2226,6 +2347,7 @@ async function handleRequest(method, params, source, clientWs) {
     const numTurns = Math.max(0, Number(params?.numTurns || 0));
     const itemId = String(params?.itemId || '').trim();
     antigravity.interrupt(threadId);
+    pendingAgyQueue.delete(threadId);
 
     // 1. Check if rolling back inside Antigravity overlays
     const overlays = threadProviderOverlays.get(threadId);
@@ -2234,12 +2356,17 @@ async function handleRequest(method, params, source, clientWs) {
       if (idx >= 0) {
         overlays.splice(idx);
         antigravity.resetConversation(threadId);
+        persistOverlaysSoon();
+        emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
         return { threadId, rolledBack: true, scope: 'overlay' };
       }
     }
 
     // 2. Otherwise roll back Codex thread turns via official thread/rollback RPC
-    if (overlays) overlays.length = 0;
+    if (overlays) {
+      overlays.length = 0;
+      persistOverlaysSoon();
+    }
     antigravity.resetConversation(threadId);
     if (numTurns > 0) {
       await app.ensure();
@@ -2264,6 +2391,9 @@ async function handleRequest(method, params, source, clientWs) {
     const promptId = String(params?.promptId || '');
     const entry = pendingPrompts.get(promptId);
     if (!entry) throw new Error('该交互请求已过期或已处理');
+    if (params?.threadId && String(params.threadId) !== entry.threadId) {
+      throw new Error('交互请求与当前会话不匹配');
+    }
     const { autoApproveCommands, ...result } = params.result ?? {};
     if (autoApproveCommands === true) {
       if (result.decision !== 'accept' || !canAcceptCommand(entry.method, entry.params)) {
@@ -2323,9 +2453,17 @@ async function handleRequest(method, params, source, clientWs) {
     );
     const files = listWorkspaceFiles(cwd, query, 120);
     const dirs = listWorkspaceDirs(cwd, query, 80);
-    const allChatGpt = await chatgpt.listConversations(force);
+    const allChatGpt = params?.includeChatGpt === false
+      ? []
+      : await chatgpt.listConversations(force);
     const chatgptChats = allChatGpt.filter((c) => !q || c.title.toLowerCase().includes(q));
     return { skills, files, dirs, chatgptChats };
+  }
+  if (method === 'harnesses.list') {
+    return {
+      harnesses: harnessRegistry.listDescriptors(),
+      plannedIds: harnessRegistry.plannedIds,
+    };
   }
   if (method === 'chatgpt.list') {
     const force = params?.force === true;
@@ -2338,13 +2476,16 @@ async function handleRequest(method, params, source, clientWs) {
     return { models };
   }
   if (method === 'chatgpt.send') {
-    return chatgpt.sendDirectMessage({
-      conversationId: params?.conversationId ? String(params.conversationId) : undefined,
-      parentMessageId: params?.parentMessageId ? String(params.parentMessageId) : undefined,
-      model: params?.model ? String(params.model) : undefined,
-      thinkingEffort: params?.thinkingEffort ? String(params.thinkingEffort) : undefined,
-      text: String(params?.text || ''),
-    });
+    harnessRegistry.validateSend('chatgpt', params);
+    const messageId = String(params?.messageId || randomUUID());
+    return once(recentMessages, messageId, { method, params }, () =>
+      chatgpt.sendDirectMessage({
+        conversationId: params?.conversationId ? String(params.conversationId) : undefined,
+        parentMessageId: params?.parentMessageId ? String(params.parentMessageId) : undefined,
+        model: params?.model ? String(params.model) : undefined,
+        thinkingEffort: params?.thinkingEffort ? String(params.thinkingEffort) : undefined,
+        text: String(params?.text || ''),
+      }));
   }
   if (method === 'chatgpt.start') {
     const ws = chatgpt.ensureChatWorkspace();
@@ -2352,41 +2493,80 @@ async function handleRequest(method, params, source, clientWs) {
     return once(recentMessages, messageId, { method, params }, () =>
       deliver({ ...params, cwd: ws }, true, messageId));
   }
+  if (method === 'gemini.auth.status') {
+    return gemini.getAuthStatus();
+  }
+  if (method === 'gemini.auth.save') {
+    const status = gemini.saveAuth(params || {});
+    publishCatalog();
+    return status;
+  }
+  if (method === 'gemini.auth.clear') {
+    const status = gemini.clearAuth();
+    publishCatalog();
+    return status;
+  }
   if (method === 'gemini.models') {
-    const force = params?.force === true;
-    const info = await antigravity.listModels(force);
-    const allModels = Array.isArray(info?.models) ? info.models : [];
-    const geminiOnly = allModels.filter((m) =>
-      /gemini/i.test(`${m?.slug || ''} ${m?.name || ''}`),
-    );
+    const status = gemini.getAuthStatus();
     return {
-      available: Boolean(info?.available),
-      loggedIn: Boolean(info?.loggedIn),
+      available: true,
+      loggedIn: Boolean(status.configured),
+      configured: Boolean(status.configured),
+      source: 'gemini-web',
       workspace: ensureGeminiChatWorkspace(),
-      models: geminiOnly.length ? geminiOnly : allModels,
+      models: GEMINI_WEB_MODELS,
     };
   }
   if (method === 'gemini.list') {
-    const ws = ensureGeminiChatWorkspace();
-    const wsNorm = ws.replace(/\\/g, '/').toLowerCase();
-    const conversations = [...latestThreads.values()]
-      .filter((t) => String(t.cwd || '').replace(/\\/g, '/').toLowerCase().includes(wsNorm)
-        || String(t.cwd || '').toLowerCase().includes('gemini-chats'))
-      .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
-    return { conversations, workspace: ws };
+    const force = params?.force === true;
+    const status = gemini.getAuthStatus();
+    let conversations = [];
+    let webError = '';
+    if (status.configured) {
+      try {
+        conversations = await gemini.listConversations(force);
+      } catch (err) {
+        webError = String(err?.message || err);
+      }
+    }
+    return {
+      conversations,
+      configured: Boolean(status.configured),
+      source: 'gemini-web',
+      ...(webError ? { error: webError } : {}),
+      workspace: ensureGeminiChatWorkspace(),
+    };
+  }
+  if (method === 'gemini.read') {
+    const convId = String(params?.conversationId || '').trim();
+    if (!convId) throw new Error('缺少 Gemini 对话 ID');
+    return gemini.readConversation(convId);
+  }
+  if (method === 'gemini.send') {
+    harnessRegistry.validateSend('gemini', params);
+    const messageId = String(params?.messageId || randomUUID());
+    return once(recentMessages, messageId, { method, params }, () =>
+      gemini.sendMessage({
+        conversationId: params?.conversationId ? String(params.conversationId) : undefined,
+        responseId: params?.responseId ? String(params.responseId) : undefined,
+        choiceId: params?.choiceId ? String(params.choiceId) : undefined,
+        model: params?.model ? String(params.model) : undefined,
+        text: String(params?.text || ''),
+      }));
   }
   if (method === 'gemini.start') {
-    const ws = ensureGeminiChatWorkspace();
-    const info = await antigravity.listModels(false).catch(() => ({ models: [] }));
-    const defaultGemini = (info?.models || []).find((m) => /gemini/i.test(`${m?.slug || ''} ${m?.name || ''}`))?.slug
-      || (info?.models || [])[0]?.slug
-      || '';
-    return handleRequest('thread.start', {
-      ...params,
-      cwd: ws,
-      provider: 'antigravity',
-      model: params?.model || defaultGemini,
-    }, source, clientWs);
+    harnessRegistry.validateSend('gemini', params);
+    // True Gemini Web Chat mode — never silently fall back to Antigravity CLI quota!
+    const status = gemini.getAuthStatus();
+    if (!status.configured) {
+      throw new Error('尚未配置 Gemini 网页版凭据（__Secure-1PSID），请先在 Bridge 管理页或 App 内配置，不会回退消耗 Antigravity 额度。');
+    }
+    const messageId = String(params?.messageId || randomUUID());
+    return once(recentMessages, messageId, { method, params }, () =>
+      gemini.sendMessage({
+        model: params?.model ? String(params.model) : undefined,
+        text: String(params?.text || ''),
+      }));
   }
   if (method === 'context.bundle') {
     const bundleRoot = join(codexHome, 'context-bundles');
@@ -2427,22 +2607,25 @@ async function handleRequest(method, params, source, clientWs) {
       }
     }
     for (const f of inlineFiles.slice(0, 8)) {
-      const rawName = String(f?.name || 'file.bin').replace(/[\\/:*?"<>|]/g, '_').trim();
+      const cleaned = basename(String(f?.name || 'file.bin').replace(/[\\/:*?"<>|]/g, '_').trim());
+      if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned.toLowerCase() === 'transcript.md') continue;
       const b64 = String(f?.dataBase64 || '');
       if (!b64) continue;
       const buf = Buffer.from(b64, 'base64');
       if (buf.length > maxBytes) {
-        skippedAssets.push({ name: rawName, size: buf.length, reason: `超过 ${maxMb} MB 限制` });
+        skippedAssets.push({ name: cleaned, size: buf.length, reason: `超过 ${maxMb} MB 限制` });
         continue;
       }
-      const outPath = join(bundleDir, rawName);
+      const outPath = resolve(bundleDir, cleaned);
+      const bundleRootResolved = resolve(bundleDir);
+      if (!outPath.startsWith(bundleRootResolved + (process.platform === 'win32' ? '\\' : '/'))) continue;
       writeFileSync(outPath, buf);
       downloadedAssets.push({
         path: outPath,
-        name: rawName,
+        name: cleaned,
         size: buf.length,
         kind: String(f?.kind || 'file'),
-        isImage: String(f?.kind || '') === 'image' || /\.(png|jpe?g|webp|gif)$/i.test(rawName),
+        isImage: String(f?.kind || '') === 'image' || /\.(png|jpe?g|webp|gif)$/i.test(cleaned),
       });
     }
     return {
@@ -2515,16 +2698,18 @@ async function handleRequest(method, params, source, clientWs) {
     const rawPath = String(params?.path || '').trim();
     const maxMb = Math.min(50, Math.max(1, Number(params?.maxFileSizeMb || 10)));
     const maxBytes = maxMb * 1024 * 1024;
-    if (!rawPath || !existsSync(rawPath)) throw new Error('文件不存在');
-    const st = statSync(rawPath);
+    if (!rawPath || !isAllowedLocalFilePath(rawPath)) throw new Error('无权访问该文件路径');
+    if (!existsSync(rawPath)) throw new Error('文件不存在');
+    const realPath = realpathSync(rawPath);
+    const st = statSync(realPath);
     if (!st.isFile()) throw new Error('目标不是文件');
     if (st.size > maxBytes) {
-      return { skipped: true, name: basename(rawPath), size: st.size, reason: `超过 ${maxMb} MB 限制` };
+      return { skipped: true, name: basename(realPath), size: st.size, reason: `超过 ${maxMb} MB 限制` };
     }
-    const buf = readFileSync(rawPath);
+    const buf = readFileSync(realPath);
     return {
       skipped: false,
-      name: basename(rawPath),
+      name: basename(realPath),
       size: buf.length,
       dataBase64: buf.toString('base64'),
     };
@@ -2620,23 +2805,9 @@ async function handleRequest(method, params, source, clientWs) {
   }
   if (method === 'providers.list') {
     const force = params?.force === true;
-    const cachePath = join(codexHome, 'models_cache.json');
-    let codexModels = [];
-    if (existsSync(cachePath)) {
-      try {
-        const data = JSON.parse(readFileSync(cachePath, 'utf8'));
-        codexModels = (data?.models || [])
-          .filter((m) => m && m.slug && m.visibility !== 'hide')
-          .map((m) => ({
-            slug: String(m.slug),
-            name: String(m.display_name || m.slug),
-            efforts: Array.isArray(m.supported_reasoning_levels)
-              ? m.supported_reasoning_levels.map((e) => String(e.effort || '')).filter(Boolean)
-              : ['low', 'medium', 'high'],
-          }));
-      } catch {}
-    }
+    const codexModels = readCodexModels();
     const agyInfo = await antigravity.listModels(force);
+    const geminiStatus = gemini.getAuthStatus();
     const codexDefaults = readCodexDefaults();
     return {
       defaultModel: codexDefaults.defaultModel,
@@ -2658,27 +2829,18 @@ async function handleRequest(method, params, source, clientWs) {
           loggedIn: agyInfo.loggedIn,
           models: agyInfo.models,
         },
+        {
+          id: 'gemini',
+          name: 'Gemini 网页版',
+          available: true,
+          loggedIn: Boolean(geminiStatus.configured),
+          models: GEMINI_WEB_MODELS,
+        },
       ],
     };
   }
   if (method === 'models.list') {
-    const cachePath = join(codexHome, 'models_cache.json');
-    if (!existsSync(cachePath)) return { models: [] };
-    try {
-      const data = JSON.parse(readFileSync(cachePath, 'utf8'));
-      const models = (data?.models || [])
-        .filter((m) => m && m.slug && m.visibility !== 'hide')
-        .map((m) => ({
-          slug: String(m.slug),
-          name: String(m.display_name || m.slug),
-          efforts: Array.isArray(m.supported_reasoning_levels)
-            ? m.supported_reasoning_levels.map((e) => String(e.effort || '')).filter(Boolean)
-            : ['low', 'medium', 'high'],
-        }));
-      return { models };
-    } catch {
-      return { models: [] };
-    }
+    return { models: readCodexModels() };
   }
   if (method === 'chatgpt.read') {
     const convId = String(params?.conversationId || '').trim();
@@ -2686,11 +2848,13 @@ async function handleRequest(method, params, source, clientWs) {
     return chatgpt.readConversation(convId);
   }
   if (method === 'file.read') {
+    if (!isAllowedLocalFilePath(params?.path)) throw new Error('无权访问该文件路径');
     return inspectFileForPreview(params?.path, {
       maxTextBytes: Math.min(1024 * 1024, Math.max(16 * 1024, Number(params?.maxBytes || 256 * 1024))),
     });
   }
   if (method === 'file.readChunk') {
+    if (!isAllowedLocalFilePath(params?.path)) throw new Error('无权访问该文件路径');
     return readFileChunk(params?.path, {
       offset: params?.offset,
       length: params?.length,
@@ -2709,9 +2873,10 @@ async function handleRequest(method, params, source, clientWs) {
       mime: att.mime || guessMime(att.name || ''), bytes: Buffer.from(att.dataBase64, 'base64'),
     }));
     for (const path of Array.isArray(params?.localImagePaths) ? params.localImagePaths : []) {
-      if (typeof path !== 'string' || !existsSync(path)) continue;
-      if (statSync(path).size > 15 * 1024 * 1024) throw new Error('附件超过 15MB');
-      uploads.push({ kind: 'image', name: basename(path), mime: guessMime(path), bytes: readFileSync(path) });
+      if (typeof path !== 'string' || !existsSync(path) || !isAllowedLocalFilePath(path)) continue;
+      const realPath = realpathSync(path);
+      if (statSync(realPath).size > 15 * 1024 * 1024) throw new Error('附件超过 15MB');
+      uploads.push({ kind: 'image', name: basename(realPath), mime: guessMime(realPath), bytes: readFileSync(realPath) });
     }
     if (uploads.length > 10) throw new Error('最多发送 10 个附件');
     if (!rawUserText && !uploads.length) {
@@ -2771,6 +2936,7 @@ async function handleRequest(method, params, source, clientWs) {
   }
   const targetProvider = String(params?.provider || 'codex').trim().toLowerCase();
   if ((method === 'thread.send' || method === 'thread.start') && targetProvider === 'antigravity') {
+    harnessRegistry.validateSend('antigravity', params);
     const parseUserMessage = (raw) => {
       const rawUserText = String(raw || '');
       const extractedQuotes = [];
@@ -2797,6 +2963,7 @@ async function handleRequest(method, params, source, clientWs) {
         status: 'completed',
       };
       overlays.push(userItem);
+      if (overlays.length > 300) overlays.splice(0, overlays.length - 300);
       emitThreadEvent(tid, { kind: 'item', item: userItem });
       emitConversationEvent('user.message', tid, {
         itemId: userItem.id,
@@ -3040,6 +3207,7 @@ async function handleRequest(method, params, source, clientWs) {
             });
             emitConversationEvent('turn.completed', threadId, {
               provider: 'antigravity',
+              turnId: assistantItem.id,
               model: turnModel || '',
               summary: assistantItem.text.slice(0, 200) || 'Antigravity 回复完成',
             });
@@ -3066,11 +3234,18 @@ async function handleRequest(method, params, source, clientWs) {
           emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
           emitConversationEvent('turn.failed', threadId, {
             provider: 'antigravity',
+            turnId: assistantItem.id,
             model: turnModel || '',
             error: String(err?.message || err),
             summary: String(err?.message || err).slice(0, 200),
           });
-          drainQueued();
+          const errMsg = String(err?.message || err);
+          if (/auth|login|credential|unauthoriz|forbidden|quota|401|403/i.test(errMsg)) {
+            pendingAgyQueue.delete(threadId);
+            emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
+          } else {
+            drainQueued();
+          }
         });
     };
 
@@ -3087,6 +3262,7 @@ async function handleRequest(method, params, source, clientWs) {
   }
 
   // Context Handoff when switching BACK from Antigravity -> Codex
+  let pendingBackHandoff = null;
   if (method === 'thread.send' && threadId && targetProvider === 'codex') {
     const prevProvider = threadLastProvider.get(threadId) || 'codex';
     if (prevProvider === 'antigravity') {
@@ -3109,13 +3285,11 @@ async function handleRequest(method, params, source, clientWs) {
         }),
         status: 'completed',
       };
-      overlays.push(handoffItem);
-      emitThreadEvent(threadId, { kind: 'item', item: handoffItem });
+      pendingBackHandoff = { overlays, handoffItem };
       params = {
         ...params,
         text: `${handoffContext}\n\n[Current User Message]:\n${params.text || ''}`,
       };
-      threadLastProvider.set(threadId, 'codex');
     }
   }
 
@@ -3132,6 +3306,14 @@ async function handleRequest(method, params, source, clientWs) {
     busyOperation.add(operationKey);
     try {
       const result = await deliver(params, method === 'thread.start', messageId);
+      if (pendingBackHandoff && threadId) {
+        pendingBackHandoff.overlays.push(pendingBackHandoff.handoffItem);
+        threadLastProvider.set(threadId, 'codex');
+        const ovMeta = threadOverlayMeta.get(threadId);
+        if (ovMeta) ovMeta.provider = 'codex';
+        persistOverlaysSoon();
+        emitThreadEvent(threadId, { kind: 'item', item: pendingBackHandoff.handoffItem });
+      }
       diagnostics.record('delivery.result', {
         ...trace, threadId: result.threadId, queueId: result.queueId, result: result.delivery,
         elapsedMs: Date.now() - started,
@@ -3152,8 +3334,86 @@ async function handleRequest(method, params, source, clientWs) {
 // ============================================================
 // 1. Direct Tailscale / LAN HTTP + WebSocket Server
 // ============================================================
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function isLoopbackReq(req) {
+  const remote = req.socket?.remoteAddress || '';
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+
+function isAuthorizedAdminOrToken(req, { requireCsrfOnPost = false } = {}) {
+  if (safeEqual(extractToken(req), accessToken)) return true;
+  if (!isLoopbackReq(req)) return false;
+  if (requireCsrfOnPost && req.method === 'POST') {
+    const origin = String(req.headers.origin || '');
+    const host = String(req.headers.host || '');
+    if (origin) {
+      try {
+        const o = new URL(origin);
+        if (o.hostname !== '127.0.0.1' && o.hostname !== 'localhost' && o.hostname !== '::1') return false;
+      } catch {
+        return false;
+      }
+    }
+    if (host && !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host)) return false;
+  }
+  return true;
+}
+
+function readJsonBody(req, maxBytes = 64 * 1024) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on('data', (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        done = true;
+        req.destroy();
+        rejectBody(new Error('请求体过大'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        resolveBody(raw ? JSON.parse(raw) : {});
+      } catch (err) {
+        rejectBody(new Error('无效的 JSON 请求体'));
+      }
+    });
+    req.on('error', (err) => {
+      if (done) return;
+      done = true;
+      rejectBody(err);
+    });
+  });
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(payload));
+}
+
 const httpServer = createServer((req, res) => {
-  const url = new URL(req.url || '/', 'http://localhost');
+  let url;
+  try {
+    url = new URL(req.url || '/', 'http://localhost');
+  } catch {
+    sendJson(res, 400, { error: 'Invalid URL' });
+    return;
+  }
   if (url.pathname === '/api/jarvis/journal' && req.method === 'GET') {
     if (!safeEqual(extractToken(req), accessToken)) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -3201,121 +3461,86 @@ const httpServer = createServer((req, res) => {
   }
 
   if (url.pathname === '/api/stats' && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(buildActivityStats()));
-    return;
+    if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+    return sendJson(res, 200, buildActivityStats());
   }
 
   if (url.pathname === '/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        mode: 'direct',
-        hostId,
-        hostName,
-        projects: projectData.length,
-        threads: latestThreads.size,
-        messages: totalMessagesCount(),
-        directClients: directClients.size,
-        relayConnected: relaySocket?.readyState === WebSocket.OPEN,
-        relayUrl: relayUrlRaw,
-        directPort,
-        uptimeSec: Math.floor(process.uptime()),
-        bridgeActiveTurns: activeTurns.size,
-        antigravityActiveTurns: antigravity.activeCount(),
-        busySends: busyOperation.size,
-      }),
+    const authed = isAuthorizedAdminOrToken(req);
+    return sendJson(res, 200, {
+      ok: true,
+      mode: 'direct',
+      hostId,
+      hostName,
+      projects: projectData.length,
+      threads: latestThreads.size,
+      messages: totalMessagesCount(),
+      directClients: directClients.size,
+      relayConnected: relaySocket?.readyState === WebSocket.OPEN,
+      ...(authed ? { relayUrl: relayUrlRaw } : {}),
+      directPort,
+      uptimeSec: Math.floor(process.uptime()),
+      bridgeActiveTurns: activeTurns.size,
+      antigravityActiveTurns: antigravity.activeCount(),
+      busySends: busyOperation.size,
+    });
+  }
+  if (url.pathname === '/api/codex/auto-compact' && req.method === 'GET') {
+    if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+    return sendJson(res, 200, { hostId, hostName, ...autoCompactGuard.getStatus() });
+  }
+  if (url.pathname === '/api/codex/auto-compact' && req.method === 'POST') {
+    if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
+    readJsonBody(req).then(
+      (body) => sendJson(res, 200, { hostId, hostName, ...autoCompactGuard.setEnabled(Boolean(body.blockAutoCompact)) }),
+      (err) => sendJson(res, 400, { error: err?.message || String(err) }),
     );
     return;
   }
-  if (url.pathname === '/api/codex/auto-compact' && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ hostId, hostName, ...autoCompactGuard.getStatus() }));
-    return;
-  }
-  if (url.pathname === '/api/codex/auto-compact' && req.method === 'POST') {
-    let raw = '';
-    req.on('data', (c) => { raw += c.toString('utf8'); });
-    req.on('end', () => {
-      try {
-        const body = raw ? JSON.parse(raw) : {};
-        const next = autoCompactGuard.setEnabled(Boolean(body.blockAutoCompact));
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ hostId, hostName, ...next }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err?.message || String(err) }));
-      }
-    });
-    return;
-  }
   if (url.pathname === '/api/backups' && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
+    if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+    return sendJson(res, 200, {
       hostId,
       hostName,
       backupRoot: backupMgr.backupRoot,
       harnesses: backupMgr.listHarnesses(),
       backups: backupMgr.listBackups(),
-    }));
-    return;
+    });
   }
   if (url.pathname === '/api/backups/create' && req.method === 'POST') {
-    let raw = '';
-    req.on('data', (c) => { raw += c.toString('utf8'); });
-    req.on('end', () => {
-      try {
-        const body = raw ? JSON.parse(raw) : {};
-        const created = backupMgr.createBackup({
-          harnesses: Array.isArray(body.harnesses) ? body.harnesses : null,
-          note: body.note ? String(body.note) : '',
-        });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(created));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
-      }
-    });
+    if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
+    readJsonBody(req).then(
+      (body) => sendJson(res, 200, backupMgr.createBackup({
+        harnesses: Array.isArray(body.harnesses) ? body.harnesses : null,
+        note: body.note ? String(body.note) : '',
+      })),
+      (err) => sendJson(res, 400, { error: err?.message || String(err) }),
+    ).catch((err) => sendJson(res, 400, { error: err?.message || String(err) }));
     return;
   }
   if (url.pathname === '/api/backups/restore' && req.method === 'POST') {
-    let raw = '';
-    req.on('data', (c) => { raw += c.toString('utf8'); });
-    req.on('end', () => {
-      try {
-        const body = raw ? JSON.parse(raw) : {};
-        const result = backupMgr.restoreBackup({
-          id: String(body.id || ''),
-          harnesses: Array.isArray(body.harnesses) ? body.harnesses : null,
-        });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
-      }
-    });
+    if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
+    readJsonBody(req).then(
+      (body) => sendJson(res, 200, backupMgr.restoreBackup({
+        id: String(body.id || ''),
+        harnesses: Array.isArray(body.harnesses) ? body.harnesses : null,
+      })),
+      (err) => sendJson(res, 400, { error: err?.message || String(err) }),
+    ).catch((err) => sendJson(res, 400, { error: err?.message || String(err) }));
     return;
   }
   if (url.pathname === '/api/backups/delete' && req.method === 'POST') {
+    if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
     const id = url.searchParams.get('id') || '';
     try {
-      const result = backupMgr.deleteBackup(id);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(result));
+      return sendJson(res, 200, backupMgr.deleteBackup(id));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      return sendJson(res, 400, { error: err.message });
     }
-    return;
   }
   if (url.pathname === '/api/backups/file' && req.method === 'GET') {
-    if (!requireHttpAuth(req, url)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Unauthorized' }));
-      return;
+    if (!safeEqual(extractToken(req), accessToken)) {
+      return sendJson(res, 401, { error: 'Unauthorized' });
     }
     const id = url.searchParams.get('id') || '';
     const rel = url.searchParams.get('rel') || '';
@@ -3327,46 +3552,65 @@ const httpServer = createServer((req, res) => {
         'X-Backup-Sha256': item.sha256,
         'Cache-Control': 'no-store',
       });
-      createReadStream(filePath).pipe(res);
+      const stream = createReadStream(filePath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(500);
+        res.destroy();
+      });
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
     } catch (err) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 404, { error: err.message });
     }
     return;
   }
+  if (url.pathname === '/api/gemini/auth' && req.method === 'GET') {
+    if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+    return sendJson(res, 200, gemini.getAuthStatus());
+  }
+  if (url.pathname === '/api/gemini/auth' && req.method === 'POST') {
+    if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
+    readJsonBody(req).then(
+      (body) => {
+        const status = gemini.saveAuth(body || {});
+        publishCatalog();
+        sendJson(res, 200, status);
+      },
+      (err) => sendJson(res, 400, { error: err?.message || String(err) }),
+    ).catch((err) => sendJson(res, 400, { error: err?.message || String(err) }));
+    return;
+  }
+  if (url.pathname === '/api/gemini/auth' && req.method === 'DELETE') {
+    if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
+    const status = gemini.clearAuth();
+    publishCatalog();
+    return sendJson(res, 200, status);
+  }
   if (url.pathname === '/api/accounts') {
+    if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
     const force = url.searchParams.get('force') === '1';
     antigravity
       .listModels(force)
       .then((agyInfo) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            codex: {
-              loggedIn: Boolean(chatgpt.readToken()),
-            },
-            antigravity: {
-              available: agyInfo.available,
-              loggedIn: agyInfo.loggedIn,
-              modelCount: agyInfo.models?.length || 0,
-            },
-          }),
-        );
+        const gemStatus = gemini.getAuthStatus();
+        sendJson(res, 200, {
+          codex: {
+            loggedIn: Boolean(chatgpt.readToken()),
+          },
+          geminiWeb: gemStatus,
+          antigravity: {
+            available: agyInfo.available,
+            loggedIn: agyInfo.loggedIn,
+            modelCount: agyInfo.models?.length || 0,
+          },
+        });
       })
-      .catch((err) => {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err.message }));
-      });
+      .catch((err) => sendJson(res, 500, { error: err.message }));
     return;
   }
   if (url.pathname === '/api/accounts/login' && req.method === 'POST') {
-    const remote = req.socket?.remoteAddress || '';
-    const isLocal =
-      remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-    if (!isLocal) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: '仅允许本机桌面端触发登录窗口' }));
-      return;
+    if (!isLoopbackReq(req) || !isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) {
+      return sendJson(res, 403, { error: '仅允许本机桌面端触发登录窗口' });
     }
     const provider = String(url.searchParams.get('provider') || '').trim().toLowerCase();
     let launchCmd = '';
@@ -3374,39 +3618,36 @@ const httpServer = createServer((req, res) => {
       launchCmd = 'codex login';
     } else if (provider === 'antigravity') {
       if (!antigravity.isAvailable()) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            error: '当前主机未找到 Antigravity CLI (agy)，请先运行官方安装脚本后再点登录',
-          }),
-        );
-        return;
+        return sendJson(res, 404, {
+          error: '当前主机未找到 Antigravity CLI (agy)，请先运行官方安装脚本后再点登录',
+        });
       }
       const agyBin = antigravity.findBinary();
+      if (/[&|;<>^%`$]/.test(agyBin)) {
+        return sendJson(res, 400, { error: 'AGY_BIN 路径包含非法字符' });
+      }
       launchCmd = agyBin.includes(' ') || agyBin.includes('\\')
         ? `& '${agyBin.replace(/'/g, "''")}'`
         : agyBin;
     } else {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: '未知登录目标' }));
-      return;
+      return sendJson(res, 400, { error: '未知登录目标' });
     }
     try {
-      spawn(
-        'cmd.exe',
-        ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', launchCmd],
-        { detached: true, stdio: 'ignore', windowsHide: false },
-      ).unref();
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, launched: launchCmd }));
+      spawn('powershell.exe', ['-NoExit', '-Command', launchCmd], {
+        detached: true, stdio: 'ignore', windowsHide: false,
+      }).unref();
+      sendJson(res, 200, { ok: true, launched: launchCmd });
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 500, { error: err.message });
     }
     return;
   }
   if (url.pathname === '/' || url.pathname === '/admin') {
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Codex Bridge · ${hostName}</title>
+    if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+    const safeHostName = escapeHtml(hostName);
+    const safeHostId = escapeHtml(hostId);
+    const safeRelay = escapeHtml(relayUrlRaw || '未配置');
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VibeHub Bridge · ${safeHostName}</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:24px}
 .wrap{max-width:680px;margin:0 auto}.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px}
@@ -3419,11 +3660,12 @@ const httpServer = createServer((req, res) => {
 .row:last-child{border-bottom:none}.badge{padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600}
 .ok{background:#064e3b;color:#34d399}.warn{background:#3f2a0d;color:#fbbf24}.off{background:#3f1d24;color:#fca5a5}
 code{background:#1f1f23;padding:3px 8px;border-radius:8px;font-size:13px;color:#e4e4e7}
+input,textarea{width:100%;background:#0f0f12;color:#f4f4f5;border:1px solid #27272a;border-radius:10px;padding:8px 10px;font-size:12.5px;margin-top:6px}
 .btn{background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:10px;padding:6px 12px;font-size:12.5px;font-weight:600;cursor:pointer}
 .btn:hover{background:#3f3f46}.btn-primary{background:#2563eb;border-color:#3b82f6}.btn-primary:hover{background:#1d4ed8}
-.actions{display:flex;align-items:center;gap:8px}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 </style></head><body><div class="wrap">
-<div class="head"><div class="title"><span class="dot" id="dot"></span>Codex Bridge · ${hostName}</div><span class="badge ok" id="relayBadge">检测中…</span></div>
+<div class="head"><div class="title"><span class="dot" id="dot"></span>VibeHub Bridge · ${safeHostName}</div><span class="badge ok" id="relayBadge">检测中…</span></div>
 <div class="grid">
 <div class="card" style="margin-bottom:0"><div class="k">已同步项目</div><div class="v" id="projects">-</div></div>
 <div class="card" style="margin-bottom:0"><div class="k">已同步对话</div><div class="v" id="threads">-</div></div>
@@ -3431,26 +3673,38 @@ code{background:#1f1f23;padding:3px 8px;border-radius:8px;font-size:13px;color:#
 <div class="card" style="margin-bottom:0"><div class="k">运行时长</div><div class="v" id="uptime">-</div></div>
 </div>
 <div class="card">
-<div class="card-title"><span>账号与引擎登录 (Accounts & Providers)</span><button class="btn" onclick="refreshAccounts(true)">刷新状态</button></div>
+<div class="card-title"><span>账号与引擎登录 (Accounts & Providers)</span><button class="btn" id="btnRefreshAcc">刷新状态</button></div>
 <div class="row">
   <div><strong>Codex / ChatGPT</strong><div style="font-size:12px;color:#71717a;margin-top:2px">~/.codex/auth.json · 用于 Codex 编程与 ChatGPT 历史读取</div></div>
-  <div class="actions"><span class="badge warn" id="codexAcc">检测中…</span><button class="btn btn-primary" onclick="triggerLogin('codex')">登录 Codex</button></div>
+  <div class="actions"><span class="badge warn" id="codexAcc">检测中…</span><button class="btn btn-primary" id="btnLoginCodex">登录 Codex</button></div>
 </div>
 <div class="row">
-  <div><strong>Antigravity (Gemini)</strong><div style="font-size:12px;color:#71717a;margin-top:2px">agy CLI · 用于同对话跨引擎切换与 Context Handoff</div></div>
-  <div class="actions"><span class="badge warn" id="agyAcc">检测中…</span><button class="btn btn-primary" onclick="triggerLogin('antigravity')">登录 Antigravity</button></div>
+  <div><strong>Antigravity CLI</strong><div style="font-size:12px;color:#71717a;margin-top:2px">agy CLI · 用于同对话跨引擎切换与 Context Handoff（独立额度）</div></div>
+  <div class="actions"><span class="badge warn" id="agyAcc">检测中…</span><button class="btn btn-primary" id="btnLoginAgy">登录 Antigravity</button></div>
+</div>
+<div class="row" style="flex-direction:column;align-items:stretch">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+    <div><strong>Gemini 网页版 (真 Chat 模式)</strong><div style="font-size:12px;color:#71717a;margin-top:2px">~/.codex/gemini-auth.json · 消耗 gemini.google.com 网页版额度，不与 Antigravity 混淆</div></div>
+    <span class="badge warn" id="gemAcc">检测中…</span>
+  </div>
+  <textarea id="gemCookie" rows="2" placeholder="粘贴 gemini.google.com 请求头 Cookie 或 __Secure-1PSID=...; __Secure-1PSIDTS=..."></textarea>
+  <div class="actions" style="margin-top:8px">
+    <button class="btn btn-primary" id="btnGemSave">保存 Gemini 凭据</button>
+    <button class="btn" id="btnGemClear">清除</button>
+    <span id="gemMsg" style="font-size:12px;color:#a1a1aa"></span>
+  </div>
 </div>
 <div id="loginMsg" style="font-size:12px;color:#34d399;margin-top:8px;min-height:16px"></div>
 </div>
 <div class="card">
-<div class="card-title"><span>各端对话一键备份与恢复</span><div class="actions"><button class="btn" onclick="refreshBackups()">刷新</button><button class="btn btn-primary" onclick="createBackup()">一键备份全部</button></div></div>
+<div class="card-title"><span>各端对话一键备份与恢复</span><div class="actions"><button class="btn" id="btnRefreshBk">刷新</button><button class="btn btn-primary" id="btnCreateBk">一键备份全部</button></div></div>
 <div id="backupMsg" style="font-size:12px;color:#34d399;margin-bottom:8px;min-height:16px"></div>
 <div id="backupList" style="font-size:13px;color:#a1a1aa">加载中…</div>
 </div>
 <div class="card">
-<div class="row"><span>主机标识 (Host ID)</span><code id="hostId">${hostId}</code></div>
-<div class="row"><span>直连监听端口</span><code>0.0.0.0:${directPort}</code></div>
-<div class="row"><span>中转服务器</span><code id="relayUrl">${relayUrlRaw || '未配置'}</code></div>
+<div class="row"><span>主机标识 (Host ID)</span><code id="hostId">${safeHostId}</code></div>
+<div class="row"><span>直连监听端口</span><code>0.0.0.0:${Number(directPort) || 17880}</code></div>
+<div class="row"><span>中转服务器</span><code id="relayUrl">${safeRelay}</code></div>
 </div></div>
 <script>
 async function refresh(){try{const r=await fetch('/health');const d=await r.json();
@@ -3469,16 +3723,33 @@ cb.className='badge '+(d.codex?.loggedIn?'ok':'warn');
 const ab=document.getElementById('agyAcc');
 if(!d.antigravity?.available){ab.textContent='未安装 agy';ab.className='badge off';}
 else if(d.antigravity?.loggedIn){ab.textContent='已登录 ('+(d.antigravity.modelCount||0)+' 模型)';ab.className='badge ok';}
-else{ab.textContent='未登录';ab.className='badge warn';}}catch{}}
+else{ab.textContent='未登录';ab.className='badge warn';}
+const gb=document.getElementById('gemAcc');
+if(d.geminiWeb?.configured){gb.textContent='已配置 ('+(d.geminiWeb.psidMasked||'')+')';gb.className='badge ok';}
+else{gb.textContent='未配置';gb.className='badge warn';}}catch{}}
+async function saveGemini(){const raw=document.getElementById('gemCookie').value.trim();const el=document.getElementById('gemMsg');
+if(!raw){el.style.color='#fbbf24';el.textContent='请输入 Cookie 或 __Secure-1PSID';return;}
+const body=raw.includes('=')?{cookie:raw}:{psid:raw};
+const r=await fetch('/api/gemini/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json();
+if(!r.ok){el.style.color='#fca5a5';el.textContent='保存失败: '+(d.error||r.status);return;}
+document.getElementById('gemCookie').value='';el.style.color='#34d399';el.textContent='已保存 '+(d.psidMasked||'');refreshAccounts(false);}
+async function clearGemini(){if(!confirm('清除 Gemini 网页版凭据？'))return;await fetch('/api/gemini/auth',{method:'DELETE'});document.getElementById('gemMsg').textContent='已清除';refreshAccounts(false);}
 async function triggerLogin(provider){const el=document.getElementById('loginMsg');el.style.color='#7dd3fc';el.textContent='正在打开登录终端…';
 try{const r=await fetch('/api/accounts/login?provider='+encodeURIComponent(provider),{method:'POST'});const d=await r.json();
 if(!r.ok){el.style.color='#fca5a5';el.textContent='启动失败: '+(d.error||r.status);return;}
 el.style.color='#34d399';el.textContent='已在桌面弹出 '+d.launched+' 登录窗口，完成登录后点右上角「刷新状态」即可生效。';}
 catch(e){el.style.color='#fca5a5';el.textContent='请求失败: '+e.message;}}
 async function refreshBackups(){try{const r=await fetch('/api/backups');const d=await r.json();
-const el=document.getElementById('backupList');const list=d.backups||[];
-if(!list.length){el.innerHTML='<div style="padding:8px 0;color:#71717a">暂无备份，点击右上角「一键备份全部」。</div>';return;}
-el.innerHTML=list.map(b=>'<div class="row"><div><strong>'+b.id+'</strong><div style="font-size:12px;color:#71717a;margin-top:2px">'+b.createdAt.slice(0,19).replace('T',' ')+' · '+(b.harnesses||[]).join(', ')+' · '+(b.totalBytes/1048576).toFixed(1)+' MB'+(b.note?' · '+b.note:'')+'</div></div><div class="actions"><button class="btn btn-primary" onclick="restoreBackup(\\''+b.id+'\\')">恢复</button><button class="btn" onclick="deleteBackup(\\''+b.id+'\\')">删除</button></div></div>').join('');}catch{}}
+const el=document.getElementById('backupList');const list=d.backups||[];el.textContent='';
+if(!list.length){const empty=document.createElement('div');empty.style.cssText='padding:8px 0;color:#71717a';empty.textContent='暂无备份，点击右上角「一键备份全部」。';el.appendChild(empty);return;}
+for(const b of list){const row=document.createElement('div');row.className='row';
+const info=document.createElement('div');const st=document.createElement('strong');st.textContent=b.id;info.appendChild(st);
+const sub=document.createElement('div');sub.style.cssText='font-size:12px;color:#71717a;margin-top:2px';
+sub.textContent=String(b.createdAt||'').slice(0,19).replace('T',' ')+' · '+(b.harnesses||[]).join(', ')+' · '+((b.totalBytes||0)/1048576).toFixed(1)+' MB'+(b.note?' · '+b.note:'');
+info.appendChild(sub);const acts=document.createElement('div');acts.className='actions';
+const rb=document.createElement('button');rb.className='btn btn-primary';rb.textContent='恢复';rb.addEventListener('click',()=>restoreBackup(b.id));
+const db=document.createElement('button');db.className='btn';db.textContent='删除';db.addEventListener('click',()=>deleteBackup(b.id));
+acts.appendChild(rb);acts.appendChild(db);row.appendChild(info);row.appendChild(acts);el.appendChild(row);}}catch{}}
 async function createBackup(){if(!confirm('确认立即备份本机 Codex / T3 Code / Antigravity 对话数据？\\n（使用 SQLite 热快照，无需关闭桌面端）'))return;
 const el=document.getElementById('backupMsg');el.style.color='#7dd3fc';el.textContent='正在创建热快照…';
 const r=await fetch('/api/backups/create',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
@@ -3491,9 +3762,16 @@ if(!r.ok){el.style.color='#fca5a5';el.textContent='恢复失败: '+(d.error||r.s
 el.style.color='#34d399';el.textContent='已恢复 '+d.restored.length+' 个文件（保护快照: '+(d.safetyBackupId||'无')+'），建议重启对应桌面端。';refreshBackups();}
 async function deleteBackup(id){if(!confirm('确认删除备份 '+id+'？删除后不可恢复。'))return;
 await fetch('/api/backups/delete?id='+encodeURIComponent(id),{method:'POST'});refreshBackups();}
+document.getElementById('btnRefreshAcc').addEventListener('click',()=>refreshAccounts(true));
+document.getElementById('btnLoginCodex').addEventListener('click',()=>triggerLogin('codex'));
+document.getElementById('btnLoginAgy').addEventListener('click',()=>triggerLogin('antigravity'));
+document.getElementById('btnGemSave').addEventListener('click',saveGemini);
+document.getElementById('btnGemClear').addEventListener('click',clearGemini);
+document.getElementById('btnRefreshBk').addEventListener('click',refreshBackups);
+document.getElementById('btnCreateBk').addEventListener('click',createBackup);
 refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
 </script></body></html>`;
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(html);
     return;
   }
@@ -3574,6 +3852,9 @@ refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
     }
     const rawPath = url.searchParams.get('path') || '';
     const forceDownload = url.searchParams.get('download') === '1';
+    if (!isAllowedLocalFilePath(rawPath)) {
+      return sendJson(res, 403, { error: '无权访问该文件路径' });
+    }
     try {
       const { realPath, name, mime, st } = resolvePreviewFile(rawPath);
       const total = st.size;
@@ -3584,7 +3865,7 @@ refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'private, max-age=120',
         'Content-Disposition': `${dispositionType}; filename*=UTF-8''${encodedName}`,
-        'Access-Control-Allow-Origin': '*',
+        'X-Content-Type-Options': 'nosniff',
       };
       const parsed = parseByteRange(req.headers.range, total);
       if (parsed === 'invalid') {
@@ -3610,8 +3891,9 @@ refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
         const stream = createReadStream(realPath, { start, end });
         stream.on('error', () => {
           if (!res.headersSent) res.writeHead(500);
-          res.end();
+          res.destroy();
         });
+        res.on('close', () => stream.destroy());
         stream.pipe(res);
         return;
       }
@@ -3626,12 +3908,12 @@ refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
       const stream = createReadStream(realPath);
       stream.on('error', () => {
         if (!res.headersSent) res.writeHead(500);
-        res.end();
+        res.destroy();
       });
+      res.on('close', () => stream.destroy());
       stream.pipe(res);
     } catch (err) {
-      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 404, { error: err.message });
     }
     return;
   }
@@ -3652,18 +3934,33 @@ refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'private, max-age=300',
+      'Content-Security-Policy': "sandbox allow-scripts allow-forms allow-popups; default-src 'self' data: blob: 'unsafe-inline' https:",
+      'X-Content-Type-Options': 'nosniff',
     });
-    res.end(readFileSync(htmlPath));
+    const stream = createReadStream(htmlPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.writeHead(500);
+      res.destroy();
+    });
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
     return;
   }
   res.writeHead(404);
   res.end('Not Found');
 });
 
-const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 200 * 1024 * 1024 });
 
 httpServer.on('upgrade', (req, socket, head) => {
-  const url = new URL(req.url || '/', 'http://localhost');
+  let url;
+  try {
+    url = new URL(req.url || '/', 'http://localhost');
+  } catch {
+    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+    socket.destroy();
+    return;
+  }
   if (url.pathname !== '/ws' && url.pathname !== '/ws/client') {
     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
     socket.destroy();
@@ -3682,6 +3979,9 @@ httpServer.on('upgrade', (req, socket, head) => {
 
 wss.on('connection', (ws) => {
   directClients.add(ws);
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('error', () => { try { ws.terminate(); } catch {} });
   console.log(`[direct] client connected (total=${directClients.size})`);
   sendWs(ws, { type: 'welcome', mode: 'direct', hostId, hostName, serverTime: Date.now() });
   try {
@@ -3753,8 +4053,11 @@ function connectRelay() {
     },
   });
   relaySocket = ws;
+  let relayLastPong = Date.now();
+  ws.on('pong', () => { relayLastPong = Date.now(); });
 
   ws.on('open', () => {
+    relayLastPong = Date.now();
     diagnostics.record('relay.connect', {result: 'connected'});
     relayRetry = 300;
     relayCatalogReady = false;
@@ -3776,7 +4079,12 @@ function connectRelay() {
       return;
     }
     if (msg.type === 'ping') {
+      relayLastPong = Date.now();
       sendRelay({ type: 'pong', ts: msg.ts });
+      return;
+    }
+    if (msg.type === 'pong') {
+      relayLastPong = Date.now();
       return;
     }
     if (msg.type === 'request' && typeof msg.id === 'string') {
@@ -3798,15 +4106,18 @@ function connectRelay() {
   });
 
   ws.on('close', () => {
+    if (relaySocket !== ws) return;
     diagnostics.record('relay.disconnect', {result: 'disconnected'});
     if (stopping) return;
     for (const [tid, sub] of subscriptions) {
       sub.relay = false;
       if (sub.directClients.size === 0) subscriptions.delete(tid);
     }
+    clearTimeout(relayReconnectTimer);
     relayReconnectTimer = setTimeout(connectRelay, relayRetry + Math.floor(Math.random() * 200));
     relayRetry = Math.min(5000, relayRetry * 2);
   });
+  ws._lastPong = () => relayLastPong;
 }
 
 function pruneExpiredBundles(maxAgeDays = 7) {
@@ -3861,7 +4172,21 @@ jarvisIndexTimer.unref();
 
 const relayHeartbeat = setInterval(() => {
   if (relaySocket?.readyState === WebSocket.OPEN) {
-    sendRelay({ type: 'ping', ts: Date.now() });
+    const last = typeof relaySocket._lastPong === 'function' ? relaySocket._lastPong() : Date.now();
+    if (Date.now() - last > 65_000) {
+      try { relaySocket.terminate(); } catch {}
+    } else {
+      sendRelay({ type: 'ping', ts: Date.now() });
+    }
+  }
+  for (const ws of directClients) {
+    if (ws.isAlive === false) {
+      directClients.delete(ws);
+      try { ws.terminate(); } catch {}
+    } else {
+      ws.isAlive = false;
+      try { ws.ping(); } catch {}
+    }
   }
 }, 20_000);
 
@@ -3875,6 +4200,7 @@ const cleanTimer = setInterval(() => {
 // Global process self-healing: prevent transient WS/SQLite/stream errors from crashing Bridge
 process.on('uncaughtException', (err) => {
   console.error('[bridge][self-heal] uncaughtException:', err?.stack || err?.message || err);
+  try { persistOverlaysNow(); } catch {}
 });
 process.on('unhandledRejection', (reason) => {
   console.error('[bridge][self-heal] unhandledRejection:', reason?.stack || reason?.message || reason);
@@ -3886,15 +4212,24 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     persistOverlaysNow();
     clearTimeout(relayReconnectTimer);
     clearTimeout(catalogTimer);
+    clearTimeout(overlaySaveTimer);
     clearInterval(liveTimer);
     clearInterval(listTimer);
     clearInterval(relayHeartbeat);
     clearInterval(cleanTimer);
+    clearInterval(jarvisIndexTimer);
     rulesEngine.stop();
-    relaySocket?.close();
-    wss.close();
-    httpServer.close();
-    app.close();
-    process.exit(0);
+    for (const ws of directClients) {
+      try { ws.terminate(); } catch {}
+    }
+    directClients.clear();
+    try { relaySocket?.close(); } catch {}
+    try { wss.close(); } catch {}
+    try { httpServer.close(); } catch {}
+    try { app.close(); } catch {}
+    try { state?.close?.(); } catch {}
+    try { history?.close?.(); } catch {}
+    try { t3Store?.close?.(); } catch {}
+    setTimeout(() => process.exit(0), 200).unref();
   });
 }

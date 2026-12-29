@@ -1,9 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   rmSync,
@@ -18,7 +21,16 @@ const VALID_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/;
 
 function sha256File(filePath) {
   const hash = createHash('sha256');
-  hash.update(readFileSync(filePath));
+  const buf = Buffer.allocUnsafe(256 * 1024);
+  const fd = openSync(filePath, 'r');
+  try {
+    let bytesRead;
+    while ((bytesRead = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
   return hash.digest('hex');
 }
 
@@ -221,8 +233,11 @@ export function createBackupManager({
       : null;
 
     const toRestore = (manifest.items || []).filter((it) => {
-      if (allowed && !allowed.has(String(it.harness || '').toLowerCase())) return false;
-      return Boolean(resolveTargetSpecByRel(it.rel));
+      const spec = resolveTargetSpecByRel(it.rel);
+      if (!spec) return false;
+      if (it.harness && String(it.harness).toLowerCase() !== spec.harness) return false;
+      if (allowed && !allowed.has(spec.harness)) return false;
+      return true;
     });
     if (!toRestore.length) {
       throw new Error('备份中没有匹配所选 harness 的文件');
@@ -234,11 +249,12 @@ export function createBackupManager({
       if (!existsSync(src)) {
         throw new Error(`备份文件缺失: ${item.rel}`);
       }
-      if (item.sha256) {
-        const actual = sha256File(src);
-        if (actual !== item.sha256) {
-          throw new Error(`备份校验失败（文件已损坏）: ${item.rel}`);
-        }
+      if (!item.sha256 || typeof item.sha256 !== 'string') {
+        throw new Error(`备份缺少校验值: ${item.rel}`);
+      }
+      const actual = sha256File(src);
+      if (actual !== item.sha256) {
+        throw new Error(`备份校验失败（文件已损坏）: ${item.rel}`);
       }
     }
 
@@ -262,17 +278,22 @@ export function createBackupManager({
       const spec = resolveTargetSpecByRel(item.rel);
       const src = assertInside(dir, join(dir, normalize(item.rel)));
       mkdirSync(dirname(spec.targetPath), { recursive: true });
-      const tmp = `${spec.targetPath}.restore-${Date.now()}`;
-      copyFileSync(src, tmp);
-      if (spec.kind === 'sqlite') {
-        for (const suffix of ['-wal', '-shm']) {
-          const sidecar = `${spec.targetPath}${suffix}`;
-          if (existsSync(sidecar)) {
-            try { rmSync(sidecar, { force: true }); } catch {}
+      const tmp = `${spec.targetPath}.restore-${Date.now()}-${randomBytes(3).toString('hex')}`;
+      try {
+        copyFileSync(src, tmp);
+        if (spec.kind === 'sqlite') {
+          for (const suffix of ['-wal', '-shm']) {
+            const sidecar = `${spec.targetPath}${suffix}`;
+            if (existsSync(sidecar)) {
+              try { rmSync(sidecar, { force: true }); } catch {}
+            }
           }
         }
+        renameSync(tmp, spec.targetPath);
+      } catch (err) {
+        try { rmSync(tmp, { force: true }); } catch {}
+        throw err;
       }
-      renameSync(tmp, spec.targetPath);
       restored.push({
         harness: spec.harness,
         rel: spec.rel,

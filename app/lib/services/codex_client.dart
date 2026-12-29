@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
+import '../models/harness_spec.dart';
 import '../models/meta_models.dart';
 
 const String kDefaultDirectUrl = String.fromEnvironment(
@@ -468,8 +469,20 @@ class CodexClient extends ChangeNotifier {
 
   String? directHttpBaseForHost(String hostId) {
     for (final l in _directLinks.values) {
-      if (l.hostId == hostId && l.key.isNotEmpty) {
-        return l.key.replaceAll(RegExp(r'/+$'), '');
+      if (l.connected && l.hostId == hostId && l.key.isNotEmpty) {
+        final uri = Uri.tryParse(l.key);
+        if (uri == null) continue;
+        final scheme = uri.scheme == 'wss'
+            ? 'https'
+            : (uri.scheme == 'ws' ? 'http' : uri.scheme);
+        var path = uri.path.replaceAll(RegExp(r'/+$'), '');
+        if (path.endsWith('/ws')) path = path.substring(0, path.length - 3);
+        return Uri(
+          scheme: scheme,
+          host: uri.host,
+          port: uri.hasPort ? uri.port : null,
+          path: path,
+        ).toString().replaceAll(RegExp(r'/+$'), '');
       }
     }
     return null;
@@ -778,7 +791,10 @@ class CodexClient extends ChangeNotifier {
   void updateHostMeta(String hostId, HostMeta next) {
     hostMeta[hostId] = next;
     _persistMeta();
-    _sendMetaPatch('hosts', hostId, next.toJson());
+    _sendMetaPatch('hosts', hostId, {
+      'alias': next.alias,
+      'color': next.colorHex,
+    });
     notifyListeners();
   }
 
@@ -807,6 +823,7 @@ class CodexClient extends ChangeNotifier {
   void markAllRead({String? hostId, String? projectId}) {
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     for (final t in allThreads) {
+      if (t.isArchived) continue;
       if (hostId != null && t.hostId != hostId) continue;
       if (projectId != null && t.projectId != projectId) continue;
       if (isThreadUnread(t)) {
@@ -1243,7 +1260,9 @@ class CodexClient extends ChangeNotifier {
   void _sendRaw(_SocketLink link, Map<String, dynamic> packet) {
     final ws = link.ws;
     if (ws == null || ws.readyState != WebSocket.open) return;
-    ws.add(jsonEncode(packet));
+    try {
+      ws.add(jsonEncode(packet));
+    } catch (_) {}
   }
 
   void _sendPing(_SocketLink link) {
@@ -1264,10 +1283,24 @@ class CodexClient extends ChangeNotifier {
       'backup.list',
       'codex.autoCompact.get',
       'file.read',
+      'file.readChunk',
+      'file.readBase64',
+      'media.read',
+      'harnesses.list',
       'chatgpt.list',
       'chatgpt.read',
       'chatgpt.models',
+      'gemini.auth.status',
+      'gemini.models',
+      'gemini.list',
+      'gemini.read',
       'quota.get',
+      'stats.get',
+      'rules.meta',
+      'rules.list',
+      'rules.logs',
+      'rules.quotaPreset',
+      'context.bundle.list',
       'events.config.get',
     }.contains(method);
   }
@@ -1380,7 +1413,11 @@ class CodexClient extends ChangeNotifier {
       final incoming = (msg['hosts'] as List?) ?? const [];
       for (final h in incoming) {
         if (h is Map) {
-          final parsed = CodexHost.fromJson(Map<String, dynamic>.from(h));
+          final hMap = Map<String, dynamic>.from(h);
+          if (hMap['harnesses'] is List) {
+            HarnessRegistry.registerDynamic(hMap['harnesses'] as List);
+          }
+          final parsed = CodexHost.fromJson(hMap);
           if (link.isDirect) link.hostId = parsed.id;
           // Direct link is authoritative; relay fills in any host not currently on direct
           final hasDirect = _directLinks.values
@@ -1432,6 +1469,7 @@ class CodexClient extends ChangeNotifier {
           name: (msg['hostName'] ?? existing.name).toString(),
           online: msg['online'] == true,
           chatgptLoggedIn: existing.chatgptLoggedIn,
+          geminiConfigured: existing.geminiConfigured,
           defaultModel: existing.defaultModel,
           defaultReasoningEffort: existing.defaultReasoningEffort,
           messageCount: existing.messageCount,
@@ -1444,7 +1482,9 @@ class CodexClient extends ChangeNotifier {
     }
 
     if (type == 'catalog.patch') {
-      final hostId = (msg['hostId'] ?? link.hostId ?? defaultHostId ?? 'default').toString();
+      final rawHostId = (msg['hostId'] ?? link.hostId ?? '').toString();
+      if (rawHostId.isEmpty) return;
+      final hostId = rawHostId;
       final hasDirect =
           _directLinks.values.any((l) => l.connected && l.hostId == hostId);
       if (!link.isDirect && hasDirect) return; // avoid duplicate patches when direct is active
@@ -1452,7 +1492,7 @@ class CodexClient extends ChangeNotifier {
           CodexHost(
             id: hostId,
             name: (msg['hostName'] ?? hostId).toString(),
-            online: msg['online'] != false,
+            online: msg['online'] == true,
             projects: [],
             threads: {},
           );
@@ -1475,8 +1515,13 @@ class CodexClient extends ChangeNotifier {
       hosts[hostId] = CodexHost(
         id: hostId,
         name: (msg['hostName'] ?? existing.name).toString(),
-        online: msg['online'] != false,
-        chatgptLoggedIn: msg['chatgptLoggedIn'] == true || existing.chatgptLoggedIn,
+        online: msg.containsKey('online') ? msg['online'] == true : existing.online,
+        chatgptLoggedIn: msg.containsKey('chatgptLoggedIn')
+            ? msg['chatgptLoggedIn'] == true
+            : existing.chatgptLoggedIn,
+        geminiConfigured: msg.containsKey('geminiConfigured')
+            ? msg['geminiConfigured'] == true
+            : existing.geminiConfigured,
         defaultModel: (msg['defaultModel'] ?? '').toString().isNotEmpty
             ? msg['defaultModel'].toString()
             : existing.defaultModel,
@@ -1488,7 +1533,9 @@ class CodexClient extends ChangeNotifier {
             ? (msg['totalMessages'] as num).toInt()
             : (msg['messages'] is num)
                 ? (msg['messages'] as num).toInt()
-                : existing.messageCount,
+                : (msg['messageCount'] is num)
+                    ? (msg['messageCount'] as num).toInt()
+                    : existing.messageCount,
         projects: projects,
         threads: threads,
       );
@@ -1531,7 +1578,7 @@ class CodexClient extends ChangeNotifier {
               .copyWith(
                 status: nextStatus,
                 activeSince: nextSince,
-                clearActiveSince: nextStatus != 'active',
+                clearActiveSince: nextStatus != null && nextStatus != 'active',
               );
           notifyListeners();
         }
@@ -2051,6 +2098,8 @@ class CodexClient extends ChangeNotifier {
     );
   }
 
+  int _msgIdSerial = 0;
+
   Future<Map<String, dynamic>> startGeminiChatThread(
     String hostId,
     String text, {
@@ -2060,7 +2109,7 @@ class CodexClient extends ChangeNotifier {
     String? messageId,
   }) async {
     messageId ??=
-        'gm-${DateTime.now().microsecondsSinceEpoch}-${_reqSerial + 1}';
+        'gm-${DateTime.now().microsecondsSinceEpoch}-${++_msgIdSerial}';
     return request(
       hostId,
       'gemini.start',
@@ -2073,8 +2122,76 @@ class CodexClient extends ChangeNotifier {
         if (reasoningEffort != null && reasoningEffort.isNotEmpty)
           'reasoningEffort': reasoningEffort,
       },
-      timeout: const Duration(seconds: 40),
+      timeout: const Duration(seconds: 60),
     );
+  }
+
+  Future<Map<String, dynamic>> getGeminiAuthStatus(String hostId) async {
+    if (demoMode) {
+      return {'configured': true, 'source': 'gemini-web', 'psidMasked': 'demo...1234'};
+    }
+    return request(hostId, 'gemini.auth.status', {},
+        timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>> saveGeminiAuth(
+    String hostId, {
+    String? cookieHeader,
+    String? psid,
+    String? psidts,
+  }) async {
+    final res = await request(
+      hostId,
+      'gemini.auth.save',
+      {
+        if (cookieHeader != null && cookieHeader.trim().isNotEmpty)
+          'cookieHeader': cookieHeader.trim(),
+        if (psid != null && psid.trim().isNotEmpty) 'psid': psid.trim(),
+        if (psidts != null && psidts.trim().isNotEmpty) 'psidts': psidts.trim(),
+      },
+      timeout: const Duration(seconds: 12),
+    );
+    _geminiListCache.remove(hostId);
+    final h = hosts[hostId];
+    if (h != null) {
+      hosts[hostId] = CodexHost(
+        id: h.id,
+        name: h.name,
+        online: h.online,
+        chatgptLoggedIn: h.chatgptLoggedIn,
+        geminiConfigured: res['configured'] == true,
+        defaultModel: h.defaultModel,
+        defaultReasoningEffort: h.defaultReasoningEffort,
+        messageCount: h.messageCount,
+        projects: h.projects,
+        threads: h.threads,
+      );
+      notifyListeners();
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> clearGeminiAuth(String hostId) async {
+    final res = await request(hostId, 'gemini.auth.clear', {},
+        timeout: const Duration(seconds: 10));
+    _geminiListCache.remove(hostId);
+    final h = hosts[hostId];
+    if (h != null) {
+      hosts[hostId] = CodexHost(
+        id: h.id,
+        name: h.name,
+        online: h.online,
+        chatgptLoggedIn: h.chatgptLoggedIn,
+        geminiConfigured: false,
+        defaultModel: h.defaultModel,
+        defaultReasoningEffort: h.defaultReasoningEffort,
+        messageCount: h.messageCount,
+        projects: h.projects,
+        threads: h.threads,
+      );
+      notifyListeners();
+    }
+    return res;
   }
 
   Future<Map<String, dynamic>> listGeminiModels(String hostId, {bool force = false}) async {
@@ -2082,9 +2199,11 @@ class CodexClient extends ChangeNotifier {
       return {
         'available': true,
         'loggedIn': true,
+        'configured': true,
+        'source': 'gemini-web',
         'models': [
-          {'slug': 'gemini-2.5-pro', 'name': 'Gemini 2.5 Pro', 'efforts': ['low', 'medium', 'high']},
-          {'slug': 'gemini-2.5-flash', 'name': 'Gemini 2.5 Flash', 'efforts': ['low', 'medium', 'high']},
+          {'slug': 'gemini-2.5-pro', 'name': 'Gemini 2.5 Pro', 'efforts': []},
+          {'slug': 'gemini-2.5-flash', 'name': 'Gemini 2.5 Flash', 'efforts': []},
         ],
       };
     }
@@ -2094,6 +2213,91 @@ class CodexClient extends ChangeNotifier {
       {'force': force},
       timeout: const Duration(seconds: 12),
     );
+  }
+
+  final Map<String, List<Map<String, dynamic>>> _geminiListCache = {};
+
+  List<Map<String, dynamic>> getCachedGeminiList(String hostId) =>
+      _geminiListCache[hostId] ?? const [];
+
+  Future<Map<String, dynamic>> listGeminiConversations(
+    String hostId, {
+    bool force = false,
+  }) async {
+    if (demoMode) {
+      return {
+        'configured': true,
+        'source': 'gemini-web',
+        'conversations': [
+          {'id': 'demo-g1', 'title': 'Gemini 网页版示例对话', 'updatedAt': DateTime.now().millisecondsSinceEpoch ~/ 1000},
+        ],
+      };
+    }
+    final res = await request(
+      hostId,
+      'gemini.list',
+      {'force': force},
+      timeout: const Duration(seconds: 20),
+    );
+    final list = ((res['conversations'] as List?) ?? const [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    _geminiListCache[hostId] = list;
+    return res;
+  }
+
+  Future<Map<String, dynamic>> readGeminiConversation(
+    String hostId,
+    String conversationId,
+  ) async {
+    return request(
+      hostId,
+      'gemini.read',
+      {'conversationId': conversationId},
+      timeout: const Duration(seconds: 20),
+    );
+  }
+
+  Future<Map<String, dynamic>> sendGeminiDirect(
+    String hostId,
+    String text, {
+    String? conversationId,
+    String? responseId,
+    String? choiceId,
+    String? model,
+    String? messageId,
+  }) async {
+    messageId ??=
+        'gm-${DateTime.now().microsecondsSinceEpoch}-${++_msgIdSerial}';
+    return request(
+      hostId,
+      'gemini.send',
+      {
+        'text': text,
+        'messageId': messageId,
+        if (conversationId != null && conversationId.isNotEmpty)
+          'conversationId': conversationId,
+        if (responseId != null && responseId.isNotEmpty)
+          'responseId': responseId,
+        if (choiceId != null && choiceId.isNotEmpty) 'choiceId': choiceId,
+        if (model != null && model.isNotEmpty) 'model': model,
+      },
+      timeout: const Duration(seconds: 60),
+    );
+  }
+
+  String? preferredGeminiHostId({String? currentHostId}) {
+    if (currentHostId != null) {
+      final cur = hosts[currentHostId];
+      if (cur != null && cur.online && cur.geminiConfigured) {
+        return currentHostId;
+      }
+    }
+    for (final h in hostList) {
+      if (h.online && h.geminiConfigured) return h.id;
+    }
+    return currentHostId;
   }
 
   final Map<String, List<Map<String, dynamic>>> _chatGptListCache = {};
@@ -2724,17 +2928,25 @@ class CodexClient extends ChangeNotifier {
     void Function(int received, int total)? onProgress,
   }) async {
     final safeName = fileName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-    final hash = base64Url
-        .encode(utf8.encode('$hostId::$path'))
-        .replaceAll('=', '');
-    final key = hash.length > 24 ? hash.substring(hash.length - 24) : hash;
+    // 64-bit FNV-1a x2 digest avoids suffix collisions across hosts sharing filenames.
+    final rawKey = '$hostId::$path';
+    var h1 = 0xcbf29ce484222325;
+    var h2 = 0x84222325cbf29ce4;
+    for (final unit in utf8.encode(rawKey)) {
+      h1 ^= unit;
+      h1 = (h1 * 0x100000001b3) & 0x7fffffffffffffff;
+      h2 ^= (unit + 31);
+      h2 = (h2 * 0x100000001b3) & 0x7fffffffffffffff;
+    }
+    final key = '${h1.toRadixString(16).padLeft(16, '0')}${h2.toRadixString(16).padLeft(16, '0')}';
     final cacheDir = Directory('${Directory.systemTemp.path}/vibehub_preview');
     if (!await cacheDir.exists()) {
       await cacheDir.create(recursive: true);
     }
     final target = File('${cacheDir.path}/${key}_$safeName');
-    final tmp = File('${target.path}.part');
+    final tmp = File('${target.path}.${DateTime.now().microsecondsSinceEpoch}.part');
     final sink = tmp.openWrite();
+    var sinkClosed = false;
     int offset = 0;
     int total = 0;
     try {
@@ -2757,6 +2969,11 @@ class CodexClient extends ChangeNotifier {
         final b64 = res['dataBase64']?.toString() ?? '';
         final chunk = b64.isEmpty ? Uint8List(0) : base64Decode(b64);
         if (chunk.isNotEmpty) {
+          if (offset + chunk.length > maxBytes) {
+            throw Exception(
+              '文件超过 ${(maxBytes / (1024 * 1024)).round()} MB 缓存上限',
+            );
+          }
           sink.add(chunk);
           offset += chunk.length;
           onProgress?.call(offset, total);
@@ -2767,11 +2984,16 @@ class CodexClient extends ChangeNotifier {
       }
       await sink.flush();
       await sink.close();
+      sinkClosed = true;
       if (await target.exists()) await target.delete();
       await tmp.rename(target.path);
       return target;
     } catch (e) {
-      await sink.close();
+      if (!sinkClosed) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
       if (await tmp.exists()) {
         try {
           await tmp.delete();
@@ -2944,6 +3166,14 @@ class CodexClient extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    if (_cacheDirty) {
+      _cacheDirty = false;
+      unawaited(_writeCacheNow());
+    }
+    if (_metaDirty) {
+      _metaDirty = false;
+      unawaited(_writeMetaNow());
+    }
     _persistCacheTimer?.cancel();
     _persistCacheTimer = null;
     _persistMetaTimer?.cancel();

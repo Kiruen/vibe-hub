@@ -2,20 +2,23 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-let cached, inflight;
+const cachedByHome = new Map();
+const inflightByHome = new Map();
 const encode = value => encodeURIComponent(value).replace(/[!'()*]/g, ch =>
   '%' + ch.charCodeAt(0).toString(16).toUpperCase());
 
 export async function nlsToken(home) {
-  if (cached?.expiresAt > Date.now() + 120000) return cached;
-  if (inflight) return inflight;
-  inflight = (async () => {
+  const key = String(home || '');
+  const existing = cachedByHome.get(key);
+  if (existing?.expiresAt > Date.now() + 120000) return existing;
+  if (inflightByHome.has(key)) return inflightByHome.get(key);
+  const promise = (async () => {
     let cfg;
     try { cfg = JSON.parse(await readFile(join(home, 'jarvis-nls.json'), 'utf8')); }
     catch { throw Error('NLS credentials not configured'); }
     if (!cfg.nls_app_key) throw Error('NLS AppKey missing');
-    let token = cfg.nls_token, expiresAt = cfg.nls_token_expires_at;
-    if (!token || expiresAt <= Date.now() + 120000) {
+    let token = cfg.nls_token, expiresAt = Number(cfg.nls_token_expires_at);
+    if (!token || !(expiresAt > Date.now() + 120000)) {
       const params = {
         AccessKeyId: cfg.nls_access_key_id, Action:'CreateToken', Format:'JSON',
         RegionId:'cn-shanghai', SignatureMethod:'HMAC-SHA1',
@@ -35,8 +38,10 @@ export async function nlsToken(home) {
       expiresAt = Number(data.Token?.ExpireTime)*1000;
     }
     if (!token || !(expiresAt > Date.now())) throw Error('NLS token unavailable');
-    cached = {appKey:cfg.nls_app_key, token, expiresAt};
-    return cached;
+    const entry = {appKey:cfg.nls_app_key, token, expiresAt};
+    cachedByHome.set(key, entry);
+    return entry;
   })();
-  try { return await inflight; } finally { inflight = undefined; }
+  inflightByHome.set(key, promise);
+  try { return await promise; } finally { inflightByHome.delete(key); }
 }

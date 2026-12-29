@@ -24,7 +24,7 @@ export const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.mdx']);
 
 export const DATA_EXTS = new Set([
   '.json', '.jsonl', '.json5', '.yaml', '.yml', '.toml', '.xml', '.csv',
-  '.tsv', '.ini', '.env', '.conf', '.cfg', '.properties', '.plist',
+  '.tsv', '.ini', '.conf', '.cfg', '.properties', '.plist',
 ]);
 
 export const CODE_EXTS = new Set([
@@ -38,7 +38,7 @@ export const CODE_EXTS = new Set([
 ]);
 
 export const TEXT_EXTS = new Set([
-  '.txt', '.log', '.out', '.err', '.csv', '.tsv', '.rst', '.adoc', '.tex',
+  '.txt', '.log', '.out', '.err', '.rst', '.adoc', '.tex',
   '.gitignore', '.gitattributes', '.editorconfig', '.npmrc', '.license',
 ]);
 
@@ -181,12 +181,11 @@ export function resolvePreviewFile(rawPath) {
 }
 
 export function inspectFileForPreview(rawPath, { maxTextBytes = 256 * 1024 } = {}) {
-  const { realPath, normalized, name, ext, mime, st } = resolvePreviewFile(rawPath);
-  let { kind } = resolvePreviewFileKindOnly(realPath, normalized);
+  const { realPath, normalized, name, ext, kind, mime, st } = resolvePreviewFile(rawPath);
 
   const meta = {
     name,
-    path: normalized,
+    path: realPath,
     ext,
     mime,
     kind,

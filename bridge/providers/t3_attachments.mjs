@@ -17,8 +17,8 @@ function rpc(socket, tag, payload) {
     const receive = data => {
       let reply;
       try { reply = JSON.parse(data.toString()); }
-      catch { lost(); return; }
-      if (reply._tag !== 'Exit' || reply.requestId !== id) return;
+      catch { return; }
+      if (!reply || reply._tag !== 'Exit' || reply.requestId !== id) return;
       if (reply.exit?._tag === 'Success') finish(null, reply.exit.value);
       else finish(new Error(tag === 'orchestration.dispatchCommand'
         ? 'T3 拒绝了带附件的消息' : 'T3 拒绝了附件上传请求'));
@@ -56,14 +56,30 @@ async function withT3Socket(cli, fn) {
     wsUrl.searchParams.set('orchestrationProtocol', '2');
     socket = new WebSocket(wsUrl, { handshakeTimeout: 5000 });
     await new Promise((resolve, reject) => {
-      socket.once('open', resolve);
-      socket.on('error', () => reject(transportError()));
+      const onErr = () => {
+        socket.off('close', onClose);
+        reject(transportError());
+      };
+      const onClose = () => {
+        socket.off('error', onErr);
+        reject(transportError());
+      };
+      socket.once('open', () => {
+        socket.off('error', onErr);
+        socket.off('close', onClose);
+        resolve();
+      });
+      socket.once('error', onErr);
+      socket.once('close', onClose);
     });
+    socket.on('error', () => {});
     return await fn(socket, origin);
   } finally {
     socket?.close();
     // A short TTL still bounds the session if the revoke command cannot run.
-    void cli.run(['auth', 'session', 'revoke', session.sessionId], { timeout: 5000 }).catch(() => {});
+    if (session?.sessionId) {
+      void cli.run(['auth', 'session', 'revoke', session.sessionId], { timeout: 5000 }).catch(() => {});
+    }
   }
 }
 
@@ -87,8 +103,13 @@ export async function sendT3Attachments(cli, { threadId, messageId, text, attach
       const { attachmentId, relativeUrl } = await rpc(socket, 'attachments.createUploadUrl', meta);
       const upload = new URL(relativeUrl, origin);
       if (upload.origin !== origin.origin) throw new Error('T3 返回了非本机附件地址');
-      const result = await fetch(upload, { method: 'POST', body: bytes,
-        redirect: 'error', signal: AbortSignal.timeout(12000) });
+      const result = await fetch(upload, {
+        method: 'POST',
+        headers: mime ? { 'Content-Type': mime } : undefined,
+        body: bytes,
+        redirect: 'error',
+        signal: AbortSignal.timeout(12000),
+      });
       if (!result.ok) throw new Error(`T3 附件上传失败（${result.status}）`);
       return { id: attachmentId, ...meta };
     }));
