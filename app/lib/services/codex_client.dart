@@ -39,6 +39,8 @@ List<String> get kDefaultDirectEndpoints {
 
 typedef ThreadEventHandler = void Function(
     String hostId, String threadId, Map<String, dynamic> event);
+typedef GeminiDeltaHandler = void Function(
+    String hostId, String messageId, Map<String, dynamic> delta);
 
 class _RpcException implements Exception {
   final String message;
@@ -1050,12 +1052,22 @@ class CodexClient extends ChangeNotifier {
     return hosts.isNotEmpty ? hosts.keys.first : null;
   }
 
+  final List<GeminiDeltaHandler> _geminiDeltaListeners = [];
+
   void addThreadEventListener(ThreadEventHandler handler) {
     _eventListeners.add(handler);
   }
 
   void removeThreadEventListener(ThreadEventHandler handler) {
     _eventListeners.remove(handler);
+  }
+
+  void addGeminiDeltaListener(GeminiDeltaHandler handler) {
+    _geminiDeltaListeners.add(handler);
+  }
+
+  void removeGeminiDeltaListener(GeminiDeltaHandler handler) {
+    _geminiDeltaListeners.remove(handler);
   }
 
   Future<void> init() {
@@ -1823,6 +1835,19 @@ class CodexClient extends ChangeNotifier {
       return;
     }
 
+    if (type == 'gemini.delta') {
+      final hostId = (msg['hostId'] ?? link.hostId ?? defaultHostId ?? '').toString();
+      if (!link.isDirect && _directLinks.values.any(
+          (l) => l.connected && l.hostId == hostId)) {
+        return;
+      }
+      final messageId = (msg['messageId'] ?? '').toString();
+      for (final listener in List<GeminiDeltaHandler>.from(_geminiDeltaListeners)) {
+        listener(hostId, messageId, msg);
+      }
+      return;
+    }
+
     if (type == 'event') {
       final hostId = (msg['hostId'] ?? link.hostId ?? defaultHostId ?? '').toString();
       if (!link.isDirect && _directLinks.values.any(
@@ -2367,6 +2392,7 @@ class CodexClient extends ChangeNotifier {
     String text, {
     List<PendingAttachment> attachments = const [],
     String? provider,
+    String? modelProvider,
     String? model,
     String? reasoningEffort,
     bool autoApproveCommands = true,
@@ -2385,6 +2411,8 @@ class CodexClient extends ChangeNotifier {
         if (attachments.isNotEmpty)
           'attachments': _encodeAttachments(attachments),
         if (provider != null && provider.isNotEmpty) 'provider': provider,
+        if (modelProvider != null && modelProvider.isNotEmpty)
+          'modelProvider': modelProvider,
         if (model != null && model.isNotEmpty) 'model': model,
         if (reasoningEffort != null && reasoningEffort.isNotEmpty)
           'reasoningEffort': reasoningEffort,
@@ -2443,7 +2471,7 @@ class CodexClient extends ChangeNotifier {
         if (reasoningEffort != null && reasoningEffort.isNotEmpty)
           'reasoningEffort': reasoningEffort,
       },
-      timeout: const Duration(seconds: 60),
+      timeout: const Duration(seconds: 95),
     );
   }
 
@@ -2604,7 +2632,7 @@ class CodexClient extends ChangeNotifier {
         if (choiceId != null && choiceId.isNotEmpty) 'choiceId': choiceId,
         if (model != null && model.isNotEmpty) 'model': model,
       },
-      timeout: const Duration(seconds: 60),
+      timeout: const Duration(seconds: 95),
     );
   }
 

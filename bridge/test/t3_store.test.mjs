@@ -181,3 +181,38 @@ test('pages messages and tools with identical timestamps without dropping older 
     cleanup();
   }
 });
+
+test('t3_store listQueuedRuns picks running run as activeRunId, not newer queued runs', () => {
+  const { dir, db, cleanup } = makeTempT3Db();
+  db.exec(`
+    ALTER TABLE orchestration_v2_projection_runs ADD COLUMN ordinal INTEGER;
+    ALTER TABLE orchestration_v2_projection_runs ADD COLUMN provider TEXT;
+    ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT;
+  `);
+  const store = createT3Store(dir);
+  try {
+    const t0 = '2026-12-29T10:11:52.000Z';
+    const t1 = '2026-12-29T10:11:59.000Z';
+    const t2 = '2026-12-29T10:12:08.000Z';
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-q', 'p1', 'Queue Thread', 'codex', ?, ?, NULL, NULL, '{}')`).run(t0, t2);
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m-run', 't-q', 'user', 0, ?, '{"text":"running task"}')`).run(t0);
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m-q1', 't-q', 'user', 0, ?, '{"text":"steer 1"}')`).run(t1);
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m-q2', 't-q', 'user', 0, ?, '{"text":"steer 2"}')`).run(t2);
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('run-30', 't-q', 'running', ?, NULL, 30, 'codex', '{"userMessageId":"m-run"}')`).run(t0);
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('run-31', 't-q', 'queued', ?, NULL, 31, 'codex', '{"userMessageId":"m-q1","queuePosition":1}')`).run(t1);
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('run-32', 't-q', 'queued', ?, NULL, 32, 'codex', '{"userMessageId":"m-q2","queuePosition":2}')`).run(t2);
+
+    const q = store.listQueuedRuns('t3:t-q');
+    assert.equal(q.activeRunId, 'run-30');
+    assert.equal(q.items.length, 2);
+    assert.equal(q.items[0].runId, 'run-31');
+    assert.equal(q.items[0].text, 'steer 1');
+    assert.equal(q.items[1].runId, 'run-32');
+    assert.equal(q.canSteer, true);
+    assert.equal(q.canStart, false);
+    assert.equal(q.canCancel, true);
+  } finally {
+    store.close();
+    cleanup();
+  }
+});

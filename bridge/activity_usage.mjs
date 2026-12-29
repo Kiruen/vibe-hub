@@ -113,3 +113,67 @@ function parseUsage(line) {
     return null;
   }
 }
+
+const CONTEXT_LIMIT_HINTS = [
+  [/gemini/i, 1_000_000],
+  [/claude/i, 200_000],
+  [/gpt-5|gpt-6|o[134]/i, 400_000],
+];
+
+export function inferContextLimit(model = '') {
+  const m = String(model || '');
+  for (const [re, limit] of CONTEXT_LIMIT_HINTS) {
+    if (re.test(m)) return limit;
+  }
+  return 200_000;
+}
+
+/**
+ * Rough token estimate (~3.5 ASCII chars/token, ~1.5 CJK chars/token) so
+ * non-Codex harnesses (T3, Antigravity, web chats) still expose the context
+ * ring and threshold warnings cleanly. Always flagged with `estimated: true`.
+ */
+export function estimateTokensFromText(text) {
+  const s = String(text || '');
+  if (!s) return 0;
+  let cjk = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0x2e80 && code <= 0x9fff) cjk++;
+  }
+  const other = s.length - cjk;
+  return Math.ceil(cjk / 1.5 + other / 3.8);
+}
+
+export function estimateContextUsage(items = [], { model = '', source = 'estimate', limit = 0 } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  let input = 0;
+  let output = 0;
+  let reasoning = 0;
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    const text = [it.text, it.command, it.detail].filter(Boolean).join('\n');
+    const tok = estimateTokensFromText(text);
+    const thinkTok = estimateTokensFromText(it.thinking || '');
+    if (it.kind === 'user') input += tok;
+    else if (it.kind === 'assistant') output += tok;
+    else if (it.kind === 'reasoning') reasoning += tok + thinkTok;
+    else input += tok;
+    if (it.kind !== 'reasoning' && thinkTok > 0) reasoning += thinkTok;
+  }
+  const used = input + output + reasoning;
+  if (used <= 0) return null;
+  const effectiveLimit = Number.isFinite(limit) && limit > 0 ? Math.round(limit) : inferContextLimit(model);
+  return {
+    used,
+    limit: effectiveLimit,
+    percent: Math.min(100, Math.round((used / effectiveLimit) * 100)),
+    input,
+    cachedInput: 0,
+    output,
+    reasoning,
+    sessionTotal: used,
+    source,
+    estimated: true,
+  };
+}

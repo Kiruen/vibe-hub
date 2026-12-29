@@ -121,7 +121,7 @@ class _T3QueuedAttachmentClient extends _OnlineStubClient {
 }
 
 void main() {
-  testWidgets('composer shows a zoomable draft image and does not shadow the T3 queue', (tester) async {
+  testWidgets('composer shows a zoomable draft image and keeps queued T3 messages visible', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final client = _T3QueuedAttachmentClient();
     final thread = CodexThread.fromJson({'id': 't3:thread', 'hostId': 'h1', 'title': 'Test'});
@@ -147,8 +147,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<TextField>(composer).focusNode!.hasFocus, isFalse);
     expect(client.sentAttachments, 1);
-    expect(find.text('已排队'), findsNothing);
-    expect(find.byType(Image), findsNothing);
+    expect(find.text('已排队'), findsOneWidget);
+    expect(find.text('caption'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     client.dispose();
   });

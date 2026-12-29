@@ -182,7 +182,7 @@ export function createAntigravityProvider({
           resolve({ loggedIn: false, models: FALLBACK_MODELS });
           return;
         }
-        const models = [];
+        const rawModels = [];
         for (const rawLine of String(stdout || '').split(/\r?\n/)) {
           const line = rawLine.trim();
           if (!line || /^fetching/i.test(line) || /^available/i.test(line) || /^-+$/.test(line)) {
@@ -194,12 +194,35 @@ export function createAntigravityProvider({
           if (!m) continue;
           const slug = m[1];
           const display = (m[2] || slug).replace(/\(default\)/i, '').trim() || slug;
-          models.push({
+          const suffixMatch = slug.match(/^(.*)-(low|medium|high|xhigh|max)$/i);
+          rawModels.push({
             slug,
             name: display,
-            efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+            ...(suffixMatch
+              ? { baseSlug: suffixMatch[1], embeddedEffort: suffixMatch[2].toLowerCase() }
+              : {}),
           });
         }
+        const effortOrder = ['low', 'medium', 'high', 'xhigh', 'max'];
+        const siblingEfforts = new Map();
+        for (const item of rawModels) {
+          if (!item.baseSlug || !item.embeddedEffort) continue;
+          if (!siblingEfforts.has(item.baseSlug)) siblingEfforts.set(item.baseSlug, new Set());
+          siblingEfforts.get(item.baseSlug).add(item.embeddedEffort);
+        }
+        const models = rawModels.map((item) => {
+          if (item.baseSlug) {
+            const avail = siblingEfforts.get(item.baseSlug);
+            return {
+              ...item,
+              efforts: effortOrder.filter((e) => avail?.has(e)),
+            };
+          }
+          return {
+            ...item,
+            efforts: [],
+          };
+        });
         resolve({
           loggedIn: true,
           models: models.length ? models : FALLBACK_MODELS,

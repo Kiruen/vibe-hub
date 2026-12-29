@@ -5,7 +5,7 @@ import { createHarnessRegistry } from '../harness_registry.mjs';
 test('harness registry exposes built-ins and supports custom registration', () => {
   const reg = createHarnessRegistry();
   const ids = reg.listDescriptors().map((h) => h.id);
-  assert.deepEqual(ids, ['codex', 'antigravity', 't3', 'chatgpt', 'gemini']);
+  assert.deepEqual(ids, ['codex', 'antigravity', 't3', 'chatgpt', 'gemini-cli', 'gemini']);
 
   reg.register({
     id: 'deepseek',

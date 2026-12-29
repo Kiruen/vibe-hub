@@ -764,7 +764,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         SELECT run_id
         FROM orchestration_v2_projection_runs
         WHERE thread_id = ? AND completed_at IS NULL
-          AND status IN ('preparing', 'running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
+          AND status IN ('preparing', 'running', 'starting', 'in_progress', 'waiting', 'pending')
         ORDER BY ordinal DESC
         LIMIT 1
       `);

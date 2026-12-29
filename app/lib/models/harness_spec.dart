@@ -162,6 +162,24 @@ class HarnessRegistry {
     webAuth: true,
   );
 
+  static const HarnessSpec geminiCli = HarnessSpec(
+    id: 'gemini-cli',
+    label: 'Gemini CLI',
+    kind: 'coding-agent',
+    accent: Color(0xFF34A853),
+    composerHint: '回复 Gemini CLI',
+    quotaGroup: 'gemini-cli',
+    streaming: true,
+    attachments: false,
+    projectScoped: true,
+    handoffIn: true,
+    handoffOut: true,
+    queue: true,
+    rollback: true,
+    fork: true,
+    autoApprove: true,
+  );
+
   static const HarnessSpec gemini = HarnessSpec(
     id: 'gemini',
     label: 'Gemini',
@@ -176,6 +194,7 @@ class HarnessRegistry {
     codex,
     chatgpt,
     gemini,
+    geminiCli,
     antigravity,
     t3,
   ];
@@ -197,6 +216,7 @@ class HarnessRegistry {
         codex,
         chatgpt,
         gemini,
+        geminiCli,
         antigravity,
         t3,
       ];

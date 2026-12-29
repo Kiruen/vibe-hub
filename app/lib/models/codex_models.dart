@@ -428,6 +428,7 @@ class ChatItem {
   bool get isStreaming => status == 'streaming';
 
   ChatItem copyWith({
+    String? id,
     String? text,
     String? title,
     String? detail,
@@ -438,7 +439,7 @@ class ChatItem {
     int? createdAt,
   }) {
     return ChatItem(
-      id: id,
+      id: id ?? this.id,
       kind: kind,
       text: text ?? this.text,
       title: title ?? this.title,
@@ -506,6 +507,7 @@ class ContextUsageData {
   final int reasoning;
   final int sessionTotal;
   final String source;
+  final bool estimated;
 
   const ContextUsageData({
     required this.used,
@@ -517,6 +519,7 @@ class ContextUsageData {
     this.reasoning = 0,
     this.sessionTotal = 0,
     this.source = '',
+    this.estimated = false,
   });
 
   double get ratio => limit > 0 ? (used / limit).clamp(0.0, 1.0) : 0.0;
@@ -541,6 +544,7 @@ class ContextUsageData {
       reasoning: toSafeInt(raw['reasoning']),
       sessionTotal: toSafeInt(raw['sessionTotal']),
       source: (raw['source'] ?? '').toString(),
+      estimated: raw['estimated'] == true,
     );
   }
 }

@@ -30,6 +30,94 @@ import '../widgets/meta_sheets.dart';
 import '../widgets/model_picker_quota.dart';
 import '../widgets/rich_markdown.dart';
 
+/// Extracts an embedded reasoning-effort suffix such as `-xhigh` from model slugs
+/// like `gemini-helium-xhigh` or `claude-opus-5-5-high`.
+String? extractEmbeddedEffort(String? slug) {
+  if (slug == null || slug.isEmpty) return null;
+  final m = RegExp(r'-(low|medium|high|xhigh|max)$', caseSensitive: false)
+      .firstMatch(slug.trim());
+  return m?.group(1)?.toLowerCase();
+}
+
+/// Removes an embedded reasoning-effort suffix from a model slug.
+String stripEmbeddedEffortSuffix(String slug) {
+  return slug.trim().replaceFirst(
+      RegExp(r'-(low|medium|high|xhigh|max)$', caseSensitive: false), '');
+}
+
+/// Returns the provider IDs allowed in the model picker for a given harness.
+List<String> allowedProvidersForHarness(String harnessId) {
+  switch (harnessId.toLowerCase()) {
+    case 'gemini-cli':
+      return const ['gemini-cli'];
+    case 'gemini':
+      return const ['gemini'];
+    case 'chatgpt':
+      return const ['chatgpt'];
+    case 'antigravity':
+      return const ['antigravity'];
+    case 't3':
+      return const ['codex', 'antigravity'];
+    case 'codex':
+    default:
+      return const ['codex'];
+  }
+}
+
+/// Estimates context window token usage client-side when a harness (such as
+/// Gemini Web, ChatGPT Web, or an older Bridge) does not return rollout counts.
+ContextUsageData? estimateClientContextUsage(
+  List<ChatItem> items, {
+  required String source,
+  int limit = 200000,
+}) {
+  if (items.isEmpty || limit <= 0) return null;
+  int estimateText(String text) {
+    if (text.isEmpty) return 0;
+    int cjk = 0;
+    for (var i = 0; i < text.length; i++) {
+      final c = text.codeUnitAt(i);
+      if (c >= 0x2e80 && c <= 0x9fff) cjk++;
+    }
+    final other = text.length - cjk;
+    return (cjk / 1.5 + other / 3.8).ceil();
+  }
+
+  int input = 0;
+  int output = 0;
+  int reasoning = 0;
+  for (final it in items) {
+    final buf = [it.text, it.title, it.detail]
+        .whereType<String>()
+        .where((s) => s.isNotEmpty)
+        .join('\n');
+    final tok = estimateText(buf);
+    if (it.kind == 'user') {
+      input += tok;
+    } else if (it.kind == 'assistant') {
+      output += tok;
+    } else if (it.kind == 'reasoning') {
+      reasoning += tok;
+    } else {
+      input += tok;
+    }
+  }
+  final used = input + output + reasoning;
+  if (used <= 0) return null;
+  return ContextUsageData(
+    used: used,
+    limit: limit,
+    percent: ((used / limit) * 100).round().clamp(0, 100),
+    input: input,
+    cachedInput: 0,
+    output: output,
+    reasoning: reasoning,
+    sessionTotal: used,
+    source: source,
+    estimated: true,
+  );
+}
+
 class ChatScreen extends StatefulWidget {
   static String draftKey(
     String hostId,
@@ -466,6 +554,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String? _geminiConvId;
   String? _geminiResponseId;
   String? _geminiChoiceId;
+  String? _activeGeminiMessageId;
+  String? _t3DraftModelProvider;
+  String get _activeHarnessId {
+    if (_isGeminiDraft ||
+        _geminiConvId != null ||
+        _threadId.startsWith('gemini:')) {
+      return 'gemini';
+    }
+    if (_isChatGptDraft ||
+        _chatGptConvId != null ||
+        _threadId.startsWith('chatgpt:')) {
+      return 'chatgpt';
+    }
+    if (_threadId.startsWith('t3:') ||
+        (_isDraft && _selectedProvider == 't3')) {
+      return 't3';
+    }
+    if (_selectedProvider == 'gemini-cli') return 'gemini-cli';
+    if (_selectedProvider == 'antigravity') return 'antigravity';
+    if (_selectedProvider == 'gemini') return 'gemini';
+    return 'codex';
+  }
   bool get _isDraft =>
       _threadId.isEmpty && _chatGptConvId == null && _geminiConvId == null;
   CodexThread? get _owningT3Thread => _threadId.isEmpty || _threadId.startsWith('t3:')
@@ -503,6 +613,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _activeSince = _epochToDateTime(widget.thread.activeSince);
     }
     widget.client.addThreadEventListener(_onThreadEvent);
+    widget.client.addGeminiDeltaListener(_onGeminiDelta);
     _scrollCtrl.addListener(_onScroll);
     _inputCtrl.addListener(_onDraftChanged);
     unawaited(_restoreDraft());
@@ -590,7 +701,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshQueue({bool force = false}) async {
-    if (!mounted || _isDraft || _threadId.startsWith('t3:') ||
+    if (!mounted || _isDraft || _geminiConvId != null || _chatGptConvId != null ||
         !_queueSupported || _queueLoading || _sending || _startingQueuedItem) {
       return;
     }
@@ -832,6 +943,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _elapsedTick.dispose();
     _queueRetryDelay?.cancel();
     widget.client.removeThreadEventListener(_onThreadEvent);
+    widget.client.removeGeminiDeltaListener(_onGeminiDelta);
     if (_threadId.isNotEmpty) {
       final fb = FloatingBallService.of(widget.client);
       if (fb.activeChatKey == '$_activeHostId::$_threadId') {
@@ -1110,6 +1222,36 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         });
       }
     }
+  }
+
+  void _onGeminiDelta(
+      String hostId, String messageId, Map<String, dynamic> delta) {
+    if (!mounted ||
+        hostId != _activeHostId ||
+        _activeGeminiMessageId == null ||
+        messageId != _activeGeminiMessageId) {
+      return;
+    }
+    final reply = (delta['reply'] ?? '').toString();
+    final thoughts = (delta['thoughts'] ?? '').toString();
+    if (reply.isEmpty && thoughts.isEmpty) return;
+    final streamId = 'gem-stream-$messageId';
+    setState(() {
+      final idx = _items.indexWhere((e) => e.id == streamId);
+      final updated = ChatItem(
+        id: streamId,
+        kind: 'assistant',
+        text: reply,
+        detail: thoughts.isNotEmpty ? thoughts : null,
+        status: 'streaming',
+      );
+      if (idx >= 0) {
+        _items[idx] = updated;
+      } else {
+        _items.add(updated);
+      }
+    });
+    _scrollToLatest();
   }
 
   void _onThreadEvent(
@@ -1688,64 +1830,84 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       unawaited(widget.client
           .recordModelUsage(_selectedProvider, _selectedModel, _selectedEffort));
       if (_geminiConvId != null) {
-        final gRes = await widget.client.sendGeminiDirect(
-          _activeHostId,
-          finalText,
-          conversationId: _geminiConvId,
-          responseId: _geminiResponseId,
-          choiceId: _geminiChoiceId,
-          model: _selectedModel,
-          messageId: messageId,
-        );
+        _activeGeminiMessageId = messageId;
+        final streamId = 'gem-stream-$messageId';
+        Map<String, dynamic> gRes;
+        try {
+          gRes = await widget.client.sendGeminiDirect(
+            _activeHostId,
+            finalText,
+            conversationId: _geminiConvId,
+            responseId: _geminiResponseId,
+            choiceId: _geminiChoiceId,
+            model: _selectedModel,
+            messageId: messageId,
+          );
+        } finally {
+          _activeGeminiMessageId = null;
+        }
         final reply = (gRes['reply'] ?? '').toString();
+        final thoughts = (gRes['thoughts'] ?? '').toString();
         _geminiConvId = (gRes['conversationId'] ?? _geminiConvId)?.toString();
         _geminiResponseId = (gRes['responseId'] ?? '')?.toString();
         _geminiChoiceId = (gRes['choiceId'] ?? '')?.toString();
         if (mounted) {
           setState(() {
             _status = 'idle';
+            _items.removeWhere((e) => e.id == streamId);
             _items.add(ChatItem(
               id: 'gem-a-${DateTime.now().microsecondsSinceEpoch}',
               kind: 'assistant',
               text: reply.isEmpty ? '（Gemini 未返回文本内容）' : reply,
+              detail: thoughts.isNotEmpty ? thoughts : null,
               status: 'completed',
             ));
           });
           _scrollToLatest();
         }
       } else if (_isDraft) {
-        final res = _isChatGptDraft
-            ? await widget.client.startChatGptThread(
-                _activeHostId,
-                finalText,
-                attachments: atts,
-                messageId: messageId,
-                model: _selectedModel,
-                reasoningEffort: _selectedEffort,
-              )
-            : _isGeminiDraft
-                ? await widget.client.startGeminiChatThread(
-                    _activeHostId,
-                    finalText,
-                    attachments: atts,
-                    messageId: messageId,
-                    model: _selectedModel,
-                    reasoningEffort: _selectedEffort,
-                  )
-                : await widget.client.startThread(
-                _activeHostId,
-                _codexThread.cwd,
-                finalText,
-                attachments: atts,
-                messageId: messageId,
-                provider: _selectedProvider,
-                model: _selectedModel,
-                reasoningEffort: _selectedEffort,
-                autoApproveCommands: _draftAutoApproveCommands,
-              );
+        if (_isGeminiDraft) _activeGeminiMessageId = messageId;
+        Map<String, dynamic> res;
+        try {
+          res = _isChatGptDraft
+              ? await widget.client.startChatGptThread(
+                  _activeHostId,
+                  finalText,
+                  attachments: atts,
+                  messageId: messageId,
+                  model: _selectedModel,
+                  reasoningEffort: _selectedEffort,
+                )
+              : _isGeminiDraft
+                  ? await widget.client.startGeminiChatThread(
+                      _activeHostId,
+                      finalText,
+                      attachments: atts,
+                      messageId: messageId,
+                      model: _selectedModel,
+                      reasoningEffort: _selectedEffort,
+                    )
+                  : await widget.client.startThread(
+                      _activeHostId,
+                      _codexThread.cwd,
+                      finalText,
+                      attachments: atts,
+                      messageId: messageId,
+                      provider: _selectedProvider,
+                      modelProvider:
+                          _isDraft && _selectedProvider == 't3' ? _t3DraftModelProvider : null,
+                      model: _selectedModel,
+                      reasoningEffort: _selectedEffort,
+                      autoApproveCommands: _draftAutoApproveCommands,
+                    );
+        } finally {
+          if (_isGeminiDraft) _activeGeminiMessageId = null;
+        }
         if (_isGeminiDraft) {
+          final streamId = 'gem-stream-$messageId';
           final convId = (res['conversationId'] ?? '').toString();
           final reply = (res['reply'] ?? '').toString();
+          final thoughts = (res['thoughts'] ?? '').toString();
           if (convId.isEmpty && reply.isEmpty) {
             throw Exception('未收到 Gemini 网页版回复，请检查 Cookie 凭据');
           }
@@ -1755,6 +1917,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           if (mounted) {
             setState(() {
               _status = 'idle';
+              _items.removeWhere((e) => e.id == streamId);
               if ((_title.isEmpty || _title == '新对话' || _title == '新 Gemini 对话') &&
                   rawText.isNotEmpty) {
                 _title = rawText.runes.length > 36
@@ -1765,13 +1928,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 id: 'gem-a-${DateTime.now().microsecondsSinceEpoch}',
                 kind: 'assistant',
                 text: reply.isEmpty ? '（Gemini 未返回文本内容）' : reply,
+                detail: thoughts.isNotEmpty ? thoughts : null,
                 status: 'completed',
               ));
             });
             _scrollToLatest();
           }
-          return;
-        }
+        } else {
         final newId = (res['threadId'] ?? '').toString();
         final targetHost = _activeHostId;
         if (newId.isEmpty) throw Exception('未收到新会话 ID，请检查连接');
@@ -1806,6 +1969,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             }
           });
         }
+        }
       } else {
         final receipt = await widget.client.sendMessage(
           _activeHostId,
@@ -1823,17 +1987,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               _items.removeWhere((e) => e.id == localId);
             }
             if (receipt['delivery'] == 'queued') {
-              if (_threadId.startsWith('t3:')) {
-                // T3's history owns its queue and will supply the real bubble.
-                _items.removeWhere((e) => e.id == localId);
-                return;
-              }
               _queueRevision++;
+              final qId = (receipt['queueId'] ?? '').toString().trim();
               final index = _items.indexWhere((e) => e.id == localId);
               if (index >= 0) {
                 final item = _items.removeAt(index);
                 _queuedItems = pendingQueueItems(_items, [
-                  ..._queuedItems, item.copyWith(status: 'queued'),
+                  ..._queuedItems,
+                  item.copyWith(
+                    id: qId.isNotEmpty ? 'queue-$qId' : item.id,
+                    status: 'queued',
+                  ),
                 ]);
               }
             } else {
@@ -1860,13 +2024,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
       if (mounted) {
         setState(() => _sending = false);
-        unawaited(_refreshQueue(force: true));
+        if (_geminiConvId == null) {
+          unawaited(_refreshQueue(force: true));
+        }
       }
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _sending = false;
-        _items.removeWhere((item) => item.id == localId);
+        _items.removeWhere((item) => item.id == localId || item.id == 'gem-stream-$messageId');
         _error = e.toString().replaceFirst('Exception: ', '');
       });
     }
@@ -2414,8 +2580,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     ? widget.client.preferredGeminiHostId(currentHostId: _activeHostId) ?? _activeHostId
                     : _codexThread.hostId;
             _selectedProvider = _isChatGptDraft ? 'codex' : id;
+            _t3DraftModelProvider = null;
             _selectedModel = null;
             _selectedEffort = null;
+            _contextUsage = null;
           });
         },
         child: Container(
@@ -5526,19 +5694,34 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _openModelEffortSheet() {
-    if (_isDraft && _selectedProvider == 't3') {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('新 T3 对话使用 T3 项目的默认模型')),
-      );
-      return;
-    }
+    final harnessId = _activeHarnessId;
     _unfocus();
     HapticFeedback.lightImpact();
     final hostId = _activeHostId;
     final hostLabel = widget.client.hostShortLabel(hostId);
-    List<Map<String, dynamic>> providers =
-        widget.client.getCachedHostProviders(hostId) ?? [];
-    bool loadingProviders = providers.isEmpty;
+    final allowedProviders = allowedProvidersForHarness(harnessId);
+    final isMultiProvider = allowedProviders.length > 1;
+    final isChatGptMode = harnessId == 'chatgpt';
+
+    List<Map<String, dynamic>> providers = isChatGptMode
+        ? [
+            {
+              'id': 'chatgpt',
+              'name': 'ChatGPT',
+              'loggedIn': widget.client.hosts[hostId]?.chatgptLoggedIn ?? true,
+              'models': widget.client.getCachedChatGptModels(hostId) ?? const [],
+            }
+          ]
+        : (widget.client.getCachedHostProviders(hostId) ?? []);
+    bool loadingProviders = isChatGptMode
+        ? (widget.client.getCachedChatGptModels(hostId) == null)
+        : providers.isEmpty;
+
+    // Immediately keep embedded-effort models synced when opening the sheet.
+    final initEmbedded = extractEmbeddedEffort(_selectedModel);
+    if (initEmbedded != null && _selectedEffort != initEmbedded) {
+      setState(() => _selectedEffort = initEmbedded);
+    }
 
     String effortLabel(String e) {
       switch (e) {
@@ -5564,9 +5747,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
 
     bool showModelList = true;
-    String activeTab = _selectedProvider == 'antigravity'
-        ? 'antigravity'
-        : (_isChatGptDraft ? 'codex' : 'codex');
+    String activeTab = allowedProviders.contains(_selectedProvider)
+        ? _selectedProvider
+        : allowedProviders.first;
     String modelQuery = '';
     bool providersFailed = false;
     bool fetchingProviders = false;
@@ -5584,6 +5767,29 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             if (fetchingProviders) return;
             fetchingProviders = true;
             providersFailed = false;
+            if (isChatGptMode) {
+              widget.client.fetchChatGptModels(hostId, force: providersFailed).then((fetched) {
+                fetchingProviders = false;
+                if (ctx.mounted) {
+                  setModalState(() {
+                    providers = [
+                      {
+                        'id': 'chatgpt',
+                        'name': 'ChatGPT',
+                        'loggedIn': widget.client.hosts[hostId]?.chatgptLoggedIn ?? true,
+                        'models': fetched,
+                      }
+                    ];
+                  });
+                }
+              }).catchError((_) {
+                fetchingProviders = false;
+                if (ctx.mounted) {
+                  setModalState(() => providersFailed = true);
+                }
+              });
+              return;
+            }
             widget.client.fetchHostProviders(hostId).then((fetched) {
               fetchingProviders = false;
               if (ctx.mounted) {
@@ -5614,34 +5820,57 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             return widget.client.sortModelsByUsage(pid, raw);
           }
 
-          final currentProvModels = modelsForProvider(_selectedProvider);
+          final effectiveProvider = isMultiProvider && _isDraft && _selectedProvider == 't3'
+              ? (_t3DraftModelProvider ?? allowedProviders.first)
+              : (allowedProviders.contains(_selectedProvider)
+                  ? _selectedProvider
+                  : allowedProviders.first);
+          final currentProvModels = modelsForProvider(effectiveProvider);
           final currentModelObj = currentProvModels
               .where((m) => m['slug']?.toString() == _selectedModel)
               .firstOrNull;
+          final currentEmbeddedEffort = extractEmbeddedEffort(_selectedModel);
+          final currentBaseSlug = currentModelObj?['baseSlug']?.toString() ??
+              (currentEmbeddedEffort != null && _selectedModel != null
+                  ? stripEmbeddedEffortSuffix(_selectedModel!)
+                  : null);
           final supportedEfforts = currentModelObj != null
               ? ((currentModelObj['efforts'] as List?) ?? const [])
                   .map((e) => e.toString())
                   .toList()
-              : const ['low', 'medium', 'high', 'xhigh', 'max'];
-          final sliderSteps = <String?>[null, ...supportedEfforts];
-          final currentIndex =
-              sliderSteps.indexOf(_selectedEffort).clamp(0, sliderSteps.length - 1);
-          final currentEffortText = _selectedEffort == null
+              : (harnessId == 'gemini'
+                  ? const ['standard', 'extended']
+                  : (harnessId == 'chatgpt'
+                      ? const ['standard', 'extended']
+                      : const ['low', 'medium', 'high', 'xhigh', 'max']));
+          final hasEmbeddedEffort =
+              currentEmbeddedEffort != null && supportedEfforts.isNotEmpty;
+          final sliderSteps = hasEmbeddedEffort
+              ? supportedEfforts.cast<String?>()
+              : <String?>[null, ...supportedEfforts];
+          final syncedEffort = currentEmbeddedEffort ?? _selectedEffort;
+          final currentIndex = sliderSteps.isEmpty
+              ? 0
+              : sliderSteps.indexOf(syncedEffort).clamp(0, sliderSteps.length - 1);
+          final currentEffortText = syncedEffort == null
               ? '默认'
-              : effortLabel(_selectedEffort!);
+              : effortLabel(syncedEffort);
           final currentModelDisplay = currentModelObj?['name']?.toString() ??
-              _selectedModel ?? _resolveDefaultModelName(_selectedProvider);
-          final quotaProvider = activeTab == 'favorites' ? _selectedProvider : activeTab;
-          final modelAccent = _selectedProvider == 'antigravity'
-              ? const Color(0xFF93C5FD)
-              : const Color(0xFF6EE7B7);
+              _selectedModel ?? _resolveDefaultModelName(effectiveProvider);
+          final quotaProvider = activeTab == 'favorites' ? effectiveProvider : activeTab;
+          final modelAccent = switch (effectiveProvider) {
+            'antigravity' => const Color(0xFF93C5FD),
+            'gemini-cli' => const Color(0xFF34A853),
+            'gemini' => const Color(0xFF60A5FA),
+            'chatgpt' => const Color(0xFF34D399),
+            _ => const Color(0xFF6EE7B7),
+          };
 
-          // Build display list based on activeTab ('favorites' | 'codex' | 'antigravity')
+          // Build display list strictly scoped to allowedProviders for this harness
           List<Map<String, dynamic>> displayModels;
-          if (activeTab == 'favorites') {
+          if (activeTab == 'favorites' && isMultiProvider) {
             final all = <Map<String, dynamic>>[];
-            for (final p in providers) {
-              final pid = p['id']?.toString() ?? 'codex';
+            for (final pid in allowedProviders) {
               for (final m in modelsForProvider(pid)) {
                 final cnt = widget.client
                     .getModelUsageCount(pid, m['slug']?.toString() ?? '');
@@ -5657,7 +5886,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             });
             displayModels = all;
           } else {
-            displayModels = modelsForProvider(activeTab);
+            final tabPid = allowedProviders.contains(activeTab)
+                ? activeTab
+                : allowedProviders.first;
+            displayModels = modelsForProvider(tabPid);
           }
 
           if (modelQuery.isNotEmpty) {
@@ -5791,9 +6023,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               _selectedEffort = null;
                             });
                             setModalState(() => activeTab =
-                                _selectedProvider == 'antigravity'
-                                    ? 'antigravity'
-                                    : 'codex');
+                                allowedProviders.contains(_selectedProvider)
+                                    ? _selectedProvider
+                                    : allowedProviders.first);
                           },
                           icon: const Icon(Icons.restart_alt_rounded),
                         ),
@@ -5836,9 +6068,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               },
                               onChanged: sliderSteps.length <= 1 ? null : (value) {
                                 final next = sliderSteps[value.round()];
-                                if (next == _selectedEffort) return;
+                                if (next == syncedEffort) return;
                                 HapticFeedback.selectionClick();
-                                setState(() => _selectedEffort = next);
+                                setState(() {
+                                  _selectedEffort = next;
+                                  // Keep embedded-effort model slugs (e.g. gemini-helium-xhigh) in sync with slider!
+                                  if (next != null && currentBaseSlug != null) {
+                                    final sibling = currentProvModels.where((m) {
+                                      final ms = m['slug']?.toString() ?? '';
+                                      final mb = m['baseSlug']?.toString() ??
+                                          stripEmbeddedEffortSuffix(ms);
+                                      final me = m['embeddedEffort']?.toString() ??
+                                          extractEmbeddedEffort(ms);
+                                      return mb == currentBaseSlug && me == next;
+                                    }).firstOrNull;
+                                    if (sibling != null) {
+                                      _selectedModel = sibling['slug']?.toString();
+                                    }
+                                  }
+                                });
                                 setModalState(() {});
                               },
                             ),
@@ -5855,23 +6103,50 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     ),
                     if (showModelList) ...[
                       const SizedBox(height: 10),
-                      // T3-style Provider Tabs: ★ 常用 | Codex | Antigravity
+                      // Filter tabs strictly by active harness: T3 allows multi-provider; others show only their own provider badge
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: Row(
-                          children: [
-                            providerTabChip('favorites', '常用',
-                                Icons.star_rounded,
-                                accent: const Color(0xFFFBBF24)),
-                            const SizedBox(width: 8),
-                            providerTabChip(
-                                'codex', 'Codex', Icons.terminal_rounded,
-                                accent: const Color(0xFF34D399)),
-                            const SizedBox(width: 8),
-                            providerTabChip('antigravity', 'Antigravity',
-                                Icons.auto_awesome_rounded,
-                                accent: const Color(0xFF60A5FA)),
-                          ],
+                          children: isMultiProvider
+                              ? [
+                                  providerTabChip('favorites', '常用',
+                                      Icons.star_rounded,
+                                      accent: const Color(0xFFFBBF24)),
+                                  const SizedBox(width: 8),
+                                  providerTabChip(
+                                      'codex', 'Codex', Icons.terminal_rounded,
+                                      accent: const Color(0xFF34D399)),
+                                  const SizedBox(width: 8),
+                                  providerTabChip('antigravity', 'Antigravity',
+                                      Icons.auto_awesome_rounded,
+                                      accent: const Color(0xFF60A5FA)),
+                                ]
+                              : [
+                                  providerTabChip(
+                                    allowedProviders.first,
+                                    switch (allowedProviders.first) {
+                                      'gemini-cli' => 'Gemini CLI',
+                                      'gemini' => 'Gemini 网页版',
+                                      'chatgpt' => 'ChatGPT 网页版',
+                                      'antigravity' => 'Antigravity',
+                                      _ => 'Codex',
+                                    },
+                                    switch (allowedProviders.first) {
+                                      'gemini-cli' => Icons.terminal_rounded,
+                                      'gemini' => Icons.auto_awesome_rounded,
+                                      'chatgpt' => Icons.chat_bubble_outline_rounded,
+                                      'antigravity' => Icons.auto_awesome_rounded,
+                                      _ => Icons.terminal_rounded,
+                                    },
+                                    accent: switch (allowedProviders.first) {
+                                      'gemini-cli' => const Color(0xFF34A853),
+                                      'gemini' => const Color(0xFF60A5FA),
+                                      'chatgpt' => const Color(0xFF34D399),
+                                      'antigravity' => const Color(0xFF60A5FA),
+                                      _ => const Color(0xFF34D399),
+                                    },
+                                  ),
+                                ],
                         ),
                       ),
                       if (activeProvNeedsLogin) ...[
@@ -5885,7 +6160,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child: Text(
-                            '当前主机 (${widget.client.hostShortLabel(_activeHostId)}) Antigravity CLI 尚未登录，请在主机终端运行 agy 完成登录',
+                            switch (activeTab) {
+                              'gemini-cli' =>
+                                '当前主机 (${widget.client.hostShortLabel(_activeHostId)}) Gemini CLI 尚未登录 OAuth，请在主机管理页点「登录 Gemini CLI」完成登录',
+                              'gemini' =>
+                                '当前主机 (${widget.client.hostShortLabel(_activeHostId)}) 尚未配置 Gemini 网页版 Cookie',
+                              'chatgpt' =>
+                                '当前主机 (${widget.client.hostShortLabel(_activeHostId)}) 尚未登录 ChatGPT 网页版',
+                              _ =>
+                                '当前主机 (${widget.client.hostShortLabel(_activeHostId)}) Antigravity CLI 尚未登录，请在主机终端运行 agy 完成登录',
+                            },
                             style: const TextStyle(
                               color: Color(0xFFFBBF24),
                               fontSize: 11.5,
@@ -5954,8 +6238,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   child: CodexArcSpinner(size: 20),
                                 ),
                               ),
-                            if ((activeTab == 'codex' ||
-                                    activeTab == 'antigravity') &&
+                            if (allowedProviders.contains(activeTab) &&
                                 modelQuery.isEmpty)
                               ListTile(
                                 dense: true,
@@ -5966,7 +6249,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   style: TextStyle(
                                       color: Colors.white, fontSize: 14.5),
                                 ),
-                                trailing: _selectedProvider == activeTab &&
+                                trailing: effectiveProvider == activeTab &&
                                         _selectedModel == null
                                     ? const Icon(Icons.check_rounded,
                                         color: Color(0xFF38BDF8), size: 18)
@@ -5974,13 +6257,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 onTap: () {
                                   HapticFeedback.selectionClick();
                                   setState(() {
-                                    _selectedProvider = activeTab;
+                                    if (_isDraft && _selectedProvider == 't3') {
+                                      _t3DraftModelProvider = activeTab;
+                                    } else if (isMultiProvider || activeTab != 'chatgpt') {
+                                      _selectedProvider = activeTab;
+                                    }
                                     _selectedModel = null;
                                     _selectedEffort = null;
-                                    if (activeTab == 'antigravity') {
-                                      _isChatGptDraft = false;
-                                      _isGeminiDraft = false;
-                                    }
                                   });
                                   Navigator.pop(ctx);
                                 },
@@ -6011,7 +6294,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   widget.client.getModelUsageCount(pid, slug);
                               final prefEffort =
                                   widget.client.getPreferredEffort(pid, slug);
-                              final selected = _selectedProvider == pid &&
+                              final selected = ((_isDraft && _selectedProvider == 't3')
+                                      ? (_t3DraftModelProvider == pid)
+                                      : (_selectedProvider == pid)) &&
                                   _selectedModel == slug;
                               return ListTile(
                                 dense: true,
@@ -6064,14 +6349,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                     : null,
                                 onTap: () {
                                   HapticFeedback.selectionClick();
+                                  final embedded = extractEmbeddedEffort(slug);
                                   setState(() {
-                                    _selectedProvider = pid;
-                                    _selectedModel = slug;
-                                    if (pid == 'antigravity' && _isChatGptDraft) {
-                                      _isChatGptDraft = false;
+                                    if (_isDraft && _selectedProvider == 't3') {
+                                      _t3DraftModelProvider = pid;
+                                    } else if (isMultiProvider || pid != 'chatgpt') {
+                                      _selectedProvider = pid;
                                     }
-                                    // Auto-apply this model's most-used reasoning effort!
-                                    if (prefEffort != null &&
+                                    _selectedModel = slug;
+                                    // Embedded effort in model slug (e.g. gemini-helium-xhigh) ALWAYS wins!
+                                    if (embedded != null) {
+                                      _selectedEffort = embedded;
+                                    } else if (prefEffort != null &&
                                         mEfforts.contains(prefEffort)) {
                                       _selectedEffort = prefEffort;
                                     } else if (_selectedEffort != null &&
@@ -6098,6 +6387,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   String _resolveDefaultModelName(String provider) {
+    if (provider == 'gemini') return 'Gemini 网页默认';
+    if (provider == 'chatgpt') return 'ChatGPT 默认';
     final hostObj = widget.client.hosts[_activeHostId];
     if (provider == 'codex' &&
         hostObj != null &&
@@ -6119,6 +6410,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
       }
     }
+    if (provider == 'gemini-cli') return 'auto';
     return provider == 'antigravity' ? 'gemini-4-neon' : 'gpt-5.4';
   }
 
@@ -6127,8 +6419,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     required VoidCallback? onTap,
     Color? accent,
     bool? toggled,
+    int maxLines = 1,
   }) {
     final ink = accent ?? const Color(0xFFB4B4BD);
+    final textColor = onTap == null ? ink.withValues(alpha: 0.55) : ink;
+    Widget buildText(double fontSize) => Text(
+          label,
+          maxLines: maxLines,
+          softWrap: maxLines > 1,
+          overflow: maxLines > 1 ? TextOverflow.visible : TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: textColor,
+            fontSize: fontSize,
+            height: maxLines > 1 ? 1.1 : 1.15,
+            fontWeight: FontWeight.w600,
+          ),
+        );
+
     return Semantics(
       button: true,
       enabled: onTap != null,
@@ -6146,18 +6454,35 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               child: Align(
                 widthFactor: 1,
                 heightFactor: 1,
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: onTap == null ? ink.withValues(alpha: 0.55) : ink,
-                    fontSize: 10,
-                    height: 1.15,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
+                child: maxLines > 1
+                    ? LayoutBuilder(
+                        builder: (context, constraints) {
+                          final maxW = constraints.maxWidth.isFinite
+                              ? constraints.maxWidth
+                              : 160.0;
+                          final scaler = MediaQuery.textScalerOf(context);
+                          double fs = 10.0;
+                          while (fs > 7.0) {
+                            final tp = TextPainter(
+                              text: TextSpan(
+                                text: label,
+                                style: TextStyle(
+                                  fontSize: fs,
+                                  height: 1.1,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              maxLines: maxLines,
+                              textDirection: TextDirection.ltr,
+                              textScaler: scaler,
+                            )..layout(maxWidth: maxW);
+                            if (!tp.didExceedMaxLines) break;
+                            fs -= 0.5;
+                          }
+                          return buildText(fs);
+                        },
+                      )
+                    : buildText(10),
               ),
             ),
           ),
@@ -6187,13 +6512,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _ => raw,
         };
 
+    final harnessId = _activeHarnessId;
     String selectedModelSubText() {
-      if (_isDraft && _selectedProvider == 't3') return '项目模型';
-      final base = _selectedProvider == 'antigravity'
-          ? (_selectedModel ?? _resolveDefaultModelName('antigravity'))
-          : (_selectedModel ?? _resolveDefaultModelName('codex'));
-      final efRaw = _selectedEffort ??
-          (_selectedProvider == 'codex' && hostDefaultEffort.isNotEmpty
+      if (_isDraft && harnessId == 't3' && (_selectedModel == null || _selectedModel!.isEmpty)) {
+        return '项目默认 · 可选模型';
+      }
+      final effectiveProvider = switch (harnessId) {
+        'gemini-cli' => 'gemini-cli',
+        'gemini' => 'gemini',
+        'chatgpt' => 'chatgpt',
+        'antigravity' => 'antigravity',
+        't3' => _t3DraftModelProvider ?? (_selectedProvider == 'antigravity' ? 'antigravity' : 'codex'),
+        _ => _selectedProvider == 'antigravity' ? 'antigravity' : 'codex',
+      };
+      final rawModel = _selectedModel != null &&
+              ((_isDraft && harnessId == 't3' && _t3DraftModelProvider != null) ||
+                  allowedProvidersForHarness(harnessId).contains(_selectedProvider))
+          ? _selectedModel!
+          : (harnessId == 'gemini' && _selectedModel != null
+              ? _selectedModel!
+              : _resolveDefaultModelName(effectiveProvider));
+      final embedded = extractEmbeddedEffort(rawModel);
+      final base = embedded != null ? stripEmbeddedEffortSuffix(rawModel) : rawModel;
+      final efRaw = embedded ??
+          _selectedEffort ??
+          (effectiveProvider == 'codex' && hostDefaultEffort.isNotEmpty
               ? hostDefaultEffort
               : null);
       final parts = <String>[base];
@@ -6203,15 +6546,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       return parts.join(' · ');
     }
 
-    final showAutoApprove = !_isChatGptDraft &&
-        _chatGptConvId == null &&
-        !_threadId.startsWith('t3:') &&
-        _selectedProvider == 'codex';
+    // Unified command auto-approval for all command-executing harnesses (Codex, Antigravity, Gemini CLI, T3)
+    final showAutoApprove = harnessId == 'codex' ||
+        harnessId == 'antigravity' ||
+        harnessId == 'gemini-cli' ||
+        harnessId == 't3';
     final approved = _isDraft ? _draftAutoApproveCommands : _autoApproveCommands;
 
     final owningT3 = _owningT3Thread;
     final readOnlyDup = owningT3 != null;
-    final ctx = _contextUsage;
+    final ctx = _contextUsage ??
+        estimateClientContextUsage(
+          _items,
+          source: '$harnessId-estimate',
+          limit: (harnessId == 'gemini' || harnessId == 'gemini-cli') ? 1000000 : 200000,
+        );
     final showHandoffHint = !readOnlyDup &&
         ctx != null &&
         !_handoffBannerDismissed &&
@@ -6453,9 +6802,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                       : _threadId.startsWith('t3:') ||
                                               _selectedProvider == 't3'
                                           ? '回复 T3'
-                                          : _selectedProvider == 'antigravity'
-                                              ? '回复 Antigravity'
-                                              : '回复 Codex'),
+                                          : _selectedProvider == 'gemini-cli'
+                                              ? '回复 Gemini CLI'
+                                              : _selectedProvider == 'antigravity'
+                                                  ? '回复 Antigravity'
+                                                  : '回复 Codex'),
                       hintStyle: const TextStyle(
                         color: Color(0xFF8E8E93),
                         fontSize: 15,
@@ -6593,20 +6944,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.end,
                         children: [
-                          if (_contextUsage != null) ...[
+                          if (ctx != null) ...[
                             GestureDetector(
                               behavior: HitTestBehavior.opaque,
                               onTap: () {
                                 HapticFeedback.selectionClick();
-                                _openContextUsageSheet(_contextUsage!);
+                                _openContextUsageSheet(ctx);
                               },
                               child: Tooltip(
                                 message:
-                                    '上下文 ${_formatShortTokens(_contextUsage!.used)} / ${_formatShortTokens(_contextUsage!.limit)} (${_contextUsage!.percent}%)',
+                                    '上下文${ctx.estimated ? '（估算）' : ''} ${_formatShortTokens(ctx.used)} / ${_formatShortTokens(ctx.limit)} (${ctx.percent}%)',
                                 child: _ContextUsageRing(
-                                  ratio: _contextUsage!.ratio,
-                                  percent: _contextUsage!.percent,
-                                  color: _contextColorFor(_contextUsage!),
+                                  ratio: ctx.ratio,
+                                  percent: ctx.percent,
+                                  color: _contextColorFor(ctx),
                                 ),
                               ),
                             ),
@@ -6615,6 +6966,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           Flexible(
                             child: _composerControl(
                               label: selectedModelSubText(),
+                              maxLines: 2,
                               accent: hasCustomModel
                                   ? (_selectedProvider == 'antigravity'
                                       ? const Color(0xFF93C5FD)
@@ -6833,15 +7185,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          '上下文窗口使用情况',
-                          style: TextStyle(
+                        Text(
+                          ctx.estimated
+                              ? '上下文窗口使用情况（估算）'
+                              : '上下文窗口使用情况',
+                          style: const TextStyle(
                               color: Colors.white,
                               fontSize: 15,
                               fontWeight: FontWeight.w600),
                         ),
                         Text(
-                          '${_formatShortTokens(ctx.used)} / ${_formatShortTokens(ctx.limit)} tokens (${ctx.percent}%)',
+                          '${_formatShortTokens(ctx.used)} / ${_formatShortTokens(ctx.limit)} tokens (${ctx.percent}%)${ctx.estimated ? ' · 基于当前对话估算' : ''}',
                           style: TextStyle(color: color, fontSize: 12),
                         ),
                       ],

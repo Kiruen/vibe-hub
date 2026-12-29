@@ -83,6 +83,7 @@ class _CodexMobileAppState extends State<CodexMobileApp>
           ),
           actionTextColor: const Color(0xFF93C5FD),
           closeIconColor: Colors.white70,
+          showCloseIcon: true,
           behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),

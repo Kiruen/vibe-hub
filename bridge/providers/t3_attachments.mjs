@@ -94,7 +94,7 @@ export async function dispatchT3Command(cli, command) {
   });
 }
 
-export async function sendT3Attachments(cli, { threadId, messageId, text, attachments, newThread }) {
+export async function sendT3Attachments(cli, { threadId, messageId, text, attachments, newThread, dispatchMode }) {
   return withT3Socket(cli, async (socket, origin) => {
     // Each upload is independent. Dispatch only after every upload has succeeded.
     const refs = await Promise.all(attachments.map(async ({ kind, name, mime, bytes }) => {
@@ -125,7 +125,7 @@ export async function sendT3Attachments(cli, { threadId, messageId, text, attach
       }
       return await rpc(socket, 'orchestration.dispatchCommand', {
         type: 'message.dispatch', commandId: messageId, messageId, threadId, text,
-        attachments: refs, dispatchMode: { type: 'queue_after_active' },
+        attachments: refs, dispatchMode: dispatchMode || { type: 'queue_after_active' },
         createdBy: 'user', creationSource: 'mobile',
       });
     } catch (error) {

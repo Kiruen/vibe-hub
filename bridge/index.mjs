@@ -16,7 +16,7 @@ import { createChatGptModule } from './chatgpt.mjs';
 import { createGeminiWebModule, GEMINI_WEB_MODELS } from './gemini.mjs';
 import { createHarnessRegistry } from './harness_registry.mjs';
 import { createT3Store } from './t3_store.mjs';
-import { activityDay, readRolloutContext, readRolloutUsage } from './activity_usage.mjs';
+import { activityDay, estimateContextUsage, readRolloutContext, readRolloutUsage } from './activity_usage.mjs';
 import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
@@ -39,6 +39,7 @@ import {
   toSeconds,
 } from './history_lag.mjs';
 import { createAntigravityProvider } from './providers/antigravity.mjs';
+import { createGeminiCliProvider } from './providers/gemini_cli.mjs';
 import { createT3CliClient } from './providers/t3_cli.mjs';
 import { createBackupManager } from './backup.mjs';
 import { createAutoCompactGuardManager } from './auto_compact_guard.mjs';
@@ -50,6 +51,10 @@ const jarvisJournal = createJarvisJournal(codexHome);
 const chatgpt = createChatGptModule(codexHome);
 const gemini = createGeminiWebModule(codexHome);
 const antigravity = createAntigravityProvider();
+const geminiCli = createGeminiCliProvider();
+const isCliOverlayProvider = (p) => p === 'antigravity' || p === 'gemini-cli';
+const getCliProvider = (p) => (p === 'gemini-cli' ? geminiCli : antigravity);
+const isAnyCliRunning = (tid) => antigravity.isRunning(tid) || geminiCli.isRunning(tid);
 const harnessRegistry = createHarnessRegistry([
   {
     id: 'codex',
@@ -96,6 +101,17 @@ const harnessRegistry = createHarnessRegistry([
     available: () => true,
   },
   {
+    id: 'gemini-cli',
+    label: 'Gemini CLI',
+    kind: 'coding-agent',
+    accentColor: '#34A853',
+    composerHint: '回复 Gemini CLI',
+    quotaGroup: 'gemini-cli',
+    capabilities: { streaming: true, multiTurn: true, resume: true, attachments: false, projectScoped: true, handoffIn: true, handoffOut: true, queue: true, rollback: true, fork: true, modelPicker: true, autoApprove: true, localCwd: true },
+    configured: () => geminiCli.isLoggedIn(),
+    available: () => geminiCli.isAvailable(),
+  },
+  {
     id: 'gemini',
     label: 'Gemini',
     kind: 'web-chat',
@@ -136,6 +152,28 @@ function readCodexDefaults() {
 }
 const threadLastProvider = new Map(); // threadId -> 'codex' | 'antigravity'
 const pendingAgyQueue = new Map(); // threadId -> Array<queued send payload>
+const agyActiveTurnToken = new Map(); // threadId -> { suppressed: boolean }
+const agySteerRunners = new Map(); // threadId -> (entry) => void
+function listOverlayQueuedItems(threadId) {
+  const queue = pendingAgyQueue.get(threadId) || [];
+  const running = isAnyCliRunning(threadId);
+  return {
+    items: queue.map((q) => ({
+      id: `queue-${q.id}`,
+      runId: q.id,
+      ...(q.clientId ? { clientId: q.clientId } : {}),
+      kind: 'user',
+      text: q.parsed?.cleanUserText || q.text || '排队消息',
+      status: 'queued',
+      createdAt: q.createdAt || Math.floor(Date.now() / 1000),
+    })),
+    activeRunId: running ? 'cli-active' : null,
+    canStart: queue.length > 0 && !running,
+    canSteer: queue.length > 0 && running,
+    canCancel: queue.length > 0,
+    canWait: false,
+  };
+}
 const threadProviderOverlays = new Map(); // threadId -> ChatItem[]
 const threadOverlayMeta = new Map(); // threadId -> { title, preview, cwd, createdAt, updatedAt, provider }
 const overlayStorePath = join(codexHome, 'antigravity-overlays.json');
@@ -249,7 +287,7 @@ function getThreadRuleInfo(threadId) {
   if (!threadId) return null;
   const meta = latestThreads.get(threadId) || threadOverlayMeta.get(threadId) || freshThreads.get(threadId);
   const last = latestTurn.get(threadId);
-  const isActive = activeTurns.has(threadId) || antigravity.isRunning(threadId);
+  const isActive = activeTurns.has(threadId) || isAnyCliRunning(threadId);
   const owner = (() => { try { return readDesktopOwner(codexHome); } catch { return null; } })();
   const writerLocked = Boolean(owner?.activeTurns?.[threadId]);
   const overlays = threadProviderOverlays.get(threadId) || [];
@@ -671,7 +709,7 @@ function isThreadActive(threadId) {
   return (
     activeTurns.has(threadId) ||
     recentlyStarted(latestTurn.get(threadId)) ||
-    antigravity.isRunning(threadId) ||
+    isAnyCliRunning(threadId) ||
     isLiveLagging(historyLagInfo(threadId))
   );
 }
@@ -721,7 +759,7 @@ function buildCatalog() {
           pinned: pinnedThreadIds.has(row.id),
           status: row.archived
             ? 'archived'
-            : eligibleActive.has(row.id) || activeTurns.has(row.id) || antigravity.isRunning(row.id)
+            : eligibleActive.has(row.id) || activeTurns.has(row.id) || isAnyCliRunning(row.id)
               ? 'active'
               : 'idle',
           updatedAt: effectiveUpdated,
@@ -746,7 +784,7 @@ function buildCatalog() {
       cwd: ovMeta.cwd || '',
       projectId: resolveProjectId(fakeRow),
       pinned: pinnedThreadIds.has(tid),
-      status: antigravity.isRunning(tid) ? 'active' : 'idle',
+      status: isAnyCliRunning(tid) ? 'active' : 'idle',
       updatedAt: Number(ovMeta.updatedAt) || Math.floor(Date.now() / 1000),
       createdAt: Number(ovMeta.createdAt) || Math.floor(Date.now() / 1000),
       provider: ovMeta.provider || 'antigravity',
@@ -765,7 +803,7 @@ function buildCatalog() {
       if (all.has(t3t.id)) continue;
       const ovMeta = threadOverlayMeta.get(t3t.id);
       const fakeRow = { id: t3t.id, cwd: t3t.cwd, title: t3t.title };
-      const isActive = t3t.status === 'active' || antigravity.isRunning(t3t.id);
+      const isActive = t3t.status === 'active' || isAnyCliRunning(t3t.id);
       all.set(t3t.id, {
         id: t3t.id,
         nativeThreadIds: t3t.nativeThreadIds,
@@ -1299,6 +1337,10 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
       if (ta && tb && ta !== tb) return ta - tb;
       return 0;
     });
+    const t3ContextUsage = estimateContextUsage(mergedItems, {
+      model: t3.model || '',
+      source: 't3-estimate',
+    });
     const fakeRow = { id: threadId, cwd: t3.cwd, title: t3.title };
     return {
       thread: {
@@ -1308,8 +1350,10 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
         cwd: t3.cwd,
         projectId: resolveProjectId(fakeRow),
         pinned: pinnedThreadIds.has(threadId),
-        status: t3.status === 'active' || antigravity.isRunning(threadId) ? 'active' : 'idle',
+        status: t3.status === 'active' || isAnyCliRunning(threadId) ? 'active' : 'idle',
         activeSince: t3.activeSince || null,
+        autoApproveCommands: autoApproveThreads.has(threadId),
+        ...(t3ContextUsage ? { contextUsage: t3ContextUsage } : {}),
         provider: t3.provider || 'antigravity',
         model: t3.model || '',
         reasoningEffort: t3.reasoningEffort || '',
@@ -1398,7 +1442,14 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
   } else {
     threadActiveSince.delete(threadId);
   }
-  const contextUsage = row.rollout_path ? readRolloutContext(row.rollout_path) : null;
+  const rolloutContext = row.rollout_path ? readRolloutContext(row.rollout_path) : null;
+  const isOvProv = isCliOverlayProvider(lastProv);
+  const contextUsage =
+    (!isOvProv && rolloutContext) ||
+    estimateContextUsage([...items.values()], {
+      model: isOvProv ? ovMeta?.model : row.model,
+      source: isOvProv ? `${lastProv}-estimate` : 'codex-estimate',
+    });
   if (contextUsage && (contextUsage.used >= 120000 || contextUsage.percent >= 70)) {
     const bucket = `${threadId}:${Math.floor(contextUsage.used / 10000)}`;
     if (!emittedContextBuckets.has(bucket)) {
@@ -1430,8 +1481,8 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
       ...(lastProv ? { provider: lastProv } : {}),
       ...(contextUsage ? { contextUsage } : {}),
       ...(ovMeta?.forkedFrom ? { forkedFrom: ovMeta.forkedFrom } : {}),
-      model: lastProv === 'antigravity' ? ovMeta?.model : row.model,
-      reasoningEffort: lastProv === 'antigravity' ? ovMeta?.reasoningEffort : row.reasoning_effort,
+      model: isOvProv ? ovMeta?.model : row.model,
+      reasoningEffort: isOvProv ? ovMeta?.reasoningEffort : row.reasoning_effort,
       items: [...items.values()],
       prompts: activePrompts,
       more: records.more,
@@ -1460,6 +1511,7 @@ function syncOpenThreads() {
         continue;
       }
       sub.t3Version = dbVer;
+      emitThreadEvent(threadId, { kind: 'queue.changed' });
     }
     sub.syncing = true;
     sub.lastPoll = now;
@@ -2238,6 +2290,10 @@ async function handleRequest(method, params, source, clientWs) {
     if (String(threadId).startsWith('t3:')) {
       return t3Store.listQueuedRuns(threadId);
     }
+    const overlayQueue = pendingAgyQueue.get(threadId);
+    if ((overlayQueue && overlayQueue.length > 0) || isCliOverlayProvider(threadLastProvider.get(threadId))) {
+      return listOverlayQueuedItems(threadId);
+    }
     getRow(threadId);
     await app.ensure();
     const items = await listQueuedItems(app, threadId, allowMediaPath);
@@ -2281,6 +2337,7 @@ async function handleRequest(method, params, source, clientWs) {
           targetRunId: q.activeRunId,
         });
         diagnostics.record('t3.queue.steer', { threadId, runId: target.runId, targetRunId: q.activeRunId });
+        emitThreadEvent(threadId, { kind: 'queue.changed' });
         scheduleCatalog();
         return { threadId, delivery: 'steered', runId: target.runId };
       }
@@ -2291,8 +2348,30 @@ async function handleRequest(method, params, source, clientWs) {
         runId: target.runId,
       });
       diagnostics.record('t3.queue.start', { threadId, runId: target.runId });
+      emitThreadEvent(threadId, { kind: 'queue.changed' });
       scheduleCatalog();
       return { threadId, delivery: 'started', runId: target.runId };
+    }
+    const overlayQueue = pendingAgyQueue.get(threadId);
+    if (overlayQueue?.length) {
+      const requestedId = String(params?.queueId || '').replace(/^queue-/, '').trim();
+      const idx = requestedId ? overlayQueue.findIndex((it) => it.id === requestedId) : 0;
+      if (idx < 0) return { threadId, delivery: 'empty' };
+      const [selected] = overlayQueue.splice(idx, 1);
+      if (!overlayQueue.length) pendingAgyQueue.delete(threadId);
+      const runner = agySteerRunners.get(threadId);
+      if (!runner) return { threadId, delivery: 'waiting' };
+      const wasRunning = isAnyCliRunning(threadId);
+      if (wasRunning) {
+        const prevToken = agyActiveTurnToken.get(threadId);
+        if (prevToken) prevToken.suppressed = true;
+        antigravity.interrupt(threadId);
+        geminiCli.interrupt(threadId);
+      }
+      emitThreadEvent(threadId, { kind: 'queue.changed' });
+      runner(selected);
+      scheduleCatalog();
+      return { threadId, delivery: wasRunning ? 'steered' : 'started', runId: selected.id };
     }
     if (getRow(threadId).archived) throw new Error('已归档的会话需要先在桌面恢复');
     if (busyOperation.has(threadId) || activeTurns.has(threadId)) return { threadId, delivery: 'waiting' };
@@ -2317,19 +2396,32 @@ async function handleRequest(method, params, source, clientWs) {
     }
   }
   if (method === 'thread.queueCancel') {
-    if (!String(threadId).startsWith('t3:')) throw new Error('当前仅支持取消 T3 排队消息');
-    const rawThreadId = String(threadId).slice(3);
     const runId = String(params?.queueId || '').replace(/^queue-/, '').trim();
     if (!runId) throw new Error('缺少排队任务 ID');
-    await dispatchT3Command(t3Cli, {
-      type: 'queued-run.cancel',
-      commandId: `vh-qc-${randomUUID()}`,
-      threadId: rawThreadId,
-      runId,
-    });
-    diagnostics.record('t3.queue.cancel', { threadId, runId });
-    scheduleCatalog();
-    return { threadId, cancelled: true, runId };
+    if (String(threadId).startsWith('t3:')) {
+      const rawThreadId = String(threadId).slice(3);
+      await dispatchT3Command(t3Cli, {
+        type: 'queued-run.cancel',
+        commandId: `vh-qc-${randomUUID()}`,
+        threadId: rawThreadId,
+        runId,
+      });
+      diagnostics.record('t3.queue.cancel', { threadId, runId });
+      emitThreadEvent(threadId, { kind: 'queue.changed' });
+      scheduleCatalog();
+      return { threadId, cancelled: true, runId };
+    }
+    const overlayQueue = pendingAgyQueue.get(threadId);
+    if (overlayQueue?.length) {
+      const idx = overlayQueue.findIndex((it) => it.id === runId);
+      if (idx < 0) return { threadId, cancelled: false, runId };
+      overlayQueue.splice(idx, 1);
+      if (!overlayQueue.length) pendingAgyQueue.delete(threadId);
+      emitThreadEvent(threadId, { kind: 'queue.changed' });
+      scheduleCatalog();
+      return { threadId, cancelled: true, runId };
+    }
+    throw new Error('当前仅支持取消 T3 / CLI 排队消息');
   }
   if (method === 'thread.older') {
     if (String(threadId || '').startsWith('t3:')) {
@@ -2353,15 +2445,28 @@ async function handleRequest(method, params, source, clientWs) {
     return value;
   }
   if (method === 'thread.interrupt') {
+    const prevToken = agyActiveTurnToken.get(threadId);
+    if (prevToken) prevToken.suppressed = true;
     pendingAgyQueue.delete(threadId);
-    if (antigravity.interrupt(threadId)) {
+    if (antigravity.interrupt(threadId) || geminiCli.interrupt(threadId)) {
+      emitThreadEvent(threadId, { kind: 'queue.changed' });
       emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
       return { threadId, interrupted: true };
     }
     if (String(threadId || '').startsWith('t3:')) {
-      throw new Error('该会话由 T3 管理，暂不支持从手机端中断，请在 T3 桌面端操作');
+      const q = t3Store.listQueuedRuns(threadId);
+      if (!q.activeRunId) throw new Error('未找到运行中的 T3 轮次');
+      await dispatchT3Command(t3Cli, {
+        type: 'run.interrupt',
+        commandId: `vh-int-${randomUUID()}`,
+        threadId: String(threadId).slice(3),
+        runId: q.activeRunId,
+      });
+      diagnostics.record('t3.interrupt', { threadId, runId: q.activeRunId });
+      scheduleCatalog();
+      return { threadId, interrupted: true, runId: q.activeRunId };
     }
-    if (threadLastProvider.get(threadId) === 'antigravity') {
+    if (isCliOverlayProvider(threadLastProvider.get(threadId))) {
       emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
       return { threadId, interrupted: true };
     }
@@ -2525,15 +2630,17 @@ async function handleRequest(method, params, source, clientWs) {
     const numTurns = Math.max(0, Number(params?.numTurns || 0));
     const itemId = String(params?.itemId || '').trim();
     antigravity.interrupt(threadId);
+    geminiCli.interrupt(threadId);
     pendingAgyQueue.delete(threadId);
 
-    // 1. Check if rolling back inside Antigravity overlays
+    // 1. Check if rolling back inside CLI overlays (Antigravity / Gemini CLI)
     const overlays = threadProviderOverlays.get(threadId);
     if (overlays && itemId) {
       const idx = overlays.findIndex((x) => x.id === itemId);
       if (idx >= 0) {
         overlays.splice(idx);
         antigravity.resetConversation(threadId);
+        geminiCli.resetConversation(threadId);
         persistOverlaysSoon();
         emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
         return { threadId, rolledBack: true, scope: 'overlay' };
@@ -2546,6 +2653,7 @@ async function handleRequest(method, params, source, clientWs) {
       persistOverlaysSoon();
     }
     antigravity.resetConversation(threadId);
+    geminiCli.resetConversation(threadId);
     if (numTurns > 0) {
       await app.ensure();
       try {
@@ -2559,10 +2667,14 @@ async function handleRequest(method, params, source, clientWs) {
     return { threadId, rolledBack: true, numTurns, scope: 'codex' };
   }
   if (method === 'thread.setCommandAutoApproval') {
-    getRow(threadId);
+    if (String(threadId || '').startsWith('t3:')) {
+      if (!t3Store.readThread(threadId)) throw new Error('本机没有找到该 T3 会话');
+    } else {
+      getRow(threadId);
+    }
     if (typeof params?.enabled !== 'boolean') throw new Error('缺少命令授权设置');
     setCommandAutoApproval(threadId, params.enabled);
-    if (params.enabled) acceptPendingCommands(threadId);
+    if (params.enabled && !String(threadId || '').startsWith('t3:')) acceptPendingCommands(threadId);
     return { enabled: params.enabled };
   }
   if (method === 'thread.respondPrompt') {
@@ -2723,6 +2835,12 @@ async function handleRequest(method, params, source, clientWs) {
   if (method === 'gemini.send') {
     harnessRegistry.validateSend('gemini', params);
     const messageId = String(params?.messageId || randomUUID());
+    const broadcastGeminiDelta = (d) => {
+      const packet = { type: 'gemini.delta', hostId, hostName, messageId, ...d };
+      for (const client of directClients) {
+        try { sendWs(client, packet); } catch {}
+      }
+    };
     return once(recentMessages, messageId, { method, params }, () =>
       gemini.sendDirectMessage({
         conversationId: params?.conversationId ? String(params.conversationId) : undefined,
@@ -2730,6 +2848,7 @@ async function handleRequest(method, params, source, clientWs) {
         choiceId: params?.choiceId ? String(params.choiceId) : undefined,
         model: params?.model ? String(params.model) : undefined,
         text: String(params?.text || ''),
+        onDelta: broadcastGeminiDelta,
       }));
   }
   if (method === 'gemini.start') {
@@ -2740,10 +2859,17 @@ async function handleRequest(method, params, source, clientWs) {
       throw new Error('尚未配置 Gemini 网页版凭据（__Secure-1PSID），请先在 Bridge 管理页或 App 内配置，不会回退消耗 Antigravity 额度。');
     }
     const messageId = String(params?.messageId || randomUUID());
+    const broadcastGeminiDelta = (d) => {
+      const packet = { type: 'gemini.delta', hostId, hostName, messageId, ...d };
+      for (const client of directClients) {
+        try { sendWs(client, packet); } catch {}
+      }
+    };
     return once(recentMessages, messageId, { method, params }, () =>
       gemini.sendDirectMessage({
         model: params?.model ? String(params.model) : undefined,
         text: String(params?.text || ''),
+        onDelta: broadcastGeminiDelta,
       }));
   }
   if (method === 'context.bundle') {
@@ -2992,6 +3118,7 @@ async function handleRequest(method, params, source, clientWs) {
     const force = params?.force === true;
     const codexModels = readCodexModels();
     const agyInfo = await antigravity.listModels(force);
+    const gcliInfo = await geminiCli.listModels(force);
     const geminiStatus = gemini.getStatus();
     const codexDefaults = readCodexDefaults();
     return {
@@ -3013,6 +3140,13 @@ async function handleRequest(method, params, source, clientWs) {
           available: agyInfo.available,
           loggedIn: agyInfo.loggedIn,
           models: agyInfo.models,
+        },
+        {
+          id: 'gemini-cli',
+          name: 'Gemini CLI',
+          available: gcliInfo.available,
+          loggedIn: gcliInfo.loggedIn,
+          models: gcliInfo.models,
         },
         {
           id: 'gemini',
@@ -3069,7 +3203,28 @@ async function handleRequest(method, params, source, clientWs) {
     }
     const project = startT3 ? t3Store.projectForDirectory(params.cwd) : null;
     if (startT3 && !project) throw new Error('请选一个已在 T3 中打开的项目');
-    if (startT3 && !project.modelSelection) throw new Error('请先在 T3 项目中配置默认模型');
+    // Allow T3 drafts to freely override the project's default model/provider/effort.
+    if (startT3 && params?.model && String(params.model).trim()) {
+      const reqModel = String(params.model).trim();
+      const reqProv = String(params?.modelProvider || (params?.provider !== 't3' ? params?.provider : '') || project.modelSelection?.instanceId || 'codex').trim().toLowerCase();
+      const instId = reqProv === 'antigravity' ? 'antigravity' : 'codex';
+      const suffixMatch = reqModel.match(/^(.*)-(low|medium|high|xhigh|max)$/i);
+      const baseModel = (instId === 'antigravity' && suffixMatch) ? suffixMatch[1] : reqModel;
+      const eff = String(params?.reasoningEffort || (suffixMatch ? suffixMatch[2] : '')).trim().toLowerCase();
+      const options = eff
+        ? [
+            instId === 'antigravity'
+              ? { id: 'thought_level', value: eff }
+              : { id: 'reasoningEffort', value: eff },
+          ]
+        : undefined;
+      project.modelSelection = {
+        instanceId: instId,
+        model: baseModel,
+        ...(options ? { options } : {}),
+      };
+    }
+    if (startT3 && !project.modelSelection) throw new Error('请先在 T3 项目中配置默认模型或手动选择一个模型');
     const t3Before = startT3 ? null : t3Store.readThread(threadId);
     if (!startT3 && !t3Before) throw new Error('本机没有找到该 T3 会话');
     const wasActive = t3Before?.status === 'active';
@@ -3078,13 +3233,58 @@ async function handleRequest(method, params, source, clientWs) {
     const transport = native ? 't3-native' : 't3-cli';
     return once(recentMessages, messageId, { method, params }, async () => {
       if (startT3) threadId = `t3:${randomUUID()}`;
-      const result = native
-        ? { data: await sendT3Attachments(t3Cli, {
-            threadId: threadId.slice(3), messageId, text: rawUserText, attachments: uploads,
-            newThread: project && { ...project, title: rawUserText.slice(0, 80) || uploads[0].name },
-          }) }
-        : await t3Cli.sendMessage(threadId, rawUserText);
-      const delivery = wasActive ? 'queued' : 'started';
+      const qBefore = !startT3 && wasActive ? t3Store.listQueuedRuns(threadId) : null;
+      let delivery = 'started';
+      let result = null;
+      let usedTransport = transport;
+      let queueId = null;
+
+      if (qBefore?.activeRunId) {
+        const steerMode = { type: 'steer_active', targetRunId: qBefore.activeRunId };
+        try {
+          usedTransport = 't3-native';
+          result = {
+            data: await sendT3Attachments(t3Cli, {
+              threadId: threadId.slice(3),
+              messageId,
+              text: rawUserText,
+              attachments: uploads,
+              dispatchMode: steerMode,
+            }),
+          };
+          delivery = 'steered';
+        } catch (steerErr) {
+          diagnostics.record('t3.steer.fallback', {
+            threadId,
+            targetRunId: qBefore.activeRunId,
+            error: String(steerErr?.message || steerErr).slice(0, 160),
+          });
+          // Fall through to queue_after_active cleanly if steering was rejected.
+          usedTransport = transport;
+          result = null;
+        }
+      }
+
+      if (!result) {
+        result = native
+          ? { data: await sendT3Attachments(t3Cli, {
+              threadId: threadId.slice(3), messageId, text: rawUserText, attachments: uploads,
+              newThread: project && { ...project, title: rawUserText.slice(0, 80) || uploads[0].name },
+              dispatchMode: { type: 'queue_after_active' },
+            }) }
+          : await t3Cli.sendMessage(threadId, rawUserText);
+        if (!startT3) {
+          const qAfter = t3Store.listQueuedRuns(threadId);
+          const matched = qAfter.items.find((it) => it.clientId === messageId);
+          if (matched) {
+            delivery = 'queued';
+            queueId = matched.runId;
+          } else if (wasActive) {
+            delivery = 'queued';
+          }
+        }
+      }
+
       const resolvedProvider = t3Before?.provider || project?.modelSelection?.instanceId || 'antigravity';
       const prevOvMeta = threadOverlayMeta.get(threadId);
       threadOverlayMeta.set(threadId, {
@@ -3094,15 +3294,16 @@ async function handleRequest(method, params, source, clientWs) {
         createdAt: prevOvMeta?.createdAt || Math.floor(Date.now() / 1000),
         updatedAt: Math.floor(Date.now() / 1000),
         provider: resolvedProvider,
-        model: t3Before?.model || prevOvMeta?.model || '',
+        model: t3Before?.model || project?.modelSelection?.model || prevOvMeta?.model || '',
         reasoningEffort: t3Before?.reasoningEffort || prevOvMeta?.reasoningEffort || '',
       });
       persistOverlaysSoon();
       scheduleCatalog();
+      if (delivery === 'queued') emitThreadEvent(threadId, { kind: 'queue.changed' });
       emitConversationEvent('user.message', threadId, {
         role: 'user',
         provider: resolvedProvider,
-        transport,
+        transport: usedTransport,
         text: rawUserText,
         summary: rawUserText.slice(0, 200),
       });
@@ -3113,15 +3314,19 @@ async function handleRequest(method, params, source, clientWs) {
         threadId,
         provider: resolvedProvider,
         delivery,
-        transport,
+        transport: usedTransport,
         accepted: true,
-        queued: wasActive,
+        queued: delivery === 'queued',
+        ...(queueId ? { queueId } : {}),
       };
     });
   }
   const targetProvider = String(params?.provider || 'codex').trim().toLowerCase();
-  if ((method === 'thread.send' || method === 'thread.start') && targetProvider === 'antigravity') {
-    harnessRegistry.validateSend('antigravity', params);
+  if ((method === 'thread.send' || method === 'thread.start') && isCliOverlayProvider(targetProvider)) {
+    const cliProvider = getCliProvider(targetProvider);
+    const cliLabel = cliProvider.name;
+    const itemPrefix = targetProvider === 'gemini-cli' ? 'gcli' : 'agy';
+    harnessRegistry.validateSend(targetProvider, params);
     const parseUserMessage = (raw) => {
       const rawUserText = String(raw || '');
       const extractedQuotes = [];
@@ -3138,7 +3343,7 @@ async function handleRequest(method, params, source, clientWs) {
     const messageId = String(params?.messageId || randomUUID());
     const appendAgyUserItem = (tid, overlays, parsed, model, reasoningEffort, queued = false, cid = messageId) => {
       const userItem = {
-        id: `agy-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `${itemPrefix}-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         ...(cid ? { clientId: String(cid) } : {}),
         kind: 'user',
         text: parsed.cleanUserText || parsed.rawUserText,
@@ -3153,7 +3358,7 @@ async function handleRequest(method, params, source, clientWs) {
       emitConversationEvent('user.message', tid, {
         itemId: userItem.id,
         role: 'user',
-        provider: 'antigravity',
+        provider: targetProvider,
         model: model ? String(model) : '',
         reasoningEffort: reasoningEffort ? String(reasoningEffort) : '',
         text: userItem.text,
@@ -3163,17 +3368,20 @@ async function handleRequest(method, params, source, clientWs) {
     };
 
     return once(recentMessages, messageId, { method, params }, async () => {
-    if (method === 'thread.send' && threadId && antigravity.isRunning(threadId)) {
+    if (method === 'thread.send' && threadId && cliProvider.isRunning(threadId)) {
       const parsed = parseUserMessage(params?.text);
-      const overlays = threadProviderOverlays.get(threadId) || [];
-      threadProviderOverlays.set(threadId, overlays);
-      appendAgyUserItem(threadId, overlays, parsed, params?.model, params?.reasoningEffort, true);
       const queue = pendingAgyQueue.get(threadId) || [];
+      const queueId = randomUUID().slice(0, 12);
       queue.push({
+        id: queueId,
+        clientId: messageId,
         text: parsed.rawUserText,
+        parsed,
         model: params?.model ? String(params.model) : undefined,
         effort: params?.reasoningEffort ? String(params.reasoningEffort) : undefined,
         cwd: params?.cwd ? String(params.cwd) : undefined,
+        provider: targetProvider,
+        createdAt: Math.floor(Date.now() / 1000),
       });
       pendingAgyQueue.set(threadId, queue);
       const meta = threadOverlayMeta.get(threadId);
@@ -3182,8 +3390,17 @@ async function handleRequest(method, params, source, clientWs) {
         meta.preview = (parsed.cleanUserText || parsed.rawUserText).slice(0, 350);
       }
       persistOverlaysSoon();
+      emitThreadEvent(threadId, { kind: 'queue.changed' });
       scheduleCatalog();
-      return { threadId, provider: 'antigravity', accepted: true, queued: true, queueLength: queue.length };
+      return {
+        threadId,
+        provider: targetProvider,
+        delivery: 'queued',
+        queueId,
+        accepted: true,
+        queued: true,
+        queueLength: queue.length,
+      };
     }
     if (method === 'thread.start' && !threadId) {
       await app.ensure();
@@ -3200,7 +3417,7 @@ async function handleRequest(method, params, source, clientWs) {
         created_at: Math.floor(Date.now() / 1000),
         updated_at: Math.floor(Date.now() / 1000),
       });
-      threadLastProvider.set(threadId, 'antigravity');
+      threadLastProvider.set(threadId, targetProvider);
     }
     const prevProvider = threadLastProvider.get(threadId) || 'codex';
     const overlays = threadProviderOverlays.get(threadId) || [];
@@ -3209,8 +3426,8 @@ async function handleRequest(method, params, source, clientWs) {
     let handoffContext = '';
     const needsHandoff =
       method === 'thread.send' &&
-      (prevProvider !== 'antigravity' ||
-        (!antigravity.hasConversation(threadId) && overlays.length > 0));
+      (prevProvider !== targetProvider ||
+        (!cliProvider.hasConversation(threadId) && overlays.length > 0));
     if (needsHandoff) {
       const snap = await snapshotThread(threadId).catch(() => ({ thread: { title: '', items: [] } }));
       const snapThread = snap.thread || snap;
@@ -3218,7 +3435,7 @@ async function handleRequest(method, params, source, clientWs) {
       const threadMeta = latestThreads.get(threadId);
       handoffContext = buildContextHandoff({
         fromProvider: String(threadId || '').startsWith('t3:') ? 't3' : prevProvider,
-        toProvider: 'antigravity',
+        toProvider: targetProvider,
         threadTitle: snapThread.title || threadMeta?.title || '',
         cwd: snapThread.cwd || threadMeta?.cwd || params?.cwd || '',
         items: combinedItems,
@@ -3228,7 +3445,7 @@ async function handleRequest(method, params, source, clientWs) {
         kind: 'system',
         text: buildHandoffSummaryLine({
           fromProvider: String(threadId || '').startsWith('t3:') ? 't3' : prevProvider,
-          toProvider: 'antigravity',
+          toProvider: targetProvider,
           model: params?.model ? String(params.model) : '',
           handoffText: handoffContext,
         }),
@@ -3253,7 +3470,7 @@ async function handleRequest(method, params, source, clientWs) {
       cwd: effectiveCwd,
       createdAt: prevOvMeta?.createdAt || nowSec,
       updatedAt: nowSec,
-      provider: 'antigravity',
+      provider: targetProvider,
       model: params?.model ? String(params.model) : (prevOvMeta?.model || ''),
       reasoningEffort: params?.reasoningEffort ? String(params.reasoningEffort) : (prevOvMeta?.reasoningEffort || ''),
     });
@@ -3261,57 +3478,72 @@ async function handleRequest(method, params, source, clientWs) {
     scheduleCatalog();
 
     const runAgyTurn = ({ text: turnText, model: turnModel, effort: turnEffort, cwd: turnCwd, handoff: turnHandoff }) => {
+      const turnToken = { suppressed: false };
+      agyActiveTurnToken.set(threadId, turnToken);
       let thinkingItem = null;
       const toolItems = new Map();
 
-      const assistantId = `agy-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const assistantId = `${itemPrefix}-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const assistantItem = {
         id: assistantId,
         kind: 'assistant',
         text: '',
         status: 'inProgress',
-        provider: 'antigravity',
+        provider: targetProvider,
       };
       overlays.push(assistantItem);
       emitThreadEvent(threadId, { kind: 'status', status: 'active' });
       emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
 
-      threadLastProvider.set(threadId, 'antigravity');
+      threadLastProvider.set(threadId, targetProvider);
 
       const drainQueued = () => {
+        if (turnToken.suppressed) return;
         const queued = pendingAgyQueue.get(threadId);
         if (!queued?.length) {
           emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
           return;
         }
-        pendingAgyQueue.delete(threadId);
-        const last = queued[queued.length - 1];
-        const mergedText = queued.map((q) => q.text).filter(Boolean).join('\n\n');
-        if (!mergedText) {
-          emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
+        const [nextItem, ...rest] = queued;
+        if (rest.length) pendingAgyQueue.set(threadId, rest);
+        else pendingAgyQueue.delete(threadId);
+        emitThreadEvent(threadId, { kind: 'queue.changed' });
+        if (!nextItem?.text) {
+          drainQueued();
           return;
         }
+        appendAgyUserItem(
+          threadId,
+          overlays,
+          nextItem.parsed || parseUserMessage(nextItem.text),
+          nextItem.model || turnModel,
+          nextItem.effort || turnEffort,
+          false,
+          nextItem.clientId,
+        );
+        persistOverlaysSoon();
         runAgyTurn({
-          text: mergedText,
-          model: last.model || turnModel,
-          effort: last.effort || turnEffort,
-          cwd: last.cwd || turnCwd,
+          text: nextItem.text,
+          model: nextItem.model || turnModel,
+          effort: nextItem.effort || turnEffort,
+          cwd: nextItem.cwd || turnCwd,
           handoff: '',
         });
       };
 
-      antigravity
+      cliProvider
         .sendTurn({
           threadId,
           cwd: turnCwd,
           model: turnModel,
           effort: turnEffort,
+          skipPermissions: autoApproveThreads.has(threadId),
           text: turnText,
           handoffContext: turnHandoff,
           onThinkingDelta: (_delta, fullThinking) => {
             if (!thinkingItem) {
               thinkingItem = {
-                id: `agy-think-${Date.now()}`,
+                id: `${itemPrefix}-think-${Date.now()}`,
                 kind: 'reasoning',
                 title: '思考过程',
                 text: fullThinking,
@@ -3384,17 +3616,17 @@ async function handleRequest(method, params, source, clientWs) {
             emitConversationEvent('assistant.reply', threadId, {
               itemId: assistantItem.id,
               role: 'assistant',
-              provider: 'antigravity',
+              provider: targetProvider,
               model: turnModel || '',
               reasoningEffort: turnEffort || '',
               text: assistantItem.text,
               summary: assistantItem.text.slice(0, 240),
             });
             emitConversationEvent('turn.completed', threadId, {
-              provider: 'antigravity',
+              provider: targetProvider,
               turnId: assistantItem.id,
               model: turnModel || '',
-              summary: assistantItem.text.slice(0, 200) || 'Antigravity 回复完成',
+              summary: assistantItem.text.slice(0, 200) || `${cliLabel} 回复完成`,
             });
             drainQueued();
           },
@@ -3411,14 +3643,14 @@ async function handleRequest(method, params, source, clientWs) {
             }
           }
           assistantItem.text = assistantItem.text
-            ? `${assistantItem.text}\n\n⚠️ Antigravity 中断：${err.message}`
-            : `⚠️ Antigravity 调用失败：${err.message}`;
+            ? `${assistantItem.text}\n\n⚠️ ${cliLabel} 中断：${err.message}`
+            : `⚠️ ${cliLabel} 调用失败：${err.message}`;
           assistantItem.status = 'failed';
           persistOverlaysSoon();
           scheduleCatalog();
           emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
           emitConversationEvent('turn.failed', threadId, {
-            provider: 'antigravity',
+            provider: targetProvider,
             turnId: assistantItem.id,
             model: turnModel || '',
             error: String(err?.message || err),
@@ -3426,13 +3658,37 @@ async function handleRequest(method, params, source, clientWs) {
           });
           const errMsg = String(err?.message || err);
           if (/auth|login|credential|unauthoriz|forbidden|quota|401|403/i.test(errMsg)) {
-            pendingAgyQueue.delete(threadId);
-            emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
+            if (!turnToken.suppressed) {
+              pendingAgyQueue.delete(threadId);
+              emitThreadEvent(threadId, { kind: 'queue.changed' });
+              emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
+            }
           } else {
             drainQueued();
           }
         });
     };
+
+    agySteerRunners.set(threadId, (entry) => {
+      const entryParsed = entry.parsed || parseUserMessage(entry.text);
+      appendAgyUserItem(
+        threadId,
+        overlays,
+        entryParsed,
+        entry.model || params?.model,
+        entry.effort || params?.reasoningEffort,
+        false,
+        entry.clientId,
+      );
+      persistOverlaysSoon();
+      runAgyTurn({
+        text: entry.text,
+        model: entry.model || (params?.model ? String(params.model) : undefined),
+        effort: entry.effort || (params?.reasoningEffort ? String(params.reasoningEffort) : undefined),
+        cwd: entry.cwd || effectiveCwd,
+        handoff: '',
+      });
+    });
 
     runAgyTurn({
       text: parsed.rawUserText,
@@ -3442,19 +3698,19 @@ async function handleRequest(method, params, source, clientWs) {
       handoff: handoffContext,
     });
 
-    return { threadId, provider: 'antigravity', accepted: true };
+    return { threadId, provider: targetProvider, accepted: true };
     });
   }
 
-  // Context Handoff when switching BACK from Antigravity -> Codex
+  // Context Handoff when switching BACK from Antigravity / Gemini CLI -> Codex
   let pendingBackHandoff = null;
   if (method === 'thread.send' && threadId && targetProvider === 'codex') {
     const prevProvider = threadLastProvider.get(threadId) || 'codex';
-    if (prevProvider === 'antigravity') {
+    if (isCliOverlayProvider(prevProvider)) {
       const overlays = threadProviderOverlays.get(threadId) || [];
       const threadMeta = latestThreads.get(threadId);
       const handoffContext = buildContextHandoff({
-        fromProvider: 'antigravity',
+        fromProvider: prevProvider,
         toProvider: 'codex',
         threadTitle: threadMeta?.title || '',
         cwd: threadMeta?.cwd || '',
@@ -3464,7 +3720,7 @@ async function handleRequest(method, params, source, clientWs) {
         id: `handoff-${Date.now()}`,
         kind: 'system',
         text: buildHandoffSummaryLine({
-          fromProvider: 'antigravity',
+          fromProvider: prevProvider,
           toProvider: 'codex',
           handoffText: handoffContext,
         }),
@@ -3674,7 +3930,8 @@ const httpServer = createServer((req, res) => {
       directPort,
       uptimeSec: Math.floor(process.uptime()),
       bridgeActiveTurns: activeTurns.size,
-      antigravityActiveTurns: antigravity.activeCount(),
+      antigravityActiveTurns: antigravity.activeCount() + geminiCli.activeCount(),
+      geminiCliActiveTurns: geminiCli.activeCount(),
       busySends: busyOperation.size,
     });
   }
@@ -3782,15 +4039,19 @@ const httpServer = createServer((req, res) => {
   if (url.pathname === '/api/accounts') {
     if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
     const force = url.searchParams.get('force') === '1';
-    antigravity
-      .listModels(force)
-      .then((agyInfo) => {
+    Promise.all([antigravity.listModels(force), geminiCli.listModels(force)])
+      .then(([agyInfo, gcliInfo]) => {
         const gemStatus = gemini.getStatus();
         sendJson(res, 200, {
           codex: {
             loggedIn: Boolean(chatgpt.readToken()),
           },
           geminiWeb: gemStatus,
+          geminiCli: {
+            available: gcliInfo.available,
+            loggedIn: gcliInfo.loggedIn,
+            modelCount: gcliInfo.models?.length || 0,
+          },
           antigravity: {
             available: agyInfo.available,
             loggedIn: agyInfo.loggedIn,
@@ -3809,6 +4070,13 @@ const httpServer = createServer((req, res) => {
     let launchCmd = '';
     if (provider === 'codex') {
       launchCmd = 'codex login';
+    } else if (provider === 'gemini-cli') {
+      if (!geminiCli.isAvailable()) {
+        return sendJson(res, 404, {
+          error: '当前主机未找到 Gemini CLI，请先运行 npm install -g @google/gemini-cli',
+        });
+      }
+      launchCmd = 'gemini';
     } else if (provider === 'antigravity') {
       if (!antigravity.isAvailable()) {
         return sendJson(res, 404, {
@@ -3872,6 +4140,10 @@ input,textarea{width:100%;background:#0f0f12;color:#f4f4f5;border:1px solid #272
   <div class="actions"><span class="badge warn" id="codexAcc">检测中…</span><button class="btn btn-primary" id="btnLoginCodex">登录 Codex</button></div>
 </div>
 <div class="row">
+  <div><strong>Gemini CLI (OAuth)</strong><div style="font-size:12px;color:#71717a;margin-top:2px">@google/gemini-cli · Google 账号 OAuth 登录，独立额度（Pro 约 1500 RPD），免换 Cookie</div></div>
+  <div class="actions"><span class="badge warn" id="gcliAcc">检测中…</span><button class="btn btn-primary" id="btnLoginGcli">登录 Gemini CLI</button></div>
+</div>
+<div class="row">
   <div><strong>Antigravity CLI</strong><div style="font-size:12px;color:#71717a;margin-top:2px">agy CLI · 用于同对话跨引擎切换与 Context Handoff（独立额度）</div></div>
   <div class="actions"><span class="badge warn" id="agyAcc">检测中…</span><button class="btn btn-primary" id="btnLoginAgy">登录 Antigravity</button></div>
 </div>
@@ -3917,6 +4189,10 @@ const ab=document.getElementById('agyAcc');
 if(!d.antigravity?.available){ab.textContent='未安装 agy';ab.className='badge off';}
 else if(d.antigravity?.loggedIn){ab.textContent='已登录 ('+(d.antigravity.modelCount||0)+' 模型)';ab.className='badge ok';}
 else{ab.textContent='未登录';ab.className='badge warn';}
+const gcb=document.getElementById('gcliAcc');
+if(!d.geminiCli?.available){gcb.textContent='未安装 gemini';gcb.className='badge off';}
+else if(d.geminiCli?.loggedIn){gcb.textContent='已配置 ('+(d.geminiCli.modelCount||0)+' 模型)';gcb.className='badge ok';}
+else{gcb.textContent='未登录';gcb.className='badge warn';}
 const gb=document.getElementById('gemAcc');
 if(d.geminiWeb?.configured){gb.textContent='已配置 ('+(d.geminiWeb.psidMasked||'')+')';gb.className='badge ok';}
 else{gb.textContent='未配置';gb.className='badge warn';}}catch{}}
@@ -3958,6 +4234,7 @@ await fetch('/api/backups/delete?id='+encodeURIComponent(id),{method:'POST'});re
 document.getElementById('btnRefreshAcc').addEventListener('click',()=>refreshAccounts(true));
 document.getElementById('btnLoginCodex').addEventListener('click',()=>triggerLogin('codex'));
 document.getElementById('btnLoginAgy').addEventListener('click',()=>triggerLogin('antigravity'));
+document.getElementById('btnLoginGcli').addEventListener('click',()=>triggerLogin('gemini-cli'));
 document.getElementById('btnGemSave').addEventListener('click',saveGemini);
 document.getElementById('btnGemClear').addEventListener('click',clearGemini);
 document.getElementById('btnRefreshBk').addEventListener('click',refreshBackups);
@@ -4348,6 +4625,7 @@ try {
 
 app.ensure().catch((err) => console.error('[rpc] initial connect deferred:', err.message));
 antigravity.listModels().catch(() => {});
+geminiCli.listModels().catch(() => {});
 connectRelay();
 rulesEngine.start();
 

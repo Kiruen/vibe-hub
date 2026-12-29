@@ -1,5 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import https from 'node:https';
 import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 const GEMINI_BASE = 'https://gemini.google.com';
 const GEMINI_APP_URL = `${GEMINI_BASE}/app`;
@@ -42,19 +44,32 @@ export const GEMINI_WEB_MODELS = [
 export function parseGeminiCookieInput({ cookieHeader = '', psid = '', psidts = '' } = {}) {
   let outPsid = String(psid || '').trim();
   let outPsidts = String(psidts || '').trim();
-  const raw = String(cookieHeader || '').trim().replace(/^cookie:\s*/i, '');
+  const raw = String(cookieHeader || '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .replace(/^cookie:\s*/i, '');
+  const keptPairs = [];
+  const seenKeys = new Set();
   if (raw) {
     for (const part of raw.split(';')) {
       const idx = part.indexOf('=');
       if (idx <= 0) continue;
       const k = part.slice(0, idx).trim();
       const v = part.slice(idx + 1).trim();
-      if (!v) continue;
+      if (!k || !v) continue;
       if (k === '__Secure-1PSID' && !outPsid) outPsid = v;
       if (k === '__Secure-1PSIDTS' && !outPsidts) outPsidts = v;
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        keptPairs.push(`${k}=${v}`);
+      }
     }
   }
-  return { psid: outPsid, psidts: outPsidts };
+  return {
+    psid: outPsid,
+    psidts: outPsidts,
+    cookieHeader: keptPairs.length >= 2 ? keptPairs.join('; ') : '',
+  };
 }
 
 export function maskSecretValue(value) {
@@ -220,7 +235,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
   let cachedSessionAt = 0;
   let cachedConversations = [];
   let cachedConversationsAt = 0;
-  let reqCounter = 100000;
+  let reqCounter = 100000 + Math.floor(Math.random() * 800000);
 
   function readAuth() {
     const envPsid = String(process.env.GEMINI_PSID || '').trim();
@@ -230,6 +245,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
         const raw = JSON.parse(readFileSync(authPath, 'utf8'));
         const psid = String(raw?.psid || envPsid || '').trim();
         const psidts = String(raw?.psidts || envPsidts || '').trim();
+        const cookieHeader = String(raw?.cookieHeader || '').trim();
         const accountLabel = String(raw?.accountLabel || '').trim();
         const modelHeaders = raw?.modelHeaders && typeof raw.modelHeaders === 'object'
           ? raw.modelHeaders
@@ -238,6 +254,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
           return {
             psid,
             psidts,
+            cookieHeader,
             accountLabel,
             modelHeaders,
             updatedAt: Number(raw?.updatedAt || 0),
@@ -268,6 +285,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     const next = {
       psid: parsed.psid,
       psidts: parsed.psidts || (existing?.psid === parsed.psid ? existing.psidts : ''),
+      cookieHeader: parsed.cookieHeader || (existing?.psid === parsed.psid ? (existing.cookieHeader || '') : ''),
       accountLabel: String(accountLabel || existing?.accountLabel || '').trim().slice(0, 60),
       modelHeaders: modelHeaders && typeof modelHeaders === 'object'
         ? modelHeaders
@@ -299,6 +317,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     return {
       configured: Boolean(auth?.psid),
       hasPsidts: Boolean(auth?.psidts),
+      hasFullCookie: Boolean(auth?.cookieHeader),
       psidMasked: auth ? maskSecretValue(auth.psid) : '',
       accountLabel: auth?.accountLabel || '',
       source: auth?.source || 'none',
@@ -315,19 +334,153 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
   }
 
   function buildCookieHeader(auth) {
+    if (auth?.cookieHeader) return auth.cookieHeader;
     const parts = [`__Secure-1PSID=${auth.psid}`];
     if (auth.psidts) parts.push(`__Secure-1PSIDTS=${auth.psidts}`);
     return parts.join('; ');
   }
 
-  async function fetchWithTimeout(url, init, timeoutMs = 15_000) {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
-    try {
-      return await fetchImpl(url, { ...init, signal: ac.signal });
-    } finally {
-      clearTimeout(timer);
+  function mergeSetCookies(auth, setCookieHeaders) {
+    if (!auth || !Array.isArray(setCookieHeaders) || setCookieHeaders.length === 0) return false;
+    const jar = new Map();
+    if (auth.cookieHeader) {
+      for (const part of auth.cookieHeader.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx <= 0) continue;
+        const k = part.slice(0, idx).trim();
+        const v = part.slice(idx + 1).trim();
+        if (k && v) jar.set(k, v);
+      }
+    } else if (auth.psid) {
+      jar.set('__Secure-1PSID', auth.psid);
+      if (auth.psidts) jar.set('__Secure-1PSIDTS', auth.psidts);
     }
+
+    let changed = false;
+    for (const rawCookie of setCookieHeaders) {
+      const firstPart = String(rawCookie || '').split(';')[0] || '';
+      const eq = firstPart.indexOf('=');
+      if (eq <= 0) continue;
+      const name = firstPart.slice(0, eq).trim();
+      const value = firstPart.slice(eq + 1).trim();
+      if (!name || !value || value.toLowerCase() === 'deleted' || value === 'EXPIRED') continue;
+      if (/max-age\s*=\s*0\b/i.test(String(rawCookie || ''))) continue;
+      if (jar.get(name) !== value) {
+        jar.set(name, value);
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+
+    const nextCookieHeader = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    const nextPsid = jar.get('__Secure-1PSID') || auth.psid;
+    const nextPsidts = jar.get('__Secure-1PSIDTS') || auth.psidts;
+    auth.cookieHeader = nextCookieHeader;
+    auth.psid = nextPsid;
+    auth.psidts = nextPsidts;
+    try {
+      if (auth.source === 'file' || existsSync(authPath)) {
+        const next = {
+          psid: nextPsid,
+          psidts: nextPsidts,
+          cookieHeader: nextCookieHeader,
+          accountLabel: auth.accountLabel || '',
+          modelHeaders: auth.modelHeaders || {},
+          updatedAt: Date.now(),
+        };
+        mkdirSync(codexHome, { recursive: true });
+        writeFileSync(authPath, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+      }
+    } catch {}
+    return true;
+  }
+
+  function nodeHttpsFetch(url, init = {}, timeoutMs = 15_000, hops = 0) {
+    return new Promise((resolve, reject) => {
+      const target = new URL(url);
+      const method = init.method || 'GET';
+      const bodyBuf = init.body != null
+        ? (Buffer.isBuffer(init.body) ? init.body : Buffer.from(String(init.body), 'utf8'))
+        : null;
+      const headers = { ...(init.headers || {}) };
+      if (bodyBuf && !headers['Content-Length'] && !headers['content-length']) {
+        headers['Content-Length'] = bodyBuf.length;
+      }
+      const req = https.request(target, {
+        method,
+        maxHeaderSize: 131072,
+        headers,
+        timeout: timeoutMs,
+      }, (res) => {
+        const status = res.statusCode || 0;
+        const setCookies = Array.isArray(res.headers['set-cookie']) ? res.headers['set-cookie'] : [];
+        if (typeof init.onSetCookies === 'function' && setCookies.length > 0) {
+          try { init.onSetCookies(setCookies); } catch {}
+        }
+        const loc = res.headers.location;
+        if (init.redirect !== 'manual' && status >= 300 && status < 400 && loc && hops < 5) {
+          res.resume();
+          const nextUrl = new URL(loc, target).toString();
+          resolve(nodeHttpsFetch(nextUrl, { ...init, method: 'GET', body: undefined }, timeoutMs, hops + 1));
+          return;
+        }
+        const chunks = [];
+        const decoder = typeof init.onChunk === 'function' ? new StringDecoder('utf8') : null;
+        let streamedText = '';
+        let lastChunkEmitAt = 0;
+        res.on('data', (chunk) => {
+          chunks.push(chunk);
+          if (decoder) {
+            streamedText += decoder.write(chunk);
+            const now = Date.now();
+            if (now - lastChunkEmitAt >= 100) {
+              lastChunkEmitAt = now;
+              try { init.onChunk(streamedText); } catch {}
+            }
+          }
+        });
+        res.on('end', () => {
+          const textBody = Buffer.concat(chunks).toString('utf8');
+          if (decoder) {
+            streamedText += decoder.end();
+            try { init.onChunk(textBody); } catch {}
+          }
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            url: target.toString(),
+            setCookies,
+            text: async () => textBody,
+          });
+        });
+      });
+      req.on('timeout', () => {
+        req.destroy(new Error(`请求 Gemini 网页超时 (${timeoutMs}ms)`));
+      });
+      req.on('error', reject);
+      if (bodyBuf) req.write(bodyBuf);
+      req.end();
+    });
+  }
+
+  async function fetchWithTimeout(url, init, timeoutMs = 15_000) {
+    if (fetchImpl !== fetch) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), timeoutMs);
+      try {
+        const resp = await fetchImpl(url, { ...init, signal: ac.signal });
+        if (typeof init?.onSetCookies === 'function') {
+          const sc = resp.headers?.getSetCookie?.() || [];
+          if (sc.length > 0) {
+            try { init.onSetCookies(sc); } catch {}
+          }
+        }
+        return resp;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return nodeHttpsFetch(url, init, timeoutMs);
   }
 
   async function fetchSessionParams(force = false) {
@@ -348,6 +501,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
           'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
         },
         redirect: 'follow',
+        onSetCookies: (sc) => mergeSetCookies(auth, sc),
       },
       15_000,
     );
@@ -359,7 +513,9 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     if (gate === 'login' || !resp.ok) {
       throw new Error(
         gate === 'login'
-          ? 'Gemini 网页凭证已失效，请重新从 gemini.google.com 获取 __Secure-1PSID / __Secure-1PSIDTS'
+          ? (auth.cookieHeader
+              ? 'Gemini 网页凭证已失效，请重新从 gemini.google.com/app 请求头复制完整 Cookie'
+              : 'Google 拒绝了精简 Cookie（跳转到登录页），请重新复制 gemini.google.com/app 的完整 Cookie 请求头（含 SID / HSID / SSID / APISID / SAPISID / __Secure-1PSID / __Secure-1PSIDTS）')
           : `连接 Gemini 网页失败 (HTTP ${resp.status})`,
       );
     }
@@ -401,6 +557,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
           'X-Same-Domain': '1',
         },
         body: body.toString(),
+        onSetCookies: (sc) => mergeSetCookies(auth, sc),
       },
       timeoutMs,
     );
@@ -451,6 +608,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     choiceId = '',
     model = '',
     text = '',
+    onDelta = null,
   } = {}) {
     const prompt = String(text || '').trim();
     if (!prompt) throw new Error('消息内容不能为空');
@@ -487,12 +645,43 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
       headers['x-goog-ext-525001261-jspb'] = customModelHeader;
     }
 
+    let lastEmittedReply = '';
+    let lastEmittedThoughts = '';
+    const emitProgress = (buf) => {
+      if (typeof onDelta !== 'function') return;
+      const p = extractStreamGenerateReply(buf);
+      const replyAdvanced = p.reply && p.reply.length > lastEmittedReply.length;
+      const thoughtsAdvanced = p.thoughts && p.thoughts.length > lastEmittedThoughts.length;
+      if (!replyAdvanced && !thoughtsAdvanced) return;
+      const delta = replyAdvanced && p.reply.startsWith(lastEmittedReply)
+        ? p.reply.slice(lastEmittedReply.length)
+        : (replyAdvanced ? p.reply : '');
+      const thoughtDelta = thoughtsAdvanced && p.thoughts.startsWith(lastEmittedThoughts)
+        ? p.thoughts.slice(lastEmittedThoughts.length)
+        : (thoughtsAdvanced ? p.thoughts : '');
+      if (replyAdvanced) lastEmittedReply = p.reply;
+      if (thoughtsAdvanced) lastEmittedThoughts = p.thoughts;
+      try {
+        onDelta({
+          conversationId: p.conversationId || conversationId,
+          responseId: p.responseId || responseId,
+          choiceId: p.choiceId || choiceId,
+          reply: lastEmittedReply,
+          delta,
+          thoughts: lastEmittedThoughts,
+          thoughtDelta,
+        });
+      } catch {}
+    };
+
     const resp = await fetchWithTimeout(
       `${GEMINI_STREAM_URL}?${qs.toString()}`,
       {
         method: 'POST',
         headers,
         body: body.toString(),
+        onSetCookies: (sc) => mergeSetCookies(auth, sc),
+        onChunk: emitProgress,
       },
       90_000,
     );

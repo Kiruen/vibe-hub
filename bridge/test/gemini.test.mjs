@@ -20,9 +20,13 @@ test('gemini: parseGeminiCookieInput supports raw Cookie header and explicit fie
   });
   assert.equal(fromHeader.psid, 'psid_1234567890');
   assert.equal(fromHeader.psidts, 'ts_abcdef');
+  assert.equal(
+    fromHeader.cookieHeader,
+    'NID=abc; __Secure-1PSID=psid_1234567890; __Secure-1PSIDTS=ts_abcdef; OTHER=1',
+  );
 
   const fromExplicit = parseGeminiCookieInput({ psid: 'p1', psidts: 't1' });
-  assert.deepEqual(fromExplicit, { psid: 'p1', psidts: 't1' });
+  assert.deepEqual(fromExplicit, { psid: 'p1', psidts: 't1', cookieHeader: '' });
   assert.equal(maskSecretValue('psid_1234567890'), 'psid…7890');
   assert.equal(maskSecretValue('short'), '••••');
 });
