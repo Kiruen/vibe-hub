@@ -538,6 +538,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   ContextUsageData? _contextUsage;
   BranchOrigin? _branchOrigin;
   bool _handoffBannerDismissed = false;
+  bool _hideNonTextItems = false;
   String? _selectedModel; // null = host default
   String? _selectedEffort; // null = host default
   String? _quotedReplyText;
@@ -2839,14 +2840,45 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     final visible = _reading ?? [..._items, ..._queuedItems];
     final latest = visible.lastOrNull;
-    final timeline = <ChatItem>[];
+    final baseTimeline = <ChatItem>[];
     for (final item in visible) {
       final thinking = identical(item, latest) && _status == 'active' && _prompts.isEmpty;
       if (item.kind == 'reasoning' && !thinking) {
         if (item.text.trim().isEmpty) continue;
-        timeline.add(item.isStreaming ? item.copyWith(status: 'completed') : item);
+        baseTimeline.add(item.isStreaming ? item.copyWith(status: 'completed') : item);
       } else {
-        timeline.add(item);
+        baseTimeline.add(item);
+      }
+    }
+    bool isNonText(ChatItem it) => it.kind != 'user' && it.kind != 'assistant';
+    final timeline = <ChatItem>[];
+    final collapsedSummaryById = <String, ({int hiddenCount, String latestLabel})>{};
+    if (!_hideNonTextItems) {
+      timeline.addAll(baseTimeline);
+    } else {
+      final nonTextIndices = <int>[];
+      for (var i = 0; i < baseTimeline.length; i++) {
+        if (isNonText(baseTimeline[i])) nonTextIndices.add(i);
+      }
+      final lastNonTextIndex = nonTextIndices.isNotEmpty ? nonTextIndices.last : -1;
+      final hiddenCount = nonTextIndices.length > 1 ? nonTextIndices.length - 1 : 0;
+      for (var i = 0; i < baseTimeline.length; i++) {
+        final it = baseTimeline[i];
+        if (!isNonText(it)) {
+          timeline.add(it);
+        } else if (i == lastNonTextIndex) {
+          if (hiddenCount > 0) {
+            final rawLatest = (it.title ?? it.text).replaceAll(RegExp(r'\s+'), ' ').trim();
+            final latestLabel = rawLatest.isEmpty
+                ? (it.kind == 'reasoning' ? '思考过程' : '过程记录')
+                : rawLatest;
+            collapsedSummaryById[it.id] = (
+              hiddenCount: hiddenCount,
+              latestLabel: latestLabel,
+            );
+          }
+          timeline.add(it);
+        }
       }
     }
     final branchOrigin = _branchOrigin;
@@ -2967,6 +2999,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           );
         }
         final item = timeline[timeline.length - 1 - revIndex];
+        final collapsedInfo = collapsedSummaryById[item.id];
+        final rowChild = collapsedInfo != null
+            ? _buildCollapsedActivityRow(
+                hiddenCount: collapsedInfo.hiddenCount,
+                latestLabel: collapsedInfo.latestLabel,
+                isActive: item.isStreaming ||
+                    (identical(item, latest) && _status == 'active'),
+              )
+            : _buildItem(item);
         return KeyedSubtree(key: ValueKey(item.id), child: item.id==_highlightedItemId
             ? Container(
                 margin:const EdgeInsets.symmetric(vertical:4),
@@ -2976,7 +3017,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _buildItem(item),
+                    rowChild,
                     if (widget.initialAnchorExcerpt?.isNotEmpty == true)
                       Container(
                         padding: const EdgeInsets.all(12),
@@ -2991,7 +3032,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       ),
                   ],
                 ))
-            : _buildItem(item));
+            : rowChild);
       },
       ),
     ),
@@ -3016,6 +3057,85 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       return '↻ 已切换 · ${m.group(1)} → ${m.group(2)}';
     }
     return '↻ 已切换 · 跨引擎上下文交接';
+  }
+
+  Widget _buildCollapsedActivityRow({
+    required int hiddenCount,
+    required String latestLabel,
+    required bool isActive,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Material(
+        color: const Color(0xFF17171B),
+        borderRadius: BorderRadius.circular(9),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(9),
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _hideNonTextItems = false);
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                color: isActive
+                    ? const Color(0xFF38BDF8).withValues(alpha: 0.45)
+                    : const Color(0xFF2B2B32),
+                width: 0.7,
+              ),
+            ),
+            child: Row(
+              children: [
+                if (isActive)
+                  const Padding(
+                    padding: EdgeInsets.only(right: 6),
+                    child: CodexArcSpinner(size: 11, strokeWidth: 1.6),
+                  )
+                else
+                  const Padding(
+                    padding: EdgeInsets.only(right: 6),
+                    child: Icon(
+                      Icons.unfold_more_rounded,
+                      size: 13.5,
+                      color: Color(0xFF7DD3FC),
+                    ),
+                  ),
+                Text(
+                  '已折叠 $hiddenCount 条 · ',
+                  style: const TextStyle(
+                    color: Color(0xFF7DD3FC),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    '最新：$latestLabel',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFFA1A1AA),
+                      fontSize: 11,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                const Text(
+                  '展开',
+                  style: TextStyle(
+                    color: Color(0xFF71717A),
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _buildItem(ChatItem item) {
@@ -6952,7 +7072,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           ? null
                           : () => _openMentionPicker(),
                       child: SizedBox(
-                        width: 28,
+                        width: 25,
                         height: 32,
                         child: Center(
                           child: Text(
@@ -6969,7 +7089,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       ),
                     ),
                     SizedBox(
-                      width: 28,
+                      width: 25,
                       height: 32,
                       child: NotebookMenu(
                         client: widget.client,
@@ -7021,7 +7141,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 initialAttachments: _pendingAttachments,
                               ),
                       child: const SizedBox(
-                        width: 28,
+                        width: 25,
                         height: 32,
                         child: Icon(
                           Icons.schedule_send_rounded,
@@ -7031,11 +7151,44 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       ),
                     ),
                     GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _hideNonTextItems = !_hideNonTextItems);
+                      },
+                      child: Tooltip(
+                        message: _hideNonTextItems
+                            ? '展开全部过程记录'
+                            : '折叠非文字内容（仅保留最新动静）',
+                        child: Container(
+                          width: 25,
+                          height: 28,
+                          margin: const EdgeInsets.symmetric(vertical: 2),
+                          decoration: _hideNonTextItems
+                              ? BoxDecoration(
+                                  color: const Color(0xFF38BDF8)
+                                      .withValues(alpha: 0.16),
+                                  borderRadius: BorderRadius.circular(8),
+                                )
+                              : null,
+                          child: Icon(
+                            _hideNonTextItems
+                                ? Icons.unfold_more_rounded
+                                : Icons.unfold_less_rounded,
+                            size: 17,
+                            color: _hideNonTextItems
+                                ? const Color(0xFF38BDF8)
+                                : const Color(0xFFA1A1AA),
+                          ),
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
                       onTap: _sending || _restoringDraft
                           ? null
                           : _openComposerToolsSheet,
                       child: const SizedBox(
-                        width: 28,
+                        width: 25,
                         height: 32,
                         child: Tooltip(
                           message: '综合功能',

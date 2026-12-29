@@ -417,4 +417,61 @@ void main() {
     expect(find.text('草稿'), findsNWidgets(2));
     expect(find.text('笔记'), findsOneWidget);
   });
+
+  testWidgets('ChatScreen folds all non-text items into a single latest-activity row', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _FoldTimelineClient();
+    final thread = CodexThread.fromJson({
+      'id': 'fold-thread', 'hostId': 'h1', 'title': 'Fold Test', 'status': 'active',
+    });
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: thread)));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('用户第一句'), findsOneWidget);
+    expect(find.text('AI第一句回复'), findsOneWidget);
+    expect(find.text('older-cmd-1'), findsOneWidget);
+    expect(find.text('older-cmd-2'), findsOneWidget);
+    expect(find.text('latest-cmd-3'), findsWidgets);
+
+    await tester.tap(find.byIcon(Icons.unfold_less_rounded));
+    await tester.pump();
+
+    expect(find.text('用户第一句'), findsOneWidget);
+    expect(find.text('AI第一句回复'), findsOneWidget);
+    expect(find.text('older-cmd-1'), findsNothing);
+    expect(find.text('older-cmd-2'), findsNothing);
+    expect(find.text('已折叠 2 条 · '), findsOneWidget);
+    expect(find.text('最新：latest-cmd-3'), findsOneWidget);
+
+    await tester.tap(find.text('已折叠 2 条 · '));
+    await tester.pump();
+
+    expect(find.text('older-cmd-1'), findsOneWidget);
+    expect(find.text('older-cmd-2'), findsOneWidget);
+    expect(find.text('已折叠 2 条 · '), findsNothing);
+  });
+}
+
+class _FoldTimelineClient extends _OnlineStubClient {
+  @override
+  Future<ThreadSnapshotData> subscribeThread(String hostId, String threadId) async {
+    return ThreadSnapshotData(
+      hostId: 'h1',
+      threadId: 'fold-thread',
+      title: 'Fold Test',
+      cwd: '',
+      projectId: null,
+      status: 'active',
+      more: false,
+      before: null,
+      items: [
+        ChatItem(id: 'u1', kind: 'user', status: 'completed', text: '用户第一句'),
+        ChatItem(id: 't1', kind: 'tool', status: 'completed', title: 'older-cmd-1', text: 'out1'),
+        ChatItem(id: 'a1', kind: 'assistant', status: 'completed', text: 'AI第一句回复'),
+        ChatItem(id: 't2', kind: 'tool', status: 'completed', title: 'older-cmd-2', text: 'out2'),
+        ChatItem(id: 't3', kind: 'tool', status: 'streaming', title: 'latest-cmd-3', text: 'running'),
+      ],
+    );
+  }
 }
