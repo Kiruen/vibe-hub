@@ -5129,7 +5129,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final ctx = _contextUsage;
     final showHandoffHint = ctx != null &&
         !_handoffBannerDismissed &&
-        (ctx.used >= 120000 || ctx.percent >= 70);
+        _isOverContextThreshold(ctx);
+    final ctxColor = ctx != null ? _contextColorFor(ctx) : const Color(0xFF34D399);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -5140,16 +5141,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             child: Container(
               padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
               decoration: BoxDecoration(
-                color: (ctx.percent >= 85
-                        ? const Color(0xFF3B1519)
-                        : const Color(0xFF2B2110))
-                    .withValues(alpha: 0.92),
+                color: ctxColor.withValues(alpha: 0.14),
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
-                  color: (ctx.percent >= 85
-                          ? const Color(0xFFF87171)
-                          : const Color(0xFFFBBF24))
-                      .withValues(alpha: 0.4),
+                  color: ctxColor.withValues(alpha: 0.42),
                   width: 0.7,
                 ),
               ),
@@ -5158,9 +5153,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   Icon(
                     Icons.swap_horiz_rounded,
                     size: 13.5,
-                    color: ctx.percent >= 85
-                        ? const Color(0xFFFCA5A5)
-                        : const Color(0xFFFDE68A),
+                    color: ctxColor,
                   ),
                   const SizedBox(width: 6),
                   Expanded(
@@ -5169,9 +5162,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: ctx.percent >= 85
-                            ? const Color(0xFFFECACA)
-                            : const Color(0xFFFDE68A),
+                        color: ctxColor,
                         fontSize: 11,
                         fontWeight: FontWeight.w500,
                       ),
@@ -5488,6 +5479,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 child: _ContextUsageRing(
                                   ratio: _contextUsage!.ratio,
                                   percent: _contextUsage!.percent,
+                                  color: _contextColorFor(_contextUsage!),
                                 ),
                               ),
                             ),
@@ -5584,11 +5576,30 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return '$n';
   }
 
+  static const int _contextThresholdTokens = 120000;
+  static const int _contextThresholdPercent = 70;
+
+  bool _isOverContextThreshold(ContextUsageData ctx) =>
+      ctx.used >= _contextThresholdTokens ||
+      ctx.percent >= _contextThresholdPercent;
+
+  Color _contextColorFor(ContextUsageData ctx) {
+    if (ctx.percent >= 85 || (ctx.limit > 0 && ctx.used >= ctx.limit * 0.85)) {
+      return const Color(0xFFF87171); // red: critical
+    }
+    if (_isOverContextThreshold(ctx)) {
+      return const Color(0xFFF59E0B); // amber-orange: at/over threshold
+    }
+    if (ctx.used >= _contextThresholdTokens * 0.8 ||
+        ctx.percent >= _contextThresholdPercent * 0.8) {
+      return const Color(0xFFFBBF24); // yellow: approaching threshold
+    }
+    return const Color(0xFF34D399); // green: healthy
+  }
+
   void _openContextUsageSheet(ContextUsageData ctx) {
     _unfocus();
-    final color = ctx.percent >= 80
-        ? const Color(0xFFF87171)
-        : (ctx.percent >= 60 ? const Color(0xFFFBBF24) : const Color(0xFF34D399));
+    final color = _contextColorFor(ctx);
     Widget row(String label, String value) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 5),
           child: Row(
@@ -5631,7 +5642,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               const SizedBox(height: 14),
               Row(
                 children: [
-                  _ContextUsageRing(ratio: ctx.ratio, percent: ctx.percent, size: 28),
+                  _ContextUsageRing(
+                    ratio: ctx.ratio,
+                    percent: ctx.percent,
+                    color: color,
+                    size: 28,
+                  ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Column(
@@ -5718,19 +5734,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 class _ContextUsageRing extends StatelessWidget {
   final double ratio;
   final int percent;
+  final Color color;
   final double size;
 
   const _ContextUsageRing({
     required this.ratio,
     required this.percent,
+    required this.color,
     this.size = 18,
   });
 
   @override
   Widget build(BuildContext context) {
-    final color = percent >= 80
-        ? const Color(0xFFF87171)
-        : (percent >= 60 ? const Color(0xFFFBBF24) : const Color(0xFF34D399));
     return SizedBox(
       width: size,
       height: size,
