@@ -411,11 +411,12 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.text('Text Draft Thread'), findsOneWidget);
-    expect(find.text('Image Draft Thread'), findsOneWidget);
-    expect(find.text('Clean Thread'), findsOneWidget);
-    expect(find.text('草稿'), findsNWidgets(2));
-    expect(find.text('笔记'), findsOneWidget);
+    // Pinned threads from today render in both 置顶 and 今天 sections.
+    expect(find.text('Text Draft Thread'), findsNWidgets(2));
+    expect(find.text('Image Draft Thread'), findsNWidgets(2));
+    expect(find.text('Clean Thread'), findsNWidgets(2));
+    expect(find.text('草稿'), findsNWidgets(4));
+    expect(find.text('笔记'), findsNWidgets(2));
   });
 
   testWidgets('ChatScreen folds all non-text items into a single latest-activity row', (tester) async {
