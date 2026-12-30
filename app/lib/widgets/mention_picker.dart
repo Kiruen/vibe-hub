@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/codex_client.dart';
+import 'meta_sheets.dart';
 
 class MentionItem {
   final String kind; // thread, chatgpt, dir, file, skill, project
@@ -841,7 +842,7 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
                                   borderRadius: BorderRadius.circular(4),
                                 ),
                                 child: Text(
-                                  '#$tag',
+                                  formatTagLabel(tag),
                                   style: const TextStyle(
                                       color: Color(0xFFA5B4FC), fontSize: 10),
                                 ),

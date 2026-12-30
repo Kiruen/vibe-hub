@@ -14,6 +14,7 @@ import '../jarvis/controls.dart';
 import 'stats_screen.dart';
 import '../services/floating_ball_service.dart';
 import '../services/attachment_drafts.dart';
+import '../services/chat_history_store.dart';
 import '../services/draft_clipboard.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
@@ -550,6 +551,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final Set<String> _collapsedFoldBlocks = <String>{};
   String? _selectedModel; // null = host default
   String? _selectedEffort; // null = host default
+  bool _userOverrodeModel = false;
+  bool _wasHostOnline = false;
   String? _quotedReplyText;
   String? _quotedReplyAuthor;
   bool _isRouteCurrent = true;
@@ -661,8 +664,50 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         .setThreadHideNonTextItems(_activeHostId, id, _draftHideNonTextItems);
   }
 
+  void _syncModelFromSnapshot(ThreadSnapshotData snap) {
+    if (_isDraft || _userOverrodeModel) return;
+    if (snap.provider?.isNotEmpty == true) {
+      _selectedProvider = snap.provider!;
+    }
+    if (snap.model?.isNotEmpty == true) {
+      _selectedModel = snap.model;
+    }
+    if (snap.reasoningEffort?.isNotEmpty == true) {
+      _selectedEffort = snap.reasoningEffort;
+    }
+  }
+
+  void _archiveHistory(Iterable<ChatItem> items, {bool immediate = false}) {
+    if (_isDraft || _threadId.isEmpty) return;
+    final host = widget.client.hosts[_activeHostId];
+    final projectName = host?.projects
+        .where((p) => p.id == _codexThread.projectId)
+        .firstOrNull
+        ?.name;
+    ChatHistoryStore.shared.recordThread(
+      hostId: _activeHostId,
+      hostLabel: widget.client.hostShortLabel(_activeHostId),
+      threadId: _threadId,
+      title: _title.isNotEmpty ? _title : _codexThread.title,
+      projectId: _codexThread.projectId,
+      projectName: projectName,
+      provider: _selectedProvider,
+      model: _selectedModel,
+      cwd: _codexThread.cwd,
+      items: items,
+      immediate: immediate,
+    );
+  }
+
   void _onClientMetaChanged() {
     if (!mounted) return;
+    final onlineNow =
+        widget.client.transportForHost(_activeHostId) != ActiveTransport.disconnected;
+    final justCameOnline = onlineNow && !_wasHostOnline;
+    _wasHostOnline = onlineNow;
+    if (justCameOnline && !_isDraft && _threadId.isNotEmpty) {
+      unawaited(_silentResync());
+    }
     final id = _threadMetaId;
     if (id.isEmpty) return;
     final next =
@@ -703,6 +748,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _activeSince = _epochToDateTime(widget.thread.activeSince);
     }
     _lastSyncedHideNonText = _hideNonTextItems;
+    _wasHostOnline =
+        widget.client.transportForHost(_activeHostId) != ActiveTransport.disconnected;
     widget.client.addListener(_onClientMetaChanged);
     widget.client.addThreadEventListener(_onThreadEvent);
     widget.client.addGeminiDeltaListener(_onGeminiDelta);
@@ -1020,6 +1067,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _activeSince = null;
       }
       mergeItems(_items, snap.items);
+      _syncModelFromSnapshot(snap);
       _queuedItems = pendingQueueItems(_items, _queuedItems);
       _prompts
         ..clear()
@@ -1029,6 +1077,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _beforeOrdinal = snap.before;
       }
     });
+    _archiveHistory(_items);
   }
 
   @override
@@ -1042,6 +1091,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     widget.client.removeThreadEventListener(_onThreadEvent);
     widget.client.removeGeminiDeltaListener(_onGeminiDelta);
     if (_threadId.isNotEmpty) {
+      ChatHistoryStore.shared.flushThread(_activeHostId, _threadId);
       final fb = FloatingBallService.of(widget.client);
       if (fb.activeChatKey == '$_activeHostId::$_threadId') {
         fb.activeChatKey = null;
@@ -1270,20 +1320,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _autoApproveCommands = snap.autoApproveCommands;
         if (snap.contextUsage != null) _contextUsage = snap.contextUsage;
         if (snap.forkedFrom != null) _branchOrigin = snap.forkedFrom;
-        if (_selectedModel == null &&
-            _selectedEffort == null &&
-            _selectedProvider == 'codex' &&
-            (snap.provider?.isNotEmpty == true || snap.model?.isNotEmpty == true)) {
-          if (snap.provider != null && snap.provider!.isNotEmpty) {
-            _selectedProvider = snap.provider!;
-          }
-          if (snap.model != null && snap.model!.isNotEmpty) {
-            _selectedModel = snap.model;
-          }
-          if (snap.reasoningEffort != null && snap.reasoningEffort!.isNotEmpty) {
-            _selectedEffort = snap.reasoningEffort;
-          }
-        }
+        _syncModelFromSnapshot(snap);
         _items
           ..clear()
           ..addAll(snap.items);
@@ -1295,6 +1332,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _loading = false;
         _error = null;
       });
+      _archiveHistory(_items);
       if (!_initialAnchorHandled && widget.initialAnchorId != null) {
         _initialAnchorHandled=true;
         if (await _openAnchor(snap.items)) return;
@@ -1400,14 +1438,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final thoughts = (delta['thoughts'] ?? '').toString();
     if (reply.isEmpty && thoughts.isEmpty) return;
     final streamId = 'gem-stream-$messageId';
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     setState(() {
       final idx = _items.indexWhere((e) => e.id == streamId);
+      final prevTs = idx >= 0 ? _items[idx].createdAt : 0;
       final updated = ChatItem(
         id: streamId,
         kind: 'assistant',
         text: reply,
         detail: thoughts.isNotEmpty ? thoughts : null,
         status: 'streaming',
+        createdAt: prevTs > 0 ? prevTs : nowSec,
       );
       if (idx >= 0) {
         _items[idx] = updated;
@@ -1509,6 +1550,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         mergeItems(_items, [incoming]);
         _queuedItems = pendingQueueItems(_items, _queuedItems);
       });
+      _archiveHistory([incoming]);
       return;
     }
 
@@ -1517,12 +1559,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final delta = (event['delta'] ?? '').toString();
       final itemKind = (event['itemKind'] ?? 'assistant').toString();
       if (itemId.isEmpty || delta.isEmpty || !mounted) return;
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       setState(() {
         final idx = _items.indexWhere((e) => e.id == itemId);
         if (idx >= 0) {
           _items[idx] = _items[idx].copyWith(
             text: _items[idx].text + delta,
             status: 'streaming',
+            createdAt: _items[idx].createdAt > 0 ? _items[idx].createdAt : nowSec,
           );
         } else {
           _items.add(ChatItem(
@@ -1530,6 +1574,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             kind: itemKind,
             text: delta,
             status: 'streaming',
+            createdAt: nowSec,
           ));
         }
       });
@@ -4041,7 +4086,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               )
             else if (item.text.trim().isNotEmpty)
               Padding(
-                padding: const EdgeInsets.only(top: 5),
+                padding: const EdgeInsets.only(top: 3),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -4050,7 +4095,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       tooltip: '复制',
                       onTap: () => _copyText(item.text),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 4),
                     _msgMicroBtn(
                       icon: Icons.format_quote_rounded,
                       tooltip: '引用回复',
@@ -4063,7 +4108,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         _focusNode.requestFocus();
                       },
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 4),
                     _msgMicroBtn(
                       icon: Icons.refresh_rounded,
                       tooltip: '重试上一条提问',
@@ -4088,7 +4133,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         }
                       },
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 4),
                     _msgMicroBtn(
                       icon: Icons.more_horiz_rounded,
                       tooltip: '更多',
@@ -4100,7 +4145,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         _formatItemTime(item.createdAt),
                         style: const TextStyle(
                           color: Color(0xFF71717A),
-                          fontSize: 10.5,
+                          fontSize: 10,
                         ),
                       ),
                     ],
@@ -4136,12 +4181,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return Tooltip(
       message: tooltip,
       child: InkWell(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(6),
         onTap: onTap,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 34, minHeight: 30),
+          constraints: const BoxConstraints(minWidth: 26, minHeight: 22),
           child: Center(
-            child: Icon(icon, size: 14, color: const Color(0xFF71717A)),
+            child: Icon(icon, size: 12.5, color: const Color(0xFF71717A)),
           ),
         ),
       ),
@@ -6789,6 +6834,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           onPressed: () {
                             HapticFeedback.selectionClick();
                             setState(() {
+                              _userOverrodeModel = false;
                               _selectedModel = null;
                               _selectedEffort = null;
                             });
@@ -6841,6 +6887,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 if (next == syncedEffort) return;
                                 HapticFeedback.selectionClick();
                                 setState(() {
+                                  _userOverrodeModel = true;
                                   _selectedEffort = next;
                                   // Keep embedded-effort model slugs (e.g. gemini-helium-xhigh) in sync with slider!
                                   if (next != null && currentBaseSlug != null) {
@@ -7027,6 +7074,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 onTap: () {
                                   HapticFeedback.selectionClick();
                                   setState(() {
+                                    _userOverrodeModel = false;
                                     if (_isDraft && _selectedProvider == 't3') {
                                       _t3DraftModelProvider = activeTab;
                                     } else if (isMultiProvider || activeTab != 'chatgpt') {
@@ -7121,6 +7169,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   HapticFeedback.selectionClick();
                                   final embedded = extractEmbeddedEffort(slug);
                                   setState(() {
+                                    _userOverrodeModel = true;
                                     if (_isDraft && _selectedProvider == 't3') {
                                       _t3DraftModelProvider = pid;
                                     } else if (isMultiProvider || pid != 'chatgpt') {

@@ -216,7 +216,7 @@ async function resolveLastCompletedTurnIdFromApp(app, threadId) {
   return null;
 }
 
-async function ensureT3Project({ cleanCwd, t3Store, t3Cli, callRpc }) {
+export async function ensureT3Project({ cleanCwd, t3Store, t3Cli, callRpc }) {
   let project = t3Store.projectForDirectory(cleanCwd);
   if (!project && cleanCwd) {
     const newProjectId = randomUUID();

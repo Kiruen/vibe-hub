@@ -70,7 +70,10 @@ void mergeItems(List<ChatItem> items, List<ChatItem> updates) {
   for (final item in incoming.values.toList().reversed) {
     if (byId.containsKey(item.id)) {
       next = items.indexWhere((e) => e.id == item.id);
-      items[next] = item;
+      final prev = items[next];
+      items[next] = (item.createdAt <= 0 && prev.createdAt > 0)
+          ? item.copyWith(createdAt: prev.createdAt)
+          : item;
     } else {
       items.insert(next, item);
     }

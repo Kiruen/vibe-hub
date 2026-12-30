@@ -54,6 +54,7 @@ class _HomeScreenState extends State<HomeScreen> {
   List<Map<String, dynamic>> _cloudChatGptList = [];
   bool _loadingChatGpt = false;
   String? _cloudChatGptError;
+  static const _collapsedSectionsPrefsKey = 'home_collapsed_sections_v1';
   final Set<String> _collapsedSections = {};
 
   String? _newThreadHostId;
@@ -107,7 +108,31 @@ class _HomeScreenState extends State<HomeScreen> {
       } catch (_) {}
     });
     _refreshDraftKeys();
+    _loadCollapsedSections();
     _loadAppVersion();
+  }
+
+  Future<void> _loadCollapsedSections() async {
+    try {
+      final prefs = _draftPrefs ?? await SharedPreferences.getInstance();
+      final saved = prefs.getStringList(_collapsedSectionsPrefsKey);
+      if (saved == null || saved.isEmpty || !mounted) return;
+      setState(() {
+        _collapsedSections
+          ..clear()
+          ..addAll(saved);
+      });
+    } catch (_) {}
+  }
+
+  void _saveCollapsedSections() {
+    final snapshot = _collapsedSections.toList()..sort();
+    unawaited(() async {
+      try {
+        final prefs = _draftPrefs ?? await SharedPreferences.getInstance();
+        await prefs.setStringList(_collapsedSectionsPrefsKey, snapshot);
+      } catch (_) {}
+    }());
   }
 
   Future<void> _loadAppVersion() async {
@@ -312,6 +337,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _selectedHostIds.clear();
           _collapsedSections.clear();
         });
+        _saveCollapsedSections();
         return '首页已更新，显示${_filteredThreads().length}个会话。';
       default:
         return null;
@@ -1657,7 +1683,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       Icon(icon, size: 12, color: accent),
                       const SizedBox(width: 3),
                     ],
-                    Text(icon != null ? tag : '#$tag'),
+                    Text(formatTagLabel(tag)),
                   ],
                 ),
               ),
@@ -2122,6 +2148,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     _collapsedSections.add(section.key);
                   }
                 });
+                _saveCollapsedSections();
               },
               onLongPress: section.projectRef != null
                   ? () => _openProjectActions(section.projectRef!)
@@ -2443,7 +2470,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   const SizedBox(width: 2.5),
                                 ],
                                 Text(
-                                  icon != null ? tag : '#$tag',
+                                  formatTagLabel(tag),
                                   style: TextStyle(
                                     color: accent,
                                     fontSize: 10.5,

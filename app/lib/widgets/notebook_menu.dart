@@ -3,7 +3,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/codex_models.dart';
+import '../screens/chat_history_screen.dart';
 import '../screens/quick_commands_screen.dart';
+import '../services/chat_history_store.dart';
 import '../services/codex_client.dart';
 import '../services/thread_notes.dart';
 import 'attachment_widgets.dart';
@@ -81,6 +83,38 @@ class NotebookMenu extends StatelessWidget {
         } else {
           await onRestore(selection.$1, selection.$2);
         }
+      case 'chat_history':
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => ChatHistoryScreen(client: client, onJump: onJump),
+          ),
+        );
+      case 'current_chat_history':
+        final hid = scope.hostId;
+        final tid = scope.threadId;
+        if (hid != null && tid != null) {
+          final list = await ChatHistoryStore.shared.listThreads(hostId: hid);
+          final found = list.where((t) => t.threadId == tid).firstOrNull;
+          final live = client.allThreads
+              .where((t) => t.hostId == hid && t.id == tid)
+              .firstOrNull;
+          final summary = found ??
+              HistoryThreadSummary(
+                hostId: hid,
+                hostLabel: client.hostShortLabel(hid),
+                threadId: tid,
+                title: live?.title ?? tid,
+                projectId: live?.projectId,
+                cwd: live?.cwd,
+                provider: live?.provider,
+              );
+          if (!context.mounted) return;
+          await Navigator.of(context).push(
+            MaterialPageRoute<bool>(
+              builder: (_) => ChatHistoryDetailScreen(summary: summary),
+            ),
+          );
+        }
       case 'new_note':
         if (await _edit(context, scope) && context.mounted) {
           onChanged?.call();
@@ -148,57 +182,49 @@ class NotebookMenu extends StatelessWidget {
     onSelected: (action) => _select(context, action),
     itemBuilder: (_) {
       final clip = canClip?.call() ?? false;
+      const itemHeight = 34.0;
+      const itemPadding = EdgeInsets.symmetric(horizontal: 14);
+      const itemStyle = TextStyle(fontSize: 13.5);
+      PopupMenuItem<String> item(
+        String value,
+        String label, {
+        bool enabled = true,
+      }) =>
+          PopupMenuItem(
+            value: value,
+            enabled: enabled,
+            height: itemHeight,
+            padding: itemPadding,
+            child: Text(label, style: itemStyle),
+          );
       return [
-        PopupMenuItem(
-          value: 'list_notes',
-          child: Text(scope.isGlobal ? '全部笔记本' : '对话笔记列表'),
-        ),
-        PopupMenuItem(
-          value: 'new_note',
-          child: Text(scope.isGlobal ? '加全局笔记' : '加笔记'),
-        ),
-        if (projectScope != null)
-          const PopupMenuItem(value: 'project_note', child: Text('加项目笔记')),
-        if (scope.hostId != null)
-          const PopupMenuItem(value: 'machine_note', child: Text('加机器笔记')),
-        PopupMenuItem(
-          value: 'draft_note',
+        item('list_notes', scope.isGlobal ? '全部笔记本' : '对话笔记列表'),
+        if (scope.threadId != null && scope.hostId != null)
+          item('current_chat_history', '当前对话历史记录'),
+        item('chat_history', '历史对话记录管理'),
+        item('new_note', scope.isGlobal ? '加全局笔记' : '加笔记'),
+        if (projectScope != null) item('project_note', '加项目笔记'),
+        if (scope.hostId != null) item('machine_note', '加机器笔记'),
+        item(
+          'draft_note',
+          '对话框内容加入到笔记',
           enabled: readDraft().trim().isNotEmpty,
-          child: const Text('对话框内容加入到笔记'),
         ),
-        const PopupMenuDivider(),
-        const PopupMenuItem(
-          value: 'insert_quick_cmd',
-          child: Text('键入快捷指令'),
-        ),
-        PopupMenuItem(
-          value: 'save_quick_cmd',
+        const PopupMenuDivider(height: 6),
+        item('insert_quick_cmd', '键入快捷指令'),
+        item(
+          'save_quick_cmd',
+          '保存为快捷指令',
           enabled: readDraft().trim().isNotEmpty,
-          child: const Text('保存为快捷指令'),
         ),
-        const PopupMenuItem(
-          value: 'manage_quick_cmds',
-          child: Text('快捷指令管理'),
-        ),
+        item('manage_quick_cmds', '快捷指令管理'),
         if (onClip != null) ...[
-          const PopupMenuDivider(),
-          PopupMenuItem(
-            value: 'target',
-            enabled: clip,
-            child: const Text('投送到其他对话'),
-          ),
-          PopupMenuItem(
-            value: 'save',
-            enabled: clip,
-            child: const Text('存入剪贴板'),
-          ),
-          const PopupMenuItem(value: 'list', child: Text('剪贴板列表')),
+          const PopupMenuDivider(height: 6),
+          item('target', '投送到其他对话', enabled: clip),
+          item('save', '存入剪贴板', enabled: clip),
+          item('list', '剪贴板列表'),
         ],
-        if (readDesktopDraft != null)
-          const PopupMenuItem(
-            value: 'desktop_draft',
-            child: Text('查看电脑草稿'),
-          ),
+        if (readDesktopDraft != null) item('desktop_draft', '查看电脑草稿'),
       ];
     },
   );

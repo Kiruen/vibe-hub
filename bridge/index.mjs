@@ -21,7 +21,7 @@ import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
 import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
-import { isCodexThreadLocked, resolveCodexTakeover } from './codex_takeover.mjs';
+import { cleanWindowsPath, ensureT3Project, isCodexThreadLocked, resolveCodexTakeover } from './codex_takeover.mjs';
 import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from './desktop_drafts.mjs';
 import { readT3DesktopDraft } from './t3_drafts.mjs';
 import { callT3Rpc, dispatchT3Command, sendT3Attachments } from './providers/t3_attachments.mjs';
@@ -1700,6 +1700,10 @@ app.on('notification', (method, params) => {
       }
     }
     if (item) {
+      const prevLive = output.get(threadId)?.get(item.id);
+      if (!item.createdAt) {
+        item = { ...item, createdAt: prevLive?.createdAt || Math.floor(Date.now() / 1000) };
+      }
       bufferItem(threadId, item);
       emitThreadEvent(threadId, { kind: 'item', item });
       if (method === 'item/completed') {
@@ -1744,7 +1748,9 @@ app.on('notification', (method, params) => {
       kind,
       text: '',
       status: 'streaming',
+      createdAt: Math.floor(Date.now() / 1000),
     };
+    if (!item.createdAt) item.createdAt = Math.floor(Date.now() / 1000);
     const delta = boundDelta(item.text, params.delta);
     if (!delta) return;
     item.text += delta;
@@ -3687,8 +3693,19 @@ async function handleRequest(method, params, source, clientWs) {
     if (!rawUserText && !uploads.length) {
       throw new Error('消息不能为空');
     }
-    const project = startT3 ? t3Store.projectForDirectory(params.cwd) : null;
-    if (startT3 && !project) throw new Error('请选一个已在 T3 中打开的项目');
+    let project = null;
+    if (startT3) {
+      const cleanCwd = cleanWindowsPath(params.cwd);
+      project = t3Store.projectForDirectory(cleanCwd || params.cwd);
+      if (!project) {
+        project = await ensureT3Project({
+          cleanCwd: cleanCwd || String(params.cwd || '').trim(),
+          t3Store,
+          t3Cli,
+          callRpc: callT3Rpc,
+        });
+      }
+    }
     // Allow T3 drafts to freely override the project's default model/provider/effort.
     if (startT3 && params?.model && String(params.model).trim()) {
       const reqModel = String(params.model).trim();

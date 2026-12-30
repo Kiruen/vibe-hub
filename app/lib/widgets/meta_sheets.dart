@@ -47,6 +47,21 @@ Color reviewTagColor(String tag) {
   }
 }
 
+final _emojiTagRe = RegExp(
+  r'[\u2600-\u27BF\u2B50\u2B55\u231A-\u23FF\u2934-\u2935\u3030\u303D\u3297\u3299\u{1F000}-\u{1FAFF}]',
+  unicode: true,
+);
+
+/// Formats a tag label for display without prepending `#` to review/icon or emoji tags.
+String formatTagLabel(String tag) {
+  final trimmed = tag.trim();
+  if (trimmed.isEmpty) return '';
+  if (reviewTagIcon(trimmed) != null || _emojiTagRe.hasMatch(trimmed)) {
+    return trimmed;
+  }
+  return '#$trimmed';
+}
+
 IconData? reviewTagIcon(String tag) {
   switch (tag) {
     case '满意':
@@ -365,7 +380,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                         ),
                       ),
                       child: Text(
-                        '#$tag',
+                        formatTagLabel(tag),
                         style: TextStyle(
                           color: selected
                               ? const Color(0xFFE0E7FF)
@@ -392,7 +407,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                               borderRadius: BorderRadius.circular(99),
                             ),
                             child: Text(
-                              '#$tag ×',
+                              '${formatTagLabel(tag)} ×',
                               style: const TextStyle(
                                 color: Color(0xFFE0E7FF),
                                 fontSize: 12,
@@ -438,7 +453,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                                   builder: (dctx) => AlertDialog(
                                     backgroundColor: const Color(0xFF1C1C1F),
                                     title: const Text('删除自定义标签', style: TextStyle(color: Colors.white, fontSize: 16)),
-                                    content: Text('确认永久删除标签「#$tag」？', style: const TextStyle(color: Color(0xFFD4D4D8))),
+                                    content: Text('确认永久删除标签「${formatTagLabel(tag)}」？', style: const TextStyle(color: Color(0xFFD4D4D8))),
                                     actions: [
                                       TextButton(
                                         onPressed: () => Navigator.pop(dctx, false),
@@ -468,7 +483,7 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
                                   ),
                                 ),
                                 child: Text(
-                                  '#$tag',
+                                  formatTagLabel(tag),
                                   style: const TextStyle(
                                     color: Color(0xFFD4D4D8),
                                     fontSize: 11.5,
