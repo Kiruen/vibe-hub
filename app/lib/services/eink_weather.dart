@@ -307,9 +307,45 @@ class EinkWeatherService {
     return data;
   }
 
+  static final RegExp _cjkRe = RegExp(r'[\u4e00-\u9fff]');
+
   static Future<List<EinkWeatherSearchResult>> searchCity(String query) async {
     final q = query.trim();
     if (q.isEmpty) return const [];
+    final isCjk = _cjkRe.hasMatch(q);
+    final out = <EinkWeatherSearchResult>[];
+    final seen = <String>{};
+
+    void addUnique(EinkWeatherSearchResult r) {
+      final key = '${(r.lat * 100).round()}:${(r.lon * 100).round()}';
+      if (seen.add(key)) out.add(r);
+    }
+
+    if (isCjk) {
+      for (final r in await _searchNominatim(q)) {
+        addUnique(r);
+      }
+      if (out.isEmpty) {
+        for (final r in await _searchOpenMeteo(q)) {
+          addUnique(r);
+        }
+      }
+    } else {
+      for (final r in await _searchOpenMeteo(q)) {
+        addUnique(r);
+      }
+      if (out.length < 2) {
+        for (final r in await _searchNominatim(q)) {
+          addUnique(r);
+        }
+      }
+    }
+    return out;
+  }
+
+  static Future<List<EinkWeatherSearchResult>> _searchOpenMeteo(
+    String q,
+  ) async {
     final uri = Uri.https(
       'geocoding-api.open-meteo.com',
       '/v1/search',
@@ -346,19 +382,89 @@ class EinkWeatherService {
     return out;
   }
 
+  static Future<List<EinkWeatherSearchResult>> _searchNominatim(
+    String q,
+  ) async {
+    final uri = Uri.https(
+      'nominatim.openstreetmap.org',
+      '/search',
+      <String, String>{
+        'q': q,
+        'format': 'json',
+        'addressdetails': '1',
+        'limit': '6',
+        'accept-language': 'zh-CN',
+      },
+    );
+    final body = await _getJsonAny(
+      uri,
+      headers: const <String, String>{
+        'User-Agent': 'VibeHub-EinkWeather/1.0',
+      },
+    );
+    if (body is! List) return const [];
+    final out = <EinkWeatherSearchResult>[];
+    for (final item in body) {
+      if (item is! Map) continue;
+      final lat = double.tryParse(item['lat']?.toString() ?? '');
+      final lon = double.tryParse(item['lon']?.toString() ?? '');
+      if (lat == null || lon == null) continue;
+      final name = item['name']?.toString().trim() ?? '';
+      final addr = item['address'] is Map ? item['address'] as Map : const {};
+      final rawParts = <String>[];
+      void pushUnique(dynamic v) {
+        final s = v?.toString().trim() ?? '';
+        if (s.isNotEmpty && !rawParts.contains(s)) {
+          rawParts.add(s);
+        }
+      }
+
+      if (name.isNotEmpty) pushUnique(name);
+      final display = item['display_name']?.toString() ?? '';
+      for (final seg in display.split(',')) {
+        pushUnique(seg);
+        if (rawParts.length >= 4) break;
+      }
+      if (rawParts.isEmpty) {
+        pushUnique(addr['city']);
+        pushUnique(addr['county']);
+        pushUnique(addr['state']);
+        pushUnique(addr['country']);
+      }
+      if (rawParts.isEmpty) continue;
+      out.add(
+        EinkWeatherSearchResult(
+          label: rawParts.join(' · '),
+          displayName: rawParts.first,
+          lat: lat,
+          lon: lon,
+        ),
+      );
+    }
+    return out;
+  }
+
   static Future<Map<String, dynamic>?> _getJson(Uri uri) async {
+    final decoded = await _getJsonAny(uri);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  static Future<dynamic> _getJsonAny(
+    Uri uri, {
+    Map<String, String>? headers,
+  }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
       final req = await client.getUrl(uri).timeout(const Duration(seconds: 6));
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      headers?.forEach(req.headers.set);
       final resp = await req.close().timeout(const Duration(seconds: 6));
       if (resp.statusCode != 200) return null;
       final text = await resp
           .transform(utf8.decoder)
           .join()
           .timeout(const Duration(seconds: 6));
-      final decoded = jsonDecode(text);
-      return decoded is Map<String, dynamic> ? decoded : null;
+      return jsonDecode(text);
     } catch (_) {
       return null;
     } finally {
