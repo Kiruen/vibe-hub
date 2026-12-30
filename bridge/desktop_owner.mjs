@@ -122,6 +122,33 @@ export async function startDesktopQueue(home, params, connect = connectDesktopOw
   }
 }
 
+export async function interruptDesktopTurn(home, threadId, turnHint, connect = connectDesktopOwner) {
+  const endpoint = readDesktopOwner(home);
+  if (!endpoint) return null;
+  let client;
+  try {
+    client = await connect(endpoint);
+  } catch {
+    return null;
+  }
+  try {
+    let turnId = endpoint.activeTurns[threadId];
+    if (!turnId) {
+      const { thread } = await client.call('thread/read', { threadId, includeTurns: true });
+      if (thread?.status?.type !== 'active') return null;
+      turnId = thread.turns?.findLast(turn => turn.status === 'inProgress')?.id;
+    }
+    if (!turnId || (turnHint && turnHint !== turnId)) return null;
+    await client.call('turn/interrupt', { threadId, turnId }, 10000);
+    return turnId;
+  } catch (error) {
+    if (gone(error)) return null;
+    throw error;
+  } finally {
+    client.close();
+  }
+}
+
 export async function steerDesktop(home, submission, turnHint, connect = connectDesktopOwner) {
   const endpoint = readDesktopOwner(home);
   if (!endpoint) return null;

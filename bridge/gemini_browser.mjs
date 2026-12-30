@@ -90,6 +90,7 @@ export function createGeminiBrowser({ home, port, isLoopback }) {
   }
 
   function fetchInBrowser(url, init, timeoutMs) {
+    init.signal?.throwIfAborted();
     const connection = activeSocket;
     if (connection?.readyState !== 1 || init.browserGeneration !== generation) {
       throw new Error('请在主机打开 Gemini 专用浏览器，并刷新 Gemini 聊天页');
@@ -103,10 +104,18 @@ export function createGeminiBrowser({ home, port, isLoopback }) {
       const finish = (error, result) => {
         clearTimeout(timer);
         requests.delete(id);
+        init.signal?.removeEventListener('abort', abort);
         if (error) reject(error);
         else resolve(result);
       };
+      const abort = () => {
+        if (connection.readyState === 1) {
+          connection.send(JSON.stringify({ id, type: 'cancel' }));
+        }
+        finish(init.signal.reason);
+      };
       const timer = setTimeout(() => finish(new Error('Gemini 浏览器请求超时')), timeoutMs + 1000);
+      init.signal?.addEventListener('abort', abort, { once: true });
       requests.set(id, {
         connection, finish, body: () => body,
         append(chunk) {

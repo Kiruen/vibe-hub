@@ -3472,8 +3472,17 @@ class CodexClient extends ChangeNotifier {
     }
   }
 
-  Future<void> interruptThread(String hostId, String threadId) async {
-    await request(hostId, 'thread.interrupt', {'threadId': threadId});
+  Future<Map<String, dynamic>> interruptThread(
+    String hostId,
+    String threadId, {
+    bool terminate = false,
+    String? webMessageId,
+  }) {
+    return request(hostId, 'thread.interrupt', {
+      if (threadId.isNotEmpty) 'threadId': threadId,
+      if (webMessageId != null) 'webMessageId': webMessageId,
+      'action': terminate ? 'stop' : 'pause',
+    });
   }
 
   Future<Map<String, dynamic>> rollbackThread(

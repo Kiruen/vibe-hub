@@ -188,6 +188,7 @@ test('t3_store listQueuedRuns picks running run as activeRunId, not newer queued
     ALTER TABLE orchestration_v2_projection_runs ADD COLUMN ordinal INTEGER;
     ALTER TABLE orchestration_v2_projection_runs ADD COLUMN provider TEXT;
     ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT;
+    ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN run_id TEXT;
   `);
   const store = createT3Store(dir);
   try {
@@ -211,6 +212,28 @@ test('t3_store listQueuedRuns picks running run as activeRunId, not newer queued
     assert.equal(q.canSteer, true);
     assert.equal(q.canStart, false);
     assert.equal(q.canCancel, true);
+
+    db.prepare(`
+      UPDATE orchestration_v2_projection_runs
+      SET status = 'interrupted', completed_at = ? WHERE run_id = 'run-30'
+    `).run(t2);
+    db.prepare(`
+      UPDATE orchestration_v2_projection_runs
+      SET status = 'cancelled', completed_at = ? WHERE run_id = 'run-32'
+    `).run(t2);
+    db.prepare(`
+      INSERT INTO orchestration_v2_projection_turn_items
+      VALUES ('tool-30', 't-q', 'command_execution', 'running', 1, ?, '{}', 'run-30')
+    `).run(t2);
+    const paused = store.readThread('t3:t-q');
+    assert.equal(paused.status, 'paused');
+    assert.equal(paused.activeSince, null);
+    assert.equal(store.listThreads()[0].status, 'paused');
+    assert.equal(store.listQueuedRuns('t3:t-q').canStart, true);
+
+    db.exec("UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE run_id = 'run-31'");
+    assert.equal(store.readThread('t3:t-q').status, 'active');
+    assert.equal(store.listThreads()[0].status, 'active');
   } finally {
     store.close();
     cleanup();

@@ -453,6 +453,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
         maxHeaderSize: 131072,
         headers,
         timeout: timeoutMs,
+        signal: init.signal,
       }, (res) => {
         const status = res.statusCode || 0;
         const setCookies = Array.isArray(res.headers['set-cookie']) ? res.headers['set-cookie'] : [];
@@ -516,7 +517,8 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), timeoutMs);
       try {
-        const resp = await fetchImpl(url, { ...init, signal: ac.signal });
+        const signal = init.signal ? AbortSignal.any([ac.signal, init.signal]) : ac.signal;
+        const resp = await fetchImpl(url, { ...init, signal });
         if (typeof init?.onSetCookies === 'function') {
           const sc = resp.headers?.getSetCookie?.() || [];
           if (sc.length > 0) {
@@ -680,10 +682,12 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
     model = '',
     text = '',
     onDelta = null,
+    signal,
   } = {}) {
     const prompt = String(text || '').trim();
     if (!prompt) throw new Error('消息内容不能为空');
     const { auth, session } = await fetchSessionParams(false);
+    signal?.throwIfAborted();
     reqCounter += 100000;
     const qs = new URLSearchParams({
       ...(session.bl ? { bl: session.bl } : {}),
@@ -712,6 +716,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
       headers['x-goog-ext-525001261-jspb'] = customModelHeader;
     } else if (model && model !== DEFAULT_MODEL.slug) {
       const catalog = await loadModelCatalog();
+      signal?.throwIfAborted();
       const selected = catalog?.get(LEGACY_MODELS[model] || model);
       if (!selected) throw new Error('当前 Gemini 网页账号没有这个模型，请刷新模型列表或选择 Gemini 自动');
       const sessionId = randomUUID().toUpperCase();
@@ -745,7 +750,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
       const p = extractStreamGenerateReply(buf);
       const replyAdvanced = p.reply && p.reply.length > lastEmittedReply.length;
       const thoughtsAdvanced = p.thoughts && p.thoughts.length > lastEmittedThoughts.length;
-      if (!replyAdvanced && !thoughtsAdvanced) return;
+      if (!replyAdvanced && !thoughtsAdvanced && !p.conversationId) return;
       const delta = replyAdvanced && p.reply.startsWith(lastEmittedReply)
         ? p.reply.slice(lastEmittedReply.length)
         : (replyAdvanced ? p.reply : '');
@@ -776,10 +781,12 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
         body: body.toString(),
         onSetCookies: (sc) => mergeSetCookies(auth, sc),
         onChunk: emitProgress,
+        signal,
       },
       90_000,
     );
     const raw = await resp.text();
+    signal?.throwIfAborted();
     const gate = isChallengeOrLoginHtml(raw, resp.url || '');
     if (gate === 'challenge') {
       throw new Error('Gemini 网页触发人机验证/异常流量检查，请在浏览器手动打开 gemini.google.com 完成后重试');

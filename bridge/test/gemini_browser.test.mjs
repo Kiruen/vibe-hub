@@ -52,6 +52,19 @@ test('Gemini browser requires an extension and pairing, then relays streamed tex
     client.send(JSON.stringify({ id: outgoing.id, status: 200 }));
     assert.equal(await (await response).text(), 'Gemini Neon');
     assert.equal(chunks[0], 'Gemini');
+
+    const abort = new AbortController();
+    const start = once(client, 'message');
+    const pending = browser.fetchInBrowser('https://gemini.google.com/app', {
+      browserGeneration: browser.generation(),
+      signal: abort.signal,
+    }, 3000);
+    const active = JSON.parse((await start)[0]);
+    const cancel = once(client, 'message');
+    abort.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.deepEqual(JSON.parse((await cancel)[0]), { id: active.id, type: 'cancel' });
+    assert.equal(browser.status().browserConnected, true);
   } finally {
     client?.terminate();
     await new Promise((resolve) => server.close(resolve));

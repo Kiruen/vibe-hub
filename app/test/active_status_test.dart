@@ -84,6 +84,45 @@ class _PausedQueueClient extends _OnlineStubClient {
   }
 }
 
+class _TurnActionClient extends _OnlineStubClient {
+  String status = 'active';
+  final actions = <String>[];
+  final messages = <String>[];
+
+  @override
+  Future<ThreadSnapshotData> subscribeThread(String hostId, String threadId) async =>
+      ThreadSnapshotData(
+        hostId: hostId, threadId: threadId, title: 'Test', cwd: '',
+        projectId: null, status: status, more: false, before: null, items: const [],
+      );
+
+  @override
+  Future<Map<String, dynamic>> request(
+    String hostId, String method, Map<String, dynamic> params, {
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    if (method != 'thread.interrupt') return {};
+    final action = params['action'] as String;
+    actions.add(action);
+    status = action == 'pause' ? 'paused' : 'stopped';
+    return {'status': status};
+  }
+
+  @override
+  Future<Map<String, dynamic>> sendMessage(
+    String hostId, String threadId, String text, {
+    List<PendingAttachment> attachments = const [],
+    String? provider,
+    String? model,
+    String? effort,
+    String? messageId,
+  }) async {
+    messages.add(text);
+    status = 'active';
+    return {'delivery': 'started'};
+  }
+}
+
 class _DesktopDraftClient extends _OnlineStubClient {
   final draftRequests = <(String, String)>[];
   String? text = '电脑上还没发出的内容';
@@ -121,6 +160,49 @@ class _T3QueuedAttachmentClient extends _OnlineStubClient {
 }
 
 void main() {
+  testWidgets('composer pauses with a draft, continues, and confirms termination', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _TurnActionClient();
+    final thread = CodexThread.fromJson({
+      'id': 't3:turn-actions', 'hostId': 'h1', 'title': 'Test', 'status': 'active',
+    });
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(client: client, thread: thread)));
+    await tester.pump(const Duration(milliseconds: 400));
+    final composer = find.byType(TextField);
+    const draft = '保留这条补充';
+    await tester.enterText(composer, draft);
+    await tester.pump();
+
+    final pause = find.byIcon(Icons.pause_rounded);
+    final resume = find.byIcon(Icons.play_arrow_rounded);
+    await tester.tap(pause);
+    await tester.pump();
+    expect(client.actions, ['pause']);
+    expect(tester.widget<TextField>(composer).controller!.text, draft);
+    expect(client.messages, isEmpty);
+
+    await tester.tap(resume);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(client.messages, [draft]);
+
+    await tester.longPress(pause);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('终止本轮'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final dialog = find.byType(AlertDialog);
+    expect(find.descendant(of: dialog, matching: find.text('终止本轮？')), findsOneWidget);
+    expect(client.actions, ['pause']);
+    await tester.tap(find.descendant(of: dialog, matching: find.text('终止本轮')));
+    await tester.pumpAndSettle();
+    expect(client.actions, ['pause', 'stop']);
+    expect(pause, findsNothing);
+    expect(resume, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    client.dispose();
+  });
+
   testWidgets('composer shows a zoomable draft image and keeps queued T3 messages visible', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final client = _T3QueuedAttachmentClient();

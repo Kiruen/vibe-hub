@@ -328,7 +328,7 @@ export function createChatGptModule(codexHome) {
     }
   }
 
-  async function sendDirectMessage({ conversationId, parentMessageId, model, thinkingEffort, text }) {
+  async function sendDirectMessage({ conversationId, parentMessageId, model, thinkingEffort, text, signal }) {
     const token = readToken();
     if (!token) throw new Error('当前主机未登录 ChatGPT 账号');
     const msgId = randomUUID();
@@ -356,7 +356,7 @@ export function createChatGptModule(codexHome) {
         'User-Agent': 'CodexDesktop/1.0',
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(90_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(90_000)]) : AbortSignal.timeout(90_000),
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
@@ -368,15 +368,19 @@ export function createChatGptModule(codexHome) {
     if (reader) {
       const chunks = [];
       let total = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxSseBytes) {
-          await reader.cancel().catch(() => {});
-          break;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxSseBytes) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(Buffer.from(value));
         }
-        chunks.push(Buffer.from(value));
+      } catch (error) {
+        if (!signal?.aborted) throw error;
       }
       raw = Buffer.concat(chunks).toString('utf8');
     } else {

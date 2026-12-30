@@ -689,12 +689,16 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                               const CodexArcSpinner(size: 13, strokeWidth: 1.7),
                               const SizedBox(width: 6),
                             ],
-                            const Expanded(
+                            Expanded(
                               child: Text(
-                                '会话详情',
+                                switch (status) {
+                                  'paused' => '会话详情 · 已暂停',
+                                  'stopped' => '会话详情 · 已终止',
+                                  _ => '会话详情',
+                                },
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
+                                style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
                               ),
                             ),
                           ],

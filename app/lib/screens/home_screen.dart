@@ -2404,6 +2404,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final isActive = !isShadowedNative &&
         thread.isActive &&
         c.transportForHost(thread.hostId) != ActiveTransport.disconnected;
+    final isPaused = !isShadowedNative && thread.status == 'paused';
+    final isStopped = !isShadowedNative && thread.status == 'stopped';
 
     return InkWell(
       borderRadius: BorderRadius.circular(14),
@@ -2623,12 +2625,16 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
-            if (isActive || !c.exactTime) ...[
+            if (isActive || isPaused || isStopped || !c.exactTime) ...[
               const SizedBox(width: 10),
               Padding(
                 padding: const EdgeInsets.only(top: 2),
                 child: isActive
                     ? _microHostBadge('运行中', const Color(0xFFFBBF24))
+                    : isPaused
+                    ? _microHostBadge('已暂停', const Color(0xFFFCD77A))
+                    : isStopped
+                    ? _microHostBadge('已终止', const Color(0xFFA1A1AA))
                     : Text(
                         relTime,
                         style: const TextStyle(

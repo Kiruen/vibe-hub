@@ -638,6 +638,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _hasMore = false;
   int? _beforeOrdinal;
   String _status = 'idle';
+  bool _interrupting = false;
+  bool get _isPaused => _status == 'paused';
+  bool get _isRunning => _status == 'active';
+  String get _taskStatusLabel => switch (_status) {
+        'active' => '运行中',
+        'paused' => '已暂停',
+        'stopped' => '已终止',
+        'archived' => '已归档',
+        _ => _isDraft ? '新会话' : '空闲',
+      };
+
+  bool get _hasComposerContent => _inputCtrl.text.trim().isNotEmpty ||
+      _pendingAttachments.isNotEmpty ||
+      _pendingMentions.isNotEmpty ||
+      _pendingQuotes.isNotEmpty;
   String _title = '';
   String? _error;
   bool _showScrollDown = false;
@@ -676,7 +691,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _removeQuote(DraftQuote quote) {
-    if (_sending || _restoringDraft) return;
+    if (_sending || _restoringDraft || _interrupting) return;
     setState(() => _pendingQuotes.remove(quote));
     _flushDraft();
   }
@@ -1701,6 +1716,69 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _scrollToLatest();
   }
 
+  void _beginGeminiTurn(String messageId) {
+    if (!mounted) return;
+    setState(() {
+      _activeGeminiMessageId = messageId;
+      _status = 'active';
+      _activeSince = DateTime.now();
+    });
+  }
+
+  void _applyGeminiResult(
+      Map<String, dynamic> response, String messageId, String prompt) {
+    if (!mounted) return;
+    final streamId = 'gem-stream-$messageId';
+    final status = response['status'];
+    final interrupted = status == 'paused' || status == 'stopped';
+    final conversationId = (response['conversationId'] ?? '').toString();
+    final reply = (response['reply'] ?? '').toString();
+    final thoughts = (response['thoughts'] ?? '').toString();
+    if (!interrupted && _geminiConvId == null &&
+        conversationId.isEmpty && reply.isEmpty) {
+      throw Exception('未收到 Gemini 网页版回复，请检查登录状态');
+    }
+    setState(() {
+      if (conversationId.isNotEmpty) {
+        _geminiConvId = conversationId;
+      }
+      if (response['responseId']?.toString().isNotEmpty == true) {
+        _geminiResponseId = response['responseId'].toString();
+      }
+      if (response['choiceId']?.toString().isNotEmpty == true) {
+        _geminiChoiceId = response['choiceId'].toString();
+      }
+      _status = interrupted ? status as String : 'idle';
+      _activeSince = null;
+      if ((_title.isEmpty || _title == '新对话' || _title == '新 Gemini 对话') &&
+          prompt.isNotEmpty) {
+        _title = prompt.runes.length > 36
+            ? '${String.fromCharCodes(prompt.runes.take(36))}…'
+            : prompt;
+      }
+      final index = _items.indexWhere((item) => item.id == streamId);
+      if (reply.isNotEmpty || thoughts.isNotEmpty || !interrupted) {
+        final item = ChatItem(
+          id: streamId,
+          kind: 'assistant',
+          text: reply.isEmpty && !interrupted ? '（Gemini 未返回文本内容）' : reply,
+          detail: thoughts.isEmpty ? null : thoughts,
+          status: interrupted ? 'interrupted' : 'completed',
+          createdAt: index >= 0 ? _items[index].createdAt : 0,
+        );
+        if (index < 0) {
+          _items.add(item);
+        } else {
+          _items[index] = item;
+        }
+      } else if (index >= 0) {
+        _items[index] = _items[index].copyWith(status: 'interrupted');
+      }
+    });
+    if (_geminiConvId != null) _flushDraftHideNonText();
+    _scrollToLatest();
+  }
+
   void _onThreadEvent(
       String hostId, String threadId, Map<String, dynamic> event) {
     if (!mounted || hostId != _activeHostId || _threadId.isEmpty || threadId != _threadId) return;
@@ -2280,8 +2358,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       unawaited(widget.client
           .recordModelUsage(_selectedProvider, _selectedModel, _selectedEffort));
       if (_geminiConvId != null) {
-        _activeGeminiMessageId = messageId;
-        final streamId = 'gem-stream-$messageId';
+        _beginGeminiTurn(messageId);
         Map<String, dynamic> gRes;
         try {
           gRes = await widget.client.sendGeminiDirect(
@@ -2296,27 +2373,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         } finally {
           _activeGeminiMessageId = null;
         }
-        final reply = (gRes['reply'] ?? '').toString();
-        final thoughts = (gRes['thoughts'] ?? '').toString();
-        _geminiConvId = (gRes['conversationId'] ?? _geminiConvId)?.toString();
-        _geminiResponseId = (gRes['responseId'] ?? '')?.toString();
-        _geminiChoiceId = (gRes['choiceId'] ?? '')?.toString();
-        if (mounted) {
-          setState(() {
-            _status = 'idle';
-            _items.removeWhere((e) => e.id == streamId);
-            _items.add(ChatItem(
-              id: 'gem-a-${DateTime.now().microsecondsSinceEpoch}',
-              kind: 'assistant',
-              text: reply.isEmpty ? '（Gemini 未返回文本内容）' : reply,
-              detail: thoughts.isNotEmpty ? thoughts : null,
-              status: 'completed',
-            ));
-          });
-          _scrollToLatest();
-        }
+        _applyGeminiResult(gRes, messageId, rawText);
       } else if (_isDraft) {
-        if (_isGeminiDraft) _activeGeminiMessageId = messageId;
+        if (_isGeminiDraft) _beginGeminiTurn(messageId);
         Map<String, dynamic> res;
         try {
           res = _isChatGptDraft
@@ -2354,37 +2413,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           if (_isGeminiDraft) _activeGeminiMessageId = null;
         }
         if (_isGeminiDraft) {
-          final streamId = 'gem-stream-$messageId';
-          final convId = (res['conversationId'] ?? '').toString();
-          final reply = (res['reply'] ?? '').toString();
-          final thoughts = (res['thoughts'] ?? '').toString();
-          if (convId.isEmpty && reply.isEmpty) {
-            throw Exception('未收到 Gemini 网页版回复，请检查 Cookie 凭据');
-          }
-          _geminiConvId = convId.isNotEmpty ? convId : 'pending';
-          _geminiResponseId = (res['responseId'] ?? '').toString();
-          _geminiChoiceId = (res['choiceId'] ?? '').toString();
-          _flushDraftHideNonText();
-          if (mounted) {
-            setState(() {
-              _status = 'idle';
-              _items.removeWhere((e) => e.id == streamId);
-              if ((_title.isEmpty || _title == '新对话' || _title == '新 Gemini 对话') &&
-                  rawText.isNotEmpty) {
-                _title = rawText.runes.length > 36
-                    ? '${String.fromCharCodes(rawText.runes.take(36))}…'
-                    : rawText;
-              }
-              _items.add(ChatItem(
-                id: 'gem-a-${DateTime.now().microsecondsSinceEpoch}',
-                kind: 'assistant',
-                text: reply.isEmpty ? '（Gemini 未返回文本内容）' : reply,
-                detail: thoughts.isNotEmpty ? thoughts : null,
-                status: 'completed',
-              ));
-            });
-            _scrollToLatest();
-          }
+          _applyGeminiResult(res, messageId, rawText);
         } else {
         final newId = (res['threadId'] ?? '').toString();
         final targetHost = _activeHostId;
@@ -2516,41 +2545,86 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _sending = false;
+        if (_isGeminiDraft && _isRunning) {
+          _status = 'idle';
+          _activeSince = null;
+        }
         _items.removeWhere((item) => item.id == localId || item.id == 'gem-stream-$messageId');
         _error = e.toString().replaceFirst('Exception: ', '');
       });
     }
   }
 
-  Future<void> _interrupt() async {
-    HapticFeedback.mediumImpact();
-    if (_threadId.isNotEmpty) {
-      try {
-        await widget.client.interruptThread(_activeHostId, _threadId);
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                  '停止失败 (${e.toString().replaceFirst("Exception: ", "")})',
-                  style: const TextStyle(color: Color(0xFFFEE2E2))),
-              backgroundColor: const Color(0xFF3B1A1F),
-            ),
-          );
-        }
-        return;
-      }
+  Future<void> _interrupt({bool terminate = false}) async {
+    final wasPaused = _isPaused;
+    if (_interrupting || !(_isRunning || terminate && wasPaused) || _isReadOnlyDuplicate) return;
+    final host = _activeHostId;
+    final thread = _threadId;
+    final webMessage = _activeGeminiMessageId;
+    final pausedWeb = wasPaused && _isGeminiDraft && webMessage == null;
+    if (thread.isEmpty && webMessage == null && !pausedWeb) return;
+    if (terminate) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('终止本轮？'),
+          content: const Text('已收到的回复和草稿会保留。之后可以在原会话发起新一轮。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('终止本轮')),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true || _interrupting ||
+          (wasPaused ? !_isPaused : !_isRunning) ||
+          host != _activeHostId || thread != _threadId ||
+          webMessage != _activeGeminiMessageId) return;
     }
-    if (mounted) {
-      setState(() {
-        _status = 'idle';
-        _sending = false;
-        for (int i = 0; i < _items.length; i++) {
-          if (_items[i].isStreaming) {
-            _items[i] = _items[i].copyWith(status: 'completed');
+    HapticFeedback.mediumImpact();
+    if (pausedWeb) {
+      setState(() => _status = 'stopped');
+      return;
+    }
+    setState(() => _interrupting = true);
+    try {
+      final result = await widget.client.interruptThread(
+        host, thread, terminate: terminate, webMessageId: webMessage,
+      );
+      if (!mounted || host != _activeHostId || thread != _threadId) return;
+      final status = result['status'];
+      if (status == 'paused' || status == 'stopped') {
+        setState(() {
+          _status = status as String;
+          _activeSince = null;
+          for (var i = 0; i < _items.length; i++) {
+            if (_items[i].isStreaming) {
+              _items[i] = _items[i].copyWith(status: 'interrupted');
+            }
           }
-        }
-      });
+        });
+      } else if (thread.isNotEmpty) {
+        await _silentResync();
+      }
+    } catch (error) {
+      if (mounted) {
+        final action = terminate ? '终止' : '暂停';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('${action}失败（${error.toString().replaceFirst('Exception: ', '')}）'),
+        ));
+      }
+    } finally {
+      if (mounted) setState(() => _interrupting = false);
+    }
+  }
+
+  Future<void> _continuePaused() async {
+    if (!_isPaused || _interrupting || _sending || _startingQueuedItem) return;
+    if (_hasComposerContent) {
+      await _send();
+    } else if (_queueCanStart && _queuedItems.isNotEmpty) {
+      await _continueQueue(_queuedItems.first);
+    } else {
+      await _send('继续');
     }
   }
 
@@ -6120,14 +6194,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildTaskStatusButton(ActiveTransport transport, int? rtt) {
-    final running = _status == 'active';
+    final running = _isRunning;
+    final interrupted = _isPaused || _status == 'stopped';
     final online = transport != ActiveTransport.disconnected;
     final color = running
         ? const Color(0xFF5EEAD4)
-        : online ? const Color(0xFF6EE7B7) : const Color(0xFFA1A1AA);
-    final label = running ? _activeElapsed ?? '运行中' : _connectionLabel(transport, rtt);
+        : _isPaused
+            ? const Color(0xFFFBBF24)
+            : online && !interrupted ? const Color(0xFF6EE7B7) : const Color(0xFFA1A1AA);
+    final label = interrupted ? _taskStatusLabel : _connectionLabel(transport, rtt);
     return Tooltip(
-      message: running ? '任务信息 · 正在运行' : '任务信息 · ${online ? '当前空闲' : '主机离线'}',
+      message: '任务信息 · $_taskStatusLabel',
       child: TextButton(
         onPressed: _openRunningTasksSheet,
         style: TextButton.styleFrom(
@@ -6143,6 +6220,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           children: [
             if (running)
               const CodexArcSpinner(size: 12, strokeWidth: 1.6)
+            else if (interrupted)
+              Icon(_isPaused ? Icons.pause_rounded : Icons.stop_rounded,
+                  size: 13, color: color)
             else
               Container(
                 width: 9,
@@ -6177,7 +6257,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildRunningTasksSheet(BuildContext ctx) {
-    final isActive = _status == 'active';
+    final isActive = _isRunning;
     final client = widget.client;
     final transport = client.transportForHost(_activeHostId);
     final connection = _connectionLabel(transport, client.rttForHost(_activeHostId));
@@ -6307,7 +6387,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      isActive ? '任务信息 · 运行中' : '任务信息 · ${_isDraft ? '新会话' : '空闲'}',
+                      '任务信息 · $_taskStatusLabel',
                       maxLines: 1,
                       softWrap: false,
                       overflow: TextOverflow.ellipsis,
@@ -6357,6 +6437,47 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 child: ListView(
                   shrinkWrap: true,
                   children: [
+                    if ((isActive || _isPaused) && !_isReadOnlyDuplicate)
+                      Wrap(
+                        spacing: 6,
+                        children: [
+                          if (isActive) ...[
+                            TextButton.icon(
+                              onPressed: _interrupting ? null : () {
+                                Navigator.pop(ctx);
+                                unawaited(_interrupt());
+                              },
+                              icon: const Icon(Icons.pause_rounded, size: 17),
+                              label: const Text('暂停'),
+                            ),
+                            if (_hasComposerContent)
+                              TextButton.icon(
+                                onPressed: _sending || _interrupting ? null : () {
+                                  Navigator.pop(ctx);
+                                  unawaited(_send());
+                                },
+                                icon: const Icon(Icons.send_rounded, size: 17),
+                                label: const Text('发送补充'),
+                              ),
+                          ] else
+                            TextButton.icon(
+                              onPressed: _sending || _interrupting || _startingQueuedItem ? null : () {
+                                Navigator.pop(ctx);
+                                unawaited(_continuePaused());
+                              },
+                              icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                              label: const Text('继续'),
+                            ),
+                          TextButton.icon(
+                            onPressed: _interrupting ? null : () {
+                              Navigator.pop(ctx);
+                              unawaited(_interrupt(terminate: true));
+                            },
+                            icon: const Icon(Icons.stop_rounded, size: 17),
+                            label: const Text('终止本轮'),
+                          ),
+                        ],
+                      ),
                     const SizedBox(height: 6),
                     Row(
                       children: [
@@ -7738,10 +7859,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildComposer() {
-    final canSend = _inputCtrl.text.trim().isNotEmpty ||
-        _pendingAttachments.isNotEmpty ||
-        _pendingMentions.isNotEmpty ||
-        _pendingQuotes.isNotEmpty;
+    final canSend = _hasComposerContent;
     final hostObj = widget.client.hosts[_activeHostId];
     final hostDefaultEffort = hostObj?.defaultReasoningEffort ?? '';
     final hasCustomModel = _selectedModel != null ||
@@ -8278,18 +8396,42 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               color: Color(0xFFFBBF24), size: 17),
                         ),
                       )
-                    else if (_status == 'active' && !canSend)
-                      GestureDetector(
-                        onTap: _interrupt,
-                        child: Container(
-                          width: 34,
-                          height: 34,
-                          decoration: const BoxDecoration(
-                            color: Colors.white,
-                            shape: BoxShape.circle,
+                    else if (_isRunning || _isPaused)
+                      Tooltip(
+                        message: _isPaused ? '继续' : '暂停 · 长按打开任务操作',
+                        triggerMode: TooltipTriggerMode.manual,
+                        child: Semantics(
+                          button: true,
+                          label: _isPaused ? '继续' : '暂停',
+                          child: GestureDetector(
+                            onTap: _interrupting ||
+                                    (_isPaused && (_sending || _startingQueuedItem))
+                                ? null
+                                : _isPaused
+                                    ? _continuePaused
+                                    : () => _interrupt(),
+                            onLongPress: _openRunningTasksSheet,
+                            child: Container(
+                              width: 34,
+                              height: 34,
+                              decoration: BoxDecoration(
+                                color: _isPaused
+                                    ? const Color(0xFFFCD77A)
+                                    : Colors.white,
+                                shape: BoxShape.circle,
+                              ),
+                              child: _interrupting || (_isPaused && (_sending || _startingQueuedItem))
+                                  ? const Padding(
+                                      padding: EdgeInsets.all(9),
+                                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                                    )
+                                  : Icon(
+                                      _isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
+                                      color: Colors.black,
+                                      size: 20,
+                                    ),
+                            ),
                           ),
-                          child: const Icon(Icons.stop_rounded,
-                              color: Colors.black, size: 19),
                         ),
                       )
                     else if (!canSend)

@@ -2,6 +2,7 @@ import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isInterruptedTurn } from './turn_status.mjs';
 import { createCursorStore } from './history_lag.mjs';
 import { classifyUserMessage, cleanAssistantMessage } from './message_stats.mjs';
 import { sanitizeAssistantText, stripContextHandoff } from './providers/handoff.mjs';
@@ -73,6 +74,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let db = null;
   let listStmt = null;
   let activeRunsStmt = null;
+  let lastExecutedRunStmt = null;
   let nativeThreadsStmt = null;
   let findByNativeIdStmt = null;
   let threadStmt = null;
@@ -161,17 +163,34 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         LIMIT 500
       `);
       // Keep the partial-index predicate and exclude idle subagents from active work.
+      const runColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_runs)').all().map((c) => c.name));
+      const itemColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_turn_items)').all().map((c) => c.name));
+      lastExecutedRunStmt = db.prepare(`
+        SELECT run_id, status, completed_at
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ? AND status <> 'queued'
+          ${runColumns.has('payload_json') ? "AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)" : ''}
+        ORDER BY (completed_at IS NULL) DESC, completed_at DESC,
+                 ${runColumns.has('ordinal') ? 'ordinal' : 'requested_at'} DESC, run_id DESC
+        LIMIT 1
+      `);
       activeRunsStmt = db.prepare(`
         SELECT thread_id, requested_at AS started_at
         FROM orchestration_v2_projection_runs
         WHERE completed_at IS NULL
           AND status IN ('preparing', 'running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
+          AND status <> 'queued'
         UNION ALL
         SELECT thread_id, COALESCE(json_extract(payload_json, '$.startedAt'), updated_at) AS started_at
         FROM orchestration_v2_projection_turn_items
         WHERE type IN ('command_execution', 'dynamic_tool', 'subagent')
           AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
           AND status IN ('preparing', 'running', 'queued', 'starting', 'in_progress', 'waiting', 'pending')
+          ${itemColumns.has('run_id') ? `AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs r
+            WHERE r.run_id = orchestration_v2_projection_turn_items.run_id
+              AND r.status IN ('interrupted', 'cancelled', 'rolled_back')
+          )` : ''}
       `);
       threadStmt = db.prepare(`
         SELECT
@@ -225,6 +244,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       db = null;
       listStmt = null;
       activeRunsStmt = null;
+      lastExecutedRunStmt = null;
       nativeThreadsStmt = null;
       findByNativeIdStmt = null;
       threadStmt = null;
@@ -312,6 +332,15 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
+  function readTurnStatus(rawId, isActive) {
+    const last = lastExecutedRunStmt.get(rawId);
+    return {
+      runId: last?.run_id ?? null,
+      runStatus: last?.status ?? null,
+      status: isActive ? 'active' : isInterruptedTurn(last?.status) ? 'paused' : 'idle',
+    };
+  }
+
   function listThreads() {
     const version = getDbVersion();
     if (version && version === cachedListVersion) return cachedList;
@@ -365,7 +394,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           defaultProvider: String(r.default_provider || 'antigravity'),
           pinned: Boolean(r.pinned_at),
           ...(forkedFrom ? { forkedFrom } : {}),
-          status: isActive ? 'active' : 'idle',
+          ...readTurnStatus(rawId, isActive),
           activeSince: activeSince > 0 ? activeSince : null,
           createdAt: toEpochSec(r.created_at),
           updatedAt: Math.max(toEpochSec(r.activity_at), activeSince),
@@ -749,7 +778,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         reasoningEffort,
         ...(forkedFrom ? { forkedFrom } : {}),
         ...(contextUsage ? { contextUsage } : {}),
-        status: isActive ? 'active' : 'idle',
+        ...readTurnStatus(rawId, isActive),
         activeSince: activeSince > 0 ? activeSince : null,
         items,
         prompts: [],

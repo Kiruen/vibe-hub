@@ -18,11 +18,12 @@ import { createGeminiWebModule, GEMINI_WEB_MODELS } from './gemini.mjs';
 import { createGeminiBrowser } from './gemini_browser.mjs';
 import { createHarnessRegistry } from './harness_registry.mjs';
 import { createT3Store } from './t3_store.mjs';
+import { isInterruptedTurn, requestedTurnStatus } from './turn_status.mjs';
 import { activityDay, estimateContextUsage, readRolloutContext, readRolloutUsage } from './activity_usage.mjs';
 import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
-import { readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
+import { interruptDesktopTurn, readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
 import { cleanWindowsPath, ensureT3Project, isCodexThreadLocked, resolveCodexTakeover } from './codex_takeover.mjs';
 import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from './desktop_drafts.mjs';
 import { readT3DesktopDraft } from './t3_drafts.mjs';
@@ -160,11 +161,11 @@ function readCodexDefaults() {
 }
 const threadLastProvider = new Map(); // threadId -> 'codex' | 'antigravity'
 const pendingAgyQueue = new Map(); // threadId -> Array<queued send payload>
-const agyActiveTurnToken = new Map(); // threadId -> { suppressed: boolean }
+const agyActiveTurnToken = new Map(); // threadId -> active CLI turn
 const agySteerRunners = new Map(); // threadId -> (entry) => void
 function listOverlayQueuedItems(threadId) {
   const queue = pendingAgyQueue.get(threadId) || [];
-  const running = isAnyCliRunning(threadId);
+  const running = isAnyCliRunning(threadId) && !turnControls.get(threadId)?.overlay;
   return {
     items: queue.map((q) => ({
       id: `queue-${q.id}`,
@@ -184,12 +185,37 @@ function listOverlayQueuedItems(threadId) {
 }
 const threadProviderOverlays = new Map(); // threadId -> ChatItem[]
 const threadOverlayMeta = new Map(); // threadId -> { title, preview, cwd, createdAt, updatedAt, provider }
+const turnControls = new Map();
+const pendingInterrupts = new Set();
+const webTurns = new Map();
+
+async function runWebTurn(messageId, send, onDelta = () => {}) {
+  const controller = new AbortController();
+  const operation = { controller, status: 'active', partial: {} };
+  webTurns.set(messageId, operation);
+  try {
+    const result = await send(controller.signal, (delta) => {
+      if (controller.signal.aborted) return;
+      operation.partial = delta;
+      onDelta(delta);
+    });
+    return controller.signal.aborted ? { ...result, status: operation.status } : result;
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    return { ...operation.partial, status: operation.status };
+  } finally {
+    webTurns.delete(messageId);
+  }
+}
 const overlayStorePath = join(codexHome, 'antigravity-overlays.json');
 
 function loadPersistedOverlays() {
   try {
     if (!existsSync(overlayStorePath)) return;
     const raw = JSON.parse(readFileSync(overlayStorePath, 'utf8'));
+    for (const [id, control] of Object.entries(raw?.turnControls ?? {})) {
+      if (control?.status === 'paused' || control?.status === 'stopped') turnControls.set(id, control);
+    }
     if (raw?.overlays && typeof raw.overlays === 'object') {
       for (const [tid, list] of Object.entries(raw.overlays)) {
         if (Array.isArray(list) && list.length) {
@@ -238,7 +264,9 @@ function persistOverlaysNow() {
     }
     mkdirSync(codexHome, { recursive: true });
     const tmpPath = `${overlayStorePath}.${process.pid}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify({ overlays: overlaysObj, meta: metaObj }));
+    writeFileSync(tmpPath, JSON.stringify({
+      overlays: overlaysObj, meta: metaObj, turnControls: Object.fromEntries(turnControls),
+    }));
     renameSync(tmpPath, overlayStorePath);
   } catch {}
 }
@@ -481,7 +509,6 @@ const latestTurnTsStmt = history.prepare(
 const latestTurn = history.prepare(
   'SELECT turn_id, status, error_json, started_at, completed_at FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1',
 );
-const activeRows = history.prepare("SELECT DISTINCT thread_id FROM thread_turns WHERE status = 'inProgress'");
 const itemFilter = visibleItemTypes.map(() => '?').join(',');
 const pageStatement = history.prepare(
   'SELECT item_json, rollout_ordinal FROM thread_items WHERE thread_id = ? AND rollout_ordinal < ? ' +
@@ -731,13 +758,39 @@ function recentlyStarted(turn) {
   return !seconds || Date.now() / 1000 - seconds < 8 * 60 * 60;
 }
 
+function getNativeThreadStatus(threadId, last = latestTurn.get(threadId), liveLag) {
+  const control = turnControls.get(threadId);
+  const current = activeTurns.get(threadId);
+  if (current && current !== control?.turnId) return 'active';
+  const interrupted = requestedTurnStatus(control, last?.turn_id, last?.status);
+  if (interrupted) return interrupted;
+  if (current || isAnyCliRunning(threadId) || recentlyStarted(last) ||
+      (liveLag ?? isLiveLagging(historyLagInfo(threadId)))) return 'active';
+  if (isCliOverlayProvider(threadLastProvider.get(threadId))) return 'idle';
+  return isInterruptedTurn(last?.status) ? 'paused' : 'idle';
+}
+
+function getT3ThreadStatus(threadId, thread) {
+  return requestedTurnStatus(turnControls.get(threadId), thread?.runId, thread?.runStatus) ||
+    (isAnyCliRunning(threadId) ? 'active' : thread?.status || 'idle');
+}
+
 function isThreadActive(threadId) {
-  return (
-    activeTurns.has(threadId) ||
-    recentlyStarted(latestTurn.get(threadId)) ||
-    isAnyCliRunning(threadId) ||
-    isLiveLagging(historyLagInfo(threadId))
-  );
+  return getNativeThreadStatus(threadId) === 'active';
+}
+
+function publishTurnStatus(threadId, status) {
+  const sub = subscriptions.get(threadId);
+  if (sub) sub.status = status;
+  emitThreadEvent(threadId, { kind: 'status', status });
+  scheduleCatalog();
+}
+
+function recordTurnControl(threadId, control) {
+  turnControls.delete(threadId);
+  turnControls.set(threadId, control);
+  if (turnControls.size > 500) turnControls.delete(turnControls.keys().next().value);
+  persistOverlaysSoon();
 }
 
 function threadTitle(row) {
@@ -747,7 +800,7 @@ function threadTitle(row) {
 function buildCatalog() {
   refreshProjects();
   const projects = projectData.map(({ roots, ...entry }) => entry);
-  const eligibleActive = new Set(activeRows.all().map((e) => e.thread_id).filter(isThreadActive));
+  const laggingActive = new Set();
   const rows = catalogRows.all();
   // 历史库落后的线程（见 history_lag.mjs）不会出现在 activeRows 里，靠 state 库的实时写入时间判断运行中
   const nowSec = Date.now() / 1000;
@@ -755,7 +808,7 @@ function buildCatalog() {
     if (row.archived || row.history_mode !== 'paginated') continue;
     const up = toSeconds(row.updated_at_ms) || toSeconds(row.updated_at);
     if (nowSec - up >= LIVE_WINDOW_SECONDS) continue;
-    if (isLiveLagging(historyLagInfo(row.id, row))) eligibleActive.add(row.id);
+    if (isLiveLagging(historyLagInfo(row.id, row))) laggingActive.add(row.id);
   }
   for (const row of rows) freshThreads.delete(row.id);
   rows.push(...freshThreads.values());
@@ -785,9 +838,7 @@ function buildCatalog() {
           pinned: pinnedThreadIds.has(row.id),
           status: row.archived
             ? 'archived'
-            : eligibleActive.has(row.id) || activeTurns.has(row.id) || isAnyCliRunning(row.id)
-              ? 'active'
-              : 'idle',
+            : getNativeThreadStatus(row.id, latestTurn.get(row.id), laggingActive.has(row.id)),
           updatedAt: effectiveUpdated,
           createdAt: row.created_at || ovMeta?.createdAt || effectiveUpdated,
           provider: threadLastProvider.get(row.id) || ovMeta?.provider || 'codex',
@@ -810,7 +861,7 @@ function buildCatalog() {
       cwd: ovMeta.cwd || '',
       projectId: resolveProjectId(fakeRow),
       pinned: pinnedThreadIds.has(tid),
-      status: isAnyCliRunning(tid) ? 'active' : 'idle',
+      status: getNativeThreadStatus(tid, latestTurn.get(tid), false),
       updatedAt: Number(ovMeta.updatedAt) || Math.floor(Date.now() / 1000),
       createdAt: Number(ovMeta.createdAt) || Math.floor(Date.now() / 1000),
       provider: ovMeta.provider || 'antigravity',
@@ -829,7 +880,7 @@ function buildCatalog() {
       if (all.has(t3t.id)) continue;
       const ovMeta = threadOverlayMeta.get(t3t.id);
       const fakeRow = { id: t3t.id, cwd: t3t.cwd, title: t3t.title };
-      const isActive = t3t.status === 'active' || isAnyCliRunning(t3t.id);
+      const status = getT3ThreadStatus(t3t.id, t3t);
       all.set(t3t.id, {
         id: t3t.id,
         nativeThreadIds: t3t.nativeThreadIds,
@@ -840,8 +891,8 @@ function buildCatalog() {
         projectId: resolveProjectId(fakeRow),
         pinned: pinnedThreadIds.has(t3t.id) || Boolean(t3t.pinned),
         ...(t3t.forkedFrom ? { forkedFrom: t3t.forkedFrom } : {}),
-        status: isActive ? 'active' : 'idle',
-        activeSince: isActive ? (t3t.activeSince || null) : null,
+        status,
+        activeSince: status === 'active' ? (t3t.activeSince || null) : null,
         updatedAt: Math.max(t3t.updatedAt, Number(ovMeta?.updatedAt) || 0),
         createdAt: t3t.createdAt,
         provider: t3t.defaultProvider || 'antigravity',
@@ -1582,8 +1633,8 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
         cwd: t3.cwd,
         projectId: resolveProjectId(fakeRow),
         pinned: pinnedThreadIds.has(threadId),
-        status: t3.status === 'active' || isAnyCliRunning(threadId) ? 'active' : 'idle',
-        activeSince: t3.activeSince || null,
+        status: getT3ThreadStatus(threadId, t3),
+        activeSince: getT3ThreadStatus(threadId, t3) === 'active' ? t3.activeSince || null : null,
         autoApproveCommands: autoApproveThreads.has(threadId),
         ...(t3ContextUsage ? { contextUsage: t3ContextUsage } : {}),
         provider: t3.provider || 'antigravity',
@@ -1658,7 +1709,7 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
     .map(([id, p]) => ({ id, method: p.method, params: p.params }));
   const ovMeta = threadOverlayMeta.get(threadId);
   const lastProv = threadLastProvider.get(threadId) || ovMeta?.provider || '';
-  const status = row.archived ? 'archived' : isThreadActive(threadId) ? 'active' : 'idle';
+  const status = row.archived ? 'archived' : getNativeThreadStatus(threadId, lastTurn);
   let activeSince = 0;
   if (status === 'active') {
     const turnStart = lastTurn?.status === 'inProgress' ? toSeconds(lastTurn.started_at) : 0;
@@ -1845,13 +1896,25 @@ app.on('notification', (method, params) => {
         }
       }
     }
-    if (started) activeTurns.set(threadId, turn.id);
-    else activeTurns.delete(threadId);
-    const status = started ? 'active' : 'idle';
-    const sub = subscriptions.get(threadId);
-    if (sub) sub.status = status;
-    emitThreadEvent(threadId, { kind: 'status', status });
-    if (!started && turn?.error?.message) {
+    let status = 'active';
+    if (started) {
+      activeTurns.set(threadId, turn.id);
+      if (turnControls.delete(threadId)) persistOverlaysSoon();
+    } else {
+      activeTurns.delete(threadId);
+      const control = turnControls.get(threadId);
+      if (isInterruptedTurn(turn.status)) {
+        status = control?.turnId === turn.id ? control.status : 'paused';
+        recordTurnControl(threadId, {
+          status, turnId: turn.id, previousTurnId: latestTurn.get(threadId)?.turn_id,
+        });
+      } else {
+        status = 'idle';
+        if (turnControls.delete(threadId)) persistOverlaysSoon();
+      }
+    }
+    publishTurnStatus(threadId, status);
+    if (!started && status === 'idle' && turn?.error?.message) {
       const errItem = {
         id: `turn-err-${turn.id || Date.now()}`,
         kind: 'system',
@@ -1862,18 +1925,21 @@ app.on('notification', (method, params) => {
       emitThreadEvent(threadId, { kind: 'item', item: errItem });
     }
     if (!started) {
-      releaseAfterTurn(threadId);
-      if (turn?.error?.message) {
-        emitConversationEvent('turn.failed', threadId, {
-          turnId: turn?.id || '',
-          error: String(turn.error.message).trim(),
-          summary: String(turn.error.message).trim().slice(0, 240),
-        });
-      } else {
-        emitConversationEvent('turn.completed', threadId, {
-          turnId: turn?.id || '',
-          summary: '本轮对话已完成',
-        });
+      // Only a finished round releases after-turn actions.
+      if (status === 'idle') {
+        releaseAfterTurn(threadId);
+        if (turn?.error?.message) {
+          emitConversationEvent('turn.failed', threadId, {
+            turnId: turn?.id || '',
+            error: String(turn.error.message).trim(),
+            summary: String(turn.error.message).trim().slice(0, 240),
+          });
+        } else {
+          emitConversationEvent('turn.completed', threadId, {
+            turnId: turn?.id || '',
+            summary: '本轮对话已完成',
+          });
+        }
       }
       setTimeout(() => {
         if (!activeTurns.has(threadId)) output.delete(threadId);
@@ -2737,15 +2803,17 @@ async function handleRequest(method, params, source, clientWs) {
       scheduleCatalog();
       return { threadId, delivery: 'started', runId: target.runId };
     }
+    const interruptedCli = agyActiveTurnToken.get(threadId);
+    if (interruptedCli?.interrupted) await interruptedCli.finished;
     const overlayQueue = pendingAgyQueue.get(threadId);
     if (overlayQueue?.length) {
       const requestedId = String(params?.queueId || '').replace(/^queue-/, '').trim();
       const idx = requestedId ? overlayQueue.findIndex((it) => it.id === requestedId) : 0;
       if (idx < 0) return { threadId, delivery: 'empty' };
-      const [selected] = overlayQueue.splice(idx, 1);
-      if (!overlayQueue.length) pendingAgyQueue.delete(threadId);
       const runner = agySteerRunners.get(threadId);
       if (!runner) return { threadId, delivery: 'waiting' };
+      const [selected] = overlayQueue.splice(idx, 1);
+      if (!overlayQueue.length) pendingAgyQueue.delete(threadId);
       const wasRunning = isAnyCliRunning(threadId);
       if (wasRunning) {
         const prevToken = agyActiveTurnToken.get(threadId);
@@ -2885,7 +2953,7 @@ async function handleRequest(method, params, source, clientWs) {
       title = t3Read?.title || '';
       model = t3Read?.model || '';
       reasoningEffort = t3Read?.reasoningEffort || '';
-      status = t3Read?.status === 'active' || isAnyCliRunning(threadId) ? 'active' : 'idle';
+      status = getT3ThreadStatus(threadId, t3Read);
       contextUsage = t3Read?.contextUsage || null;
       if (!contextUsage) {
         const est = estimateContextUsage(items, { model, source: 't3-estimate' });
@@ -2997,7 +3065,7 @@ async function handleRequest(method, params, source, clientWs) {
       title = threadTitle(row);
       model = (isOvProv ? ovMeta?.model : row.model) || '';
       reasoningEffort = (isOvProv ? ovMeta?.reasoningEffort : row.reasoning_effort) || '';
-      status = row.archived ? 'archived' : isThreadActive(threadId) ? 'active' : 'idle';
+      status = row.archived ? 'archived' : getNativeThreadStatus(threadId);
       const rolloutCtx = row.rollout_path ? readRolloutContext(row.rollout_path) : null;
       contextUsage =
         (!isOvProv && rolloutCtx) ||
@@ -3109,37 +3177,66 @@ async function handleRequest(method, params, source, clientWs) {
     return base;
   }
   if (method === 'thread.interrupt') {
-    const prevToken = agyActiveTurnToken.get(threadId);
-    if (prevToken) prevToken.suppressed = true;
-    pendingAgyQueue.delete(threadId);
-    if (antigravity.interrupt(threadId) || geminiCli.interrupt(threadId)) {
+    const webMessageId = String(params?.webMessageId || '');
+    if (webMessageId) {
+      const operation = webTurns.get(webMessageId);
+      if (!operation) throw new Error('这轮网页对话已结束');
+      operation.status = params?.action === 'stop' ? 'stopped' : 'paused';
+      operation.controller.abort();
+      return { status: operation.status };
+    }
+    if (pendingInterrupts.has(threadId)) throw new Error('正在处理上一次操作');
+    pendingInterrupts.add(threadId);
+    const status = params?.action === 'stop' ? 'stopped' : 'paused';
+    const isT3 = String(threadId || '').startsWith('t3:');
+    const readT3 = () => t3Store.readThread(threadId);
+    const readStatus = () => isT3 ? getT3ThreadStatus(threadId, readT3()) : getNativeThreadStatus(threadId);
+    try {
+      const currentStatus = readStatus();
+      if (currentStatus === 'paused' || currentStatus === 'stopped') {
+        if (status !== 'stopped' || currentStatus === 'stopped') return { threadId, status: currentStatus };
+        const existing = turnControls.get(threadId);
+        const turnId = isT3 ? readT3()?.runId : latestTurn.get(threadId)?.turn_id;
+        recordTurnControl(threadId, { ...existing, turnId: existing?.turnId ?? turnId, status });
+      } else if (antigravity.interrupt(threadId) || geminiCli.interrupt(threadId)) {
+        const token = agyActiveTurnToken.get(threadId);
+        token?.finishInterrupted();
+        recordTurnControl(threadId, {
+          status, overlay: true,
+          previousTurnId: isT3 ? readT3()?.runId : latestTurn.get(threadId)?.turn_id,
+        });
+      } else if (isT3) {
+        const q = t3Store.listQueuedRuns(threadId);
+        if (!q.activeRunId) throw new Error('未找到运行中的 T3 轮次');
+        await dispatchT3Command(t3Cli, {
+          type: 'run.interrupt',
+          commandId: `vh-int-${randomUUID()}`,
+          threadId: String(threadId).slice(3),
+          runId: q.activeRunId,
+        });
+        recordTurnControl(threadId, { status, turnId: q.activeRunId });
+        diagnostics.record('t3.interrupt', { threadId, runId: q.activeRunId });
+      } else {
+        const last = latestTurn.get(threadId);
+        const ownTurn = activeTurns.get(threadId);
+        const knownTurn = recentlyStarted(last) ? last.turn_id : null;
+        const desktopTurn = ownTurn ? null : await interruptDesktopTurn(codexHome, threadId, knownTurn);
+        const turnId = ownTurn || desktopTurn || knownTurn;
+        if (!turnId) throw new Error('未找到运行中的轮次');
+        if (!desktopTurn) {
+          await app.ensure();
+          await app.call('turn/interrupt', { threadId, turnId });
+        }
+        recordTurnControl(threadId, { status, turnId, previousTurnId: last?.turn_id });
+        if (activeTurns.get(threadId) === turnId) activeTurns.delete(threadId);
+      }
+      const confirmed = readStatus();
+      publishTurnStatus(threadId, confirmed);
       emitThreadEvent(threadId, { kind: 'queue.changed' });
-      emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
-      return { threadId, interrupted: true };
+      return { threadId, status: confirmed };
+    } finally {
+      pendingInterrupts.delete(threadId);
     }
-    if (String(threadId || '').startsWith('t3:')) {
-      const q = t3Store.listQueuedRuns(threadId);
-      if (!q.activeRunId) throw new Error('未找到运行中的 T3 轮次');
-      await dispatchT3Command(t3Cli, {
-        type: 'run.interrupt',
-        commandId: `vh-int-${randomUUID()}`,
-        threadId: String(threadId).slice(3),
-        runId: q.activeRunId,
-      });
-      diagnostics.record('t3.interrupt', { threadId, runId: q.activeRunId });
-      scheduleCatalog();
-      return { threadId, interrupted: true, runId: q.activeRunId };
-    }
-    if (isCliOverlayProvider(threadLastProvider.get(threadId))) {
-      emitThreadEvent(threadId, { kind: 'status', status: 'idle' });
-      return { threadId, interrupted: true };
-    }
-    await app.ensure();
-    const last = latestTurn.get(threadId);
-    const turnId = activeTurns.get(threadId) || (recentlyStarted(last) && last.turn_id);
-    if (!turnId) throw new Error('未找到运行中的轮次');
-    await app.call('turn/interrupt', { threadId, turnId });
-    return { threadId, interrupted: true };
   }
   if (method === 'thread.fork' || method === 'thread.forkToProject' || method === 'thread.importBranch') {
     refreshProjects();
@@ -3433,13 +3530,14 @@ async function handleRequest(method, params, source, clientWs) {
     harnessRegistry.validateSend('chatgpt', params);
     const messageId = String(params?.messageId || randomUUID());
     return once(recentMessages, messageId, { method, params }, () =>
-      chatgpt.sendDirectMessage({
+      runWebTurn(messageId, (signal) => chatgpt.sendDirectMessage({
         conversationId: params?.conversationId ? String(params.conversationId) : undefined,
         parentMessageId: params?.parentMessageId ? String(params.parentMessageId) : undefined,
         model: params?.model ? String(params.model) : undefined,
         thinkingEffort: params?.thinkingEffort ? String(params.thinkingEffort) : undefined,
         text: String(params?.text || ''),
-      }));
+        signal,
+      })));
   }
   if (method === 'chatgpt.start') {
     const ws = chatgpt.ensureChatWorkspace();
@@ -3501,30 +3599,9 @@ async function handleRequest(method, params, source, clientWs) {
     if (!convId) throw new Error('缺少 Gemini 对话 ID');
     return gemini.readConversation(convId);
   }
-  if (method === 'gemini.send') {
+  if (method === 'gemini.send' || method === 'gemini.start') {
     harnessRegistry.validateSend('gemini', params);
-    const messageId = String(params?.messageId || randomUUID());
-    const broadcastGeminiDelta = (d) => {
-      const packet = { type: 'gemini.delta', hostId, hostName, messageId, ...d };
-      for (const client of directClients) {
-        try { sendWs(client, packet); } catch {}
-      }
-    };
-    return once(recentMessages, messageId, { method, params }, () =>
-      gemini.sendDirectMessage({
-        conversationId: params?.conversationId ? String(params.conversationId) : undefined,
-        responseId: params?.responseId ? String(params.responseId) : undefined,
-        choiceId: params?.choiceId ? String(params.choiceId) : undefined,
-        model: params?.model ? String(params.model) : undefined,
-        text: String(params?.text || ''),
-        onDelta: broadcastGeminiDelta,
-      }));
-  }
-  if (method === 'gemini.start') {
-    harnessRegistry.validateSend('gemini', params);
-    // True Gemini Web Chat mode — never silently fall back to Antigravity CLI quota!
-    const status = gemini.getStatus();
-    if (!status.configured) {
+    if (method === 'gemini.start' && !gemini.getStatus().configured) {
       throw new Error('请在主机管理面板连接并登录 Gemini 专用浏览器');
     }
     const messageId = String(params?.messageId || randomUUID());
@@ -3535,11 +3612,15 @@ async function handleRequest(method, params, source, clientWs) {
       }
     };
     return once(recentMessages, messageId, { method, params }, () =>
-      gemini.sendDirectMessage({
+      runWebTurn(messageId, (signal, onDelta) => gemini.sendDirectMessage({
+        conversationId: params?.conversationId ? String(params.conversationId) : undefined,
+        responseId: params?.responseId ? String(params.responseId) : undefined,
+        choiceId: params?.choiceId ? String(params.choiceId) : undefined,
         model: params?.model ? String(params.model) : undefined,
         text: String(params?.text || ''),
-        onDelta: broadcastGeminiDelta,
-      }));
+        signal,
+        onDelta,
+      }), broadcastGeminiDelta));
   }
   if (method === 'context.bundle') {
     const bundleRoot = join(codexHome, 'context-bundles');
@@ -4114,6 +4195,8 @@ async function handleRequest(method, params, source, clientWs) {
     };
 
     return once(recentMessages, messageId, { method, params }, async () => {
+    const interruptedCli = agyActiveTurnToken.get(threadId);
+    if (interruptedCli?.interrupted) await interruptedCli.finished;
     if (method === 'thread.send' && threadId && cliProvider.isRunning(threadId)) {
       const parsed = parseUserMessage(params?.text);
       const queue = pendingAgyQueue.get(threadId) || [];
@@ -4224,7 +4307,8 @@ async function handleRequest(method, params, source, clientWs) {
     scheduleCatalog();
 
     const runAgyTurn = ({ text: turnText, model: turnModel, effort: turnEffort, cwd: turnCwd, handoff: turnHandoff }) => {
-      const turnToken = { suppressed: false };
+      if (turnControls.delete(threadId)) persistOverlaysSoon();
+      const turnToken = { suppressed: false, interrupted: false, finishInterrupted };
       agyActiveTurnToken.set(threadId, turnToken);
       let thinkingItem = null;
       const toolItems = new Map();
@@ -4237,6 +4321,16 @@ async function handleRequest(method, params, source, clientWs) {
         status: 'inProgress',
         provider: targetProvider,
       };
+      function finishInterrupted() {
+        turnToken.suppressed = true;
+        turnToken.interrupted = true;
+        for (const item of [thinkingItem, ...toolItems.values(), assistantItem]) {
+          if (item?.status !== 'inProgress') continue;
+          item.status = 'interrupted';
+          emitThreadEvent(threadId, { kind: 'item', item: { ...item } });
+        }
+        persistOverlaysSoon();
+      }
       overlays.push(assistantItem);
       emitThreadEvent(threadId, { kind: 'status', status: 'active' });
       emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
@@ -4277,7 +4371,7 @@ async function handleRequest(method, params, source, clientWs) {
         });
       };
 
-      cliProvider
+      turnToken.finished = cliProvider
         .sendTurn({
           threadId,
           cwd: turnCwd,
@@ -4287,6 +4381,7 @@ async function handleRequest(method, params, source, clientWs) {
           text: turnText,
           handoffContext: turnHandoff,
           onThinkingDelta: (_delta, fullThinking) => {
+            if (turnToken.interrupted) return;
             if (!thinkingItem) {
               thinkingItem = {
                 id: `${itemPrefix}-think-${Date.now()}`,
@@ -4304,6 +4399,7 @@ async function handleRequest(method, params, source, clientWs) {
             emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
           },
           onToolStep: ({ stepId, title, detail, status }) => {
+            if (turnToken.interrupted) return;
             let tItem = toolItems.get(stepId);
             if (!tItem) {
               tItem = {
@@ -4330,6 +4426,7 @@ async function handleRequest(method, params, source, clientWs) {
             emitThreadEvent(threadId, { kind: 'item', item: { ...tItem } });
           },
           onDelta: (_delta, full) => {
+            if (turnToken.interrupted) return;
             if (thinkingItem && thinkingItem.status === 'inProgress') {
               thinkingItem.status = 'completed';
               emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
@@ -4339,6 +4436,7 @@ async function handleRequest(method, params, source, clientWs) {
             emitThreadEvent(threadId, { kind: 'item', item: { ...assistantItem } });
           },
           onComplete: (full) => {
+            if (turnToken.interrupted) return;
             if (thinkingItem && thinkingItem.status === 'inProgress') {
               thinkingItem.status = 'completed';
               emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
@@ -4378,6 +4476,7 @@ async function handleRequest(method, params, source, clientWs) {
           },
         })
         .catch((err) => {
+          if (turnToken.interrupted) return;
           if (thinkingItem && thinkingItem.status === 'inProgress') {
             thinkingItem.status = 'completed';
             emitThreadEvent(threadId, { kind: 'item', item: { ...thinkingItem } });
@@ -4412,6 +4511,9 @@ async function handleRequest(method, params, source, clientWs) {
           } else {
             drainQueued();
           }
+        })
+        .finally(() => {
+          if (agyActiveTurnToken.get(threadId) === turnToken) agyActiveTurnToken.delete(threadId);
         });
     };
 
