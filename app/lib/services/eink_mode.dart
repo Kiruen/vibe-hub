@@ -77,21 +77,29 @@ class EinkTheme {
     },
   );
 
+  static const SystemUiOverlayStyle einkOverlayStyle = SystemUiOverlayStyle(
+    statusBarColor: Colors.white,
+    statusBarIconBrightness: Brightness.dark,
+    statusBarBrightness: Brightness.light,
+    systemNavigationBarColor: Colors.white,
+    systemNavigationBarIconBrightness: Brightness.dark,
+  );
+
+  static const SystemUiOverlayStyle darkOverlayStyle = SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    statusBarBrightness: Brightness.dark,
+    systemNavigationBarColor: Colors.black,
+    systemNavigationBarIconBrightness: Brightness.light,
+  );
+
   static void applySystemOverlay({required bool einkMode}) {
+    SystemChrome.setEnabledSystemUIMode(
+      SystemUiMode.manual,
+      overlays: SystemUiOverlay.values,
+    );
     SystemChrome.setSystemUIOverlayStyle(
-      einkMode
-          ? const SystemUiOverlayStyle(
-              statusBarColor: Colors.white,
-              statusBarIconBrightness: Brightness.dark,
-              systemNavigationBarColor: Colors.white,
-              systemNavigationBarIconBrightness: Brightness.dark,
-            )
-          : const SystemUiOverlayStyle(
-              statusBarColor: Colors.transparent,
-              statusBarIconBrightness: Brightness.light,
-              systemNavigationBarColor: Colors.black,
-              systemNavigationBarIconBrightness: Brightness.light,
-            ),
+      einkMode ? einkOverlayStyle : darkOverlayStyle,
     );
   }
 }
@@ -138,13 +146,14 @@ class EinkShell extends StatefulWidget {
   State<EinkShell> createState() => _EinkShellState();
 }
 
-class _EinkShellState extends State<EinkShell> {
+class _EinkShellState extends State<EinkShell> with WidgetsBindingObserver {
   late bool _enabled;
   late bool _volumePaging;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _enabled = widget.client.einkMode;
     _volumePaging = widget.client.einkVolumePaging;
     widget.client.addListener(_sync);
@@ -154,6 +163,13 @@ class _EinkShellState extends State<EinkShell> {
     }
     EinkPageDispatcher.instance
         .syncNative(enabled: _enabled && _volumePaging);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _enabled) {
+      EinkTheme.applySystemOverlay(einkMode: true);
+    }
   }
 
   @override
@@ -183,6 +199,7 @@ class _EinkShellState extends State<EinkShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.client.removeListener(_sync);
     super.dispose();
   }
@@ -197,21 +214,27 @@ class _EinkShellState extends State<EinkShell> {
     return EinkScope(
       enabled: true,
       volumePaging: _volumePaging,
-      child: MediaQuery(
-        data: mq.copyWith(disableAnimations: true),
-        child: Theme(
-          data: baseTheme.copyWith(
-            splashFactory: NoSplash.splashFactory,
-            highlightColor: Colors.transparent,
-            hoverColor: Colors.transparent,
-            shadowColor: Colors.transparent,
-            pageTransitionsTheme: EinkTheme.noTransitionsTheme,
-          ),
-          child: ScrollConfiguration(
-            behavior: const _EinkScrollBehavior(),
-            child: ColorFiltered(
-              colorFilter: EinkTheme.outerFilter,
-              child: widget.child,
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: EinkTheme.einkOverlayStyle,
+        child: MediaQuery(
+          data: mq.copyWith(disableAnimations: true),
+          child: Theme(
+            data: baseTheme.copyWith(
+              splashFactory: NoSplash.splashFactory,
+              highlightColor: Colors.transparent,
+              hoverColor: Colors.transparent,
+              shadowColor: Colors.transparent,
+              pageTransitionsTheme: EinkTheme.noTransitionsTheme,
+              appBarTheme: baseTheme.appBarTheme.copyWith(
+                systemOverlayStyle: EinkTheme.einkOverlayStyle,
+              ),
+            ),
+            child: ScrollConfiguration(
+              behavior: const _EinkScrollBehavior(),
+              child: ColorFiltered(
+                colorFilter: EinkTheme.outerFilter,
+                child: widget.child,
+              ),
             ),
           ),
         ),

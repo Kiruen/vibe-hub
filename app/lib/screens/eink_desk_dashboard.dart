@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/eink_mode.dart';
+import '../services/eink_weather.dart';
 import '../widgets/connection_sheet.dart';
 import 'chat_screen.dart';
 
@@ -43,6 +44,8 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
   bool _batteryCharging = false;
   bool _keepScreenOn = true;
   DateTime? _sleepAt;
+  EinkWeatherData? _weather;
+  bool _weatherLoading = false;
 
   @override
   void initState() {
@@ -50,12 +53,14 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
     widget.client.addListener(_onClientChanged);
     _applyTimeoutPolicy(resetTimer: true);
     _refreshBattery();
+    _loadAndRefreshWeather();
     _refreshQuotasIfNeeded(force: false);
     _tickTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (!mounted) return;
       final now = DateTime.now();
       setState(() => _now = now);
       _refreshBattery();
+      _refreshWeatherIfNeeded(force: false);
       _refreshQuotasIfNeeded(force: false);
     });
   }
@@ -159,7 +164,47 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
       }
     });
     _refreshBattery();
+    _refreshWeatherIfNeeded(force: true);
     _refreshQuotasIfNeeded(force: true);
+  }
+
+  Future<void> _loadAndRefreshWeather() async {
+    final cached = await EinkWeatherService.loadCached();
+    if (!mounted) return;
+    if (cached != null) {
+      setState(() => _weather = cached);
+    }
+    await _refreshWeatherIfNeeded(force: false);
+  }
+
+  Future<void> _refreshWeatherIfNeeded({required bool force}) async {
+    if (_weatherLoading) return;
+    _weatherLoading = true;
+    try {
+      final data = await EinkWeatherService.fetchIfNeeded(force: force);
+      if (!mounted) return;
+      if (data != null) {
+        setState(() => _weather = data);
+      }
+    } finally {
+      _weatherLoading = false;
+    }
+  }
+
+  void _openWeatherSheet() {
+    HapticFeedback.selectionClick();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _EinkWeatherSheet(
+        initialData: _weather,
+        onRefresh: () => EinkWeatherService.fetchIfNeeded(force: true),
+        onUpdated: (data) {
+          if (mounted) setState(() => _weather = data);
+        },
+      ),
+    );
   }
 
   void _openConnections() {
@@ -334,7 +379,7 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
                   ],
                 ),
 
-                const SizedBox(height: 16),
+                const SizedBox(height: 12),
 
                 // Big crisp digital clock
                 Center(
@@ -358,7 +403,34 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
                   ),
                 ),
 
-                const SizedBox(height: 14),
+                const SizedBox(height: 6),
+
+                // Near-zero-power weather strip (fixed city, no GPS, 45m throttle)
+                Center(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _openWeatherSheet,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      child: Text(
+                        _weather?.compactLine ?? '点击设置天气城市（零 GPS 省电）',
+                        style: TextStyle(
+                          color: _weather != null
+                              ? Colors.white
+                              : const Color(0xFFA1A1AA),
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 8),
 
                 // Dynamic keep-screen-on chips
                 Row(
@@ -834,6 +906,458 @@ class _EinkQuotaBar extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _EinkWeatherSheet extends StatefulWidget {
+  final EinkWeatherData? initialData;
+  final Future<EinkWeatherData?> Function() onRefresh;
+  final void Function(EinkWeatherData data) onUpdated;
+
+  const _EinkWeatherSheet({
+    required this.initialData,
+    required this.onRefresh,
+    required this.onUpdated,
+  });
+
+  @override
+  State<_EinkWeatherSheet> createState() => _EinkWeatherSheetState();
+}
+
+class _EinkWeatherSheetState extends State<_EinkWeatherSheet> {
+  EinkWeatherData? _data;
+  bool _loading = false;
+  bool _editing = false;
+  String? _error;
+  final TextEditingController _cityCtrl = TextEditingController();
+  final TextEditingController _coordCtrl = TextEditingController();
+  List<EinkWeatherSearchResult> _results = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _data = widget.initialData;
+    _editing = _data == null;
+    _prefillLocation();
+  }
+
+  Future<void> _prefillLocation() async {
+    final loc = await EinkWeatherService.loadLocation();
+    if (!mounted || loc == null) return;
+    _cityCtrl.text = loc.city;
+    _coordCtrl.text =
+        '${loc.lat.toStringAsFixed(4)},${loc.lon.toStringAsFixed(4)}';
+  }
+
+  @override
+  void dispose() {
+    _cityCtrl.dispose();
+    _coordCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final res = await widget.onRefresh();
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      if (res != null) {
+        _data = res;
+        widget.onUpdated(res);
+      } else {
+        _error = '拉取失败，请检查网络或城市设置';
+      }
+    });
+  }
+
+  Future<void> _saveCoordsOrSearch() async {
+    final cityText = _cityCtrl.text.trim();
+    final coordText = _coordCtrl.text.trim().replaceAll('，', ',');
+    if (coordText.isNotEmpty) {
+      final parts = coordText.split(',');
+      final lat = parts.length == 2 ? double.tryParse(parts[0].trim()) : null;
+      final lon = parts.length == 2 ? double.tryParse(parts[1].trim()) : null;
+      if (lat == null || lon == null || lat.abs() > 90 || lon.abs() > 180) {
+        setState(() => _error = '坐标格式应为：纬度,经度（例如 31.2304,121.4737）');
+        return;
+      }
+      final name = cityText.isEmpty ? '当前位置' : cityText;
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+      await EinkWeatherService.saveLocation(
+        EinkWeatherLocation(city: name, lat: lat, lon: lon),
+      );
+      final res = await EinkWeatherService.fetchIfNeeded(force: true);
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        if (res != null) {
+          _data = res;
+          _editing = false;
+          _results = const [];
+          widget.onUpdated(res);
+        } else {
+          _error = '已保存坐标，但拉取天气失败，请稍后重试';
+        }
+      });
+      return;
+    }
+
+    if (cityText.isEmpty) {
+      setState(() => _error = '请输入城市名或纬度,经度');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+      _results = const [];
+    });
+    final found = await EinkWeatherService.searchCity(cityText);
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _results = found;
+      if (found.isEmpty) {
+        _error = '未找到匹配城市，可填入坐标「纬度,经度」直连';
+      }
+    });
+  }
+
+  Future<void> _pickResult(EinkWeatherSearchResult r) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    await EinkWeatherService.saveLocation(
+      EinkWeatherLocation(city: r.displayName, lat: r.lat, lon: r.lon),
+    );
+    final res = await EinkWeatherService.fetchIfNeeded(force: true);
+    if (!mounted) return;
+    _cityCtrl.text = r.displayName;
+    _coordCtrl.text =
+        '${r.lat.toStringAsFixed(4)},${r.lon.toStringAsFixed(4)}';
+    setState(() {
+      _loading = false;
+      _results = const [];
+      if (res != null) {
+        _data = res;
+        _editing = false;
+        widget.onUpdated(res);
+      } else {
+        _error = '已保存城市，但拉取天气失败';
+      }
+    });
+  }
+
+  static String _dayLabel(int index, String dateStr) {
+    if (index == 0) return '今天';
+    if (index == 1) return '明天';
+    if (index == 2) return '后天';
+    return dateStr;
+  }
+
+  static String _fmtTime(int ms) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mi = dt.minute.toString().padLeft(2, '0');
+    return '$hh:$mi';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return Container(
+      padding: EdgeInsets.fromLTRB(18, 14, 18, 18 + bottomInset),
+      decoration: const BoxDecoration(
+        color: Colors.black,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        border: Border(top: BorderSide(color: Colors.white, width: 1.0)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+            Row(
+              children: [
+                Text(
+                  _data != null ? '${_data!.city}天气' : '天气设置',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const Spacer(),
+                if (_data != null)
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _loading ? null : _refresh,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: Colors.white, width: 1.0),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Text(
+                        _loading ? '刷新中…' : '刷新',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 8),
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => setState(() {
+                    _editing = !_editing;
+                    _error = null;
+                  }),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _editing ? Colors.white : Colors.black,
+                      border: Border.all(color: Colors.white, width: 1.0),
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Text(
+                      _editing ? '完成' : '改城市',
+                      style: TextStyle(
+                        color: _editing ? Colors.black : Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (!_editing && _data != null) ...[
+              const SizedBox(height: 14),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Text(
+                    '${_data!.tempC.toStringAsFixed(1)}°',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 44,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    _data!.condition,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '更新 ${_fmtTime(_data!.updatedAtMs)}',
+                    style: const TextStyle(
+                      color: Color(0xFFA1A1AA),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '体感 ${_data!.apparentC.toStringAsFixed(1)}°C · 湿度 ${_data!.humidity}% · 风 ${_data!.windKmh.toStringAsFixed(1)} km/h',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12.5,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+              if (_data!.days.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                const Divider(
+                  color: Color(0xFF71717A),
+                  height: 1,
+                  thickness: 0.8,
+                ),
+                const SizedBox(height: 8),
+                for (var i = 0; i < _data!.days.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 48,
+                          child: Text(
+                            _dayLabel(i, _data!.days[i].date),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: Text(
+                            EinkWeatherService.conditionZh(
+                              _data!.days[i].weatherCode,
+                            ),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '降水 ${_data!.days[i].precipProb}%',
+                          style: const TextStyle(
+                            color: Color(0xFFA1A1AA),
+                            fontSize: 12,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Text(
+                          '${_data!.days[i].minC.round()}° ~ ${_data!.days[i].maxC.round()}°',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ],
+            if (_editing) ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: _cityCtrl,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+                decoration: const InputDecoration(
+                  labelText: '城市名称',
+                  labelStyle: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12),
+                  hintText: '例如：上海 / 北京 / Beijing',
+                  hintStyle: TextStyle(color: Color(0xFF71717A), fontSize: 13),
+                  enabledBorder: OutlineInputBorder(
+                    borderSide: BorderSide(color: Colors.white, width: 1.0),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderSide: BorderSide(color: Colors.white, width: 1.5),
+                  ),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _coordCtrl,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+                decoration: const InputDecoration(
+                  labelText: '坐标（可选，精准推荐：纬度,经度）',
+                  labelStyle: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12),
+                  hintText: '留空则按城市名搜索',
+                  hintStyle: TextStyle(color: Color(0xFF71717A), fontSize: 13),
+                  enabledBorder: OutlineInputBorder(
+                    borderSide: BorderSide(color: Color(0xFF71717A), width: 1.0),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderSide: BorderSide(color: Colors.white, width: 1.5),
+                  ),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _loading ? null : _saveCoordsOrSearch,
+                child: Container(
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    _loading ? '处理中…' : '保存 / 搜索城市',
+                    style: const TextStyle(
+                      color: Colors.black,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+              if (_results.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                ..._results.map(
+                  (r) => GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => _pickResult(r),
+                    child: Container(
+                      margin: const EdgeInsets.only(top: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: Colors.white, width: 0.9),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        '${r.label} (${r.lat.toStringAsFixed(2)}, ${r.lon.toStringAsFixed(2)})',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            const Text(
+              '仅亮屏打开看板时每 45 分钟拉取 · 零 GPS · 零后台耗电 · Open-Meteo',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 11),
+            ),
+          ],
+        ),
+        ),
+      ),
     );
   }
 }

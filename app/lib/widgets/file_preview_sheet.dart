@@ -1219,6 +1219,7 @@ class _FullscreenVideoPageState extends State<_FullscreenVideoPage> {
   late double _speed;
   bool _longPressBoosting = false;
   double _boostSpeed = 2.0;
+  bool _einkMode = false;
 
   @override
   void initState() {
@@ -1231,12 +1232,22 @@ class _FullscreenVideoPageState extends State<_FullscreenVideoPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _einkMode = EinkScope.isEnabled(context);
+  }
+
+  @override
   void dispose() {
     if (_longPressBoosting) {
       widget.controller.setPlaybackSpeed(_speed);
     }
     widget.controller.removeListener(_tick);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (_einkMode) {
+      EinkTheme.applySystemOverlay(einkMode: true);
+    } else {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     SystemChrome.setPreferredOrientations(const [
       DeviceOrientation.portraitUp,
       DeviceOrientation.portraitDown,
