@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "VibeHub Gemini Browser",
+  "version": "1.0.0",
+  "minimum_chrome_version": "120",
+  "description": "在专用浏览器中使用已登录的 Gemini 网页会话。",
+  "permissions": ["storage", "alarms"],
+  "host_permissions": ["https://gemini.google.com/*"],
+  "background": { "service_worker": "bridge.js" },
+  "action": { "default_popup": "setup.html" },
+  "content_scripts": [{
+    "matches": ["https://gemini.google.com/*"],
+    "js": ["gemini.js"]
+  }]
+}

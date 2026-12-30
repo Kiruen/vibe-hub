@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import https from 'node:https';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { randomUUID } from 'node:crypto';
 
 const GEMINI_BASE = 'https://gemini.google.com';
 const GEMINI_APP_URL = `${GEMINI_BASE}/app`;
@@ -10,32 +11,51 @@ const GEMINI_STREAM_URL = `${GEMINI_BASE}/_/BardChatUi/data/assistant.lamda.Bard
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-export const GEMINI_WEB_MODELS = [
-  {
-    slug: 'gemini-web-default',
-    name: 'Gemini 网页默认',
-    efforts: ['standard'],
-    description: '跟随 gemini.google.com 当前账户默认模型与网页额度',
-  },
-  {
-    slug: 'gemini-web-flash',
-    name: 'Gemini Flash（网页）',
-    efforts: ['standard'],
-    description: '快速响应 · 消耗 Gemini 网页额度',
-  },
-  {
-    slug: 'gemini-web-thinking',
-    name: 'Gemini 思考（网页）',
-    efforts: ['standard', 'extended'],
-    description: '深度推理 · 消耗 Gemini 网页额度',
-  },
-  {
-    slug: 'gemini-web-pro',
-    name: 'Gemini Pro（网页）',
-    efforts: ['standard', 'extended'],
-    description: '复杂分析与长文本 · 消耗 Gemini 网页额度',
-  },
+const DEFAULT_MODEL = { slug: 'gemini-web-default', name: 'Gemini 自动', efforts: [] };
+const KNOWN_MODELS = [
+  { slug: 'gemini-web-helium', name: 'Gemini Helium' },
+  { slug: 'gemini-web-neon', name: 'Gemini Neon' },
+  { slug: 'gemini-web-carbon', name: 'Gemini Carbon' },
 ];
+export const GEMINI_WEB_MODELS = [DEFAULT_MODEL, ...KNOWN_MODELS.map((model) => ({
+  ...model, efforts: [], available: false, description: '等待确认账号权限',
+}))];
+const LEGACY_MODELS = {
+  'gemini-web-flash': 'gemini-web-helium',
+  'gemini-web-thinking': 'gemini-web-neon',
+  'gemini-web-pro': 'gemini-web-neon',
+};
+
+export function parseGeminiWebModels(raw) {
+  const account = parseWrbFrames(raw).find((frame) => frame.rpcId === 'otAQ7b')?.data;
+  if (!Array.isArray(account?.[15]) || !account[15].length) {
+    throw new Error('Google 暂未返回此账号的 Gemini 网页模型');
+  }
+  const tiers = Array.isArray(account[16]) ? account[16] : [];
+  const capabilities = Array.isArray(account[17]) ? account[17] : [];
+  const capacity = tiers.includes(21) ? [null, 1] : tiers.includes(22) ? [null, 2]
+    : [capabilities.includes(115) ? 4 : tiers.includes(16) || capabilities.includes(106) ? 3
+      : tiers.includes(8) || capabilities.includes(19) ? 2 : 1, null];
+  const catalog = new Map();
+  for (const model of account[15]) {
+    if (!Array.isArray(model)) continue;
+    const [id, category] = model;
+    if (!/^[a-z0-9_-]{1,64}$/i.test(String(id || ''))) continue;
+    if (typeof category !== 'string' || !category.trim()) continue;
+    const label = String(model[19] || category).trim();
+    if (/^auto$/i.test(category) || /^auto$/i.test(label)) continue;
+    const known = KNOWN_MODELS.find((entry) =>
+      new RegExp(`\\b${entry.name.split(' ').at(-1)}\\b`, 'i').test(`${category} ${label}`));
+    const number = Number.isInteger(model[17]) ? model[17] : model[9];
+    if (!Number.isInteger(number)) continue;
+    const slug = known?.slug || `gemini-web-model-${id}`;
+    catalog.set(slug, {
+      slug, name: known?.name || label, efforts: [], available: true,
+      number, id, capacity,
+    });
+  }
+  return catalog;
+}
 
 /**
  * Parse either explicit psid/psidts fields or a raw Cookie header string.
@@ -229,13 +249,35 @@ export function extractConversationTurns(raw = '', convId = '') {
  * (or GEMINI_PSID / GEMINI_PSIDTS env vars). No browser cookie DB decryption or
  * anti-bot/CAPTCHA bypassing is performed.
  */
-export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
+export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = null } = {}) {
   const authPath = join(codexHome, 'gemini-auth.json');
   let cachedSession = null;
   let cachedSessionAt = 0;
   let cachedConversations = [];
   let cachedConversationsAt = 0;
+  let modelCatalog = null;
+  let modelCatalogAt = 0;
+  let sessionSource = null;
   let reqCounter = 100000 + Math.floor(Math.random() * 800000);
+
+  function resetSession() {
+    cachedSession = null;
+    cachedSessionAt = 0;
+    cachedConversations = [];
+    cachedConversationsAt = 0;
+    modelCatalog = null;
+    modelCatalogAt = 0;
+  }
+
+  function activeAuth() {
+    const browserGeneration = browser?.generation();
+    const source = browserGeneration != null ? browserGeneration : 'cookie';
+    if (sessionSource !== source) {
+      sessionSource = source;
+      resetSession();
+    }
+    return browserGeneration != null ? { source: 'browser', browserGeneration } : readAuth();
+  }
 
   function readAuth() {
     const envPsid = String(process.env.GEMINI_PSID || '').trim();
@@ -294,10 +336,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     };
     mkdirSync(codexHome, { recursive: true });
     writeFileSync(authPath, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
-    cachedSession = null;
-    cachedSessionAt = 0;
-    cachedConversations = [];
-    cachedConversationsAt = 0;
+    resetSession();
     return getStatus();
   }
 
@@ -305,17 +344,16 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     try {
       if (existsSync(authPath)) rmSync(authPath, { force: true });
     } catch {}
-    cachedSession = null;
-    cachedSessionAt = 0;
-    cachedConversations = [];
-    cachedConversationsAt = 0;
+    resetSession();
     return getStatus();
   }
 
   function getStatus() {
     const auth = readAuth();
+    const browserStatus = browser?.status() || {};
     return {
-      configured: Boolean(auth?.psid),
+      ...browserStatus,
+      configured: Boolean(auth?.psid || browserStatus.browserConnected),
       hasPsidts: Boolean(auth?.psidts),
       hasFullCookie: Boolean(auth?.cookieHeader),
       psidMasked: auth ? maskSecretValue(auth.psid) : '',
@@ -334,6 +372,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
   }
 
   function buildCookieHeader(auth) {
+    if (auth?.source === 'browser') return '';
     if (auth?.cookieHeader) return auth.cookieHeader;
     const parts = [`__Secure-1PSID=${auth.psid}`];
     if (auth.psidts) parts.push(`__Secure-1PSIDTS=${auth.psidts}`);
@@ -464,6 +503,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
   }
 
   async function fetchWithTimeout(url, init, timeoutMs = 15_000) {
+    if (init.browserGeneration != null) return browser.fetchInBrowser(url, init, timeoutMs);
     if (fetchImpl !== fetch) {
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), timeoutMs);
@@ -484,9 +524,9 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
   }
 
   async function fetchSessionParams(force = false) {
-    const auth = readAuth();
+    const auth = activeAuth();
     if (!auth) {
-      throw new Error('当前主机尚未配置 Gemini 网页凭证（~/.codex/gemini-auth.json），请在设置或 Gemini 聊天页粘贴 __Secure-1PSID');
+      throw new Error('Gemini 网页尚未连接，请在聊天页打开主机上的专用浏览器登录');
     }
     if (!force && cachedSession && Date.now() - cachedSessionAt < 15 * 60_000) {
       return { auth, session: cachedSession };
@@ -494,6 +534,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     const resp = await fetchWithTimeout(
       GEMINI_APP_URL,
       {
+        browserGeneration: auth.browserGeneration,
         headers: {
           Cookie: buildCookieHeader(auth),
           'User-Agent': DEFAULT_UA,
@@ -507,6 +548,9 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     );
     const html = await resp.text();
     const gate = isChallengeOrLoginHtml(html, resp.url || GEMINI_APP_URL);
+    if (auth.source === 'browser' && (gate === 'login' || resp.status === 401)) {
+      throw new Error('请在主机的 Gemini 专用浏览器中登录 Google');
+    }
     if (gate === 'challenge') {
       throw new Error('Gemini 网页触发人机验证/异常流量检查，请在浏览器手动打开 gemini.google.com 完成后重试');
     }
@@ -536,7 +580,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
       'source-path': '/app',
       ...(session.bl ? { bl: session.bl } : {}),
       ...(session.sid ? { 'f.sid': session.sid } : {}),
-      hl: 'zh-CN',
+        hl: rpcId === 'otAQ7b' ? 'en' : 'zh-CN',
       _reqid: String(reqCounter),
       rt: 'c',
     });
@@ -547,6 +591,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     const resp = await fetchWithTimeout(
       `${GEMINI_BATCH_URL}?${qs.toString()}`,
       {
+        browserGeneration: auth.browserGeneration,
         method: 'POST',
         headers: {
           Cookie: buildCookieHeader(auth),
@@ -577,7 +622,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
   }
 
   async function listConversations(force = false) {
-    if (!readAuth()) return [];
+    if (!activeAuth()) return [];
     if (!force && Date.now() - cachedConversationsAt < 30_000 && cachedConversations.length) {
       return cachedConversations;
     }
@@ -598,8 +643,27 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     return extractConversationTurns(raw, id);
   }
 
-  function listModels() {
-    return GEMINI_WEB_MODELS.map((m) => ({ ...m }));
+  async function loadModelCatalog(force = false) {
+    if (!activeAuth()) return null;
+    if (!force && modelCatalog && Date.now() - modelCatalogAt < 60_000) return modelCatalog;
+    const raw = await callBatchExecute('otAQ7b', []);
+    modelCatalog = parseGeminiWebModels(raw);
+    modelCatalogAt = Date.now();
+    return modelCatalog;
+  }
+
+  async function listModels(force = false) {
+    let catalog;
+    try { catalog = await loadModelCatalog(force); } catch { return GEMINI_WEB_MODELS; }
+    if (!catalog) return GEMINI_WEB_MODELS;
+    return [
+      DEFAULT_MODEL,
+      ...KNOWN_MODELS.map((model) => catalog.has(model.slug)
+        ? { ...model, efforts: [], available: true }
+        : { ...model, efforts: [], available: false, description: '当前网页账号未开放' }),
+      ...[...catalog.values()].filter((model) => !KNOWN_MODELS.some((known) => known.slug === model.slug))
+        .map(({ slug, name, efforts, available }) => ({ slug, name, efforts, available })),
+    ];
   }
 
   async function sendDirectMessage({
@@ -626,10 +690,6 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
       ['zh-CN'],
       [conversationId || '', responseId || '', choiceId || ''],
     ];
-    const body = new URLSearchParams({
-      'f.req': JSON.stringify([null, JSON.stringify(inner)]),
-      at: session.at,
-    });
     const headers = {
       Cookie: buildCookieHeader(auth),
       'User-Agent': DEFAULT_UA,
@@ -643,7 +703,33 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
       : '';
     if (customModelHeader) {
       headers['x-goog-ext-525001261-jspb'] = customModelHeader;
+    } else if (model && model !== DEFAULT_MODEL.slug) {
+      const catalog = await loadModelCatalog();
+      const selected = catalog?.get(LEGACY_MODELS[model] || model);
+      if (!selected) throw new Error('当前 Gemini 网页账号没有这个模型，请刷新模型列表或选择 Gemini 自动');
+      const sessionId = randomUUID().toUpperCase();
+      inner[6] = [1];
+      inner[7] = 1;
+      inner[10] = 1;
+      inner[11] = 0;
+      inner[17] = [[0]];
+      inner[18] = 0;
+      inner[27] = 1;
+      inner[30] = [4];
+      inner[41] = [1];
+      inner[79] = selected.number;
+      inner[80] = 0;
+      headers['x-goog-ext-525001261-jspb'] = JSON.stringify([
+        1, null, null, null, selected.id, null, null, 0, [4, 5, 6, 8],
+        null, null, ...selected.capacity, null, selected.number, 1, sessionId,
+      ]);
+      headers['x-goog-ext-73010989-jspb'] = '[0]';
+      headers['x-goog-ext-73010990-jspb'] = '[0,0,0]';
     }
+    const body = new URLSearchParams({
+      'f.req': JSON.stringify([null, JSON.stringify(inner)]),
+      at: session.at,
+    });
 
     let lastEmittedReply = '';
     let lastEmittedThoughts = '';
@@ -677,6 +763,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch } = {}) {
     const resp = await fetchWithTimeout(
       `${GEMINI_STREAM_URL}?${qs.toString()}`,
       {
+        browserGeneration: auth.browserGeneration,
         method: 'POST',
         headers,
         body: body.toString(),

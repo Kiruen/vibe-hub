@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>连接 VibeHub</title>
+<style>
+  body { color-scheme: dark; background: #17191e; color: #f4f6fc; width: 290px; padding: 12px; font: 14px system-ui; }
+  form { display: grid; gap: 10px; }
+  input, button { font: inherit; border: 1px solid #575b65; border-radius: 7px; padding: 8px; }
+  button { background: #254775; }
+  output { color: #a7caff; }
+</style>
+<form>
+  <label for="code">VibeHub 主机配对码</label>
+  <input id="code" type="password" autocomplete="off" placeholder="从本机管理面板获取">
+  <button type="submit">连接</button>
+  <output id="status" aria-live="polite"></output>
+</form>
+<script src="setup.js"></script>
+</html>

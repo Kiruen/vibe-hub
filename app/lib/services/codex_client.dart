@@ -2549,6 +2549,11 @@ class CodexClient extends ChangeNotifier {
         timeout: const Duration(seconds: 10));
   }
 
+  Future<void> openGeminiBrowser(String hostId) async {
+    await request(hostId, 'gemini.browser.open', {},
+        timeout: const Duration(seconds: 10));
+  }
+
   Future<Map<String, dynamic>> saveGeminiAuth(
     String hostId, {
     String? cookieHeader,

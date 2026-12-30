@@ -12,7 +12,23 @@ import {
   isChallengeOrLoginHtml,
   maskSecretValue,
   parseGeminiCookieInput,
+  parseGeminiWebModels,
 } from '../gemini.mjs';
+
+test('gemini: web model catalog includes only discovered account model IDs', () => {
+  const account = Array(18).fill(null);
+  account[15] = [
+    Object.assign(Array(20).fill(null), { 0: 'auto-id', 1: 'Auto', 17: 6 }),
+    Object.assign(Array(20).fill(null), { 0: 'helium-id', 1: 'Helium', 17: 1 }),
+    Object.assign(Array(20).fill(null), { 0: 'neon-id', 1: 'Deeper analysis', 17: 3, 19: 'Neon' }),
+  ];
+  account[16] = [22];
+  const raw = JSON.stringify([['wrb.fr', 'otAQ7b', JSON.stringify(account)]]);
+  const catalog = parseGeminiWebModels(raw);
+  assert.deepEqual([...catalog.keys()], ['gemini-web-helium', 'gemini-web-neon']);
+  assert.equal(catalog.get('gemini-web-neon').number, 3);
+  assert.deepEqual(catalog.get('gemini-web-neon').capacity, [null, 2]);
+});
 
 test('gemini: parseGeminiCookieInput supports raw Cookie header and explicit fields', () => {
   const fromHeader = parseGeminiCookieInput({

@@ -5,6 +5,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
 import { basename, extname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AppServer } from './rpc.mjs';
 import { recall } from './recall.mjs';
@@ -14,6 +15,7 @@ import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './present
 import { inspectFileForPreview, parseByteRange, readFileChunk, resolvePreviewFile } from './file_preview.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
 import { createGeminiWebModule, GEMINI_WEB_MODELS } from './gemini.mjs';
+import { createGeminiBrowser } from './gemini_browser.mjs';
 import { createHarnessRegistry } from './harness_registry.mjs';
 import { createT3Store } from './t3_store.mjs';
 import { activityDay, estimateContextUsage, readRolloutContext, readRolloutUsage } from './activity_usage.mjs';
@@ -52,7 +54,10 @@ const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
 const jarvisJournal = createJarvisJournal(codexHome);
 const chatgpt = createChatGptModule(codexHome);
-const gemini = createGeminiWebModule(codexHome);
+const geminiBrowser = createGeminiBrowser({
+  home: codexHome, port: Number(process.env.DIRECT_PORT || 17880), isLoopback: isLoopbackReq,
+});
+const gemini = createGeminiWebModule(codexHome, { browser: geminiBrowser });
 const antigravity = createAntigravityProvider();
 const geminiCli = createGeminiCliProvider();
 const isCliOverlayProvider = (p) => p === 'antigravity' || p === 'gemini-cli';
@@ -3445,6 +3450,10 @@ async function handleRequest(method, params, source, clientWs) {
   if (method === 'gemini.auth.status') {
     return gemini.getStatus();
   }
+  if (method === 'gemini.browser.open') {
+    await geminiBrowser.launch();
+    return gemini.getStatus();
+  }
   if (method === 'gemini.auth.save') {
     const status = gemini.saveAuth(params || {});
     publishCatalog();
@@ -3456,6 +3465,7 @@ async function handleRequest(method, params, source, clientWs) {
     return status;
   }
   if (method === 'gemini.models') {
+    const models = await gemini.listModels(params?.force === true);
     const status = gemini.getStatus();
     return {
       available: true,
@@ -3463,7 +3473,7 @@ async function handleRequest(method, params, source, clientWs) {
       configured: Boolean(status.configured),
       source: 'gemini-web',
       workspace: ensureGeminiChatWorkspace(),
-      models: GEMINI_WEB_MODELS,
+      models,
     };
   }
   if (method === 'gemini.list') {
@@ -3515,7 +3525,7 @@ async function handleRequest(method, params, source, clientWs) {
     // True Gemini Web Chat mode — never silently fall back to Antigravity CLI quota!
     const status = gemini.getStatus();
     if (!status.configured) {
-      throw new Error('尚未配置 Gemini 网页版凭据（__Secure-1PSID），请先在 Bridge 管理页或 App 内配置，不会回退消耗 Antigravity 额度。');
+      throw new Error('请在主机管理面板连接并登录 Gemini 专用浏览器');
     }
     const messageId = String(params?.messageId || randomUUID());
     const broadcastGeminiDelta = (d) => {
@@ -3830,7 +3840,7 @@ async function handleRequest(method, params, source, clientWs) {
       return { provider: 'gemini-cli', models: Array.isArray(gcliInfo?.models) ? gcliInfo.models : [] };
     }
     if (reqProvider === 'gemini' || reqProvider === 'gemini-web') {
-      return { provider: 'gemini', models: Array.isArray(GEMINI_WEB_MODELS) ? GEMINI_WEB_MODELS : [] };
+      return { provider: 'gemini', models: await gemini.listModels(force) };
     }
     if (reqProvider === 't3') {
       const [agyInfo, gcliInfo] = await Promise.all([
@@ -4755,6 +4765,29 @@ const httpServer = createServer((req, res) => {
     if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
     return sendJson(res, 200, gemini.getStatus());
   }
+  if (url.pathname === '/api/gemini/browser' && req.method === 'POST') {
+    const host = String(req.headers.host || '');
+    if (!isLoopbackReq(req) ||
+        !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host) ||
+        req.headers.origin !== `http://${host}`) {
+      return sendJson(res, 403, { error: '请在主机本地打开 Bridge 管理面板' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    (async () => {
+      if (url.searchParams.get('action') === 'pair') {
+        return {
+          pairingCode: geminiBrowser.pairingCode(),
+          extensionPath: fileURLToPath(new URL('./gemini-browser-extension', import.meta.url)),
+        };
+      }
+      await geminiBrowser.launch();
+      return geminiBrowser.status();
+    })().then(
+      (result) => sendJson(res, 200, result),
+      () => sendJson(res, 500, { error: '无法打开浏览器或读取配对设置，请检查主机环境' }),
+    );
+    return;
+  }
   if (url.pathname === '/api/gemini/auth' && req.method === 'POST') {
     if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
     readJsonBody(req).then(
@@ -4909,15 +4942,22 @@ input,textarea{width:100%;background:#0f0f12;color:#f4f4f5;border:1px solid #272
 </div>
 <div class="row" style="flex-direction:column;align-items:stretch">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-    <div><strong>Gemini 网页版 (真 Chat 模式)</strong><div style="font-size:12px;color:#71717a;margin-top:2px">~/.codex/gemini-auth.json · 消耗 gemini.google.com 网页版额度，不与 Antigravity 混淆</div></div>
+    <div><strong>Gemini 网页版</strong><div style="font-size:12px;color:#a1a1aa;margin-top:2px">使用 Gemini 网页端账号和额度</div></div>
     <span class="badge warn" id="gemAcc">检测中…</span>
   </div>
-  <textarea id="gemCookie" rows="2" placeholder="粘贴 gemini.google.com 请求头 Cookie 或 __Secure-1PSID=...; __Secure-1PSIDTS=..."></textarea>
+  <div class="actions" style="margin:8px 0">
+    <button class="btn btn-primary" id="btnGemOpen">打开 Gemini 专用浏览器</button>
+    <button class="btn" id="btnGemPair">首次配对</button>
+  </div>
+  <div id="gemBrowserMsg" role="status" style="font-size:12px;color:#a1a1aa;white-space:pre-wrap;overflow-wrap:anywhere"></div>
+  <details><summary>手动凭据设置</summary>
+  <textarea id="gemCookie" rows="2" placeholder="输入 Gemini 网页凭据"></textarea>
   <div class="actions" style="margin-top:8px">
     <button class="btn btn-primary" id="btnGemSave">保存 Gemini 凭据</button>
-    <button class="btn" id="btnGemClear">清除</button>
+    <button class="btn" id="btnGemClear">清除手动凭据</button>
     <span id="gemMsg" style="font-size:12px;color:#a1a1aa"></span>
   </div>
+  </details>
 </div>
 <div id="loginMsg" style="font-size:12px;color:#34d399;margin-top:8px;min-height:16px"></div>
 </div>
@@ -4954,7 +4994,8 @@ if(!d.geminiCli?.available){gcb.textContent='未安装 gemini';gcb.className='ba
 else if(d.geminiCli?.loggedIn){gcb.textContent='已配置 ('+(d.geminiCli.modelCount||0)+' 模型)';gcb.className='badge ok';}
 else{gcb.textContent='未登录';gcb.className='badge warn';}
 const gb=document.getElementById('gemAcc');
-if(d.geminiWeb?.configured){gb.textContent='已配置 ('+(d.geminiWeb.psidMasked||'')+')';gb.className='badge ok';}
+if(d.geminiWeb?.browserConnected){gb.textContent='浏览器已连接';gb.className='badge ok';}
+else if(d.geminiWeb?.configured){gb.textContent='已配置手动凭据';gb.className='badge ok';}
 else{gb.textContent='未配置';gb.className='badge warn';}}catch{}}
 async function saveGemini(){const raw=document.getElementById('gemCookie').value.trim();const el=document.getElementById('gemMsg');
 if(!raw){el.style.color='#fbbf24';el.textContent='请输入 Cookie 或 __Secure-1PSID';return;}
@@ -4963,6 +5004,16 @@ const r=await fetch('/api/gemini/auth',{method:'POST',headers:{'Content-Type':'a
 if(!r.ok){el.style.color='#fca5a5';el.textContent='保存失败: '+(d.error||r.status);return;}
 document.getElementById('gemCookie').value='';el.style.color='#34d399';el.textContent='已保存 '+(d.psidMasked||'');refreshAccounts(false);}
 async function clearGemini(){if(!confirm('清除 Gemini 网页版凭据？'))return;await fetch('/api/gemini/auth',{method:'DELETE'});document.getElementById('gemMsg').textContent='已清除';refreshAccounts(false);}
+async function setupGeminiBrowser(pair){
+const el=document.getElementById('gemBrowserMsg');
+el.textContent=pair?'正在读取配对设置…':'正在打开浏览器…';
+try{
+const r=await fetch('/api/gemini/browser'+(pair?'?action=pair':''),{method:'POST'});const d=await r.json();
+if(!r.ok){el.textContent=d.error||'操作失败';return;}
+el.textContent=pair
+  ? '在专用浏览器中打开 edge://extensions 或 chrome://extensions，开启开发人员模式，点击「加载解压缩的扩展」，选择下方目录。点击工具栏扩展图标输入配对码，然后在 Gemini 网页登录。\\n目录  '+d.extensionPath+'\\n配对码  '+d.pairingCode
+  : '已请求打开主机上的专用浏览器。首次使用请完成配对，之后直接在 Gemini 网页登录。';
+}catch{el.textContent='无法连接本机 Bridge';}}
 async function triggerLogin(provider){const el=document.getElementById('loginMsg');el.style.color='#7dd3fc';el.textContent='正在打开登录终端…';
 try{const r=await fetch('/api/accounts/login?provider='+encodeURIComponent(provider),{method:'POST'});const d=await r.json();
 if(!r.ok){el.style.color='#fca5a5';el.textContent='启动失败: '+(d.error||r.status);return;}
@@ -4996,6 +5047,8 @@ document.getElementById('btnLoginCodex').addEventListener('click',()=>triggerLog
 document.getElementById('btnLoginAgy').addEventListener('click',()=>triggerLogin('antigravity'));
 document.getElementById('btnLoginGcli').addEventListener('click',()=>triggerLogin('gemini-cli'));
 document.getElementById('btnGemSave').addEventListener('click',saveGemini);
+document.getElementById('btnGemOpen').addEventListener('click',()=>setupGeminiBrowser(false));
+document.getElementById('btnGemPair').addEventListener('click',()=>setupGeminiBrowser(true));
 document.getElementById('btnGemClear').addEventListener('click',clearGemini);
 document.getElementById('btnRefreshBk').addEventListener('click',refreshBackups);
 document.getElementById('btnCreateBk').addEventListener('click',createBackup);
@@ -5189,6 +5242,10 @@ httpServer.on('upgrade', (req, socket, head) => {
   } catch {
     socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
     socket.destroy();
+    return;
+  }
+  if (url.pathname === '/gemini-browser') {
+    geminiBrowser.handleUpgrade(req, socket, head);
     return;
   }
   if (url.pathname !== '/ws' && url.pathname !== '/ws/client') {

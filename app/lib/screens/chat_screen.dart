@@ -278,6 +278,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final prefs = await SharedPreferences.getInstance();
       if (!mounted || generation != _draftGeneration || key != _draftStorageKey) return;
       final saved = prefs.getString(key);
+      final quotes = prefs.getStringList('quotes:$key') ?? const [];
+      for (var index = 0; index + 1 < quotes.length; index += 2) {
+        final quote = (author: quotes[index], text: quotes[index + 1]);
+        if (!_pendingQuotes.contains(quote)) _pendingQuotes.add(quote);
+      }
       if (saved != null && saved.isNotEmpty && mounted && _inputCtrl.text.isEmpty) {
         _inputCtrl.removeListener(_onDraftChanged);
         _inputCtrl.text = saved;
@@ -317,7 +322,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   DraftClip _currentClip() {
     final text = _inputCtrl.text;
-    final quote = _quotedReplyText;
     final missingMentions = _pendingMentions
         .where((m) =>
             m.kind != 'skill' &&
@@ -328,7 +332,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return DraftClip(
       source: _title,
       text: [
-        if (quote != null && quote.isNotEmpty) '<quoted_message>\n$quote\n</quoted_message>',
+        ..._pendingQuotes.map((quote) => _quoteBlock(quote.text)),
         if (missingMentions.isNotEmpty) missingMentions,
         text,
       ].where((part) => part.isNotEmpty).join('\n'),
@@ -556,10 +560,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return _draftWrites;
   }
 
+  Future<void> _writeQuoteDraft(String key, List<String> content) {
+    _draftWrites = _draftWrites.then((_) async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        if (content.isEmpty) {
+          await prefs.remove('quotes:$key');
+        } else {
+          await prefs.setStringList('quotes:$key', content);
+        }
+      } catch (_) {}
+    });
+    return _draftWrites;
+  }
+
   void _flushDraft() {
     _draftSaveTimer?.cancel();
     if (!_restoringDraft && !_sending) {
-      unawaited(_writeTextDraft(_draftStorageKey, _inputCtrl.text));
+      final key = _draftStorageKey;
+      unawaited(_writeTextDraft(key, _inputCtrl.text));
+      unawaited(_writeQuoteDraft(key, [
+        for (final quote in _pendingQuotes) ...[quote.author, quote.text],
+      ]));
     }
   }
   DateTime _lastEventAt = DateTime.now();
@@ -574,6 +596,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _inputCtrl.addListener(_onDraftChanged);
     _pendingAttachments.clear();
     _pendingMentions.clear();
+    _pendingQuotes.clear();
     unawaited(_restoreDraft());
   }
   DateTime? _activeSince;
@@ -633,8 +656,66 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String? _selectedEffort; // null = host default
   bool _userOverrodeModel = false;
   bool _wasHostOnline = false;
-  String? _quotedReplyText;
-  String? _quotedReplyAuthor;
+  final List<({String author, String text})> _pendingQuotes = [];
+
+  static String _quoteBlock(String text) =>
+      '<quoted_message>\n$text\n</quoted_message>';
+
+  void _addQuote(String value, String author) {
+    if (_isReadOnlyDuplicate) {
+      _notifyReadOnly();
+      return;
+    }
+    final text = value.trim();
+    if (text.isEmpty || _sending || _restoringDraft) return;
+    if (_pendingQuotes.any((quote) => quote.text == text && quote.author == author)) return;
+    HapticFeedback.selectionClick();
+    setState(() => _pendingQuotes.add((author: author, text: text)));
+    _flushDraft();
+  }
+
+  Future<void> _editQuote(({String author, String text}) quote) async {
+    if (_sending) return;
+    final draftKey = _draftStorageKey;
+    var edited = quote.text;
+    final value = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('编辑引用'),
+        content: TextFormField(
+          initialValue: quote.text,
+          minLines: 3,
+          maxLines: 8,
+          onChanged: (text) => edited = text,
+          decoration: InputDecoration(labelText: quote.author),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, edited.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || _sending || draftKey != _draftStorageKey ||
+        value == null || value.isEmpty || value == quote.text) return;
+    final index = _pendingQuotes.indexOf(quote);
+    if (index < 0) return;
+    final updated = (author: quote.author, text: value);
+    setState(() {
+      if (_pendingQuotes.contains(updated)) {
+        _pendingQuotes.removeAt(index);
+      } else {
+        _pendingQuotes[index] = updated;
+      }
+    });
+    _flushDraft();
+  }
+
   bool _isRouteCurrent = true;
   int _emptyResyncTicks = 0;
 
@@ -2102,7 +2183,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       setState(() => _error = '最多 10 个附件，每个需非空且不超过 15MB');
       return;
     }
-    if ((rawText.isEmpty && atts.isEmpty && mentions.isEmpty) || _sending) return;
+    final quotes = overrideText == null
+        ? _pendingQuotes.map((quote) => quote.text).toList()
+        : const <String>[];
+    if (rawText.isEmpty && atts.isEmpty && mentions.isEmpty && quotes.isEmpty) return;
     if (overrideText == null) _focusNode.unfocus();
     HapticFeedback.lightImpact();
     _draftSaveTimer?.cancel();
@@ -2133,10 +2217,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
     final localId = 'local-${DateTime.now().microsecondsSinceEpoch}';
     final messageId = 'm-$localId';
-    final quoteText = overrideText == null ? _quotedReplyText : null;
     final effectivePrompt = [
-      if (quoteText != null && quoteText.isNotEmpty)
-        '<quoted_message>\n$quoteText\n</quoted_message>',
+      ...quotes.map(_quoteBlock),
       rawText,
     ].where((s) => s.isNotEmpty).join('\n\n');
 
@@ -2149,9 +2231,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         kind: 'user',
         text: displayBubble,
         status: 'completed',
-        annotations: quoteText != null && quoteText.isNotEmpty
-            ? [quoteText]
-            : const [],
+        annotations: quotes,
         attachments: atts
             .map((a) => ChatAttachment(
                   kind: a.kind,
@@ -2404,6 +2484,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
       if (overrideText == null) {
         await _writeTextDraft(draftKey, '');
+        await _writeQuoteDraft(draftKey, const []);
         if (atts.isNotEmpty) _saveAttachments(clearKey: draftKey);
         if (mounted) {
           _inputCtrl.removeListener(_onDraftChanged);
@@ -2412,8 +2493,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           setState(() {
             _pendingAttachments.clear();
             _pendingMentions.clear();
-            _quotedReplyText = null;
-            _quotedReplyAuthor = null;
+            _pendingQuotes.clear();
           });
         }
       }
@@ -2948,7 +3028,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (oldKey == nextKey) {
       setState(select);
     } else if (prefs.containsKey(nextKey) ||
-        (prefs.getStringList('attachments:$nextKey')?.isNotEmpty ?? false)) {
+        (prefs.getStringList('attachments:$nextKey')?.isNotEmpty ?? false) ||
+        (prefs.getStringList('quotes:$nextKey')?.isNotEmpty ?? false)) {
       _switchDraft(select);
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('已恢复目标项目的草稿，原草稿仍保留在原项目')),
@@ -2958,6 +3039,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       setState(select);
       _flushDraft();
       unawaited(_writeTextDraft(oldKey, ''));
+      unawaited(_writeQuoteDraft(oldKey, const []));
       if (_pendingAttachments.isNotEmpty && Platform.isAndroid) {
         unawaited(AttachmentDrafts.shared.move(oldKey, nextKey).catchError((Object e) {
           if (mounted) setState(() => _error = '移动附件草稿失败: $e');
@@ -3711,7 +3793,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final refLinkRe = RegExp(r'\[([^\]]+)\]\(((?:thread|chatgpt|file)://[^)]+)\)');
       final refChips = <({String label, String url})>[];
       var displayText = bubbleText(item);
-      for (final m in refLinkRe.allMatches(item.text)) {
+      for (final m in refLinkRe.allMatches(displayText)) {
         final label = (m.group(1) ?? '').trim();
         final url = (m.group(2) ?? '').trim();
         if (label.isNotEmpty && url.isNotEmpty) {
@@ -3719,7 +3801,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
       }
       if (refChips.isNotEmpty) {
-        displayText = item.text
+        displayText = displayText
             .replaceAll(refLinkRe, '')
             .replaceAll(RegExp(r'[ \t]{2,}'), ' ')
             .replaceAll(RegExp(r'^\s+|\s+$'), '');
@@ -3729,8 +3811,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            if (item.annotations.isNotEmpty)
-              AnnotationPill(annotations: item.annotations),
             if (refChips.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
@@ -3812,7 +3892,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   }).toList(),
                 ),
               ),
-            if (displayText.isNotEmpty)
+            if (displayText.isNotEmpty || item.annotations.isNotEmpty)
               Builder(builder: (_) {
                 final itemAnns = _annotationsByItem[item.id] ?? const <ChatInlineAnnotation>[];
                 final matchedIds = itemAnns.isEmpty
@@ -3836,15 +3916,49 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           color: const Color(0xFF262629),
                           borderRadius: BorderRadius.circular(17),
                         ),
-                        child: AnnotatedPlainText(
-                          text: displayText,
-                          annotations: itemAnns,
-                          onTapAnnotation: _openAnnotationDetail,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 14.5,
-                            height: 1.42,
-                          ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (displayText.isNotEmpty)
+                              AnnotatedPlainText(
+                                text: displayText,
+                                annotations: itemAnns,
+                                onTapAnnotation: _openAnnotationDetail,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 14.5,
+                                  height: 1.42,
+                                ),
+                              ),
+                            if (displayText.isNotEmpty && item.annotations.isNotEmpty)
+                              const SizedBox(height: 4),
+                            for (final quote in item.annotations)
+                              InkWell(
+                                borderRadius: BorderRadius.circular(6),
+                                onTap: () => _showTextSelectionSheet(quote),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 5),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.format_quote_rounded,
+                                          color: Color(0xFF93C5FD), size: 14),
+                                      const SizedBox(width: 6),
+                                      Flexible(
+                                        child: Text(
+                                          quote,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              color: Color(0xFFBFDBFE), fontSize: 12),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
                     ),
@@ -4216,12 +4330,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   _notifyReadOnly();
                   return;
                 }
-                HapticFeedback.selectionClick();
-                setState(() {
-                  _quotedReplyAuthor = '引用片段';
-                  _quotedReplyText = picked;
-                });
-                _focusNode.requestFocus();
+                _addQuote(picked, '引用片段');
               },
               onAddNoteSelection: (picked) =>
                   _addThreadNote(picked, item: item, excerpt: picked),
@@ -4295,12 +4404,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       icon: Icons.format_quote_rounded,
                       tooltip: '引用回复',
                       onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() {
-                          _quotedReplyAuthor = '回复助手';
-                          _quotedReplyText = item.text.trim();
-                        });
-                        _focusNode.requestFocus();
+                        _addQuote(item.text, '助手');
                       },
                     ),
                     const SizedBox(width: 4),
@@ -4459,11 +4563,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             _notifyReadOnly();
                             return;
                           }
-                          setState(() {
-                            _quotedReplyAuthor = '引用片段';
-                            _quotedReplyText = selected;
-                          });
-                          _focusNode.requestFocus();
+                          _addQuote(selected, '引用片段');
                         },
                       ),
                     );
@@ -4580,11 +4680,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   style: TextStyle(color: Colors.white, fontSize: 15)),
               onTap: () {
                 Navigator.pop(ctx);
-                setState(() {
-                  _quotedReplyAuthor = '回复自己';
-                  _quotedReplyText = item.text.trim();
-                });
-                _focusNode.requestFocus();
+                _addQuote(item.text, '自己');
               },
             ),
             const SizedBox(height: 8),
@@ -5042,7 +5138,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final hasComposerContent = _inputCtrl.text.trim().isNotEmpty ||
         _pendingAttachments.isNotEmpty ||
         _pendingMentions.isNotEmpty ||
-        _quotedReplyText != null;
+        _pendingQuotes.isNotEmpty;
 
     showModalBottomSheet<void>(
       context: context,
@@ -5176,8 +5272,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     setState(() {
                       _pendingAttachments.clear();
                       _pendingMentions.clear();
-                      _quotedReplyText = null;
-                      _quotedReplyAuthor = null;
+                      _pendingQuotes.clear();
                     });
                     _saveAttachments();
                     _flushDraft();
@@ -6563,8 +6658,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ctrl.dispose();
       return;
     }
-    final configured = current['configured'] == true;
     final masked = (current['psidMasked'] ?? '').toString();
+    final connected = current['browserConnected'] == true;
     final action = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -6573,17 +6668,27 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           'Gemini 网页版凭据 (${widget.client.hostShortLabel(hostId)})',
           style: const TextStyle(color: Colors.white, fontSize: 15.5),
         ),
-        content: Column(
+        content: SingleChildScrollView(child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              configured
-                  ? '当前已配置 ($masked)。消耗 gemini.google.com 网页版额度，不会回退到 Antigravity。'
-                  : '粘贴 gemini.google.com 请求头 Cookie 或 __Secure-1PSID=...; __Secure-1PSIDTS=...',
+              connected
+                  ? '专用浏览器已连接。需要重新登录时，直接在主机的 Gemini 网页操作。'
+                  : '在主机专用浏览器登录 Google。首次使用时，在主机 Bridge 管理页完成一次配对。',
               style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
             ),
             const SizedBox(height: 10),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, 'browser'),
+              icon: const Icon(Icons.open_in_new_rounded, size: 16),
+              label: const Text('在主机打开 Gemini'),
+            ),
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              title: const Text('手动凭据设置'),
+              subtitle: masked.isEmpty ? null : const Text('已配置'),
+              children: [
             TextField(
               controller: ctrl,
               maxLines: 3,
@@ -6594,21 +6699,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 border: OutlineInputBorder(),
               ),
             ),
-          ],
-        ),
-        actions: [
-          if (configured)
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'clear'),
-              child: const Text('清除', style: TextStyle(color: Color(0xFFF87171))),
+            OverflowBar(
+              alignment: MainAxisAlignment.end,
+              children: [
+                if (masked.isNotEmpty)
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, 'clear'),
+                    child: const Text('清除手动凭据'),
+                  ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, 'save'),
+                  child: const Text('保存'),
+                ),
+              ],
             ),
+              ],
+            ),
+          ],
+        )),
+        actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, null),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, 'save'),
-            child: const Text('保存'),
+            child: const Text('关闭'),
           ),
         ],
       ),
@@ -6617,7 +6729,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     ctrl.dispose();
     if (!mounted || action == null) return;
     try {
-      if (action == 'clear') {
+      if (action == 'browser') {
+        await widget.client.openGeminiBrowser(hostId);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已请求打开主机上的 Gemini 专用浏览器')),
+          );
+        }
+      } else if (action == 'clear') {
         await widget.client.clearGeminiAuth(hostId);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -6748,6 +6867,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final allowedProviders = allowedProvidersForHarness(harnessId);
     final isMultiProvider = allowedProviders.length > 1;
     final isChatGptMode = harnessId == 'chatgpt';
+    final isGeminiMode = harnessId == 'gemini';
 
     List<Map<String, dynamic>> providers = isChatGptMode
         ? [
@@ -6761,7 +6881,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         : (widget.client.getCachedHostProviders(hostId) ?? []);
     bool loadingProviders = isChatGptMode
         ? (widget.client.getCachedChatGptModels(hostId) == null)
-        : providers.isEmpty;
+        : isGeminiMode || providers.isEmpty;
 
     // Immediately keep embedded-effort models synced when opening the sheet.
     final initEmbedded = extractEmbeddedEffort(_selectedModel);
@@ -6809,12 +6929,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ),
       builder: (_) => StatefulBuilder(
         builder: (ctx, setModalState) {
-          void fetchNow() {
+          void fetchNow({bool force = false}) {
             if (fetchingProviders) return;
             fetchingProviders = true;
             providersFailed = false;
+            if (isGeminiMode) {
+              widget.client.listGeminiModels(hostId, force: force).then((result) {
+                if (ctx.mounted) {
+                  setModalState(() => providers = [{'id': 'gemini', ...result}]);
+                }
+              }).catchError((_) {
+                if (ctx.mounted) setModalState(() => providersFailed = true);
+              }).whenComplete(() {
+                if (ctx.mounted) setModalState(() => fetchingProviders = false);
+              });
+              return;
+            }
             if (isChatGptMode) {
-              widget.client.fetchChatGptModels(hostId, force: providersFailed).then((fetched) {
+              widget.client.fetchChatGptModels(hostId, force: force).then((fetched) {
                 fetchingProviders = false;
                 if (ctx.mounted) {
                   setModalState(() {
@@ -6836,7 +6968,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               });
               return;
             }
-            widget.client.fetchHostProviders(hostId).then((fetched) {
+            widget.client.fetchHostProviders(hostId, force: force).then((fetched) {
               fetchingProviders = false;
               if (ctx.mounted) {
                 setModalState(() => providers = fetched);
@@ -6872,8 +7004,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ? _selectedProvider
                   : allowedProviders.first);
           final currentProvModels = modelsForProvider(effectiveProvider);
+          final pickerSlug = effectiveProvider == 'gemini'
+              ? switch (_selectedModel) {
+                  'gemini-web-flash' => 'gemini-web-helium',
+                  'gemini-web-thinking' || 'gemini-web-pro' => 'gemini-web-neon',
+                  _ => _selectedModel,
+                }
+              : _selectedModel;
           final currentModelObj = currentProvModels
-              .where((m) => m['slug']?.toString() == _selectedModel)
+              .where((m) => m['slug']?.toString() == pickerSlug)
               .firstOrNull;
           final currentEmbeddedEffort = extractEmbeddedEffort(_selectedModel);
           final currentBaseSlug = currentModelObj?['baseSlug']?.toString() ??
@@ -6885,7 +7024,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   .map((e) => e.toString())
                   .toList()
               : (harnessId == 'gemini'
-                  ? const ['standard', 'extended']
+                  ? const <String>[]
                   : (harnessId == 'chatgpt'
                       ? const ['standard', 'extended']
                       : const ['low', 'medium', 'high', 'xhigh', 'max']));
@@ -7078,8 +7217,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 9),
-                    Row(
+                    if (supportedEfforts.isNotEmpty) const SizedBox(height: 9),
+                    if (supportedEfforts.isNotEmpty) Row(
                       children: [
                         const Text('思考档位', style: TextStyle(
                             color: Color(0xFFA1A1AA), fontSize: 11.5)),
@@ -7142,14 +7281,37 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 5),
-                    ModelPickerQuota(
-                      key: ValueKey(hostId),
-                      client: widget.client,
-                      hostId: hostId,
-                      provider: quotaProvider,
-                    ),
+                    if (quotaProvider == 'codex' || quotaProvider == 'antigravity') ...[
+                      const SizedBox(height: 5),
+                      ModelPickerQuota(
+                        key: ValueKey(hostId),
+                        client: widget.client,
+                        hostId: hostId,
+                        provider: quotaProvider,
+                      ),
+                    ],
                     if (showModelList) ...[
+                      if (isGeminiMode)
+                        OverflowBar(
+                          alignment: MainAxisAlignment.end,
+                          children: [
+                            TextButton.icon(
+                              onPressed: () {
+                                Navigator.pop(ctx);
+                                _openGeminiAuthDialog();
+                              },
+                              icon: const Icon(Icons.login_rounded, size: 15),
+                              label: const Text('网页登录'),
+                            ),
+                            TextButton.icon(
+                              onPressed: fetchingProviders
+                                  ? null
+                                  : () => setModalState(() => fetchNow(force: true)),
+                              icon: const Icon(Icons.refresh_rounded, size: 15),
+                              label: const Text('刷新模型'),
+                            ),
+                          ],
+                        ),
                       const SizedBox(height: 10),
                       // Filter tabs strictly by active harness: T3 allows multi-provider; others show only their own provider badge
                       SingleChildScrollView(
@@ -7212,7 +7374,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               'gemini-cli' =>
                                 '当前主机 (${widget.client.hostShortLabel(_activeHostId)}) Gemini CLI 尚未登录 OAuth，请在主机管理页点「登录 Gemini CLI」完成登录',
                               'gemini' =>
-                                '当前主机 (${widget.client.hostShortLabel(_activeHostId)}) 尚未配置 Gemini 网页版 Cookie',
+                                'Gemini 网页尚未连接，请使用上方「网页登录」',
                               'chatgpt' =>
                                 '当前主机 (${widget.client.hostShortLabel(_activeHostId)}) 尚未登录 ChatGPT 网页版',
                               _ =>
@@ -7269,7 +7431,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                     const SizedBox(height: 6),
                                     TextButton.icon(
                                       onPressed: () {
-                                        setModalState(() => fetchNow());
+                                        setModalState(() => fetchNow(force: true));
                                       },
                                       icon: const Icon(Icons.refresh_rounded,
                                           size: 16),
@@ -7286,7 +7448,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   child: CodexArcSpinner(size: 20),
                                 ),
                               ),
-                            if (allowedProviders.contains(activeTab) &&
+                            if (activeTab != 'gemini' &&
+                                allowedProviders.contains(activeTab) &&
                                 modelQuery.isEmpty)
                               ListTile(
                                 dense: true,
@@ -7336,6 +7499,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   (m['_provider'] ?? activeTab).toString();
                               final slug = m['slug'].toString();
                               final name = (m['name'] ?? slug).toString();
+                              final available = m['available'] != false;
+                              final description = m['description']?.toString();
                               final mEfforts = ((m['efforts'] as List?) ?? const [])
                                   .map((e) => e.toString())
                                   .toList();
@@ -7346,9 +7511,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               final selected = ((_isDraft && _selectedProvider == 't3')
                                       ? (_t3DraftModelProvider == pid)
                                       : (_selectedProvider == pid)) &&
-                                  _selectedModel == slug;
+                                  (pickerSlug == slug ||
+                                      (_selectedModel == null && slug == 'gemini-web-default'));
                               return ListTile(
                                 dense: true,
+                                enabled: available,
+                                subtitle: description == null ? null : Text(description),
                                 contentPadding: const EdgeInsets.symmetric(
                                     horizontal: 8, vertical: 0),
                                 title: Row(
@@ -7392,11 +7560,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                     ],
                                   ],
                                 ),
-                                trailing: selected
+                                trailing: !available
+                                    ? const Icon(Icons.lock_outline_rounded, size: 15)
+                                    : selected
                                     ? const Icon(Icons.check_rounded,
                                         color: Color(0xFF38BDF8), size: 18)
                                     : null,
-                                onTap: () {
+                                onTap: !available ? null : () {
                                   HapticFeedback.selectionClick();
                                   final embedded = extractEmbeddedEffort(slug);
                                   setState(() {
@@ -7437,7 +7607,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   String _resolveDefaultModelName(String provider) {
-    if (provider == 'gemini') return 'Gemini 网页默认';
+    if (provider == 'gemini') return 'Gemini 自动';
     if (provider == 'chatgpt') return 'ChatGPT 默认';
     final hostObj = widget.client.hosts[_activeHostId];
     if (provider == 'codex' &&
@@ -7557,7 +7727,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Widget _buildComposer() {
     final canSend = _inputCtrl.text.trim().isNotEmpty ||
         _pendingAttachments.isNotEmpty ||
-        _pendingMentions.isNotEmpty;
+        _pendingMentions.isNotEmpty ||
+        _pendingQuotes.isNotEmpty;
     final hostObj = widget.client.hosts[_activeHostId];
     final hostDefaultEffort = hostObj?.defaultReasoningEffort ?? '';
     final hasCustomModel = _selectedModel != null ||
@@ -7759,65 +7930,66 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             ),
           ),
-        if (_quotedReplyText != null && _quotedReplyText!.isNotEmpty)
+        if (_pendingQuotes.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(10, 7, 8, 7),
-              decoration: BoxDecoration(
-                color: const Color(0xFF18181C),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: const Color(0xFF2E2E34), width: 0.8),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 3,
-                    height: 30,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF38BDF8),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                  const SizedBox(width: 9),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 144),
+              child: ListView.separated(
+                shrinkWrap: true,
+                padding: EdgeInsets.zero,
+                itemCount: _pendingQuotes.length,
+                separatorBuilder: (_, __) => const SizedBox(height: 4),
+                itemBuilder: (context, index) {
+                  final quote = _pendingQuotes[index];
+                  return Material(
+                    color: const Color(0xFF18212A),
+                    borderRadius: BorderRadius.circular(10),
+                    child: Row(
                       children: [
-                        Text(
-                          _quotedReplyAuthor ?? '引用回复',
-                          style: const TextStyle(
-                            color: Color(0xFF7DD3FC),
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
+                        Expanded(
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () => _editQuote(quote),
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(10, 9, 0, 9),
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.format_quote_rounded,
+                                      size: 16, color: Color(0xFF7DD3FC)),
+                                  const SizedBox(width: 6),
+                                  Text(quote.author,
+                                      style: const TextStyle(
+                                          color: Color(0xFFBAE6FD), fontSize: 11)),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      quote.text.replaceAll(RegExp(r'\s+'), ' '),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                          color: Color(0xFFE4E4E7), fontSize: 12),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
-                        const SizedBox(height: 1),
-                        Text(
-                          _quotedReplyText!.replaceAll('\n', ' '),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xFFA1A1AA),
-                            fontSize: 12.5,
-                          ),
+                        IconButton(
+                          tooltip: '移除此引用',
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.close_rounded,
+                              size: 16, color: Color(0xFFA1A1AA)),
+                          onPressed: _sending ? null : () {
+                            setState(() => _pendingQuotes.removeAt(index));
+                            _flushDraft();
+                          },
                         ),
                       ],
                     ),
-                  ),
-                  GestureDetector(
-                    onTap: () => setState(() {
-                      _quotedReplyText = null;
-                      _quotedReplyAuthor = null;
-                    }),
-                    child: const Padding(
-                      padding: EdgeInsets.all(4),
-                      child: Icon(Icons.close_rounded,
-                          size: 15, color: Color(0xFF8E8E93)),
-                    ),
-                  ),
-                ],
+                  );
+                },
               ),
             ),
           ),
