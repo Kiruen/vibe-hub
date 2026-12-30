@@ -402,13 +402,6 @@ class _ChatHistoryScreenState extends State<ChatHistoryScreen> {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Text(
-                      s.charCount > 0
-                          ? '${s.messageCount} 条 · ${_fmtChars(s.charCount)} 字'
-                          : '${s.messageCount} 条',
-                      style: const TextStyle(color: Color(0xFF71717A), fontSize: 11),
-                    ),
                   ],
                 ),
                 if (s.lastPreview.isNotEmpty) ...[
@@ -423,17 +416,13 @@ class _ChatHistoryScreenState extends State<ChatHistoryScreen> {
                 const SizedBox(height: 6),
                 Row(
                   children: [
-                    if (s.projectName?.isNotEmpty == true) ...[
-                      Text(
-                        s.projectName!,
-                        style: const TextStyle(color: Color(0xFF6B7280), fontSize: 10.5),
-                      ),
-                      const SizedBox(width: 8),
-                    ],
-                    if (s.model?.isNotEmpty == true) ...[
-                      Flexible(
+                    if (s.projectName?.isNotEmpty == true || s.model?.isNotEmpty == true) ...[
+                      Expanded(
                         child: Text(
-                          s.model!,
+                          [
+                            if (s.projectName?.isNotEmpty == true) s.projectName!,
+                            if (s.model?.isNotEmpty == true) s.model!,
+                          ].join(' · '),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(color: Color(0xFF6B7280), fontSize: 10.5),
@@ -441,9 +430,15 @@ class _ChatHistoryScreenState extends State<ChatHistoryScreen> {
                       ),
                       const SizedBox(width: 8),
                     ],
-                    const Spacer(),
                     Text(
-                      '${_fmtShortDate(s.lastMessageAt)} · ${_fmtBytes(s.sizeBytes)}',
+                      [
+                        '${s.messageCount} 条',
+                        if (s.charCount > 0) '${_fmtChars(s.charCount)} 字',
+                        _fmtShortDate(s.lastMessageAt),
+                        _fmtBytes(s.sizeBytes),
+                      ].join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(color: Color(0xFF6B7280), fontSize: 10.5),
                     ),
                   ],

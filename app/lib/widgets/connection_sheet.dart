@@ -50,10 +50,7 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
     if (mounted) setState(() => _loadingQuotas = false);
   }
 
-  static String _fmtChars(int n) {
-    if (n >= 100000000) return '${(n / 100000000).toStringAsFixed(2)}亿';
-    if (n >= 1000000) return '${(n / 10000).toStringAsFixed(0)}万';
-    if (n >= 10000) return '${(n / 10000).toStringAsFixed(1)}万';
+  static String _fmtInt(int n) {
     final s = n.toString();
     final buf = StringBuffer();
     for (var i = 0; i < s.length; i++) {
@@ -61,6 +58,13 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
       buf.write(s[i]);
     }
     return buf.toString();
+  }
+
+  static String _fmtChars(int n) {
+    if (n >= 100000000) return '${(n / 100000000).toStringAsFixed(2)}亿';
+    if (n >= 1000000) return '${(n / 10000).toStringAsFixed(0)}万';
+    if (n >= 10000) return '${(n / 10000).toStringAsFixed(1)}万';
+    return _fmtInt(n);
   }
 
   String _formatResetTime(dynamic ts) {
@@ -494,41 +498,67 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                           color: const Color(0xFF1C1C1E),
                           borderRadius: BorderRadius.circular(14),
                         ),
-                        child: Row(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                color: h.online
-                                    ? const Color(0xFF34D399)
-                                    : const Color(0xFF636366),
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            const Icon(Icons.desktop_windows_rounded,
-                                size: 17, color: Color(0xFFD4D4D8)),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                h.name,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w500,
+                            Row(
+                              children: [
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(
+                                    color: h.online
+                                        ? const Color(0xFF34D399)
+                                        : const Color(0xFF636366),
+                                    shape: BoxShape.circle,
+                                  ),
                                 ),
-                              ),
+                                const SizedBox(width: 10),
+                                const Icon(Icons.desktop_windows_rounded,
+                                    size: 16, color: Color(0xFFD4D4D8)),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    h.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  h.online ? '在线' : '离线',
+                                  style: TextStyle(
+                                    color: h.online
+                                        ? const Color(0xFF34D399)
+                                        : const Color(0xFF71717A),
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
                             ),
-                            Text(
-                              h.messageCount > 0
-                                  ? '${h.projects.length} 项目 · ${h.threads.length} 对话 · ${h.messageCount} 句'
-                                      '${h.charCount > 0 ? ' · ${_fmtChars(h.charCount)} 字' : ''}'
-                                  : '${h.projects.length} 项目 · ${h.threads.length} 对话',
-                              style: const TextStyle(
-                                color: Color(0xFFA1A1AA),
-                                fontSize: 12,
-                                fontFeatures: [FontFeature.tabularFigures()],
+                            const SizedBox(height: 6),
+                            Padding(
+                              padding: const EdgeInsets.only(left: 18),
+                              child: Text(
+                                [
+                                  '${h.projects.length} 项目',
+                                  '${_fmtInt(h.threads.length)} 对话',
+                                  if (h.messageCount > 0) '${_fmtInt(h.messageCount)} 句',
+                                  if (h.charCount > 0) '${_fmtChars(h.charCount)} 字',
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFFA1A1AA),
+                                  fontSize: 12,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
                               ),
                             ),
                           ],

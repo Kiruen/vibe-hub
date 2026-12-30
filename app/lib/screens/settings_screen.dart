@@ -1423,16 +1423,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   _statChip('项目', _formatCount(c.allHostProjects.length), const Color(0xFF60A5FA)),
                                   const SizedBox(width: 6),
                                   _statChip('对话', _formatCount(c.allThreads.length), const Color(0xFFA5B4FC)),
-                                  if (c.totalMessageCount > 0) ...[
-                                    const SizedBox(width: 6),
-                                    _statChip('消息句', _formatCount(c.totalMessageCount), const Color(0xFFFBBF24)),
-                                  ],
-                                  if (c.totalCharCount > 0) ...[
-                                    const SizedBox(width: 6),
-                                    _statChip('总字数', _formatCompactChars(c.totalCharCount), const Color(0xFF38BDF8)),
-                                  ],
                                 ],
                               ),
+                              if (c.totalMessageCount > 0 || c.totalCharCount > 0) ...[
+                                const SizedBox(height: 6),
+                                Row(
+                                  children: [
+                                    if (c.totalMessageCount > 0)
+                                      _statChip('消息句', _formatCount(c.totalMessageCount), const Color(0xFFFBBF24)),
+                                    if (c.totalMessageCount > 0 && c.totalCharCount > 0)
+                                      const SizedBox(width: 6),
+                                    if (c.totalCharCount > 0)
+                                      _statChip('总字数', _formatCompactChars(c.totalCharCount), const Color(0xFF38BDF8)),
+                                  ],
+                                ),
+                              ],
                             ],
                           ),
                         ),

@@ -1074,13 +1074,13 @@ class _StatsScreenState extends State<StatsScreen> {
                             ],
                           ],
                         ),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 3),
                         Text(
-                          '${h.projects}项目 · ${h.threads}对话'
-                          '${h.messages > 0 ? ' · ${_fmtNum(h.messages)}句' : ''}'
-                          '${h.chars > 0 ? ' · ${_fmtChars(h.chars)}字' : ''}'
-                          '${h.tokens > 0 ? ' · ${_fmtTokens(h.tokens)}' : ''}'
-                          '${!h.online ? ' · 离线未计入运行中/趋势' : ''}',
+                          [
+                            '${h.projects} 项目',
+                            '${h.threads} 对话',
+                            if (h.tokens > 0) _fmtTokens(h.tokens),
+                          ].join(' · '),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -1089,6 +1089,23 @@ class _StatsScreenState extends State<StatsScreen> {
                             fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
+                        if (h.messages > 0 || h.chars > 0 || !h.online) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            [
+                              if (h.messages > 0) '${_fmtNum(h.messages)} 句',
+                              if (h.chars > 0) '${_fmtChars(h.chars)} 字',
+                              if (!h.online) '离线未计入运行中/趋势',
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFF71717A),
+                              fontSize: 11,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -1579,15 +1596,17 @@ class _StatsScreenState extends State<StatsScreen> {
         ),
         child: Column(
           children: [
-            Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: accent,
-                fontSize: 14.5,
-                fontWeight: FontWeight.w700,
-                fontFeatures: const [FontFeature.tabularFigures()],
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                value,
+                maxLines: 1,
+                style: TextStyle(
+                  color: accent,
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
               ),
             ),
             const SizedBox(height: 2),
