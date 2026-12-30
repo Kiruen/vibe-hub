@@ -8396,7 +8396,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               color: Color(0xFFFBBF24), size: 17),
                         ),
                       )
-                    else if (_isRunning || _isPaused)
+                    else if ((_isRunning || _isPaused) && !canSend)
                       Tooltip(
                         message: _isPaused ? '继续' : '暂停 · 长按打开任务操作',
                         triggerMode: TooltipTriggerMode.manual,
