@@ -68,13 +68,17 @@ export function createGeminiBrowser({ home, port, isLoopback }) {
         }
         const pending = requests.get(message.id);
         if (!pending || pending.connection !== connection) return;
-        if (message.error) pending.finish(new Error(String(message.error).slice(0, 300)));
-        else if (typeof message.body === 'string') {
+        if (message.error) {
+          pending.finish(new Error(String(message.error).slice(0, 300)));
+        } else if (typeof message.chunk === 'string') {
+          pending.append(message.chunk);
+        } else if (typeof message.status === 'number') {
+          const body = pending.body();
           pending.finish(null, {
             ok: message.status >= 200 && message.status < 300,
             status: message.status,
             url: message.url,
-            text: async () => message.body,
+            text: async () => body,
           });
         }
       });
@@ -94,6 +98,8 @@ export function createGeminiBrowser({ home, port, isLoopback }) {
     const headers = Object.fromEntries(Object.entries(init.headers || {})
       .filter(([name]) => !blockedHeaders.has(name.toLowerCase())));
     return new Promise((resolve, reject) => {
+      let body = '';
+      let lastProgressAt = 0;
       const finish = (error, result) => {
         clearTimeout(timer);
         requests.delete(id);
@@ -101,7 +107,21 @@ export function createGeminiBrowser({ home, port, isLoopback }) {
         else resolve(result);
       };
       const timer = setTimeout(() => finish(new Error('Gemini 浏览器请求超时')), timeoutMs + 1000);
-      requests.set(id, { connection, finish });
+      requests.set(id, {
+        connection, finish, body: () => body,
+        append(chunk) {
+          if (body.length + chunk.length > 24 * 1024 * 1024) {
+            finish(new Error('Gemini 网页响应过大'));
+            return;
+          }
+          body += chunk;
+          const now = Date.now();
+          if (init.onChunk && now - lastProgressAt >= 100) {
+            lastProgressAt = now;
+            init.onChunk(body);
+          }
+        },
+      });
       connection.send(JSON.stringify({
         id, url, method: init.method || 'GET', headers, body: init.body, timeoutMs,
       }), (error) => { if (error) finish(error); });

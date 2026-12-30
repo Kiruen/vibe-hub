@@ -257,6 +257,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
   let cachedConversationsAt = 0;
   let modelCatalog = null;
   let modelCatalogAt = 0;
+  let loginRequired = false;
   let sessionSource = null;
   let reqCounter = 100000 + Math.floor(Math.random() * 800000);
 
@@ -267,6 +268,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
     cachedConversationsAt = 0;
     modelCatalog = null;
     modelCatalogAt = 0;
+    loginRequired = false;
   }
 
   function activeAuth() {
@@ -354,6 +356,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
     return {
       ...browserStatus,
       configured: Boolean(auth?.psid || browserStatus.browserConnected),
+      loginRequired,
       hasPsidts: Boolean(auth?.psidts),
       hasFullCookie: Boolean(auth?.cookieHeader),
       psidMasked: auth ? maskSecretValue(auth.psid) : '',
@@ -453,14 +456,19 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
       }, (res) => {
         const status = res.statusCode || 0;
         const setCookies = Array.isArray(res.headers['set-cookie']) ? res.headers['set-cookie'] : [];
-        if (typeof init.onSetCookies === 'function' && setCookies.length > 0) {
+        if (status >= 200 && status < 300 &&
+            typeof init.onSetCookies === 'function' && setCookies.length > 0) {
           try { init.onSetCookies(setCookies); } catch {}
         }
         const loc = res.headers.location;
         if (init.redirect !== 'manual' && status >= 300 && status < 400 && loc && hops < 5) {
           res.resume();
-          const nextUrl = new URL(loc, target).toString();
-          resolve(nodeHttpsFetch(nextUrl, { ...init, method: 'GET', body: undefined }, timeoutMs, hops + 1));
+          const nextUrl = new URL(loc, target);
+          if (nextUrl.origin !== target.origin) {
+            resolve({ ok: false, status, url: nextUrl.href, text: async () => '' });
+            return;
+          }
+          resolve(nodeHttpsFetch(nextUrl.href, { ...init, method: 'GET', body: undefined }, timeoutMs, hops + 1));
           return;
         }
         const chunks = [];
@@ -548,19 +556,16 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
     );
     const html = await resp.text();
     const gate = isChallengeOrLoginHtml(html, resp.url || GEMINI_APP_URL);
-    if (auth.source === 'browser' && (gate === 'login' || resp.status === 401)) {
-      throw new Error('请在主机的 Gemini 专用浏览器中登录 Google');
-    }
     if (gate === 'challenge') {
       throw new Error('Gemini 网页触发人机验证/异常流量检查，请在浏览器手动打开 gemini.google.com 完成后重试');
     }
-    if (gate === 'login' || !resp.ok) {
+    if (gate === 'login' || resp.status === 401 || resp.status === 403) {
+      loginRequired = true;
+      throw new Error('Gemini 网页登录已过期，请在主机的专用浏览器中重新登录 Google');
+    }
+    if (!resp.ok) {
       throw new Error(
-        gate === 'login'
-          ? (auth.cookieHeader
-              ? 'Gemini 网页凭证已失效，请重新从 gemini.google.com/app 请求头复制完整 Cookie'
-              : 'Google 拒绝了精简 Cookie（跳转到登录页），请重新复制 gemini.google.com/app 的完整 Cookie 请求头（含 SID / HSID / SSID / APISID / SAPISID / __Secure-1PSID / __Secure-1PSIDTS）')
-          : `连接 Gemini 网页失败 (HTTP ${resp.status})`,
+        `连接 Gemini 网页失败 (HTTP ${resp.status})`,
       );
     }
     const tokens = extractSessionTokens(html);
@@ -569,6 +574,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
     }
     cachedSession = tokens;
     cachedSessionAt = Date.now();
+    loginRequired = false;
     return { auth, session: tokens };
   }
 
@@ -580,7 +586,7 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
       'source-path': '/app',
       ...(session.bl ? { bl: session.bl } : {}),
       ...(session.sid ? { 'f.sid': session.sid } : {}),
-        hl: rpcId === 'otAQ7b' ? 'en' : 'zh-CN',
+      hl: rpcId === 'otAQ7b' ? 'en' : 'zh-CN',
       _reqid: String(reqCounter),
       rt: 'c',
     });
@@ -613,7 +619,8 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
     }
     if (gate === 'login' || resp.status === 401 || resp.status === 403) {
       cachedSession = null;
-      throw new Error('Gemini 网页登录已过期，请更新凭证');
+      loginRequired = true;
+      throw new Error('Gemini 网页登录已过期，请在主机的专用浏览器中重新登录 Google');
     }
     if (!resp.ok) {
       throw new Error(`Gemini 网页接口异常 (HTTP ${resp.status})`);
@@ -779,7 +786,8 @@ export function createGeminiWebModule(codexHome, { fetchImpl = fetch, browser = 
     }
     if (gate === 'login' || resp.status === 401 || resp.status === 403) {
       cachedSession = null;
-      throw new Error('Gemini 网页凭证已失效，请重新更新 __Secure-1PSID / __Secure-1PSIDTS');
+      loginRequired = true;
+      throw new Error('Gemini 网页登录已过期，请在主机的专用浏览器中重新登录 Google');
     }
     if (!resp.ok) {
       throw new Error(`Gemini 网页接口返回 HTTP ${resp.status}`);

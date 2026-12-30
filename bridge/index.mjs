@@ -3469,7 +3469,7 @@ async function handleRequest(method, params, source, clientWs) {
     const status = gemini.getStatus();
     return {
       available: true,
-      loggedIn: Boolean(status.configured),
+      loggedIn: status.configured && !status.loginRequired,
       configured: Boolean(status.configured),
       source: 'gemini-web',
       workspace: ensureGeminiChatWorkspace(),

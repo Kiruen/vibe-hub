@@ -24,17 +24,31 @@ async function connect() {
       return;
     }
     if (!connected || !request.id) return;
-    let result;
+    const forward = (message) => {
+      if (connection.readyState === WebSocket.OPEN) {
+        connection.send(JSON.stringify({ ...message, id: request.id }));
+      }
+    };
     try {
       const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
       const tab = tabs.find((candidate) => candidate.pinned) ?? tabs[0];
       if (!tab) throw new Error('请在专用浏览器打开并登录 Gemini');
-      result = await chrome.tabs.sendMessage(tab.id, request);
+      const port = chrome.tabs.connect(tab.id, { name: 'gemini-fetch', frameId: 0 });
+      let completed = false;
+      port.onMessage.addListener((message) => {
+        forward(message);
+        if (message.status != null || message.error) {
+          completed = true;
+          port.disconnect();
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError;
+        if (!completed) forward({ error: 'Gemini 标签页已断开，请刷新网页后重试' });
+      });
+      port.postMessage(request);
     } catch {
-      result = { error: '请打开或刷新专用浏览器中的 Gemini 标签页，并确认已登录' };
-    }
-    if (connection.readyState === WebSocket.OPEN) {
-      connection.send(JSON.stringify({ ...result, id: request.id }));
+      forward({ error: '请打开或刷新专用浏览器中的 Gemini 标签页，并确认已登录' });
     }
   };
 }
