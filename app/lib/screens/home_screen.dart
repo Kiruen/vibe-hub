@@ -775,7 +775,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final month = <CodexThread>[];
     final earlier = <CodexThread>[];
 
-    for (final t in rest) {
+    for (final t in threads) {
       final dt = t.updatedDateTime;
       if (!dt.isBefore(todayStart)) {
         today.add(t);
