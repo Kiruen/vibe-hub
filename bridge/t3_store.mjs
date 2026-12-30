@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createCursorStore } from './history_lag.mjs';
+import { classifyUserMessage, cleanAssistantMessage } from './message_stats.mjs';
 import { sanitizeAssistantText, stripContextHandoff } from './providers/handoff.mjs';
 
 function guessAttachmentMime(filePath) {
@@ -80,10 +81,6 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   let queuedRowsMsgIdsStmt = null;
   let projectsStmt = null;
   let lastSelectionStmt = null;
-  let countMessagesStmt = null;
-  let statsRolesStmt = null;
-  let statsDailyStmt = null;
-  let statsHourlyStmt = null;
   let listQueuedRunsStmt = null;
   let activeRunOneStmt = null;
   let msgByIdStmt = null;
@@ -813,95 +810,163 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
 
   let cachedMsgCount = 0;
   let cachedMsgChars = 0;
-  let cachedMsgCountAt = 0;
-  function refreshMessageTotals() {
-    const now = Date.now();
-    if (cachedMsgCountAt > 0 && now - cachedMsgCountAt < 60_000) return;
-    if (!ensureDb()) return;
-    try {
-      countMessagesStmt ??= db.prepare(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(length(COALESCE(json_extract(payload_json, '$.text'), ''))), 0) AS chars FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant')"
-      );
-      const row = countMessagesStmt.get();
-      cachedMsgCount = Number(row?.cnt) || 0;
-      cachedMsgChars = Number(row?.chars) || 0;
-      cachedMsgCountAt = now;
-    } catch {}
-  }
-  function countMessages() {
-    refreshMessageTotals();
-    return cachedMsgCount;
-  }
-  function countMessageChars() {
-    refreshMessageTotals();
-    return cachedMsgChars;
-  }
-
+  let cachedStatsVersion = '';
   let cachedStats = null;
-  let cachedStatsAt = 0;
-  function getStats() {
-    const now = Date.now();
-    if (cachedStats && now - cachedStatsAt < 60_000) return cachedStats;
-    if (!ensureDb()) return { user: 0, assistant: 0, total: 0, userChars: 0, assistantChars: 0, totalChars: 0, daily: [], hourly: new Array(24).fill(0) };
+  let cachedHourBuckets = new Map();
+  let cachedMinuteBuckets = new Map();
+  let statsAllMsgsStmt = null;
+
+  function pad2(n) {
+    return n < 10 ? `0${n}` : `${n}`;
+  }
+  function formatLocalKeys(epochSec) {
+    const dt = new Date(epochSec * 1000);
+    const day = `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+    const hr = dt.getHours();
+    const hourKey = `${day} ${pad2(hr)}`;
+    const minuteKey = `${hourKey}:${pad2(dt.getMinutes())}`;
+    return { day, hr, hourKey, minuteKey };
+  }
+  function bumpBucket(map, key, isUser) {
+    let e = map.get(key);
+    if (!e) {
+      e = { user: 0, assistant: 0 };
+      map.set(key, e);
+    }
+    if (isUser) e.user += 1;
+    else e.assistant += 1;
+  }
+  function parseMsgEpochSec(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return raw > 100000000000 ? Math.floor(raw / 1000) : Math.floor(raw);
+    }
+    return toEpochSec(raw);
+  }
+  function emptyStats() {
+    return {
+      user: 0,
+      assistant: 0,
+      total: 0,
+      userChars: 0,
+      assistantChars: 0,
+      totalChars: 0,
+      automationMessages: 0,
+      automationChars: 0,
+      systemMessages: 0,
+      systemChars: 0,
+      rawUserChars: 0,
+      wrapperChars: 0,
+      daily: [],
+      hourly: new Array(24).fill(0),
+      hourlyUser: new Array(24).fill(0),
+      latestActivityAt: 0,
+    };
+  }
+  function refreshMessageStats() {
+    if (!ensureDb()) return false;
+    const version = getDbVersion();
+    if (cachedStats && version && cachedStatsVersion === version) return true;
     try {
-      const epochExpr = `CASE
-        WHEN typeof(created_at) IN ('integer','real') AND created_at > 100000000000 THEN created_at / 1000
-        WHEN typeof(created_at) IN ('integer','real') THEN created_at
-        ELSE CAST(strftime('%s', created_at) AS INTEGER)
-      END`;
-      statsRolesStmt ??= db.prepare(
-        "SELECT role, COUNT(*) AS cnt, COALESCE(SUM(length(COALESCE(json_extract(payload_json, '$.text'), ''))), 0) AS chars FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant') GROUP BY role"
-      );
-      statsDailyStmt ??= db.prepare(`
-        SELECT
-          strftime('%Y-%m-%d', ${epochExpr}, 'unixepoch', 'localtime') AS day,
-          role,
-          COUNT(*) AS cnt
+      // Exclude imported Codex history rows (creationSource='server') to avoid
+      // double-counting messages already counted in Codex thread_history_1.sqlite.
+      // Keep post-takeover turns created in T3 (web/mobile/provider).
+      statsAllMsgsStmt ??= db.prepare(`
+        SELECT role, created_at, payload_json
         FROM orchestration_v2_projection_messages
         WHERE role IN ('user','assistant')
-          AND (${epochExpr}) >= ?
-        GROUP BY day, role
+          AND (thread_id NOT LIKE 'import:codex:%' OR COALESCE(json_extract(payload_json, '$.creationSource'), '') != 'server')
       `);
-      statsHourlyStmt ??= db.prepare(`
-        SELECT
-          CAST(strftime('%H', ${epochExpr}, 'unixepoch', 'localtime') AS INTEGER) AS hr,
-          SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
-          MAX(${epochExpr}) AS latest,
-          COUNT(*) AS cnt
-        FROM orchestration_v2_projection_messages
-        WHERE role IN ('user','assistant')
-          AND (${epochExpr}) > 0
-        GROUP BY hr
-      `);
-      const roles = statsRolesStmt.all();
+      const rows = statsAllMsgsStmt.all();
+      const cutoffSec = Math.floor(Date.now() / 1000) - 366 * 86400;
       let user = 0;
       let assistant = 0;
       let userChars = 0;
       let assistantChars = 0;
-      for (const r of roles) {
-        if (r.role === 'user') {
-          user = Number(r.cnt) || 0;
-          userChars = Number(r.chars) || 0;
-        }
-        if (r.role === 'assistant') {
-          assistant = Number(r.cnt) || 0;
-          assistantChars = Number(r.chars) || 0;
-        }
-      }
-      const cutoff = Math.floor(now / 1000) - 366 * 86400;
-      const dailyRows = statsDailyStmt.all(cutoff);
-      const hourlyRows = statsHourlyStmt.all();
+      let automationMessages = 0;
+      let automationChars = 0;
+      let systemMessages = 0;
+      let systemChars = 0;
+      let rawUserChars = 0;
+      let wrapperChars = 0;
+      const dailyMap = new Map();
       const hourly = new Array(24).fill(0);
       const hourlyUser = new Array(24).fill(0);
+      const hourBuckets = new Map();
+      const minuteBuckets = new Map();
       let latestActivityAt = 0;
-      for (const r of hourlyRows) {
-        const h = Number(r.hr);
-        if (h >= 0 && h < 24) {
-          hourly[h] = Number(r.cnt) || 0;
-          hourlyUser[h] = Number(r.users) || 0;
+
+      for (const r of rows) {
+        let p = {};
+        try { p = JSON.parse(r.payload_json || '{}'); } catch {}
+        const rawText = typeof p.text === 'string' ? p.text : '';
+        const hasAttachments = Array.isArray(p.attachments) && p.attachments.length > 0;
+        const sec = parseMsgEpochSec(r.created_at);
+
+        if (r.role === 'user') {
+          const cls = classifyUserMessage(rawText, {
+            createdBy: p.createdBy,
+            creationSource: p.creationSource,
+            notificationKind: p?.notification?.source?.kind,
+            hasAttachments,
+          });
+          rawUserChars += cls.rawChars;
+          if (cls.category === 'real_user') {
+            user += 1;
+            userChars += cls.chars;
+            wrapperChars += cls.wrapperChars;
+            if (sec > 0) {
+              const { day, hr, hourKey, minuteKey } = formatLocalKeys(sec);
+              if (sec >= cutoffSec) {
+                const dk = `${day}|user`;
+                dailyMap.set(dk, (dailyMap.get(dk) || 0) + 1);
+              }
+              hourly[hr] += 1;
+              hourlyUser[hr] += 1;
+              bumpBucket(hourBuckets, hourKey, true);
+              bumpBucket(minuteBuckets, minuteKey, true);
+              if (sec * 1000 > latestActivityAt) latestActivityAt = sec * 1000;
+            }
+          } else if (cls.category === 'automation') {
+            automationMessages += 1;
+            automationChars += cls.rawChars;
+          } else if (cls.category === 'system') {
+            systemMessages += 1;
+            systemChars += cls.rawChars;
+          } else {
+            wrapperChars += cls.rawChars;
+          }
+        } else {
+          const cls = cleanAssistantMessage(rawText, { hasAttachments });
+          if (cls.category === 'assistant') {
+            assistant += 1;
+            assistantChars += cls.chars;
+            if (sec > 0) {
+              const { day, hr, hourKey, minuteKey } = formatLocalKeys(sec);
+              if (sec >= cutoffSec) {
+                const dk = `${day}|assistant`;
+                dailyMap.set(dk, (dailyMap.get(dk) || 0) + 1);
+              }
+              hourly[hr] += 1;
+              bumpBucket(hourBuckets, hourKey, false);
+              bumpBucket(minuteBuckets, minuteKey, false);
+              if (sec * 1000 > latestActivityAt) latestActivityAt = sec * 1000;
+            }
+          } else if (cls.category === 'system') {
+            systemMessages += 1;
+            systemChars += cls.rawChars;
+          }
         }
-        latestActivityAt = Math.max(latestActivityAt, (Number(r.latest) || 0) * 1000);
       }
+
+      const daily = [];
+      for (const [k, cnt] of dailyMap.entries()) {
+        const sep = k.indexOf('|');
+        daily.push({ day: k.slice(0, sep), role: k.slice(sep + 1), cnt });
+      }
+      cachedMsgCount = user + assistant;
+      cachedMsgChars = userChars + assistantChars;
+      cachedHourBuckets = hourBuckets;
+      cachedMinuteBuckets = minuteBuckets;
       cachedStats = {
         user,
         assistant,
@@ -909,16 +974,34 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         userChars,
         assistantChars,
         totalChars: userChars + assistantChars,
-        daily: dailyRows.map((r) => ({ day: r.day, role: r.role, cnt: Number(r.cnt) || 0 })),
+        automationMessages,
+        automationChars,
+        systemMessages,
+        systemChars,
+        rawUserChars,
+        wrapperChars,
+        daily,
         hourly,
         hourlyUser,
         latestActivityAt,
       };
-      cachedStatsAt = now;
-      return cachedStats;
+      cachedStatsVersion = version;
+      return true;
     } catch {
-      return { user: 0, assistant: 0, total: 0, userChars: 0, assistantChars: 0, totalChars: 0, daily: [], hourly: new Array(24).fill(0) };
+      return false;
     }
+  }
+  function countMessages() {
+    refreshMessageStats();
+    return cachedMsgCount;
+  }
+  function countMessageChars() {
+    refreshMessageStats();
+    return cachedMsgChars;
+  }
+  function getStats() {
+    if (!refreshMessageStats()) return emptyStats();
+    return cachedStats;
   }
 
   function close() {
@@ -926,6 +1009,10 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     db = null;
     cachedListVersion = '';
     cachedActiveVersion = '';
+    cachedStatsVersion = '';
+    cachedStats = null;
+    cachedHourBuckets = new Map();
+    cachedMinuteBuckets = new Map();
     cachedThreads.clear();
   }
 
@@ -1006,71 +1093,32 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   function getSeries({ granularity = 'hour', before = '', limit = 240 } = {}) {
     const g = granularity === 'minute' ? 'minute' : 'hour';
     const lim = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 240)));
-    const fmt = g === 'minute' ? '%Y-%m-%d %H:%M' : '%Y-%m-%d %H';
     const beforeKey = String(before || '').trim();
-    if (!ensureDb()) return { granularity: g, items: [], hasMore: false, nextBefore: null };
-    try {
-      const epochExpr = `CASE
-        WHEN typeof(created_at) IN ('integer','real') AND created_at > 100000000000 THEN created_at / 1000
-        WHEN typeof(created_at) IN ('integer','real') THEN created_at
-        ELSE CAST(strftime('%s', created_at) AS INTEGER)
-      END`;
-      const sql = beforeKey
-        ? `
-          SELECT
-            strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
-            SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
-            SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistants,
-            COUNT(*) AS cnt
-          FROM orchestration_v2_projection_messages
-          WHERE role IN ('user','assistant')
-            AND (${epochExpr}) > 0
-          GROUP BY bucket
-          HAVING bucket < ?
-          ORDER BY bucket DESC
-          LIMIT ?
-        `
-        : `
-          SELECT
-            strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
-            SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
-            SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistants,
-            COUNT(*) AS cnt
-          FROM orchestration_v2_projection_messages
-          WHERE role IN ('user','assistant')
-            AND (${epochExpr}) > 0
-          GROUP BY bucket
-          ORDER BY bucket DESC
-          LIMIT ?
-        `;
-      const rows = beforeKey
-        ? db.prepare(sql).all(beforeKey, lim + 1)
-        : db.prepare(sql).all(lim + 1);
-      const hasMore = rows.length > lim;
-      const sliced = hasMore ? rows.slice(0, lim) : rows;
-      sliced.reverse();
-      const items = sliced
-        .filter((r) => r.bucket)
-        .map((r) => {
-          const user = Number(r.users) || 0;
-          const assistant = Number(r.assistants) || 0;
-          return {
-            key: String(r.bucket),
-            label: g === 'minute' ? String(r.bucket).slice(11, 16) : String(r.bucket).slice(5, 13),
-            user,
-            assistant,
-            total: user + assistant,
-          };
-        });
+    if (!refreshMessageStats()) return { granularity: g, items: [], hasMore: false, nextBefore: null };
+    const source = g === 'minute' ? cachedMinuteBuckets : cachedHourBuckets;
+    const keys = [...source.keys()]
+      .filter((k) => !beforeKey || k < beforeKey)
+      .sort((a, b) => b.localeCompare(a));
+    const hasMore = keys.length > lim;
+    const sliced = keys.slice(0, lim).reverse();
+    const items = sliced.map((k) => {
+      const e = source.get(k);
+      const user = Number(e?.user) || 0;
+      const assistant = Number(e?.assistant) || 0;
       return {
-        granularity: g,
-        items,
-        hasMore,
-        nextBefore: hasMore && items.length > 0 ? items[0].key : null,
+        key: k,
+        label: g === 'minute' ? k.slice(11, 16) : k.slice(5, 13),
+        user,
+        assistant,
+        total: user + assistant,
       };
-    } catch {
-      return { granularity: g, items: [], hasMore: false, nextBefore: null };
-    }
+    });
+    return {
+      granularity: g,
+      items,
+      hasMore,
+      nextBefore: hasMore && items.length > 0 ? items[0].key : null,
+    };
   }
 
   function listRecentUserTexts(limit = 400) {
@@ -1244,16 +1292,58 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         : null;
       let totalStats = null;
       try {
-        const msgAgg = db.prepare(`
-          SELECT
-            SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
-            SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistants,
-            COALESCE(SUM(CASE WHEN role = 'user' THEN length(COALESCE(json_extract(payload_json, '$.text'), '')) ELSE 0 END), 0) AS user_chars,
-            COALESCE(SUM(CASE WHEN role = 'assistant' THEN length(COALESCE(json_extract(payload_json, '$.text'), '')) ELSE 0 END), 0) AS assistant_chars,
-            COUNT(*) AS total
+        const msgRows = db.prepare(`
+          SELECT role, payload_json
           FROM orchestration_v2_projection_messages
-          WHERE thread_id = ?
-        `).get(rawId);
+          WHERE thread_id = ? AND role IN ('user','assistant')
+        `).all(rawId);
+        let userMessages = 0;
+        let assistantMessages = 0;
+        let userChars = 0;
+        let assistantChars = 0;
+        let automationMessages = 0;
+        let automationChars = 0;
+        let systemMessages = 0;
+        let systemChars = 0;
+        let rawUserChars = 0;
+        let wrapperChars = 0;
+        for (const mr of msgRows) {
+          let mp = {};
+          try { mp = JSON.parse(mr.payload_json || '{}'); } catch {}
+          const rawText = typeof mp.text === 'string' ? mp.text : '';
+          const hasAttachments = Array.isArray(mp.attachments) && mp.attachments.length > 0;
+          if (mr.role === 'user') {
+            const cls = classifyUserMessage(rawText, {
+              createdBy: mp.createdBy,
+              creationSource: mp.creationSource,
+              notificationKind: mp?.notification?.source?.kind,
+              hasAttachments,
+            });
+            rawUserChars += cls.rawChars;
+            if (cls.category === 'real_user') {
+              userMessages += 1;
+              userChars += cls.chars;
+              wrapperChars += cls.wrapperChars;
+            } else if (cls.category === 'automation') {
+              automationMessages += 1;
+              automationChars += cls.rawChars;
+            } else if (cls.category === 'system') {
+              systemMessages += 1;
+              systemChars += cls.rawChars;
+            } else {
+              wrapperChars += cls.rawChars;
+            }
+          } else {
+            const cls = cleanAssistantMessage(rawText, { hasAttachments });
+            if (cls.category === 'assistant') {
+              assistantMessages += 1;
+              assistantChars += cls.chars;
+            } else if (cls.category === 'system') {
+              systemMessages += 1;
+              systemChars += cls.rawChars;
+            }
+          }
+        }
         const itemAgg = db.prepare(`
           SELECT
             SUM(CASE WHEN type IN ('command_execution','dynamic_tool','file_search','mcp_tool','web_search') THEN 1 ELSE 0 END) AS tools,
@@ -1274,19 +1364,21 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
             WHERE thread_id = ?
           `).get(rawId);
         } catch {}
-        const userMessages = Number(msgAgg?.users) || 0;
-        const assistantMessages = Number(msgAgg?.assistants) || 0;
-        const userChars = Number(msgAgg?.user_chars) || 0;
-        const assistantChars = Number(msgAgg?.assistant_chars) || 0;
         const subCount = Math.max(Number(subAgg?.total) || 0, Number(itemAgg?.sub_items) || 0);
         const activeSubCount = Math.max(Number(subAgg?.active) || 0, Number(itemAgg?.running_sub_items) || 0);
         totalStats = {
-          messages: Number(msgAgg?.total) || (userMessages + assistantMessages),
+          messages: userMessages + assistantMessages,
           userMessages,
           assistantMessages,
           chars: userChars + assistantChars,
           userChars,
           assistantChars,
+          automationMessages,
+          automationChars,
+          systemMessages,
+          systemChars,
+          rawUserChars,
+          wrapperChars,
           tools: Number(itemAgg?.tools) || 0,
           runningTools: Number(itemAgg?.running_tools) || 0,
           subagents: subCount,

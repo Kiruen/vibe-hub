@@ -39,6 +39,11 @@ class _StatsScreenState extends State<StatsScreen> {
   int _totalChars = 0;
   int _userChars = 0;
   int _assistantChars = 0;
+  int _automationMessages = 0;
+  int _automationChars = 0;
+  int _systemMessages = 0;
+  int _systemChars = 0;
+  int _wrapperChars = 0;
   int _totalThreads = 0;
   int _activeThreads = 0;
   int _pinnedThreads = 0;
@@ -139,6 +144,7 @@ class _StatsScreenState extends State<StatsScreen> {
     };
     int totalMsg = 0, userMsg = 0, assistantMsg = 0;
     int totalChars = 0, userChars = 0, assistantChars = 0;
+    int autoMsg = 0, autoChars = 0, sysMsg = 0, sysChars = 0, wrapChars = 0;
     int totalThr = 0, activeThr = 0, pinnedThr = 0, totalProj = 0, tokSum = 0;
     int tokIn = 0, tokCachedIn = 0, tokCacheWr = 0, tokOut = 0, tokReas = 0;
     int responded = 0;
@@ -233,6 +239,11 @@ class _StatsScreenState extends State<StatsScreen> {
         final hch = _toInt(totals['chars'], fallback: h.charCount);
         final huch = _toInt(totals['userChars']);
         final hach = _toInt(totals['assistantChars']);
+        autoMsg += _toInt(totals['automationMessages']);
+        autoChars += _toInt(totals['automationChars']);
+        sysMsg += _toInt(totals['systemMessages']);
+        sysChars += _toInt(totals['systemChars']);
+        wrapChars += _toInt(totals['wrapperChars']);
         final ht = _toInt(totals['threads'], fallback: localThreads.length);
         final hact = totals.containsKey('activeThreads') && totals['activeThreads'] != null
             ? _toInt(totals['activeThreads'])
@@ -475,6 +486,11 @@ class _StatsScreenState extends State<StatsScreen> {
       _totalChars = totalChars;
       _userChars = userChars;
       _assistantChars = assistantChars;
+      _automationMessages = autoMsg;
+      _automationChars = autoChars;
+      _systemMessages = sysMsg;
+      _systemChars = sysChars;
+      _wrapperChars = wrapChars;
       _totalThreads = totalThr;
       _activeThreads = activeThr;
       _pinnedThreads = pinnedThr;
@@ -994,6 +1010,24 @@ class _StatsScreenState extends State<StatsScreen> {
             ),
           ],
         ),
+        if (_automationMessages > 0 || _systemMessages > 0 || _wrapperChars > 0) ...[
+          const SizedBox(height: 6),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: Text(
+              [
+                '仅计真实对话 · 已剔除',
+                if (_automationMessages > 0)
+                  '自动化 ${_fmtNum(_automationMessages)} 句 (${_fmtChars(_automationChars)} 字)',
+                if (_systemMessages > 0)
+                  '系统/注入 ${_fmtNum(_systemMessages)} 句 (${_fmtChars(_systemChars)} 字)',
+                if (_wrapperChars > 0)
+                  '包装文本 ${_fmtChars(_wrapperChars)} 字',
+              ].join(' · '),
+              style: const TextStyle(color: Color(0xFF71717A), fontSize: 10.5, height: 1.35),
+            ),
+          ),
+        ],
       ],
       if (_hasTokenDetail) ...[
         const SizedBox(height: 14),

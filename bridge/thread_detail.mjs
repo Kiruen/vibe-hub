@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { classifyUserMessage, cleanAssistantMessage } from './message_stats.mjs';
 
 const gitCache = new Map(); // cwd -> { ts, repos }
 const GIT_CACHE_TTL_MS = 15_000;
@@ -146,36 +147,57 @@ export function aggregateItemStats(items = []) {
   let chars = 0;
   let userChars = 0;
   let assistantChars = 0;
+  let automationMessages = 0;
+  let automationChars = 0;
+  let systemMessages = 0;
+  let systemChars = 0;
   let tools = 0;
   let runningTools = 0;
   let subagents = 0;
   let activeSubagents = 0;
-  const itemTextLen = (it) => {
-    if (typeof it.text === 'string') return it.text.length;
+  const itemText = (it) => {
+    if (typeof it.text === 'string') return it.text;
     if (Array.isArray(it.content)) {
-      let n = 0;
-      for (const b of it.content) {
-        if (typeof b?.text === 'string') n += b.text.length;
-      }
-      return n;
+      return it.content
+        .filter((b) => typeof b?.text === 'string')
+        .map((b) => b.text)
+        .join('\n');
     }
-    return 0;
+    return '';
   };
   const files = new Map();
   for (const it of items) {
     if (!it) continue;
     if (it.kind === 'user') {
-      messages++;
-      userMessages++;
-      const n = itemTextLen(it);
-      chars += n;
-      userChars += n;
+      const hasAttachments = Array.isArray(it.attachments) && it.attachments.length > 0;
+      const cls = classifyUserMessage(itemText(it), { hasAttachments });
+      if (cls.category === 'real_user') {
+        messages++;
+        userMessages++;
+        chars += cls.chars;
+        userChars += cls.chars;
+      } else if (cls.category === 'automation') {
+        automationMessages++;
+        automationChars += cls.rawChars;
+      } else if (cls.category === 'system') {
+        systemMessages++;
+        systemChars += cls.rawChars;
+      }
     } else if (it.kind === 'assistant') {
-      messages++;
-      assistantMessages++;
-      const n = itemTextLen(it);
-      chars += n;
-      assistantChars += n;
+      const hasAttachments = Array.isArray(it.attachments) && it.attachments.length > 0;
+      const cls = cleanAssistantMessage(itemText(it), { hasAttachments });
+      if (cls.category === 'assistant') {
+        messages++;
+        assistantMessages++;
+        chars += cls.chars;
+        assistantChars += cls.chars;
+      } else if (cls.category === 'system') {
+        systemMessages++;
+        systemChars += cls.rawChars;
+      }
+    } else if (it.kind === 'system') {
+      systemMessages++;
+      systemChars += itemText(it).length;
     } else if (it.kind === 'tool') {
       tools++;
       if (it.status === 'streaming' || it.status === 'inProgress') runningTools++;
@@ -211,6 +233,10 @@ export function aggregateItemStats(items = []) {
     chars,
     userChars,
     assistantChars,
+    automationMessages,
+    automationChars,
+    systemMessages,
+    systemChars,
     tools,
     runningTools,
     subagents,

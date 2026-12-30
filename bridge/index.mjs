@@ -46,6 +46,7 @@ import { createBackupManager } from './backup.mjs';
 import { createAutoCompactGuardManager } from './auto_compact_guard.mjs';
 import { createRulesEngine } from './rules_engine.mjs';
 import { aggregateItemStats, inspectGitRepos, mergeSubagents } from './thread_detail.mjs';
+import { classifyUserMessage, cleanAssistantMessage, parseCodexUserItemJson } from './message_stats.mjs';
 
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
@@ -845,39 +846,180 @@ function buildCatalog() {
   return { projects, all };
 }
 
-let cachedCodexMsgCount = 0;
-let cachedCodexUserChars = 0;
-let cachedCodexAssistantChars = 0;
-let cachedCodexMsgCountAt = 0;
+let cachedCodexStats = null;
+let cachedCodexStatsAt = 0;
+
+function pad2Local(n) {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+function formatLocalKeysMs(rawMs) {
+  const ms = rawMs > 100000000000 ? rawMs : rawMs * 1000;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const dt = new Date(ms);
+  const day = `${dt.getFullYear()}-${pad2Local(dt.getMonth() + 1)}-${pad2Local(dt.getDate())}`;
+  const hr = dt.getHours();
+  const hourKey = `${day} ${pad2Local(hr)}`;
+  const minuteKey = `${hourKey}:${pad2Local(dt.getMinutes())}`;
+  return { ms, day, hr, hourKey, minuteKey };
+}
+function bumpRoleBucket(map, key, isUser) {
+  let entry = map.get(key);
+  if (!entry) {
+    entry = { user: 0, assistant: 0 };
+    map.set(key, entry);
+  }
+  if (isUser) entry.user += 1;
+  else entry.assistant += 1;
+}
+
 function refreshCodexMessageTotals() {
   const now = Date.now();
-  if (now - cachedCodexMsgCountAt < 60_000) return;
+  if (cachedCodexStats && now - cachedCodexStatsAt < 60_000) return cachedCodexStats;
+  let userMessages = 0;
+  let assistantMessages = 0;
+  let userChars = 0;
+  let assistantChars = 0;
+  let automationMessages = 0;
+  let automationChars = 0;
+  let systemMessages = 0;
+  let systemChars = 0;
+  let rawUserChars = 0;
+  let wrapperChars = 0;
+  let latestTs = 0;
+  const dailyMap = new Map();
+  const hourly = new Array(24).fill(0);
+  const hourlyUser = new Array(24).fill(0);
+  const userHourBuckets = new Map();
+  const userMinuteBuckets = new Map();
+  const dirtyAsstHourBuckets = new Map();
+  const dirtyAsstMinuteBuckets = new Map();
+
+  const bumpDaily = (day, role, cnt = 1) => {
+    if (!day) return;
+    const k = `${day}|${role}`;
+    dailyMap.set(k, (dailyMap.get(k) || 0) + cnt);
+  };
+
   try {
-    const r = history
-      .prepare(`
-        SELECT
-          COUNT(*) AS cnt,
-          COALESCE(SUM(CASE WHEN item_type = 'agentMessage' THEN length(COALESCE(json_extract(item_json, '$.text'), '')) ELSE 0 END), 0) AS assistant_chars,
-          COALESCE(SUM(CASE WHEN item_type = 'userMessage' THEN COALESCE((SELECT SUM(length(COALESCE(json_extract(c.value, '$.text'), ''))) FROM json_each(item_json, '$.content') c WHERE json_extract(c.value, '$.type') = 'text'), 0) ELSE 0 END), 0) AS user_chars
-        FROM thread_items
-        WHERE item_type IN ('userMessage','agentMessage')
-      `)
-      .get();
-    cachedCodexMsgCount = Number(r?.cnt) || 0;
-    cachedCodexAssistantChars = Number(r?.assistant_chars) || 0;
-    cachedCodexUserChars = Number(r?.user_chars) || 0;
-    cachedCodexMsgCountAt = now;
+    // Uses partial index idx_thread_items_user_messages (fast even on multi-GB DBs)
+    const userRows = history
+      .prepare(`SELECT created_at_ms, item_json FROM thread_items WHERE item_type = 'userMessage'`)
+      .all();
+    for (const r of userRows) {
+      const { text, hasAttachments } = parseCodexUserItemJson(r.item_json);
+      const cls = classifyUserMessage(text, { hasAttachments });
+      rawUserChars += cls.rawChars;
+      if (cls.category === 'real_user') {
+        userMessages += 1;
+        userChars += cls.chars;
+        wrapperChars += cls.wrapperChars;
+        const k = formatLocalKeysMs(Number(r.created_at_ms) || 0);
+        if (k) {
+          bumpDaily(k.day, 'user', 1);
+          hourly[k.hr] += 1;
+          hourlyUser[k.hr] += 1;
+          bumpRoleBucket(userHourBuckets, k.hourKey, true);
+          bumpRoleBucket(userMinuteBuckets, k.minuteKey, true);
+          if (k.ms > latestTs) latestTs = k.ms;
+        }
+      } else if (cls.category === 'automation') {
+        automationMessages += 1;
+        automationChars += cls.rawChars;
+      } else if (cls.category === 'system') {
+        systemMessages += 1;
+        systemChars += cls.rawChars;
+      } else {
+        wrapperChars += cls.rawChars;
+      }
+    }
+
+    // Fast SQL path for clean agentMessage rows (99.7%+ of assistant rows)
+    const epochExpr = `CASE WHEN created_at_ms > 100000000000 THEN created_at_ms / 1000.0 ELSE created_at_ms END`;
+    const cleanRows = history.prepare(`
+      SELECT
+        strftime('%Y-%m-%d %H', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
+        MAX(CASE WHEN created_at_ms > 100000000000 THEN created_at_ms ELSE created_at_ms * 1000 END) AS latest,
+        COUNT(*) AS cnt,
+        COALESCE(SUM(length(COALESCE(json_extract(item_json, '$.text'), ''))), 0) AS chars
+      FROM thread_items
+      WHERE item_type = 'agentMessage'
+        AND item_json NOT LIKE '%<SYSTEM_MESSAGE>%'
+        AND item_json NOT LIKE '%:codex-annotation{%'
+      GROUP BY bucket
+    `).all();
+    for (const r of cleanRows) {
+      const cnt = Number(r.cnt) || 0;
+      assistantMessages += cnt;
+      assistantChars += Number(r.chars) || 0;
+      if (r.bucket) {
+        const hour = Number(String(r.bucket).slice(-2));
+        bumpDaily(String(r.bucket).slice(0, 10), 'assistant', cnt);
+        if (hour >= 0 && hour < 24) hourly[hour] += cnt;
+      }
+      latestTs = Math.max(latestTs, Number(r.latest) || 0);
+    }
+
+    // Slow JS sanitization only for the tiny subset containing SYSTEM_MESSAGE or codex-annotation
+    const dirtyRows = history.prepare(`
+      SELECT created_at_ms, json_extract(item_json, '$.text') AS text
+      FROM thread_items
+      WHERE item_type = 'agentMessage'
+        AND (item_json LIKE '%<SYSTEM_MESSAGE>%' OR item_json LIKE '%:codex-annotation{%')
+    `).all();
+    for (const r of dirtyRows) {
+      const cls = cleanAssistantMessage(typeof r.text === 'string' ? r.text : '');
+      if (cls.category === 'assistant') {
+        assistantMessages += 1;
+        assistantChars += cls.chars;
+        const k = formatLocalKeysMs(Number(r.created_at_ms) || 0);
+        if (k) {
+          bumpDaily(k.day, 'assistant', 1);
+          hourly[k.hr] += 1;
+          bumpRoleBucket(dirtyAsstHourBuckets, k.hourKey, false);
+          bumpRoleBucket(dirtyAsstMinuteBuckets, k.minuteKey, false);
+          if (k.ms > latestTs) latestTs = k.ms;
+        }
+      } else if (cls.category === 'system') {
+        systemMessages += 1;
+        systemChars += cls.rawChars;
+      }
+    }
   } catch {}
+
+  cachedCodexStats = {
+    userMessages,
+    assistantMessages,
+    totalMessages: userMessages + assistantMessages,
+    userChars,
+    assistantChars,
+    totalChars: userChars + assistantChars,
+    automationMessages,
+    automationChars,
+    systemMessages,
+    systemChars,
+    rawUserChars,
+    wrapperChars,
+    latestTs,
+    dailyMap,
+    hourly,
+    hourlyUser,
+    userHourBuckets,
+    userMinuteBuckets,
+    dirtyAsstHourBuckets,
+    dirtyAsstMinuteBuckets,
+  };
+  cachedCodexStatsAt = now;
+  return cachedCodexStats;
 }
 function totalMessagesCount() {
-  refreshCodexMessageTotals();
+  const cs = refreshCodexMessageTotals();
   const t3Count = typeof t3Store.countMessages === 'function' ? t3Store.countMessages() : 0;
-  return cachedCodexMsgCount + t3Count;
+  return cs.totalMessages + t3Count;
 }
 function totalCharsCount() {
-  refreshCodexMessageTotals();
+  const cs = refreshCodexMessageTotals();
   const t3Chars = typeof t3Store.countMessageChars === 'function' ? t3Store.countMessageChars() : 0;
-  return cachedCodexUserChars + cachedCodexAssistantChars + t3Chars;
+  return cs.totalChars + t3Chars;
 }
 
 function buildActivitySeries({ granularity = 'hour', before = '', limit = 240 } = {}) {
@@ -908,16 +1050,37 @@ function buildActivitySeries({ granularity = 'hour', before = '', limit = 240 } 
   };
 
   try {
+    const cs = refreshCodexMessageTotals();
+    const uBuckets = g === 'minute' ? cs.userMinuteBuckets : cs.userHourBuckets;
+    const uKeys = [...uBuckets.keys()]
+      .filter((k) => !beforeKey || k < beforeKey)
+      .sort((a, b) => b.localeCompare(a));
+    if (uKeys.length > lim) codexHasMore = true;
+    for (const k of uKeys.slice(0, lim)) {
+      const e = uBuckets.get(k);
+      bump(k, Number(e?.user) || 0, 0);
+    }
+
+    const dBuckets = g === 'minute' ? cs.dirtyAsstMinuteBuckets : cs.dirtyAsstHourBuckets;
+    const dKeys = [...dBuckets.keys()]
+      .filter((k) => !beforeKey || k < beforeKey)
+      .sort((a, b) => b.localeCompare(a));
+    if (dKeys.length > lim) codexHasMore = true;
+    for (const k of dKeys.slice(0, lim)) {
+      const e = dBuckets.get(k);
+      bump(k, 0, Number(e?.assistant) || 0);
+    }
+
     const epochExpr = `CASE WHEN created_at_ms > 100000000000 THEN created_at_ms / 1000.0 ELSE created_at_ms END`;
     const sql = beforeKey
       ? `
         SELECT
           strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
-          SUM(CASE WHEN item_type = 'userMessage' THEN 1 ELSE 0 END) AS users,
-          SUM(CASE WHEN item_type = 'agentMessage' THEN 1 ELSE 0 END) AS assistants,
-          COUNT(*) AS cnt
+          COUNT(*) AS assistants
         FROM thread_items
-        WHERE item_type IN ('userMessage','agentMessage')
+        WHERE item_type = 'agentMessage'
+          AND item_json NOT LIKE '%<SYSTEM_MESSAGE>%'
+          AND item_json NOT LIKE '%:codex-annotation{%'
         GROUP BY bucket
         HAVING bucket < ?
         ORDER BY bucket DESC
@@ -926,11 +1089,11 @@ function buildActivitySeries({ granularity = 'hour', before = '', limit = 240 } 
       : `
         SELECT
           strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
-          SUM(CASE WHEN item_type = 'userMessage' THEN 1 ELSE 0 END) AS users,
-          SUM(CASE WHEN item_type = 'agentMessage' THEN 1 ELSE 0 END) AS assistants,
-          COUNT(*) AS cnt
+          COUNT(*) AS assistants
         FROM thread_items
-        WHERE item_type IN ('userMessage','agentMessage')
+        WHERE item_type = 'agentMessage'
+          AND item_json NOT LIKE '%<SYSTEM_MESSAGE>%'
+          AND item_json NOT LIKE '%:codex-annotation{%'
         GROUP BY bucket
         ORDER BY bucket DESC
         LIMIT ?
@@ -938,9 +1101,9 @@ function buildActivitySeries({ granularity = 'hour', before = '', limit = 240 } 
     const rows = beforeKey
       ? history.prepare(sql).all(beforeKey, lim + 1)
       : history.prepare(sql).all(lim + 1);
-    codexHasMore = rows.length > lim;
+    if (rows.length > lim) codexHasMore = true;
     for (const r of rows.slice(0, lim)) {
-      if (r.bucket) bump(String(r.bucket), Number(r.users) || 0, Number(r.assistants) || 0);
+      if (r.bucket) bump(String(r.bucket), 0, Number(r.assistants) || 0);
     }
   } catch {}
 
@@ -976,15 +1139,21 @@ function buildActivityStats() {
     return { ...cachedStatsPayload, totals: { ...cachedStatsPayload.totals, activeThreads } };
   }
 
-  let userMessages = 0;
-  let assistantMessages = 0;
-  refreshCodexMessageTotals();
-  let userChars = cachedCodexUserChars;
-  let assistantChars = cachedCodexAssistantChars;
+  const cs = refreshCodexMessageTotals();
+  let userMessages = cs.userMessages;
+  let assistantMessages = cs.assistantMessages;
+  let userChars = cs.userChars;
+  let assistantChars = cs.assistantChars;
+  let automationMessages = cs.automationMessages;
+  let automationChars = cs.automationChars;
+  let systemMessages = cs.systemMessages;
+  let systemChars = cs.systemChars;
+  let rawUserChars = cs.rawUserChars;
+  let wrapperChars = cs.wrapperChars;
   const dailyMap = new Map();
-  const hourly = new Array(24).fill(0);
-  const hourlyUser = new Array(24).fill(0);
-  let latestTs = 0;
+  const hourly = cs.hourly.slice();
+  const hourlyUser = cs.hourlyUser.slice();
+  let latestTs = cs.latestTs;
   const weekdays = new Array(7).fill(0); // 0=Mon..6=Sun
   const bumpDaily = (day, role, cnt) => {
     if (!day) return;
@@ -997,29 +1166,10 @@ function buildActivityStats() {
     else entry.assistant += cnt;
     entry.total = entry.user + entry.assistant;
   };
-
-  try {
-    const buckets = history.prepare(`
-      SELECT item_type,
-             strftime('%Y-%m-%d %H', CASE WHEN created_at_ms > 100000000000 THEN created_at_ms / 1000.0 ELSE created_at_ms END, 'unixepoch', 'localtime') AS bucket,
-             MAX(CASE WHEN created_at_ms > 100000000000 THEN created_at_ms ELSE created_at_ms * 1000 END) AS latest,
-             COUNT(*) AS cnt
-      FROM thread_items WHERE item_type IN ('userMessage','agentMessage')
-      GROUP BY item_type, bucket
-    `).all();
-    for (const r of buckets) {
-      const user = r.item_type === 'userMessage';
-      if (user) userMessages += r.cnt;
-      else assistantMessages += r.cnt;
-      if (r.bucket) {
-        const hour = Number(r.bucket.slice(-2));
-        bumpDaily(r.bucket.slice(0, 10), user ? 'user' : 'assistant', r.cnt);
-        hourly[hour] += r.cnt;
-        if (user) hourlyUser[hour] += r.cnt;
-      }
-      latestTs = Math.max(latestTs, Number(r.latest) || 0);
-    }
-  } catch {}
+  for (const [k, cnt] of cs.dailyMap.entries()) {
+    const sep = k.indexOf('|');
+    bumpDaily(k.slice(0, sep), k.slice(sep + 1), cnt);
+  }
 
   const t3Stats = typeof t3Store.getStats === 'function' ? t3Store.getStats() : null;
   if (t3Stats) {
@@ -1027,6 +1177,12 @@ function buildActivityStats() {
     assistantMessages += Number(t3Stats.assistant) || 0;
     userChars += Number(t3Stats.userChars) || 0;
     assistantChars += Number(t3Stats.assistantChars) || 0;
+    automationMessages += Number(t3Stats.automationMessages) || 0;
+    automationChars += Number(t3Stats.automationChars) || 0;
+    systemMessages += Number(t3Stats.systemMessages) || 0;
+    systemChars += Number(t3Stats.systemChars) || 0;
+    rawUserChars += Number(t3Stats.rawUserChars) || 0;
+    wrapperChars += Number(t3Stats.wrapperChars) || 0;
     for (const d of t3Stats.daily || []) bumpDaily(d.day, d.role, Number(d.cnt) || 0);
     for (let h = 0; h < 24; h++) {
       hourly[h] += Number(t3Stats.hourly?.[h]) || 0;
@@ -1176,6 +1332,12 @@ function buildActivityStats() {
       chars: userChars + assistantChars,
       userChars,
       assistantChars,
+      automationMessages,
+      automationChars,
+      systemMessages,
+      systemChars,
+      rawUserChars,
+      wrapperChars,
       threads: latestThreads.size,
       activeThreads: [...latestThreads.values()].filter((t) => t.status === 'active').length,
       pinnedThreads: [...latestThreads.values()].filter(t => t.pinned).length,
@@ -2770,6 +2932,10 @@ async function handleRequest(method, params, source, clientWs) {
             chars: Math.max(pageStats.chars, dbStats.chars || 0),
             userChars: Math.max(pageStats.userChars, dbStats.userChars || 0),
             assistantChars: Math.max(pageStats.assistantChars, dbStats.assistantChars || 0),
+            automationMessages: Math.max(pageStats.automationMessages || 0, dbStats.automationMessages || 0),
+            automationChars: Math.max(pageStats.automationChars || 0, dbStats.automationChars || 0),
+            systemMessages: Math.max(pageStats.systemMessages || 0, dbStats.systemMessages || 0),
+            systemChars: Math.max(pageStats.systemChars || 0, dbStats.systemChars || 0),
             tools: Math.max(pageStats.tools, dbStats.tools),
             runningTools: Math.max(pageStats.runningTools, dbStats.runningTools),
             fileEdits: dbStats.fileEdits,

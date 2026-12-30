@@ -783,6 +783,20 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                       ),
                     ],
                   ),
+                  if (((stats['automationMessages'] as num?)?.toInt() ?? 0) > 0 ||
+                      ((stats['systemMessages'] as num?)?.toInt() ?? 0) > 0) ...[
+                    const SizedBox(height: 5),
+                    Text(
+                      [
+                        '已剔除',
+                        if (((stats['automationMessages'] as num?)?.toInt() ?? 0) > 0)
+                          '自动化 ${(stats['automationMessages'] as num).toInt()} 条',
+                        if (((stats['systemMessages'] as num?)?.toInt() ?? 0) > 0)
+                          '系统/注入 ${(stats['systemMessages'] as num).toInt()} 条',
+                      ].join(' · '),
+                      style: const TextStyle(color: Color(0xFF71717A), fontSize: 10.5),
+                    ),
+                  ],
                   _sectionLabel(
                     '工作区仓库',
                     trailing: const Text(
