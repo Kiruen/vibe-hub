@@ -159,4 +159,58 @@ void main() {
       expect(all.containsKey(k2), isTrue);
     },
   );
+
+  test(
+    'favorites persist separately from notes and preserve source anchor fields',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final notes = ThreadNotesStore.shared;
+      final favs = ThreadNotesStore.favorites;
+      final noteScope = NoteScope.thread('h1', 't3:abc');
+      final favScope = NoteScope.thread('h1', 't3:abc', kind: NoteKind.favorite);
+      final globalFav = const NoteScope.global(kind: NoteKind.favorite);
+
+      expect(favScope.key, startsWith(ThreadNotesStore.favPrefix));
+      expect(NoteScope.fromKey(globalFav.key, []).kind, NoteKind.favorite);
+      expect(NoteScope.fromKey(globalFav.key, []).isGlobal, isTrue);
+      final projFav = NoteScope.project('h1', 'proj1', kind: NoteKind.favorite);
+      final machFav = NoteScope.machine('h1', kind: NoteKind.favorite);
+      expect(NoteScope.fromKey(projFav.key, []), projFav);
+      expect(NoteScope.fromKey(machFav.key, []), machFav);
+      expect(NoteScope.fromKey(favScope.key, ['h1']).kind, NoteKind.favorite);
+
+      var noteChanges = 0;
+      var favChanges = 0;
+      void onNote() => noteChanges++;
+      void onFav() => favChanges++;
+      notes.changes.addListener(onNote);
+      favs.changes.addListener(onFav);
+      addTearDown(() {
+        notes.changes.removeListener(onNote);
+        favs.changes.removeListener(onFav);
+      });
+
+      final created = (await favs.add(
+        favScope.key,
+        '关键结论',
+        sourceItemId: 'msg-42',
+        sourceExcerpt: '这里是一段重点内容',
+        sourceOrdinal: 17,
+        sourceCreatedAt: 1735555555,
+        sourceRole: 'assistant',
+      ))!;
+      expect(created.hasSource, isTrue);
+      expect(created.sourceItemId, 'msg-42');
+      expect(created.sourceExcerpt, '这里是一段重点内容');
+      expect(created.sourceOrdinal, 17);
+      expect(created.sourceCreatedAt, 1735555555);
+      expect(created.sourceRole, 'assistant');
+      expect(favChanges, 1);
+      expect(noteChanges, 0);
+      expect(await notes.list(noteScope.key), isEmpty);
+      expect((await favs.list(favScope.key)).single.sourceItemId, 'msg-42');
+      expect((await notes.listAll()).keys, isNot(contains(favScope.key)));
+      expect((await favs.listAll()).keys, contains(favScope.key));
+    },
+  );
 }

@@ -23,19 +23,235 @@ void _message(BuildContext context, String text) {
     );
 }
 
-Future<void> addNote(BuildContext context, NoteScope scope, String text) async {
+Future<ThreadNote?> addNote(
+  BuildContext context,
+  NoteScope scope,
+  String text, {
+  String? sourceItemId,
+  String? sourceExcerpt,
+  int? sourceOrdinal,
+  int? sourceCreatedAt,
+  String? sourceRole,
+}) async {
   if (text.trim().isEmpty) {
     _message(context, '内容为空，未保存');
-    return;
+    return null;
   }
+  final store = ThreadNotesStore.forKind(scope.kind);
+  final label = scope.kind.isFavorite
+      ? (scope.isGlobal ? '已加入全局收藏' : '已加入收藏')
+      : (scope.isGlobal ? '已加入全局笔记本' : '已加入笔记本');
   try {
-    final note = await ThreadNotesStore.shared.add(scope.key, text);
-    if (!context.mounted || note == null) return;
+    final note = await store.add(
+      scope.key,
+      text,
+      sourceItemId: sourceItemId,
+      sourceExcerpt: sourceExcerpt,
+      sourceOrdinal: sourceOrdinal,
+      sourceCreatedAt: sourceCreatedAt,
+      sourceRole: sourceRole,
+    );
+    if (!context.mounted || note == null) return null;
     HapticFeedback.lightImpact();
-    _message(context, scope.isGlobal ? '已加入全局笔记本' : '已加入笔记本');
+    _message(context, label);
+    return note;
   } catch (_) {
     if (context.mounted) _message(context, '保存失败，请重试');
+    return null;
   }
+}
+
+/// Shows a detail modal when the user taps an underlined note or favorite in chat.
+Future<void> showAnnotationDetailSheet(
+  BuildContext context, {
+  required NoteKind kind,
+  required NoteScope scope,
+  required ThreadNote note,
+  VoidCallback? onJumpToSource,
+  VoidCallback? onChanged,
+}) async {
+  final store = ThreadNotesStore.forKind(kind);
+  final isFav = kind.isFavorite;
+  final eink = EinkScope.isEnabled(context);
+  final accent = eink
+      ? Colors.black
+      : (isFav ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA));
+  final excerpt = (note.sourceExcerpt ?? '').trim();
+  final cleanBody = note.text.replaceAll(_noteAttachmentMarker, '').trim();
+  final showExcerpt = excerpt.isNotEmpty && excerpt != cleanBody;
+  String formatTime(int ts) {
+    if (ts <= 0) return '';
+    final ms = ts > 1000000000000 ? ts : ts * 1000;
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${dt.year}/${dt.month}/${dt.day} ${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  final action = await showModalBottomSheet<String>(
+    context: context,
+    useSafeArea: true,
+    isScrollControlled: true,
+    showDragHandle: true,
+    backgroundColor: eink ? Colors.white : const Color(0xFF1C1C1F),
+    builder: (ctx) => SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(ctx).height * 0.72,
+        ),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    isFav ? Icons.star_rounded : Icons.menu_book_rounded,
+                    size: 18,
+                    color: accent,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    isFav ? '收藏详情' : '笔记详情',
+                    style: TextStyle(
+                      color: eink ? Colors.black : Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Spacer(),
+                  if (note.createdAt > 0)
+                    Text(
+                      formatTime(note.createdAt),
+                      style: TextStyle(
+                        color: eink ? Colors.black54 : const Color(0xFF71717A),
+                        fontSize: 11.5,
+                      ),
+                    ),
+                ],
+              ),
+              if (showExcerpt) ...[
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: eink ? const Color(0xFFF4F4F5) : const Color(0xFF252529),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border(left: BorderSide(color: accent, width: 2.5)),
+                  ),
+                  child: Text(
+                    excerpt,
+                    style: TextStyle(
+                      color: eink ? Colors.black87 : const Color(0xFFD4D4D8),
+                      fontSize: 13,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              if (cleanBody.isNotEmpty)
+                RichMarkdownView(data: cleanBody, fontSize: 14.5, selectable: true)
+              else if (note.attachmentCount > 0)
+                Text(
+                  '${note.attachmentCount} 个附件',
+                  style: TextStyle(color: eink ? Colors.black54 : Colors.white54),
+                ),
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (onJumpToSource != null)
+                    FilledButton.tonalIcon(
+                      onPressed: () => Navigator.pop(ctx, 'jump'),
+                      icon: const Icon(Icons.my_location_rounded, size: 16),
+                      label: const Text('定位到原位置'),
+                    ),
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.pop(ctx, 'edit'),
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                    label: const Text('编辑'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.pop(ctx, 'copy'),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: const Text('复制'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.pop(ctx, 'delete'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: eink ? Colors.black : Colors.redAccent,
+                    ),
+                    icon: const Icon(Icons.delete_outline, size: 16),
+                    label: const Text('删除'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+  if (!context.mounted || action == null) return;
+  switch (action) {
+    case 'jump':
+      onJumpToSource?.call();
+    case 'edit':
+      if (await _edit(context, scope, note: note) && context.mounted) {
+        onChanged?.call();
+      }
+    case 'copy':
+      await Clipboard.setData(ClipboardData(text: cleanBody));
+      if (context.mounted) _message(context, '已复制${kind.noun}');
+    case 'delete':
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('删除这条${kind.noun}？'),
+          content: Text(
+            cleanBody.isEmpty ? excerpt : cleanBody,
+            maxLines: 4,
+            overflow: TextOverflow.ellipsis,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
+      );
+      if (!context.mounted || confirmed != true) return;
+      try {
+        await store.remove(scope.key, note.id);
+        onChanged?.call();
+        if (context.mounted) _message(context, '已删除${kind.noun}');
+      } catch (_) {
+        if (context.mounted) _message(context, '删除失败，请重试');
+      }
+  }
+}
+
+class _SheetSelection {
+  const _SheetSelection({
+    this.text = '',
+    this.thread,
+    this.jump = false,
+    this.anchorNote,
+  });
+
+  final String text;
+  final CodexThread? thread;
+  final bool jump;
+  final ThreadNote? anchorNote;
 }
 
 class NotebookMenu extends StatelessWidget {
@@ -51,6 +267,7 @@ class NotebookMenu extends StatelessWidget {
     this.onClip,
     this.readDesktopDraft,
     this.onJump,
+    this.onJumpToAnchor,
     this.projectScope,
   });
 
@@ -64,12 +281,15 @@ class NotebookMenu extends StatelessWidget {
   final ValueChanged<String>? onClip;
   final Future<String?> Function()? readDesktopDraft;
   final ValueChanged<CodexThread>? onJump;
+  final void Function(CodexThread thread, ThreadNote note)? onJumpToAnchor;
   final NoteScope? projectScope;
+
+  bool get _isFav => scope.kind.isFavorite;
 
   Future<void> _select(BuildContext context, String action) async {
     switch (action) {
       case 'list_notes':
-        final selection = await showModalBottomSheet<(String, CodexThread?, bool)>(
+        final selection = await showModalBottomSheet<_SheetSelection>(
           context: context,
           useSafeArea: true,
           isScrollControlled: true,
@@ -78,11 +298,16 @@ class NotebookMenu extends StatelessWidget {
           builder: (_) => _NotebookSheet(menu: this),
         );
         if (!context.mounted || selection == null) return;
-        if (selection.$3) {
-          final thread = selection.$2;
-          if (thread != null) onJump?.call(thread);
+        if (selection.jump) {
+          final thread = selection.thread;
+          final anchorNote = selection.anchorNote;
+          if (thread != null && anchorNote != null && onJumpToAnchor != null) {
+            onJumpToAnchor!(thread, anchorNote);
+          } else if (thread != null) {
+            onJump?.call(thread);
+          }
         } else {
-          await onRestore(selection.$1, selection.$2);
+          await onRestore(selection.text, selection.thread);
         }
       case 'chat_history':
         await Navigator.of(context).push(
@@ -122,10 +347,16 @@ class NotebookMenu extends StatelessWidget {
         }
       case 'machine_note':
         final host = scope.hostId;
-        if (host != null && await _edit(context, NoteScope.machine(host)) && context.mounted) onChanged?.call();
+        if (host != null &&
+            await _edit(context, NoteScope.machine(host, kind: scope.kind)) &&
+            context.mounted) {
+          onChanged?.call();
+        }
       case 'project_note':
         final project = projectScope;
-        if (project != null && await _edit(context, project) && context.mounted) onChanged?.call();
+        if (project != null && await _edit(context, project) && context.mounted) {
+          onChanged?.call();
+        }
       case 'draft_note':
         await addNote(context, scope, readDraft());
         if (context.mounted) onChanged?.call();
@@ -164,71 +395,90 @@ class NotebookMenu extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => PopupMenuButton<String>(
-    enabled: enabled,
-    tooltip: onClip == null ? '全部笔记本' : '笔记本与剪贴板',
-    padding: EdgeInsets.zero,
-    iconSize: 16.5,
-    style: const ButtonStyle(
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      minimumSize: WidgetStatePropertyAll(Size.zero),
-      padding: WidgetStatePropertyAll(EdgeInsets.zero),
-    ),
-    constraints: const BoxConstraints(minWidth: 168),
-    icon: const Icon(
-      Icons.menu_book_rounded,
-      size: 16.5,
-      color: Color(0xffa1a1aa),
-    ),
-    onSelected: (action) => _select(context, action),
-    itemBuilder: (_) {
-      final clip = canClip?.call() ?? false;
-      const itemHeight = 34.0;
-      const itemPadding = EdgeInsets.symmetric(horizontal: 14);
-      const itemStyle = TextStyle(fontSize: 13.5);
-      PopupMenuItem<String> item(
-        String value,
-        String label, {
-        bool enabled = true,
-      }) =>
-          PopupMenuItem(
-            value: value,
-            enabled: enabled,
-            height: itemHeight,
-            padding: itemPadding,
-            child: Text(label, style: itemStyle),
-          );
-      return [
-        item('list_notes', scope.isGlobal ? '全部笔记本' : '对话笔记列表'),
-        if (scope.threadId != null && scope.hostId != null)
-          item('current_chat_history', '当前对话历史记录'),
-        item('chat_history', '历史对话记录管理'),
-        item('new_note', scope.isGlobal ? '加全局笔记' : '加笔记'),
-        if (projectScope != null) item('project_note', '加项目笔记'),
-        if (scope.hostId != null) item('machine_note', '加机器笔记'),
-        item(
-          'draft_note',
-          '对话框内容加入到笔记',
-          enabled: readDraft().trim().isNotEmpty,
-        ),
-        const PopupMenuDivider(height: 6),
-        item('insert_quick_cmd', '键入快捷指令'),
-        item(
-          'save_quick_cmd',
-          '保存为快捷指令',
-          enabled: readDraft().trim().isNotEmpty,
-        ),
-        item('manage_quick_cmds', '快捷指令管理'),
-        if (onClip != null) ...[
+  Widget build(BuildContext context) {
+    final noun = scope.kind.noun;
+    final tooltip = _isFav
+        ? (scope.isGlobal ? '全部收藏' : '收藏')
+        : (onClip == null ? '全部笔记本' : '笔记本与剪贴板');
+    return PopupMenuButton<String>(
+      enabled: enabled,
+      tooltip: tooltip,
+      padding: EdgeInsets.zero,
+      iconSize: _isFav ? 17 : 16.5,
+      style: const ButtonStyle(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: WidgetStatePropertyAll(Size.zero),
+        padding: WidgetStatePropertyAll(EdgeInsets.zero),
+      ),
+      constraints: const BoxConstraints(minWidth: 168),
+      icon: Icon(
+        _isFav ? Icons.star_outline_rounded : Icons.menu_book_rounded,
+        size: _isFav ? 17 : 16.5,
+        color: _isFav ? const Color(0xFFFBBF24) : const Color(0xffa1a1aa),
+      ),
+      onSelected: (action) => _select(context, action),
+      itemBuilder: (_) {
+        final clip = canClip?.call() ?? false;
+        const itemHeight = 34.0;
+        const itemPadding = EdgeInsets.symmetric(horizontal: 14);
+        const itemStyle = TextStyle(fontSize: 13.5);
+        PopupMenuItem<String> item(
+          String value,
+          String label, {
+          bool enabled = true,
+        }) =>
+            PopupMenuItem(
+              value: value,
+              enabled: enabled,
+              height: itemHeight,
+              padding: itemPadding,
+              child: Text(label, style: itemStyle),
+            );
+        if (_isFav) {
+          return [
+            item('list_notes', scope.isGlobal ? '全部收藏' : '对话收藏列表'),
+            item('new_note', scope.isGlobal ? '加全局收藏' : '加收藏'),
+            if (projectScope != null) item('project_note', '加项目收藏'),
+            if (scope.hostId != null) item('machine_note', '加机器收藏'),
+            item(
+              'draft_note',
+              '对话框内容加入到收藏',
+              enabled: readDraft().trim().isNotEmpty,
+            ),
+          ];
+        }
+        return [
+          item('list_notes', scope.isGlobal ? '全部笔记本' : '对话笔记列表'),
+          if (scope.threadId != null && scope.hostId != null)
+            item('current_chat_history', '当前对话历史记录'),
+          item('chat_history', '历史对话记录管理'),
+          item('new_note', scope.isGlobal ? '加全局$noun' : '加$noun'),
+          if (projectScope != null) item('project_note', '加项目$noun'),
+          if (scope.hostId != null) item('machine_note', '加机器$noun'),
+          item(
+            'draft_note',
+            '对话框内容加入到$noun',
+            enabled: readDraft().trim().isNotEmpty,
+          ),
           const PopupMenuDivider(height: 6),
-          item('target', '投送到其他对话', enabled: clip),
-          item('save', '存入剪贴板', enabled: clip),
-          item('list', '剪贴板列表'),
-        ],
-        if (readDesktopDraft != null) item('desktop_draft', '查看电脑草稿'),
-      ];
-    },
-  );
+          item('insert_quick_cmd', '键入快捷指令'),
+          item(
+            'save_quick_cmd',
+            '保存为快捷指令',
+            enabled: readDraft().trim().isNotEmpty,
+          ),
+          item('manage_quick_cmds', '快捷指令管理'),
+          if (onClip != null) ...[
+            const PopupMenuDivider(height: 6),
+            item('target', '投送到其他对话', enabled: clip),
+            item('save', '存入剪贴板', enabled: clip),
+            item('list', '剪贴板列表'),
+          ],
+          if (readDesktopDraft != null) item('desktop_draft', '查看电脑草稿'),
+        ];
+      },
+    );
+  }
 }
 
 class _DesktopDraftDialog extends StatefulWidget {
@@ -295,7 +545,7 @@ class _NoteEditor extends StatefulWidget {
 }
 
 class _NoteEditorState extends State<_NoteEditor> {
-  final store = ThreadNotesStore.shared;
+  late final store = ThreadNotesStore.forKind(widget.scope.kind);
   late final _text = TextEditingController(text: widget.note?.text ?? '');
   final _files = <PendingAttachment>[];
   bool _loading = false;
@@ -303,6 +553,8 @@ class _NoteEditorState extends State<_NoteEditor> {
   bool _preview = false;
   bool _mediaChanged = false;
   String? _error;
+
+  String get _noun => widget.scope.kind.noun;
 
   @override
   void initState() {
@@ -361,7 +613,7 @@ class _NoteEditorState extends State<_NoteEditor> {
       final files = picked.files.where((file) =>
         file.bytes?.isNotEmpty == true && file.size <= 15 * 1024 * 1024).toList();
       if (files.length != picked.count || _files.length + files.length > 10) {
-        setState(() => _error = '每条笔记最多 10 个附件，单个附件不超过 15 MB');
+        setState(() => _error = '每条$_noun最多 10 个附件，单个附件不超过 15 MB');
         return;
       }
       _mediaChanged = true;
@@ -474,8 +726,8 @@ class _NoteEditorState extends State<_NoteEditor> {
     final scope = widget.scope;
     return AlertDialog(
       scrollable: true,
-      title: Text(widget.note != null ? '编辑笔记' : scope.isGlobal ? '加全局笔记'
-        : scope.threadId != null ? '加笔记' : scope.projectId != null ? '加项目笔记' : '加机器笔记'),
+      title: Text(widget.note != null ? '编辑$_noun' : scope.isGlobal ? '加全局$_noun'
+        : scope.threadId != null ? '加$_noun' : scope.projectId != null ? '加项目$_noun' : '加机器$_noun'),
       content: SizedBox(width: 440, child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -492,7 +744,7 @@ class _NoteEditorState extends State<_NoteEditor> {
             ),
             IconButton(tooltip: '插入图片', icon: const Icon(Icons.image_outlined), onPressed: _saving || _loading || _preview ? null : () => _pickFiles(true)),
             IconButton(tooltip: '插入文件', icon: const Icon(Icons.attach_file), onPressed: _saving || _loading || _preview ? null : () => _pickFiles(false)),
-            IconButton(tooltip: _preview ? '返回编辑' : '预览笔记',
+            IconButton(tooltip: _preview ? '返回编辑' : '预览$_noun',
               icon: Icon(_preview ? Icons.edit_outlined : Icons.visibility_outlined),
               onPressed: _saving ? null : () => setState(() => _preview = !_preview)),
           ]),
@@ -505,7 +757,7 @@ class _NoteEditorState extends State<_NoteEditor> {
               minLines: 3,
               maxLines: 8,
               readOnly: _saving,
-              decoration: const InputDecoration(hintText: '输入笔记', border: OutlineInputBorder()),
+              decoration: InputDecoration(hintText: '输入$_noun', border: const OutlineInputBorder()),
               onChanged: (_) => setState(() {}),
             ),
             Wrap(spacing: 6, children: [for (var i = 0; i < _files.length; i++) _chip(i, edit: !_saving)]),
@@ -533,7 +785,10 @@ class _NotebookSheet extends StatefulWidget {
 class _NotebookSheetState extends State<_NotebookSheet> {
   NotebookMenu get menu => widget.menu;
   NoteScope get scope => menu.scope;
-  final store = ThreadNotesStore.shared;
+  NoteKind get kind => scope.kind;
+  bool get isFav => kind.isFavorite;
+  String get noun => kind.noun;
+  late final store = ThreadNotesStore.forKind(kind);
   Map<NoteScope, List<ThreadNote>>? buckets;
   final _threads = <String, CodexThread>{};
   final _machines = <String?, List<NoteScope>>{};
@@ -561,11 +816,9 @@ class _NotebookSheetState extends State<_NotebookSheet> {
       if (!mounted) return;
       _threads.clear();
       _machines.clear();
-      {
-        for (final thread in menu.client.allThreads) {
-          final key = ThreadNotesStore.storageKey(thread.hostId, thread.id);
-          if (rows.containsKey(key)) _threads[key] = thread;
-        }
+      for (final thread in menu.client.allThreads) {
+        final key = ThreadNotesStore.storageKey(thread.hostId, thread.id, kind: kind);
+        if (rows.containsKey(key)) _threads[key] = thread;
       }
       final groups = <NoteScope, List<ThreadNote>>{};
       final hosts = menu.client.hosts.keys;
@@ -574,8 +827,8 @@ class _NotebookSheetState extends State<_NotebookSheet> {
         final group = !scope.isGlobal
             ? scope
             : thread == null
-            ? NoteScope.fromKey(entry.key, hosts)
-            : NoteScope.thread(thread.hostId, thread.id);
+            ? NoteScope.fromKey(entry.key, hosts, kind: kind)
+            : NoteScope.thread(thread.hostId, thread.id, kind: kind);
         groups[group] = entry.value;
         if (scope.isGlobal && !group.isGlobal) {
           (_machines[group.hostId] ??= []).add(group);
@@ -596,6 +849,30 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     }
   }
 
+  CodexThread? _threadFor(NoteScope group) {
+    final existing = _threads[group.key];
+    if (existing != null) return existing;
+    if (group.hostId == null || group.threadId == null) return null;
+    return menu.client.allThreads
+        .where((t) => t.hostId == group.hostId && t.id == group.threadId)
+        .firstOrNull;
+  }
+
+  bool _canJumpToAnchor(NoteScope group, ThreadNote note) {
+    if (!note.hasSource) return false;
+    final thread = _threadFor(group);
+    return thread != null && (menu.onJumpToAnchor != null || menu.onJump != null);
+  }
+
+  void _jumpToAnchor(NoteScope group, ThreadNote note) {
+    final thread = _threadFor(group);
+    if (thread == null) return;
+    Navigator.pop(
+      context,
+      _SheetSelection(thread: thread, jump: true, anchorNote: note),
+    );
+  }
+
   Future<void> _editNote(NoteScope group, ThreadNote? note) async {
     final saved = await _edit(
       context,
@@ -606,7 +883,8 @@ class _NotebookSheetState extends State<_NotebookSheet> {
   }
 
   Future<void> _actions(NoteScope group, ThreadNote note) async {
-    final thread = _threads[group.key];
+    final thread = _threadFor(group);
+    final canJumpAnchor = _canJumpToAnchor(group, note);
     final action = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: const Color(0xff1c1c1f),
@@ -615,6 +893,15 @@ class _NotebookSheetState extends State<_NotebookSheet> {
         child: ListView(
           shrinkWrap: true,
           children: [
+            if (canJumpAnchor)
+              ListTile(
+                leading: Icon(
+                  Icons.my_location_rounded,
+                  color: isFav ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA),
+                ),
+                title: const Text('跳到对应位置'),
+                onTap: () => Navigator.pop(ctx, 'jump_anchor'),
+              ),
             if (scope == group || thread != null)
               ListTile(
                 leading: const Icon(Icons.restore_rounded),
@@ -656,14 +943,22 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     );
     if (!mounted) return;
     switch (action) {
+      case 'jump_anchor':
+        _jumpToAnchor(group, note);
       case 'restore':
-        Navigator.pop(context, (note.text.replaceAll(_noteAttachmentMarker, '').trim(), thread, false));
+        Navigator.pop(
+          context,
+          _SheetSelection(
+            text: note.text.replaceAll(_noteAttachmentMarker, '').trim(),
+            thread: thread,
+          ),
+        );
       case 'jump':
-        Navigator.pop(context, ('', thread, true));
+        Navigator.pop(context, _SheetSelection(thread: thread, jump: true));
       case 'save_quick_cmd':
         final cleanText = note.text.replaceAll(_noteAttachmentMarker, '').trim();
         if (cleanText.isEmpty) {
-          _message(context, '笔记正文为空');
+          _message(context, '$noun正文为空');
           return;
         }
         final saved = await showQuickCommandEditor(context, initialContent: cleanText);
@@ -673,14 +968,14 @@ class _NotebookSheetState extends State<_NotebookSheet> {
         }
       case 'copy':
         await Clipboard.setData(ClipboardData(text: note.text.replaceAll(_noteAttachmentMarker, '').trim()));
-        if (mounted) _message(context, '已复制笔记');
+        if (mounted) _message(context, '已复制$noun');
       case 'edit':
         await _editNote(group, note);
       case 'delete':
         final confirmed = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: const Text('删除这条笔记？'),
+            title: Text('删除这条$noun？'),
             content: Text(
               note.text,
               maxLines: 4,
@@ -718,12 +1013,17 @@ class _NotebookSheetState extends State<_NotebookSheet> {
 
   Widget _row(NoteScope group, ThreadNote note) {
     final cleanText = note.text.replaceAll(_noteAttachmentMarker, '📎').trim();
+    final canJumpAnchor = _canJumpToAnchor(group, note);
     final metaParts = <String>[
+      if (canJumpAnchor) '可定位',
       if (note.attachmentCount > 0) '📎 ${note.attachmentCount}',
       if (note.createdAt > 0) _formatNoteTime(note.createdAt),
     ];
     return ListTile(
       key: ValueKey(note.id),
+      leading: isFav
+          ? const Icon(Icons.star_rounded, size: 17, color: Color(0xFFFBBF24))
+          : null,
       title: Text(
         cleanText.isEmpty ? '${note.attachmentCount} 个附件' : cleanText,
         maxLines: 5,
@@ -736,12 +1036,29 @@ class _NotebookSheetState extends State<_NotebookSheet> {
               style: const TextStyle(fontSize: 11, color: Colors.white38),
             )
           : null,
-      onTap: () => _editNote(group, note),
+      onTap: isFav && canJumpAnchor
+          ? () => _jumpToAnchor(group, note)
+          : () => _editNote(group, note),
       onLongPress: () => _actions(group, note),
-      trailing: IconButton(
-        tooltip: '笔记操作',
-        icon: const Icon(Icons.more_horiz_rounded),
-        onPressed: () => _actions(group, note),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (canJumpAnchor)
+            IconButton(
+              tooltip: '跳到对应位置',
+              icon: Icon(
+                Icons.my_location_rounded,
+                size: 18,
+                color: isFav ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA),
+              ),
+              onPressed: () => _jumpToAnchor(group, note),
+            ),
+          IconButton(
+            tooltip: '$noun操作',
+            icon: const Icon(Icons.more_horiz_rounded),
+            onPressed: () => _actions(group, note),
+          ),
+        ],
       ),
     );
   }
@@ -753,13 +1070,13 @@ class _NotebookSheetState extends State<_NotebookSheet> {
       tilePadding: const EdgeInsets.only(left: 30, right: 16),
       title: Text(thread?.title ?? group.threadId ?? group.key,
         maxLines: 2, overflow: TextOverflow.ellipsis),
-      subtitle: Text('${buckets![group]!.length} 条笔记'),
+      subtitle: Text('${buckets![group]!.length} 条$noun'),
       children: [
         if (thread != null && menu.onJump != null)
           ListTile(
             leading: const Icon(Icons.open_in_new_rounded),
             title: const Text('打开对应会话'),
-            onTap: () => Navigator.pop(context, ('', thread, true)),
+            onTap: () => Navigator.pop(context, _SheetSelection(thread: thread, jump: true)),
           ),
         for (final note in buckets![group]!) _row(group, note),
       ],
@@ -768,7 +1085,7 @@ class _NotebookSheetState extends State<_NotebookSheet> {
 
   Widget _machine(String? host) {
     final groups = _machines[host]!;
-    final machine = host == null ? null : NoteScope.machine(host);
+    final machine = host == null ? null : NoteScope.machine(host, kind: kind);
     final projects = <String, List<NoteScope>>{};
     final projectNames = {
       for (final project in menu.client.hosts[host]?.projects ?? const <CodexProject>[])
@@ -785,24 +1102,24 @@ class _NotebookSheetState extends State<_NotebookSheet> {
       }
     }
     return ExpansionTile(
-      key: PageStorageKey(('machine', host)),
+      key: PageStorageKey(('machine', kind.name, host)),
       leading: const Icon(Icons.computer_outlined),
       title: Text(host != null && menu.client.hosts.containsKey(host)
         ? menu.client.hostShortLabel(host) : host ?? '未知机器'),
       children: [
         if (machine != null) ...[
-          ListTile(leading: const Icon(Icons.add), title: const Text('加机器笔记'),
+          ListTile(leading: const Icon(Icons.add), title: Text('加机器$noun'),
             onTap: () => _editNote(machine, null)),
           for (final note in buckets![machine] ?? const <ThreadNote>[]) _row(machine, note),
         ],
         for (final entry in projects.entries)
           ExpansionTile(
-            key: PageStorageKey(('project', host, entry.key)),
+            key: PageStorageKey(('project', kind.name, host, entry.key)),
             title: Text(projectNames[entry.key] ?? entry.key),
             leading: const Icon(Icons.folder_outlined),
             children: [
-              ListTile(leading: const Icon(Icons.add), title: const Text('加项目笔记'),
-                onTap: () => _editNote(NoteScope.project(host!, entry.key), null)),
+              ListTile(leading: const Icon(Icons.add), title: Text('加项目$noun'),
+                onTap: () => _editNote(NoteScope.project(host!, entry.key, kind: kind), null)),
               for (final group in entry.value)
                 if (group.threadId != null)
                   _threadGroup(group)
@@ -834,11 +1151,13 @@ class _NotebookSheetState extends State<_NotebookSheet> {
         child: Column(
           children: [
             ListTile(
-              title: Text(scope.isGlobal ? '全部笔记本' : '对话笔记 (${allItems.length})'),
+              title: Text(scope.isGlobal
+                  ? (isFav ? '全部收藏' : '全部笔记本')
+                  : '对话$noun (${allItems.length})'),
               trailing: TextButton.icon(
                 onPressed: () => _editNote(scope, null),
                 icon: const Icon(Icons.add),
-                label: Text(scope.isGlobal ? '加全局笔记' : '加笔记'),
+                label: Text(scope.isGlobal ? '加全局$noun' : '加$noun'),
               ),
             ),
             if (showSearch)
@@ -859,9 +1178,9 @@ class _NotebookSheetState extends State<_NotebookSheet> {
                         child: TextField(
                           controller: _searchCtrl,
                           style: const TextStyle(color: Colors.white, fontSize: 13),
-                          decoration: const InputDecoration(
-                            hintText: '搜索笔记…',
-                            hintStyle: TextStyle(color: Colors.white38, fontSize: 12.5),
+                          decoration: InputDecoration(
+                            hintText: '搜索$noun…',
+                            hintStyle: const TextStyle(color: Colors.white38, fontSize: 12.5),
                             border: InputBorder.none,
                             isDense: true,
                           ),
@@ -895,15 +1214,16 @@ class _NotebookSheetState extends State<_NotebookSheet> {
                       children: [
                         if (scope.isGlobal)
                           ListTile(
-                            leading: const Icon(Icons.public),
-                            title: Text('全局笔记本 (${items.length})'),
+                            leading: Icon(isFav ? Icons.star_rounded : Icons.public,
+                              color: isFav ? const Color(0xFFFBBF24) : null),
+                            title: Text('${isFav ? '全局收藏' : '全局笔记本'} (${items.length})'),
                           ),
                         if (items.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.all(16),
+                          Padding(
+                            padding: const EdgeInsets.all(16),
                             child: Text(
-                              '还没有笔记',
-                              style: TextStyle(color: Colors.white54),
+                              '还没有$noun',
+                              style: const TextStyle(color: Colors.white54),
                             ),
                           ),
                         for (final note in items) _row(scope, note),

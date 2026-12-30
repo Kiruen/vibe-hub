@@ -1,3 +1,4 @@
+import 'package:vibe_hub/services/thread_notes.dart';
 import 'package:vibe_hub/widgets/rich_markdown.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -251,5 +252,70 @@ Bad chart: \uE200genui\uE202{not valid json}\uE201
       const prose = '如果正文里提到 <SYSTEM_MESSAGE> 标签不要误删</SYSTEM_MESSAGE>';
       expect(preprocessMarkdownForDisplay(prose), prose);
     });
+
+    testWidgets(
+      'renders underlined favorite star and note book icons in plain text and markdown and fires tap callback',
+      (tester) async {
+        final favAnn = ChatInlineAnnotation(
+          kind: NoteKind.favorite,
+          note: const ThreadNote(
+            id: 'f1',
+            text: '关键结论',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: '关键结论',
+          ),
+        );
+        final noteAnn = ChatInlineAnnotation(
+          kind: NoteKind.note,
+          note: const ThreadNote(
+            id: 'n1',
+            text: '补充说明',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: '补充说明',
+          ),
+        );
+
+        final tapped = <String>[];
+        await tester.pumpWidget(_wrap(
+          AnnotatedPlainText(
+            text: '这里是关键结论，还有补充说明。',
+            style: const TextStyle(color: Colors.white, fontSize: 15),
+            annotations: [favAnn, noteAnn],
+            onTapAnnotation: (ann) => tapped.add(ann.id),
+          ),
+        ));
+        await tester.pump();
+        expect(find.byIcon(Icons.star_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.menu_book_rounded), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.star_rounded));
+        await tester.tap(find.byIcon(Icons.menu_book_rounded));
+        expect(tapped, ['f1', 'n1']);
+
+        tapped.clear();
+        const md = '正文里的 **关键结论** 很重要，另外还有 补充说明。\n\n```dart\nfinal x = "关键结论";\n```';
+        final injected = injectInlineAnnotations(md, [favAnn, noteAnn]);
+        expect(injected.matchedIds, containsAll(['f1', 'n1']));
+        expect(injected.markdown, contains('final x = "关键结论";'));
+
+        await tester.pumpWidget(_wrap(
+          RichMarkdownView(
+            data: md,
+            selectable: false,
+            annotations: [favAnn, noteAnn],
+            onTapAnnotation: (ann) => tapped.add(ann.id),
+          ),
+        ));
+        await tester.pump();
+        expect(find.byIcon(Icons.star_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.menu_book_rounded), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.star_rounded));
+        await tester.tap(find.byIcon(Icons.menu_book_rounded));
+        expect(tapped, ['f1', 'n1']);
+      },
+    );
   });
 }

@@ -63,12 +63,14 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _newThreadHostId;
   String? _newThreadProjectPath;
   CodexThread? _desktopSelectedThread;
+  ThreadNote? _desktopSelectedAnchor;
   bool _openingFloatingThread = false;
 
   Timer? _updateCheckTimer;
   bool _checkingUpdate = false;
   Set<String> _draftThreadKeys = const {};
   Set<String> _noteThreadKeys = const {};
+  Set<String> _favThreadKeys = const {};
   SharedPreferences? _draftPrefs;
   UpdateReleaseInfo? _availableUpdate;
   bool _updateBannerDismissed = false;
@@ -152,6 +154,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _draftPrefs = prefs;
       final nextDrafts = <String>{};
       final nextNotes = <String>{};
+      final nextFavs = <String>{};
       for (final key in prefs.getKeys()) {
         if (key.startsWith('vibe_draft_')) {
           final v = prefs.getString(key);
@@ -163,10 +166,19 @@ class _HomeScreenState extends State<HomeScreen> {
           if (list != null && list.isNotEmpty) {
             nextDrafts.add(key.substring('attachments:vibe_draft_'.length));
           }
-        } else if (key.startsWith('vibe_notes_') && key != ThreadNotesStore.globalKey) {
+        } else if (key.startsWith('vibe_notes_') &&
+            key != ThreadNotesStore.globalKey &&
+            !key.startsWith(NoteKind.note.scopePrefix)) {
           final list = prefs.getStringList(key);
           if (list != null && list.isNotEmpty) {
             nextNotes.add(key.substring('vibe_notes_'.length));
+          }
+        } else if (key.startsWith(ThreadNotesStore.favPrefix) &&
+            key != ThreadNotesStore.favGlobalKey &&
+            !key.startsWith(NoteKind.favorite.scopePrefix)) {
+          final list = prefs.getStringList(key);
+          if (list != null && list.isNotEmpty) {
+            nextFavs.add(key.substring(ThreadNotesStore.favPrefix.length));
           }
         }
       }
@@ -175,10 +187,13 @@ class _HomeScreenState extends State<HomeScreen> {
           !nextDrafts.containsAll(_draftThreadKeys);
       final notesChanged = nextNotes.length != _noteThreadKeys.length ||
           !nextNotes.containsAll(_noteThreadKeys);
-      if (draftsChanged || notesChanged) {
+      final favsChanged = nextFavs.length != _favThreadKeys.length ||
+          !nextFavs.containsAll(_favThreadKeys);
+      if (draftsChanged || notesChanged || favsChanged) {
         setState(() {
           _draftThreadKeys = nextDrafts;
           _noteThreadKeys = nextNotes;
+          _favThreadKeys = nextFavs;
         });
       }
     } catch (_) {}
@@ -373,12 +388,41 @@ class _HomeScreenState extends State<HomeScreen> {
     widget.client.markThreadRead(thread);
     widget.client.recordProjectUsage(thread.hostId, thread.projectId);
     if (MediaQuery.of(context).size.width >= 860) {
-      setState(() => _desktopSelectedThread = thread);
+      setState(() {
+        _desktopSelectedThread = thread;
+        _desktopSelectedAnchor = null;
+      });
       return;
     }
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => ChatScreen(client: widget.client, thread: thread),
+      ),
+    ).then((_) {
+      if (mounted) _refreshDraftKeys();
+    });
+  }
+
+  void _openThreadAtAnchor(CodexThread thread, ThreadNote note) {
+    HapticFeedback.selectionClick();
+    widget.client.markThreadRead(thread);
+    widget.client.recordProjectUsage(thread.hostId, thread.projectId);
+    if (MediaQuery.of(context).size.width >= 860) {
+      setState(() {
+        _desktopSelectedThread = thread;
+        _desktopSelectedAnchor = note;
+      });
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ChatScreen(
+          client: widget.client,
+          thread: thread,
+          initialAnchorId: note.sourceItemId,
+          initialAnchorOrdinal: note.sourceOrdinal,
+          initialAnchorExcerpt: note.sourceExcerpt,
+        ),
       ),
     ).then((_) {
       if (mounted) _refreshDraftKeys();
@@ -964,10 +1008,13 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: _desktopSelectedThread != null
                             ? ChatScreen(
                                 key: ValueKey(
-                                    '${_desktopSelectedThread!.hostId}::${_desktopSelectedThread!.id}'),
+                                    '${_desktopSelectedThread!.hostId}::${_desktopSelectedThread!.id}::${_desktopSelectedAnchor?.id ?? ''}'),
                                 client: widget.client,
                                 thread: _desktopSelectedThread!,
                                 embedded: true,
+                                initialAnchorId: _desktopSelectedAnchor?.sourceItemId,
+                                initialAnchorOrdinal: _desktopSelectedAnchor?.sourceOrdinal,
+                                initialAnchorExcerpt: _desktopSelectedAnchor?.sourceExcerpt,
                               )
                             : const Center(
                                 child: Column(
@@ -2466,6 +2513,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         _microHostBadge('草稿', const Color(0xFFF59E0B)),
                       if (_noteThreadKeys.contains('${thread.hostId}_${thread.id}'))
                         _microHostBadge('笔记', const Color(0xFF60A5FA)),
+                      if (_favThreadKeys.contains('${thread.hostId}_${thread.id}'))
+                        _microHostBadge('收藏', const Color(0xFFFBBF24)),
                       _microHostBadge(hostLabel, hostColor),
                       if (projName != null && projName.isNotEmpty)
                         Text(
@@ -2690,7 +2739,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   IconButton(
                     tooltip: '添加附件',
                     padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
                     visualDensity: VisualDensity.compact,
                     onPressed: () => _openDraftChat(initialAction: 'attach'),
                     icon: const Icon(Icons.add_rounded, color: Colors.white, size: 20),
@@ -2698,14 +2747,14 @@ class _HomeScreenState extends State<HomeScreen> {
                   IconButton(
                     tooltip: '引用 @',
                     padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
                     visualDensity: VisualDensity.compact,
                     onPressed: () => _openDraftChat(initialAction: 'mention'),
                     icon: const Icon(Icons.alternate_email_rounded,
                         color: Color(0xFFD4D4D8), size: 17),
                   ),
                   SizedBox(
-                    width: 34,
+                    width: 32,
                     height: 36,
                     child: NotebookMenu(
                       client: widget.client,
@@ -2713,6 +2762,20 @@ class _HomeScreenState extends State<HomeScreen> {
                       readDraft: _notebookDraft,
                       onRestore: _restoreNotebookDraft,
                       onJump: _openThread,
+                      onJumpToAnchor: _openThreadAtAnchor,
+                      onChanged: _refreshDraftKeys,
+                    ),
+                  ),
+                  SizedBox(
+                    width: 32,
+                    height: 36,
+                    child: NotebookMenu(
+                      client: widget.client,
+                      scope: const NoteScope.global(kind: NoteKind.favorite),
+                      readDraft: _notebookDraft,
+                      onRestore: _restoreNotebookDraft,
+                      onJump: _openThread,
+                      onJumpToAnchor: _openThreadAtAnchor,
                       onChanged: _refreshDraftKeys,
                     ),
                   ),

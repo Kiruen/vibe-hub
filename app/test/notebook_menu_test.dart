@@ -153,4 +153,87 @@ void main() {
       expect((await store.list(global.key)).single.text, '全局备忘');
     },
   );
+
+  testWidgets(
+    'favorites menu stays isolated and tapping sourced favorite jumps to anchor',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 900);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final client = _HomeClient();
+      final thread = CodexThread(
+        id: 't3:jump',
+        hostId: 'h1',
+        title: '锚点会话',
+        preview: '',
+        cwd: 'C:/demo',
+        projectId: 'demo',
+        pinned: false,
+        status: 'idle',
+        updatedAt: 100,
+        createdAt: 100,
+      );
+      client.hosts['h1'] = CodexHost(
+        id: 'h1',
+        name: '126',
+        online: true,
+        projects: const [
+          CodexProject(id: 'demo', name: 'Demo', path: 'C:/demo'),
+        ],
+        threads: {thread.id: thread},
+      );
+      final favScope = NoteScope.thread('h1', thread.id, kind: NoteKind.favorite);
+      final saved = (await ThreadNotesStore.favorites.add(
+        favScope.key,
+        '重要片段',
+        sourceItemId: 'msg-7',
+        sourceExcerpt: '重要片段',
+      ))!;
+      expect(await ThreadNotesStore.shared.list(NoteScope.thread('h1', thread.id).key), isEmpty);
+
+      CodexThread? jumpedThread;
+      ThreadNote? jumpedNote;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: NotebookMenu(
+              client: client,
+              scope: const NoteScope.global(kind: NoteKind.favorite),
+              readDraft: () => '',
+              onRestore: (_, __) async {},
+              onJumpToAnchor: (t, n) {
+                jumpedThread = t;
+                jumpedNote = n;
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byIcon(Icons.star_outline_rounded));
+      await tester.pumpAndSettle();
+      await tap(tester, '全部收藏');
+      final hostFinder = find.textContaining('126');
+      await tester.ensureVisible(hostFinder);
+      await tester.tap(hostFinder);
+      await tester.pumpAndSettle();
+      final projFinder = find.textContaining('Demo');
+      await tester.ensureVisible(projFinder);
+      await tester.tap(projFinder);
+      await tester.pumpAndSettle();
+      final threadFinder = find.textContaining('锚点会话');
+      await tester.ensureVisible(threadFinder);
+      await tester.tap(threadFinder);
+      await tester.pumpAndSettle();
+      final favFinder = find.text('重要片段');
+      await tester.ensureVisible(favFinder);
+      await tester.tap(favFinder);
+      await tester.pumpAndSettle();
+      expect(jumpedThread?.id, thread.id);
+      expect(jumpedNote?.id, saved.id);
+      expect(jumpedNote?.sourceItemId, 'msg-7');
+      await tester.pumpWidget(const SizedBox());
+      client.dispose();
+    },
+  );
 }

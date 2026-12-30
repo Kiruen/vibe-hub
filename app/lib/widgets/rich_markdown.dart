@@ -1,10 +1,14 @@
 import 'dart:convert';
 import 'dart:math' as math;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:markdown/markdown.dart' as md;
+
+import '../services/eink_mode.dart';
+import '../services/thread_notes.dart';
 
 /// Preprocesses AI Markdown + LaTeX math + ChatGPT internal PUA tokens (`\uE200..\uE202`)
 /// so formulas, links, citations, chart widgets, and CJK bold render cleanly.
@@ -425,6 +429,545 @@ String prepareSvgForDarkTheme(String svg) {
 }
 
 // ============================================================
+// Inline Annotations (Favorites ★ & Notes 📖)
+// ============================================================
+
+const _annStart = '\uE300';
+const _annSep = '\uE302';
+const _annEnd = '\uE301';
+
+Color annotationAccentColor(NoteKind kind, {required bool eink}) {
+  if (eink) return Colors.black;
+  return kind.isFavorite ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA);
+}
+
+Widget annotationInlineIcon(
+  NoteKind kind, {
+  required bool eink,
+  VoidCallback? onTap,
+}) {
+  final icon = Icon(
+    kind.isFavorite ? Icons.star_rounded : Icons.menu_book_rounded,
+    size: kind.isFavorite ? 13.5 : 12.5,
+    color: annotationAccentColor(kind, eink: eink),
+  );
+  final wrapped = Padding(
+    padding: const EdgeInsets.only(left: 2, right: 1),
+    child: icon,
+  );
+  if (onTap == null) return wrapped;
+  return GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    onTap: onTap,
+    child: wrapped,
+  );
+}
+
+typedef _TextMatch = ({int start, int end, ChatInlineAnnotation annotation, bool showIcon});
+
+List<_TextMatch> _findPlainMatches(
+  String text,
+  List<ChatInlineAnnotation> annotations,
+) {
+  if (text.isEmpty || annotations.isEmpty) return const [];
+  final sorted = List<ChatInlineAnnotation>.from(annotations)
+    ..sort((a, b) => b.excerpt.length.compareTo(a.excerpt.length));
+  final occupied = List<bool>.filled(text.length, false);
+  final matches = <_TextMatch>[];
+
+  bool canUse(int start, int end) {
+    if (start < 0 || end > text.length || end <= start) return false;
+    for (var i = start; i < end; i++) {
+      if (occupied[i]) return false;
+    }
+    return true;
+  }
+
+  void markUsed(int start, int end) {
+    for (var i = start; i < end; i++) {
+      occupied[i] = true;
+    }
+  }
+
+  for (final ann in sorted) {
+    final excerpt = ann.excerpt;
+    if (excerpt.isEmpty) continue;
+    final exactIdx = text.indexOf(excerpt);
+    if (exactIdx >= 0 && canUse(exactIdx, exactIdx + excerpt.length)) {
+      markUsed(exactIdx, exactIdx + excerpt.length);
+      matches.add((
+        start: exactIdx,
+        end: exactIdx + excerpt.length,
+        annotation: ann,
+        showIcon: true,
+      ));
+      continue;
+    }
+    // Fallback: match each non-empty line independently if selection wrapped.
+    final lines = excerpt
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    if (lines.length > 1) {
+      final found = <(int, int)>[];
+      var searchFrom = 0;
+      for (final line in lines) {
+        final idx = text.indexOf(line, searchFrom);
+        if (idx >= 0 && canUse(idx, idx + line.length)) {
+          markUsed(idx, idx + line.length);
+          found.add((idx, idx + line.length));
+          searchFrom = idx + line.length;
+        }
+      }
+      for (var i = 0; i < found.length; i++) {
+        matches.add((
+          start: found[i].$1,
+          end: found[i].$2,
+          annotation: ann,
+          showIcon: i == found.length - 1,
+        ));
+      }
+    }
+  }
+  matches.sort((a, b) => a.start.compareTo(b.start));
+  return matches;
+}
+
+/// Returns annotation IDs that matched inside plain text.
+Set<String> matchedPlainAnnotationIds(
+  String text,
+  List<ChatInlineAnnotation> annotations,
+) => _findPlainMatches(text, annotations).map((m) => m.annotation.id).toSet();
+
+/// Plain text widget that underlines starred/noted snippets and appends a tiny
+/// star (favorite) or notebook (note) icon that opens details on tap.
+class AnnotatedPlainText extends StatefulWidget {
+  const AnnotatedPlainText({
+    super.key,
+    required this.text,
+    required this.style,
+    this.annotations = const [],
+    this.onTapAnnotation,
+  });
+
+  final String text;
+  final TextStyle style;
+  final List<ChatInlineAnnotation> annotations;
+  final void Function(ChatInlineAnnotation annotation)? onTapAnnotation;
+
+  @override
+  State<AnnotatedPlainText> createState() => _AnnotatedPlainTextState();
+}
+
+class _AnnotatedPlainTextState extends State<AnnotatedPlainText> {
+  final List<TapGestureRecognizer> _recognizers = [];
+
+  void _disposeRecognizers() {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  @override
+  void dispose() {
+    _disposeRecognizers();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _disposeRecognizers();
+    if (widget.annotations.isEmpty) {
+      return Text(widget.text, style: widget.style);
+    }
+    final matches = _findPlainMatches(widget.text, widget.annotations);
+    if (matches.isEmpty) {
+      return Text(widget.text, style: widget.style);
+    }
+    final eink = EinkScope.isEnabled(context);
+    final spans = <InlineSpan>[];
+    var cursor = 0;
+    for (final m in matches) {
+      if (m.start > cursor) {
+        spans.add(TextSpan(text: widget.text.substring(cursor, m.start)));
+      }
+      final accent = annotationAccentColor(m.annotation.kind, eink: eink);
+      TapGestureRecognizer? recognizer;
+      if (widget.onTapAnnotation != null) {
+        recognizer = TapGestureRecognizer()
+          ..onTap = () => widget.onTapAnnotation!(m.annotation);
+        _recognizers.add(recognizer);
+      }
+      spans.add(TextSpan(
+        text: widget.text.substring(m.start, m.end),
+        style: widget.style.copyWith(
+          decoration: TextDecoration.underline,
+          decorationColor: accent,
+          decorationThickness: 1.5,
+        ),
+        recognizer: recognizer,
+      ));
+      if (m.showIcon) {
+        spans.add(WidgetSpan(
+          alignment: PlaceholderAlignment.middle,
+          child: annotationInlineIcon(
+            m.annotation.kind,
+            eink: eink,
+            onTap: widget.onTapAnnotation == null
+                ? null
+                : () => widget.onTapAnnotation!(m.annotation),
+          ),
+        ));
+      }
+      cursor = m.end;
+    }
+    if (cursor < widget.text.length) {
+      spans.add(TextSpan(text: widget.text.substring(cursor)));
+    }
+    return Text.rich(TextSpan(style: widget.style, children: spans));
+  }
+}
+
+/// Builds a compact regex that matches [needle] even when simple inline
+/// Markdown formatting (`**`, `*`, `__`, `_`, `` ` ``, `~~`) wraps parts of it.
+RegExp? _buildFlexibleInlineRegex(String needle) {
+  final trimmed = needle.trim();
+  if (trimmed.isEmpty || trimmed.length > 320) return null;
+  const optFmt = r'(?:\*\*|\*|__|_|`|~~)*';
+  final buf = StringBuffer();
+  final chars = trimmed.runes.toList();
+  for (var i = 0; i < chars.length; i++) {
+    final ch = String.fromCharCode(chars[i]);
+    if (ch == '\r') continue;
+    if (ch == ' ' || ch == '\t' || ch == '\n') {
+      while (i + 1 < chars.length) {
+        final next = String.fromCharCode(chars[i + 1]);
+        if (next == ' ' || next == '\t' || next == '\n' || next == '\r') {
+          i++;
+        } else {
+          break;
+        }
+      }
+      buf.write('$optFmt[ \\t]+$optFmt');
+    } else {
+      buf.write(RegExp.escape(ch));
+      if (i + 1 < chars.length) {
+        buf.write(optFmt);
+      }
+    }
+  }
+  try {
+    return RegExp(buf.toString());
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Injects private inline annotation markers into Markdown prose outside fenced
+/// code blocks and link destinations so [MarkdownBody] can underline them and
+/// draw a small star or notebook icon right beside them.
+({String markdown, Set<String> matchedIds}) injectInlineAnnotations(
+  String markdown,
+  List<ChatInlineAnnotation> annotations,
+) {
+  if (markdown.isEmpty || annotations.isEmpty) {
+    return (markdown: markdown, matchedIds: const {});
+  }
+  final fenceRx = RegExp(r'^(`{3,}|~{3,})');
+  final rawLines = markdown.split('\n');
+  final isFenceLine = List<bool>.filled(rawLines.length, false);
+  String? activeFence;
+  for (var i = 0; i < rawLines.length; i++) {
+    final trimmed = rawLines[i].trimLeft();
+    final fm = fenceRx.firstMatch(trimmed);
+    if (activeFence == null) {
+      if (fm != null) {
+        activeFence = fm.group(1)![0];
+        isFenceLine[i] = true;
+      }
+    } else {
+      isFenceLine[i] = true;
+      if (fm != null && fm.group(1)![0] == activeFence) {
+        activeFence = null;
+      }
+    }
+  }
+
+  final sorted = List<ChatInlineAnnotation>.from(annotations)
+    ..sort((a, b) => b.excerpt.length.compareTo(a.excerpt.length));
+  final matchedIds = <String>{};
+
+  bool tryWrapInLines(String fragment, ChatInlineAnnotation ann, bool showIcon) {
+    final needle = fragment.trim();
+    if (needle.isEmpty) return false;
+    final cleanNeedle = needle
+        .replaceFirst(RegExp(r'^#{1,6}\s+'), '')
+        .replaceFirst(RegExp(r'^>\s*'), '')
+        .replaceFirst(RegExp(r'^[-*+]\s+'), '')
+        .replaceFirst(RegExp(r'^\d+\.\s+'), '')
+        .trim();
+    if (cleanNeedle.isEmpty) return false;
+    final escaped = RegExp.escape(cleanNeedle);
+    final exactRx = RegExp(escaped);
+    final flexRx = cleanNeedle.length <= 240 ? _buildFlexibleInlineRegex(cleanNeedle) : null;
+
+    bool safeSpan(String line, int start, int end) {
+      if (start < 0 || end > line.length || end <= start) return false;
+      final sub = line.substring(start, end);
+      if (sub.contains(_annStart) || sub.contains(_annEnd) || sub.contains(_annSep)) {
+        return false;
+      }
+      // Avoid breaking inside an already inserted marker.
+      final before = line.substring(0, start);
+      if (before.lastIndexOf(_annStart) > before.lastIndexOf(_annEnd)) {
+        return false;
+      }
+      // Avoid matching inside a markdown link destination `](url)`.
+      final lastOpen = before.lastIndexOf('](');
+      if (lastOpen >= 0 && before.indexOf(')', lastOpen) < 0) {
+        return false;
+      }
+      return true;
+    }
+
+    for (final rx in [exactRx, if (flexRx != null) flexRx]) {
+      for (var i = 0; i < rawLines.length; i++) {
+        if (isFenceLine[i]) continue;
+        final line = rawLines[i];
+        if (line.trim().isEmpty) continue;
+        for (final m in rx.allMatches(line)) {
+          if (!safeSpan(line, m.start, m.end)) continue;
+          final kindChar = ann.kind.isFavorite ? 'f' : 'n';
+          final iconChar = showIcon ? '1' : '0';
+          final token =
+              '$_annStart${ann.id}$_annSep$kindChar$_annSep$iconChar$_annSep${m.group(0)!}$_annEnd';
+          rawLines[i] = line.replaceRange(m.start, m.end, token);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  for (final ann in sorted) {
+    final excerpt = ann.excerpt;
+    if (excerpt.isEmpty) continue;
+    // Try whole single-line excerpt first.
+    if (!excerpt.contains('\n')) {
+      if (tryWrapInLines(excerpt, ann, true)) {
+        matchedIds.add(ann.id);
+      }
+      continue;
+    }
+    final pieces = excerpt
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    var anyMatched = false;
+    for (var i = 0; i < pieces.length; i++) {
+      final isLast = i == pieces.length - 1;
+      if (tryWrapInLines(pieces[i], ann, isLast)) {
+        anyMatched = true;
+      }
+    }
+    if (anyMatched) matchedIds.add(ann.id);
+  }
+
+  return (markdown: rawLines.join('\n'), matchedIds: matchedIds);
+}
+
+class _AnnotationInlineSyntax extends md.InlineSyntax {
+  _AnnotationInlineSyntax()
+      : super(
+          '$_annStart([^$_annSep\\n]+)$_annSep([fn])$_annSep([01])$_annSep([^$_annEnd]+)$_annEnd',
+        );
+
+  @override
+  bool onMatch(md.InlineParser parser, Match match) {
+    final el = md.Element.empty('vhmark');
+    el.attributes['id'] = match.group(1) ?? '';
+    el.attributes['kind'] = match.group(2) ?? 'n';
+    el.attributes['icon'] = match.group(3) ?? '1';
+    el.attributes['text'] = match.group(4) ?? '';
+    parser.addNode(el);
+    return true;
+  }
+}
+
+/// Parses lightweight inline formatting (`**bold**`, `*italic*`, `` `code` ``)
+/// inside an annotated span so original emphasis stays intact alongside underline.
+List<InlineSpan> _buildUnderlinedInlineSpans(
+  String raw,
+  TextStyle baseStyle,
+  TapGestureRecognizer? recognizer,
+) {
+  final rx = RegExp(r'\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*');
+  final spans = <InlineSpan>[];
+  var cursor = 0;
+  for (final m in rx.allMatches(raw)) {
+    if (m.start > cursor) {
+      spans.add(TextSpan(
+        text: raw.substring(cursor, m.start),
+        style: baseStyle,
+        recognizer: recognizer,
+      ));
+    }
+    if (m.group(1) != null) {
+      spans.add(TextSpan(
+        text: m.group(1)!,
+        style: baseStyle.copyWith(fontWeight: FontWeight.w700),
+        recognizer: recognizer,
+      ));
+    } else if (m.group(2) != null) {
+      spans.add(TextSpan(
+        text: m.group(2)!,
+        style: baseStyle.copyWith(
+          fontFamily: 'monospace',
+          backgroundColor: const Color(0x2EFFFFFF),
+        ),
+        recognizer: recognizer,
+      ));
+    } else if (m.group(3) != null) {
+      spans.add(TextSpan(
+        text: m.group(3)!,
+        style: baseStyle.copyWith(fontStyle: FontStyle.italic),
+        recognizer: recognizer,
+      ));
+    }
+    cursor = m.end;
+  }
+  if (cursor < raw.length) {
+    spans.add(TextSpan(
+      text: raw.substring(cursor),
+      style: baseStyle,
+      recognizer: recognizer,
+    ));
+  }
+  return spans;
+}
+
+class _AnnotationElementBuilder extends MarkdownElementBuilder {
+  _AnnotationElementBuilder({
+    required this.byId,
+    required this.onTap,
+    required this.registerRecognizer,
+  });
+
+  final Map<String, ChatInlineAnnotation> byId;
+  final void Function(ChatInlineAnnotation annotation)? onTap;
+  final void Function(TapGestureRecognizer recognizer) registerRecognizer;
+
+  @override
+  bool isBlockElement() => false;
+
+  @override
+  Widget? visitElementAfterWithContext(
+    BuildContext context,
+    md.Element element,
+    TextStyle? preferredStyle,
+    TextStyle? parentStyle,
+  ) {
+    final id = element.attributes['id'] ?? '';
+    final kind = element.attributes['kind'] == 'f' ? NoteKind.favorite : NoteKind.note;
+    final showIcon = element.attributes['icon'] != '0';
+    final rawText = element.attributes['text'] ?? '';
+    final ann = byId[id];
+    final eink = EinkScope.isEnabled(context);
+    final accent = annotationAccentColor(kind, eink: eink);
+    final baseStyle = (parentStyle ?? preferredStyle ?? const TextStyle()).copyWith(
+      decoration: TextDecoration.underline,
+      decorationColor: accent,
+      decorationThickness: 1.5,
+    );
+    TapGestureRecognizer? recognizer;
+    if (ann != null && onTap != null) {
+      recognizer = TapGestureRecognizer()..onTap = () => onTap!(ann);
+      registerRecognizer(recognizer);
+    }
+    final children = _buildUnderlinedInlineSpans(rawText, baseStyle, recognizer);
+    if (showIcon) {
+      children.add(WidgetSpan(
+        alignment: PlaceholderAlignment.middle,
+        child: annotationInlineIcon(
+          kind,
+          eink: eink,
+          onTap: (ann != null && onTap != null) ? () => onTap!(ann) : null,
+        ),
+      ));
+    }
+    return Text.rich(TextSpan(children: children));
+  }
+}
+
+/// Fallback compact underlined pills for annotations that could not be matched
+/// inline (e.g. complex tables or selections across block boundaries).
+class AnnotationFallbackPills extends StatelessWidget {
+  const AnnotationFallbackPills({
+    super.key,
+    required this.annotations,
+    this.onTapAnnotation,
+  });
+
+  final List<ChatInlineAnnotation> annotations;
+  final void Function(ChatInlineAnnotation annotation)? onTapAnnotation;
+
+  @override
+  Widget build(BuildContext context) {
+    if (annotations.isEmpty) return const SizedBox.shrink();
+    final eink = EinkScope.isEnabled(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        children: [
+          for (final ann in annotations)
+            InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: onTapAnnotation == null ? null : () => onTapAnnotation!(ann),
+              child: Container(
+                constraints: const BoxConstraints(maxWidth: 260),
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  color: eink ? Colors.white : const Color(0xFF1F1F23),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: annotationAccentColor(ann.kind, eink: eink)
+                        .withValues(alpha: eink ? 1 : 0.45),
+                    width: 0.7,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        ann.excerpt.replaceAll('\n', ' '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: eink ? Colors.black : const Color(0xFFD4D4D8),
+                          fontSize: 11.5,
+                          decoration: TextDecoration.underline,
+                          decorationColor: annotationAccentColor(ann.kind, eink: eink),
+                        ),
+                      ),
+                    ),
+                    annotationInlineIcon(ann.kind, eink: eink),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ============================================================
 // RichMarkdownView — Unified Drop-In Widget
 // ============================================================
 
@@ -437,9 +980,12 @@ class RichMarkdownView extends StatefulWidget {
   final VoidCallback? onOpenWeb;
   final void Function(String selectedText)? onQuoteSelection;
   final void Function(String selectedText)? onAddNoteSelection;
+  final void Function(String selectedText)? onAddFavoriteSelection;
   final void Function(String selectedText)? onAddQuickCommandSelection;
   final void Function(String code)? onInsertCodeToInput;
   final void Function(String code)? onStartNewChatWithCode;
+  final List<ChatInlineAnnotation> annotations;
+  final void Function(ChatInlineAnnotation annotation)? onTapAnnotation;
 
   const RichMarkdownView({
     super.key,
@@ -451,9 +997,12 @@ class RichMarkdownView extends StatefulWidget {
     this.onOpenWeb,
     this.onQuoteSelection,
     this.onAddNoteSelection,
+    this.onAddFavoriteSelection,
     this.onAddQuickCommandSelection,
     this.onInsertCodeToInput,
     this.onStartNewChatWithCode,
+    this.annotations = const [],
+    this.onTapAnnotation,
   });
 
   @override
@@ -462,39 +1011,113 @@ class RichMarkdownView extends StatefulWidget {
 
 class _RichMarkdownViewState extends State<RichMarkdownView> {
   String _selectedText = '';
+  final List<TapGestureRecognizer> _annRecognizers = [];
+
+  void _disposeAnnRecognizers() {
+    for (final r in _annRecognizers) {
+      r.dispose();
+    }
+    _annRecognizers.clear();
+  }
+
+  @override
+  void dispose() {
+    _disposeAnnRecognizers();
+    super.dispose();
+  }
+
+  MarkdownBody _buildMarkdownBody(
+    String data, {
+    required Map<String, ChatInlineAnnotation> annById,
+    required bool hasInlineAnnotations,
+    List<ChatInlineAnnotation> codeAnnotations = const [],
+  }) {
+    return MarkdownBody(
+      data: data,
+      selectable: false,
+      styleSheet: codexMarkdownStyleSheet(fontSize: widget.fontSize),
+      inlineSyntaxes: hasInlineAnnotations ? [_AnnotationInlineSyntax()] : null,
+      builders: {
+        'pre': _CopyableCodeBlockBuilder(
+          fontSize: widget.fontSize,
+          onInsert: widget.onInsertCodeToInput,
+          onStartNewChat: widget.onStartNewChatWithCode,
+          onQuote: widget.onQuoteSelection,
+          onAddNote: widget.onAddNoteSelection,
+          onAddFavorite: widget.onAddFavoriteSelection,
+          onAddQuickCommand: widget.onAddQuickCommandSelection,
+          annotations: codeAnnotations,
+          onTapAnnotation: widget.onTapAnnotation,
+        ),
+        if (hasInlineAnnotations)
+          'vhmark': _AnnotationElementBuilder(
+            byId: annById,
+            onTap: widget.onTapAnnotation,
+            registerRecognizer: _annRecognizers.add,
+          ),
+      },
+      onTapLink: widget.onTapLink,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    _disposeAnnRecognizers();
     final text = widget.isStreaming ? '${widget.data}▍' : widget.data;
     final blocks = parseRichMarkdownBlocks(text);
     if (blocks.isEmpty) return const SizedBox.shrink();
 
+    final hasAnns = widget.annotations.isNotEmpty;
+    final annById = {for (final a in widget.annotations) a.id: a};
+    final matchedIds = <String>{};
+
     Widget content;
     if (blocks.length == 1 && blocks.first.kind == RichBlockKind.markdown) {
-      content = MarkdownBody(
-        data: blocks.first.text,
-        selectable: false,
-        styleSheet: codexMarkdownStyleSheet(fontSize: widget.fontSize),
-        builders: {
-          'pre': _CopyableCodeBlockBuilder(
-            fontSize: widget.fontSize,
-            onInsert: widget.onInsertCodeToInput,
-            onStartNewChat: widget.onStartNewChatWithCode,
-            onQuote: widget.onQuoteSelection,
-            onAddNote: widget.onAddNoteSelection,
-            onAddQuickCommand: widget.onAddQuickCommandSelection,
-          ),
-        },
-        onTapLink: widget.onTapLink,
-      );
+      final rawMd = blocks.first.text;
+      if (hasAnns) {
+        final injected = injectInlineAnnotations(rawMd, widget.annotations);
+        matchedIds.addAll(injected.matchedIds);
+        final codeAnns = widget.annotations
+            .where((a) => !injected.matchedIds.contains(a.id))
+            .toList();
+        matchedIds.addAll(matchedPlainAnnotationIds(rawMd, codeAnns));
+        content = _buildMarkdownBody(
+          injected.markdown,
+          annById: annById,
+          hasInlineAnnotations: injected.matchedIds.isNotEmpty,
+          codeAnnotations: codeAnns,
+        );
+      } else {
+        content = _buildMarkdownBody(
+          rawMd,
+          annById: annById,
+          hasInlineAnnotations: false,
+        );
+      }
     } else {
       content = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           for (int i = 0; i < blocks.length; i++) ...[
             if (i > 0) const SizedBox(height: 10),
-            _buildBlock(blocks[i]),
+            _buildBlock(blocks[i], annById: annById, matchedIds: matchedIds),
           ],
+        ],
+      );
+    }
+
+    final unmatched = hasAnns
+        ? widget.annotations.where((a) => !matchedIds.contains(a.id)).toList()
+        : const <ChatInlineAnnotation>[];
+    if (unmatched.isNotEmpty) {
+      content = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          content,
+          AnnotationFallbackPills(
+            annotations: unmatched,
+            onTapAnnotation: widget.onTapAnnotation,
+          ),
         ],
       );
     }
@@ -520,6 +1143,23 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
                 _selectedText = '';
                 if (picked.isNotEmpty) {
                   widget.onAddQuickCommandSelection!(picked);
+                }
+              },
+            ),
+          );
+        }
+        if (widget.onAddFavoriteSelection != null && _selectedText.isNotEmpty) {
+          items.insert(
+            0,
+            ContextMenuButtonItem(
+              label: '加入收藏',
+              onPressed: () {
+                final picked = _selectedText;
+                ContextMenuController.removeAny();
+                selectableRegionState.clearSelection();
+                _selectedText = '';
+                if (picked.isNotEmpty) {
+                  widget.onAddFavoriteSelection!(picked);
                 }
               },
             ),
@@ -568,24 +1208,34 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
     );
   }
 
-  Widget _buildBlock(RichBlock b) {
+  Widget _buildBlock(
+    RichBlock b, {
+    required Map<String, ChatInlineAnnotation> annById,
+    required Set<String> matchedIds,
+  }) {
     switch (b.kind) {
       case RichBlockKind.markdown:
-        return MarkdownBody(
-          data: b.text,
-          selectable: false,
-          styleSheet: codexMarkdownStyleSheet(fontSize: widget.fontSize),
-          builders: {
-          'pre': _CopyableCodeBlockBuilder(
-            fontSize: widget.fontSize,
-            onInsert: widget.onInsertCodeToInput,
-            onStartNewChat: widget.onStartNewChatWithCode,
-            onQuote: widget.onQuoteSelection,
-            onAddNote: widget.onAddNoteSelection,
-            onAddQuickCommand: widget.onAddQuickCommandSelection,
-          ),
-        },
-          onTapLink: widget.onTapLink,
+        if (widget.annotations.isNotEmpty) {
+          final remaining = widget.annotations
+              .where((a) => !matchedIds.contains(a.id))
+              .toList();
+          final injected = injectInlineAnnotations(b.text, remaining);
+          matchedIds.addAll(injected.matchedIds);
+          final codeAnns = remaining
+              .where((a) => !injected.matchedIds.contains(a.id))
+              .toList();
+          matchedIds.addAll(matchedPlainAnnotationIds(b.text, codeAnns));
+          return _buildMarkdownBody(
+            injected.markdown,
+            annById: annById,
+            hasInlineAnnotations: injected.matchedIds.isNotEmpty,
+            codeAnnotations: codeAnns,
+          );
+        }
+        return _buildMarkdownBody(
+          b.text,
+          annById: annById,
+          hasInlineAnnotations: false,
         );
       case RichBlockKind.svg:
         return _NativeSvgCard(svgCode: b.text);
@@ -1224,7 +1874,10 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
   final void Function(String code)? onStartNewChat;
   final void Function(String code)? onQuote;
   final void Function(String code)? onAddNote;
+  final void Function(String code)? onAddFavorite;
   final void Function(String code)? onAddQuickCommand;
+  final List<ChatInlineAnnotation> annotations;
+  final void Function(ChatInlineAnnotation annotation)? onTapAnnotation;
 
   _CopyableCodeBlockBuilder({
     required this.fontSize,
@@ -1232,7 +1885,10 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
     this.onStartNewChat,
     this.onQuote,
     this.onAddNote,
+    this.onAddFavorite,
     this.onAddQuickCommand,
+    this.annotations = const [],
+    this.onTapAnnotation,
   });
 
   @override
@@ -1271,7 +1927,10 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
       onStartNewChat: onStartNewChat,
       onQuote: onQuote,
       onAddNote: onAddNote,
+      onAddFavorite: onAddFavorite,
       onAddQuickCommand: onAddQuickCommand,
+      annotations: annotations,
+      onTapAnnotation: onTapAnnotation,
     );
   }
 }
@@ -1284,7 +1943,10 @@ class _CopyableCodeBlock extends StatefulWidget {
   final void Function(String code)? onStartNewChat;
   final void Function(String code)? onQuote;
   final void Function(String code)? onAddNote;
+  final void Function(String code)? onAddFavorite;
   final void Function(String code)? onAddQuickCommand;
+  final List<ChatInlineAnnotation> annotations;
+  final void Function(ChatInlineAnnotation annotation)? onTapAnnotation;
 
   const _CopyableCodeBlock({
     required this.code,
@@ -1294,7 +1956,10 @@ class _CopyableCodeBlock extends StatefulWidget {
     this.onStartNewChat,
     this.onQuote,
     this.onAddNote,
+    this.onAddFavorite,
     this.onAddQuickCommand,
+    this.annotations = const [],
+    this.onTapAnnotation,
   });
 
   @override
@@ -1354,6 +2019,8 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
               widget.onQuote?.call(widget.code);
             case 'note':
               widget.onAddNote?.call(widget.code);
+            case 'favorite':
+              widget.onAddFavorite?.call(widget.code);
             case 'quick_cmd':
               widget.onAddQuickCommand?.call(widget.code);
           }
@@ -1413,9 +2080,22 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
               child: Row(
                 children: [
                   Icon(Icons.bookmark_add_outlined,
-                      size: 16, color: Color(0xFFF59E0B)),
+                      size: 16, color: Color(0xFF60A5FA)),
                   SizedBox(width: 8),
                   Text('加入笔记本',
+                      style: TextStyle(color: Colors.white, fontSize: 13)),
+                ],
+              ),
+            ),
+          if (widget.onAddFavorite != null)
+            const PopupMenuItem(
+              value: 'favorite',
+              child: Row(
+                children: [
+                  Icon(Icons.star_outline_rounded,
+                      size: 16, color: Color(0xFFFBBF24)),
+                  SizedBox(width: 8),
+                  Text('加入收藏',
                       style: TextStyle(color: Colors.white, fontSize: 13)),
                 ],
               ),
@@ -1487,7 +2167,12 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   padding: const EdgeInsets.fromLTRB(10, 8, 10, 9),
-                  child: Text(widget.code, style: codeStyle),
+                  child: AnnotatedPlainText(
+                    text: widget.code,
+                    style: codeStyle,
+                    annotations: widget.annotations,
+                    onTapAnnotation: widget.onTapAnnotation,
+                  ),
                 ),
               ],
             )
@@ -1497,7 +2182,12 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
                   child: SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
-                    child: Text(widget.code, style: codeStyle),
+                    child: AnnotatedPlainText(
+                      text: widget.code,
+                      style: codeStyle,
+                      annotations: widget.annotations,
+                      onTapAnnotation: widget.onTapAnnotation,
+                    ),
                   ),
                 ),
                 Padding(

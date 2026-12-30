@@ -258,6 +258,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _initialAnchorHandled = false;
   bool _referenceMode = false;
   String? _highlightedItemId;
+  String? _highlightedExcerpt;
+  String _loadedAnnotationKey = '';
+  Map<String, List<ChatInlineAnnotation>> _annotationsByItem = const {};
 
   String get _draftStorageKey => ChatScreen.draftKey(
     _activeHostId,
@@ -353,7 +356,83 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ? const NoteScope.global()
       : NoteScope.thread(_activeHostId, _threadId);
 
-  Future<void> _addThreadNote(String text) => addNote(context, _noteScope, text);
+  NoteScope get _favScope => _threadId.isEmpty
+      ? const NoteScope.global(kind: NoteKind.favorite)
+      : NoteScope.thread(_activeHostId, _threadId, kind: NoteKind.favorite);
+
+  void _onNotesStoreChanged() {
+    if (!mounted) return;
+    unawaited(_loadThreadAnnotations());
+  }
+
+  Future<void> _loadThreadAnnotations() async {
+    final noteKey = _noteScope.key;
+    final favKey = _favScope.key;
+    _loadedAnnotationKey = '$noteKey|$favKey';
+    try {
+      final results = await Future.wait([
+        ThreadNotesStore.shared.list(noteKey),
+        ThreadNotesStore.favorites.list(favKey),
+      ]);
+      if (!mounted || '$noteKey|$favKey' != _loadedAnnotationKey) return;
+      final map = <String, List<ChatInlineAnnotation>>{};
+      void addAll(NoteKind kind, List<ThreadNote> list) {
+        for (final n in list) {
+          final id = (n.sourceItemId ?? '').trim();
+          final excerpt = (n.sourceExcerpt ?? '').trim();
+          if (id.isEmpty || excerpt.isEmpty) continue;
+          (map[id] ??= []).add(ChatInlineAnnotation(kind: kind, note: n));
+        }
+      }
+      addAll(NoteKind.favorite, results[1]);
+      addAll(NoteKind.note, results[0]);
+      setState(() => _annotationsByItem = map);
+    } catch (_) {
+      // Non-fatal: chat content still renders cleanly without inline annotations.
+    }
+  }
+
+  Future<void> _addThreadNote(
+    String text, {
+    ChatItem? item,
+    String? excerpt,
+  }) => addNote(
+    context,
+    _noteScope,
+    text,
+    sourceItemId: item?.id,
+    sourceExcerpt: excerpt ?? (item != null ? text : null),
+    sourceCreatedAt: item?.createdAt,
+    sourceRole: item?.kind,
+  );
+
+  Future<void> _addThreadFavorite(
+    String text, {
+    ChatItem? item,
+    String? excerpt,
+  }) => addNote(
+    context,
+    _favScope,
+    text,
+    sourceItemId: item?.id,
+    sourceExcerpt: excerpt ?? (item != null ? text : null),
+    sourceCreatedAt: item?.createdAt,
+    sourceRole: item?.kind,
+  );
+
+  void _openAnnotationDetail(ChatInlineAnnotation ann) {
+    final scope = ann.kind.isFavorite ? _favScope : _noteScope;
+    showAnnotationDetailSheet(
+      context,
+      kind: ann.kind,
+      scope: scope,
+      note: ann.note,
+      onJumpToSource: ann.itemId.isNotEmpty
+          ? () => _jumpToNoteAnchor(ann.note)
+          : null,
+      onChanged: _loadThreadAnnotations,
+    );
+  }
 
   void _restoreNoteToInput(String text) {
     final current = _inputCtrl.text;
@@ -754,6 +833,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     widget.client.addListener(_onClientMetaChanged);
     widget.client.addThreadEventListener(_onThreadEvent);
     widget.client.addGeminiDeltaListener(_onGeminiDelta);
+    ThreadNotesStore.shared.changes.addListener(_onNotesStoreChanged);
+    ThreadNotesStore.favorites.changes.addListener(_onNotesStoreChanged);
+    unawaited(_loadThreadAnnotations());
     _scrollCtrl.addListener(_onScroll);
     _inputCtrl.addListener(_onDraftChanged);
     unawaited(_restoreDraft());
@@ -1091,6 +1173,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     widget.client.removeListener(_onClientMetaChanged);
     widget.client.removeThreadEventListener(_onThreadEvent);
     widget.client.removeGeminiDeltaListener(_onGeminiDelta);
+    ThreadNotesStore.shared.changes.removeListener(_onNotesStoreChanged);
+    ThreadNotesStore.favorites.changes.removeListener(_onNotesStoreChanged);
     if (_threadId.isNotEmpty) {
       ChatHistoryStore.shared.flushThread(_activeHostId, _threadId);
       final fb = FloatingBallService.of(widget.client);
@@ -1240,6 +1324,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       setState(() {
         _referenceMode = false;
         _highlightedItemId = null;
+        _highlightedExcerpt = null;
         _reading = null;
         _paged = false;
         _showScrollDown = false;
@@ -1354,28 +1439,94 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<bool> _openAnchor(List<ChatItem> items) async {
-    final id=widget.initialAnchorId!;
-    var page=List<ChatItem>.of(items);
-    var more=_hasMore;
-    var before=_beforeOrdinal;
-    if(!page.any((item)=>item.id==id) && widget.initialAnchorOrdinal!=null){
-      try{
-        final result=await widget.client.loadOlder(_activeHostId,_threadId,widget.initialAnchorOrdinal!+1);
-        page=((result['items'] as List?)??[]).whereType<Map>().map((e)=>ChatItem.fromJson(Map<String,dynamic>.from(e))).toList();
-        more=result['more']==true;
-        before=(result['before'] as num?)?.toInt();
-      }catch(_){}
+  Future<void> _jumpToNoteAnchor(ThreadNote note) async {
+    final targetId = (note.sourceItemId ?? '').trim();
+    final targetExcerpt = (note.sourceExcerpt ?? '').trim();
+    if (targetId.isEmpty && targetExcerpt.isEmpty) return;
+    await _openAnchor(
+      _items,
+      anchorId: targetId.isEmpty ? null : targetId,
+      anchorOrdinal: note.sourceOrdinal,
+      anchorExcerpt: targetExcerpt.isEmpty ? null : targetExcerpt,
+    );
+  }
+
+  Future<bool> _openAnchor(
+    List<ChatItem> items, {
+    String? anchorId,
+    int? anchorOrdinal,
+    String? anchorExcerpt,
+  }) async {
+    final id = (anchorId ?? widget.initialAnchorId ?? '').trim();
+    final ordinal = anchorOrdinal ?? widget.initialAnchorOrdinal;
+    final excerpt = (anchorExcerpt ?? widget.initialAnchorExcerpt ?? '').trim();
+    if (id.isEmpty && excerpt.isEmpty) return false;
+    var page = List<ChatItem>.of(items);
+    var more = _hasMore;
+    var before = _beforeOrdinal;
+
+    int findIndex(List<ChatItem> list) {
+      if (id.isNotEmpty) {
+        final byId = list.indexWhere((item) => item.id == id);
+        if (byId >= 0) return byId;
+      }
+      if (excerpt.isNotEmpty) {
+        final needle = excerpt.length > 80 ? excerpt.substring(0, 80) : excerpt;
+        final byText = list.indexWhere((item) => item.text.contains(needle));
+        if (byText >= 0) return byText;
+      }
+      return -1;
     }
-    if(!mounted)return false;
-    final index=page.indexWhere((item)=>item.id==id);
-    if(index<0){
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('未找到引用消息，已显示最新位置')));
+
+    var index = findIndex(page);
+    if (index < 0 && ordinal != null) {
+      try {
+        final result = await widget.client
+            .loadOlder(_activeHostId, _threadId, ordinal + 1);
+        page = ((result['items'] as List?) ?? [])
+            .whereType<Map>()
+            .map((e) => ChatItem.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        more = result['more'] == true;
+        before = (result['before'] as num?)?.toInt();
+        index = findIndex(page);
+      } catch (_) {}
+    }
+    // Page backwards a bounded number of times if the message is older and ordinal is absent.
+    var attempts = 0;
+    while (index < 0 && more && before != null && attempts < 5 && mounted) {
+      attempts++;
+      try {
+        final result =
+            await widget.client.loadOlder(_activeHostId, _threadId, before);
+        final older = ((result['items'] as List?) ?? [])
+            .whereType<Map>()
+            .map((e) => ChatItem.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        if (older.isEmpty) break;
+        final seen = page.map((e) => e.id).toSet();
+        page = [...older.where((e) => !seen.contains(e.id)), ...page];
+        more = result['more'] == true;
+        final nextBefore = (result['before'] as num?)?.toInt();
+        if (nextBefore == before) break;
+        before = nextBefore;
+        index = findIndex(page);
+      } catch (_) {
+        break;
+      }
+    }
+    if (!mounted) return false;
+    if (index < 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('未找到引用消息，已显示最新位置')),
+      );
       return false;
     }
-    setState((){
+    final matchedItem = page[index];
+    setState(() {
       _referenceMode = true;
-      _highlightedItemId = id;
+      _highlightedItemId = matchedItem.id;
+      _highlightedExcerpt = excerpt.isEmpty ? null : excerpt;
       _reading = page.take(index + 1).toList();
       _hasMore = more;
       _beforeOrdinal = before;
@@ -1383,7 +1534,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _showScrollDown = true;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if(mounted&&_scrollCtrl.hasClients)_scrollCtrl.jumpTo(0);
+      if (mounted && _scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
     });
     return true;
   }
@@ -3390,7 +3541,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     rowChild,
-                    if (widget.initialAnchorExcerpt?.isNotEmpty == true)
+                    if ((_highlightedExcerpt ?? widget.initialAnchorExcerpt)?.isNotEmpty == true &&
+                        !(_annotationsByItem[item.id]?.isNotEmpty ?? false))
                       Container(
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
@@ -3398,7 +3550,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           borderRadius: BorderRadius.circular(6),
                         ),
                         child: SelectableText(
-                          widget.initialAnchorExcerpt!,
+                          _highlightedExcerpt ?? widget.initialAnchorExcerpt!,
                           style: const TextStyle(color: Color(0xFFD5FFF1)),
                         ),
                       ),
@@ -3661,28 +3813,49 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 ),
               ),
             if (displayText.isNotEmpty)
-              GestureDetector(
-                onLongPress: () => _openUserMessageMenu(item),
-                child: Container(
-                  constraints: BoxConstraints(
-                    maxWidth: MediaQuery.of(context).size.width * 0.82,
-                  ),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF262629),
-                    borderRadius: BorderRadius.circular(17),
-                  ),
-                  child: Text(
-                    displayText,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 14.5,
-                      height: 1.42,
+              Builder(builder: (_) {
+                final itemAnns = _annotationsByItem[item.id] ?? const <ChatInlineAnnotation>[];
+                final matchedIds = itemAnns.isEmpty
+                    ? const <String>{}
+                    : matchedPlainAnnotationIds(displayText, itemAnns);
+                final unmatched = itemAnns.isEmpty
+                    ? const <ChatInlineAnnotation>[]
+                    : itemAnns.where((a) => !matchedIds.contains(a.id)).toList();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    GestureDetector(
+                      onLongPress: () => _openUserMessageMenu(item),
+                      child: Container(
+                        constraints: BoxConstraints(
+                          maxWidth: MediaQuery.of(context).size.width * 0.82,
+                        ),
+                        padding:
+                            const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF262629),
+                          borderRadius: BorderRadius.circular(17),
+                        ),
+                        child: AnnotatedPlainText(
+                          text: displayText,
+                          annotations: itemAnns,
+                          onTapAnnotation: _openAnnotationDetail,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14.5,
+                            height: 1.42,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-              ),
+                    if (unmatched.isNotEmpty)
+                      AnnotationFallbackPills(
+                        annotations: unmatched,
+                        onTapAnnotation: _openAnnotationDetail,
+                      ),
+                  ],
+                );
+              }),
             if (item.status == 'queued')
               Padding(
                 padding: const EdgeInsets.only(top: 3, right: 6),
@@ -4050,7 +4223,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 });
                 _focusNode.requestFocus();
               },
-              onAddNoteSelection: (picked) => _addThreadNote(picked),
+              onAddNoteSelection: (picked) =>
+                  _addThreadNote(picked, item: item, excerpt: picked),
+              onAddFavoriteSelection: (picked) =>
+                  _addThreadFavorite(picked, item: item, excerpt: picked),
+              annotations: _annotationsByItem[item.id] ?? const [],
+              onTapAnnotation: _openAnnotationDetail,
               onAddQuickCommandSelection: (picked) => _saveQuickCommand(picked),
               onInsertCodeToInput: (code) {
                 if (_isReadOnlyDuplicate) {
@@ -4210,7 +4388,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _showTextSelectionSheet(String text, {bool allowQuote = false}) {
+  void _showTextSelectionSheet(
+    String text, {
+    bool allowQuote = false,
+    ChatItem? item,
+  }) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -4248,10 +4430,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   buttons.insert(
                     0,
                     ContextMenuButtonItem(
+                      label: '加入收藏',
+                      onPressed: () {
+                        ContextMenuController.removeAny();
+                        _addThreadFavorite(selected, item: item, excerpt: selected);
+                      },
+                    ),
+                  );
+                  buttons.insert(
+                    0,
+                    ContextMenuButtonItem(
                       label: '加入笔记本',
                       onPressed: () {
                         ContextMenuController.removeAny();
-                        _addThreadNote(selected);
+                        _addThreadNote(selected, item: item, excerpt: selected);
                       },
                     ),
                   );
@@ -4335,7 +4527,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   style: TextStyle(color: Colors.white, fontSize: 15)),
               onTap: () {
                 Navigator.pop(ctx);
-                _showTextSelectionSheet(item.text);
+                _showTextSelectionSheet(item.text, item: item);
               },
             ),
             if (!_isReadOnlyDuplicate &&
@@ -4353,12 +4545,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             ListTile(
               leading: const Icon(Icons.bookmark_add_outlined,
-                  color: Color(0xFFF59E0B), size: 20),
+                  color: Color(0xFF60A5FA), size: 20),
               title: const Text('加入笔记本',
                   style: TextStyle(color: Colors.white, fontSize: 15)),
               onTap: () {
                 Navigator.pop(ctx);
-                _addThreadNote(item.text);
+                _addThreadNote(item.text, item: item, excerpt: item.text.trim());
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.star_outline_rounded,
+                  color: Color(0xFFFBBF24), size: 20),
+              title: const Text('加入收藏',
+                  style: TextStyle(color: Colors.white, fontSize: 15)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _addThreadFavorite(item.text, item: item, excerpt: item.text.trim());
               },
             ),
             ListTile(
@@ -5068,12 +5270,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
             ListTile(
               leading: const Icon(Icons.bookmark_add_outlined,
-                  color: Color(0xFFF59E0B), size: 20),
+                  color: Color(0xFF60A5FA), size: 20),
               title: const Text('加入笔记本',
                   style: TextStyle(color: Colors.white, fontSize: 14.5)),
               onTap: () {
                 Navigator.pop(ctx);
-                _addThreadNote(item.text);
+                _addThreadNote(item.text, item: item, excerpt: item.text.trim());
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.star_outline_rounded,
+                  color: Color(0xFFFBBF24), size: 20),
+              title: const Text('加入收藏',
+                  style: TextStyle(color: Colors.white, fontSize: 14.5)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _addThreadFavorite(item.text, item: item, excerpt: item.text.trim());
               },
             ),
             ListTile(
@@ -5093,7 +5305,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   style: TextStyle(color: Colors.white, fontSize: 14.5)),
               onTap: () {
                 Navigator.pop(ctx);
-                _showTextSelectionSheet(item.text, allowQuote: true);
+                _showTextSelectionSheet(item.text, allowQuote: true, item: item);
               },
             ),
             const SizedBox(height: 6),
@@ -7721,7 +7933,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       ),
                     ),
                     SizedBox(
-                      width: 25,
+                      width: 24,
                       height: 32,
                       child: NotebookMenu(
                         client: widget.client,
@@ -7740,6 +7952,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 ChatScreen(client: widget.client, thread: target),
                           ));
                         },
+                        onJumpToAnchor: (target, note) {
+                          if (target.id == _threadId &&
+                              target.hostId == _activeHostId) {
+                            unawaited(_jumpToNoteAnchor(note));
+                            return;
+                          }
+                          Navigator.of(context).push(MaterialPageRoute<void>(
+                            builder: (_) => ChatScreen(
+                              client: widget.client,
+                              thread: target,
+                              initialAnchorId: note.sourceItemId,
+                              initialAnchorOrdinal: note.sourceOrdinal,
+                              initialAnchorExcerpt: note.sourceExcerpt,
+                            ),
+                          ));
+                        },
                         enabled: !_sending && !_restoringDraft,
                         readDraft: () => _inputCtrl.text,
                         onRestore: (text, thread) async {
@@ -7756,6 +7984,56 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 !_isChatGptDraft
                             ? _readDesktopDraft
                             : null,
+                      ),
+                    ),
+                    SizedBox(
+                      width: 24,
+                      height: 32,
+                      child: NotebookMenu(
+                        client: widget.client,
+                        scope: _favScope,
+                        projectScope: _codexThread.projectId == null
+                            ? null
+                            : NoteScope.project(
+                                _activeHostId,
+                                _codexThread.projectId!,
+                                kind: NoteKind.favorite,
+                              ),
+                        onJump: (target) {
+                          if (target.id == _threadId &&
+                              target.hostId == _activeHostId) {
+                            return;
+                          }
+                          Navigator.of(context).push(MaterialPageRoute<void>(
+                            builder: (_) =>
+                                ChatScreen(client: widget.client, thread: target),
+                          ));
+                        },
+                        onJumpToAnchor: (target, note) {
+                          if (target.id == _threadId &&
+                              target.hostId == _activeHostId) {
+                            unawaited(_jumpToNoteAnchor(note));
+                            return;
+                          }
+                          Navigator.of(context).push(MaterialPageRoute<void>(
+                            builder: (_) => ChatScreen(
+                              client: widget.client,
+                              thread: target,
+                              initialAnchorId: note.sourceItemId,
+                              initialAnchorOrdinal: note.sourceOrdinal,
+                              initialAnchorExcerpt: note.sourceExcerpt,
+                            ),
+                          ));
+                        },
+                        enabled: !_sending && !_restoringDraft,
+                        readDraft: () => _inputCtrl.text,
+                        onRestore: (text, thread) async {
+                          if (readOnlyDup) {
+                            _notifyReadOnly();
+                            return;
+                          }
+                          _restoreNoteToInput(text);
+                        },
                       ),
                     ),
                     GestureDetector(
