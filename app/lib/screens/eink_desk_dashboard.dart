@@ -24,6 +24,7 @@ class EinkDeskDashboardScreen extends StatefulWidget {
 
 class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
   static const List<int> _timeoutOptions = <int>[0, 2, 10, 30];
+  static final RegExp _quotaPctRe = RegExp(r'(\d+(?:\.\d+)?)%');
 
   Timer? _tickTimer;
   Timer? _sleepTimer;
@@ -451,12 +452,16 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
         .where((s) => s.trim().isNotEmpty)
         .toList();
 
-    final primaryPct = codex?['primaryUsedPct'] is num
+    final codexLoggedIn = codex?['loggedIn'] != false;
+    final primaryPct = codexLoggedIn && codex?['primaryUsedPct'] is num
         ? (codex!['primaryUsedPct'] as num).toDouble().clamp(0.0, 100.0)
         : null;
-    final secondaryPct = codex?['secondaryUsedPct'] is num
+    final secondaryPct = codexLoggedIn && codex?['secondaryUsedPct'] is num
         ? (codex!['secondaryUsedPct'] as num).toDouble().clamp(0.0, 100.0)
         : null;
+    final hasCodexBars = primaryPct != null || secondaryPct != null;
+    final showAgy = agy?['loggedIn'] != false && agyLines.isNotEmpty;
+    final planType = codex?['planType']?.toString().trim() ?? '';
 
     return Container(
       padding: const EdgeInsets.all(11),
@@ -481,6 +486,30 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
                 ),
               ),
               const Spacer(),
+              if (planType.isNotEmpty) ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    border: Border.all(
+                      color: const Color(0xFF71717A),
+                      width: 0.9,
+                    ),
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    planType.toUpperCase(),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
               Text(
                 h.online ? '在线' : '离线',
                 style: const TextStyle(
@@ -499,25 +528,60 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
             const SizedBox(height: 6),
             _EinkQuotaBar(label: 'Codex 7d', usedPct: secondaryPct),
           ],
-          if (agyLines.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            ...agyLines.take(2).map(
-                  (line) => Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    child: Text(
-                      line,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                      ),
+          if (showAgy) ...[
+            if (hasCodexBars)
+              const Padding(
+                padding: EdgeInsets.only(top: 9, bottom: 3),
+                child: Divider(
+                  color: Color(0xFF71717A),
+                  height: 1,
+                  thickness: 0.8,
+                ),
+              ),
+            ...agyLines.map((line) {
+              final parts = line.split('\t').map((s) => s.trim()).toList();
+              if (parts.length >= 3) {
+                final rawGroup = parts[0];
+                final rawWin = parts[1];
+                final pctMatch = _quotaPctRe.firstMatch(parts[2]);
+                if (pctMatch != null) {
+                  final rem = double.tryParse(pctMatch.group(1)!) ?? 0.0;
+                  final used = (100.0 - rem).clamp(0.0, 100.0);
+                  final grp = rawGroup.toLowerCase().contains('gemini')
+                      ? 'Gemini'
+                      : (rawGroup.toLowerCase().contains('claude')
+                          ? 'Claude / GPT'
+                          : rawGroup);
+                  final win = rawWin.toLowerCase().contains('five')
+                      ? '5h'
+                      : (rawWin.toLowerCase().contains('week')
+                          ? '7d'
+                          : rawWin);
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: _EinkQuotaBar(
+                      label: '$grp $win',
+                      usedPct: used,
                     ),
+                  );
+                }
+              }
+              return Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  line,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
+              );
+            }),
           ],
-          if (primaryPct == null && secondaryPct == null && agyLines.isEmpty)
+          if (!hasCodexBars && !showAgy)
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Text(
@@ -581,26 +645,33 @@ class _EinkQuotaBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ratio = (usedPct / 100.0).clamp(0.0, 1.0);
+    final clamped = usedPct.clamp(0.0, 100.0);
+    final ratio = clamped / 100.0;
+    final remStr = (100.0 - clamped).clamp(0.0, 100.0).toStringAsFixed(2);
+    final usedStr = clamped.toStringAsFixed(2);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
-            Text(
-              label,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-            const Spacer(),
+            const SizedBox(width: 8),
             Text(
-              '已用 ${usedPct.toStringAsFixed(0)}%',
+              '剩 $remStr% (已用 $usedStr%)',
               style: const TextStyle(
                 color: Colors.white,
-                fontSize: 12,
+                fontSize: 11.5,
                 fontWeight: FontWeight.w600,
                 fontFeatures: [FontFeature.tabularFigures()],
               ),
@@ -609,7 +680,7 @@ class _EinkQuotaBar extends StatelessWidget {
         ),
         const SizedBox(height: 3),
         Container(
-          height: 7,
+          height: 6,
           decoration: BoxDecoration(
             border: Border.all(color: Colors.white, width: 1.0),
             borderRadius: BorderRadius.circular(3),
