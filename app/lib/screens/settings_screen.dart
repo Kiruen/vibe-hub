@@ -103,6 +103,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return buf.toString();
   }
 
+  static String _formatCompactChars(int n) {
+    if (n >= 100000000) return '${(n / 100000000).toStringAsFixed(2)}亿';
+    if (n >= 1000000) return '${(n / 10000).toStringAsFixed(0)}万';
+    if (n >= 10000) return '${(n / 10000).toStringAsFixed(1)}万';
+    return _formatCount(n);
+  }
+
   Widget _statChip(String label, String value, Color accent) {
     return Expanded(
       child: Container(
@@ -114,20 +121,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         child: Column(
           children: [
-            Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: accent,
-                fontSize: 13.5,
-                fontWeight: FontWeight.w700,
-                fontFeatures: const [FontFeature.tabularFigures()],
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                value,
+                maxLines: 1,
+                style: TextStyle(
+                  color: accent,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
               ),
             ),
             const SizedBox(height: 2),
             Text(
               label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 10.5),
             ),
           ],
@@ -1415,6 +1426,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   if (c.totalMessageCount > 0) ...[
                                     const SizedBox(width: 6),
                                     _statChip('消息句', _formatCount(c.totalMessageCount), const Color(0xFFFBBF24)),
+                                  ],
+                                  if (c.totalCharCount > 0) ...[
+                                    const SizedBox(width: 6),
+                                    _statChip('总字数', _formatCompactChars(c.totalCharCount), const Color(0xFF38BDF8)),
                                   ],
                                 ],
                               ),

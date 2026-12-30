@@ -101,6 +101,7 @@ class HistoryThreadSummary {
     this.model,
     this.cwd,
     this.messageCount = 0,
+    this.charCount = 0,
     this.firstMessageAt = 0,
     this.lastMessageAt = 0,
     this.lastPreview = '',
@@ -118,6 +119,7 @@ class HistoryThreadSummary {
   final String? model;
   final String? cwd;
   final int messageCount;
+  final int charCount;
   final int firstMessageAt; // unix seconds
   final int lastMessageAt; // unix seconds
   final String lastPreview;
@@ -137,6 +139,7 @@ class HistoryThreadSummary {
     if (model != null && model!.isNotEmpty) 'model': model,
     if (cwd != null && cwd!.isNotEmpty) 'cwd': cwd,
     'messageCount': messageCount,
+    'charCount': charCount,
     'firstMessageAt': firstMessageAt,
     'lastMessageAt': lastMessageAt,
     'lastPreview': lastPreview,
@@ -156,6 +159,7 @@ class HistoryThreadSummary {
         model: json['model']?.toString(),
         cwd: json['cwd']?.toString(),
         messageCount: HistoryMessage._toInt(json['messageCount']),
+        charCount: HistoryMessage._toInt(json['charCount']),
         firstMessageAt: HistoryMessage._toInt(json['firstMessageAt']),
         lastMessageAt: HistoryMessage._toInt(json['lastMessageAt']),
         lastPreview: (json['lastPreview'] ?? '').toString(),
@@ -174,10 +178,12 @@ class HistoryStats {
   const HistoryStats({
     required this.threadCount,
     required this.messageCount,
+    this.charCount = 0,
     required this.totalBytes,
   });
   final int threadCount;
   final int messageCount;
+  final int charCount;
   final int totalBytes;
 }
 
@@ -423,11 +429,15 @@ class ChatHistoryStore {
 
       int firstAt = 0;
       int lastAt = 0;
+      int charCount = 0;
       String preview = '';
       for (final m in list) {
         if (m.createdAt > 0) {
           if (firstAt == 0 || m.createdAt < firstAt) firstAt = m.createdAt;
           if (m.createdAt > lastAt) lastAt = m.createdAt;
+        }
+        if (m.kind == 'user' || m.kind == 'assistant') {
+          charCount += m.text.length;
         }
         if ((m.kind == 'user' || m.kind == 'assistant') && m.text.trim().isNotEmpty) {
           final clean = m.text.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -454,6 +464,7 @@ class ChatHistoryStore {
         model: batch.model ?? prev?.model,
         cwd: batch.cwd ?? prev?.cwd,
         messageCount: list.length,
+        charCount: charCount,
         firstMessageAt: firstAt > 0 ? firstAt : (prev?.firstMessageAt ?? 0),
         lastMessageAt: lastAt > 0 ? lastAt : (prev?.lastMessageAt ?? 0),
         lastPreview: preview.isNotEmpty ? preview : (prev?.lastPreview ?? ''),
@@ -545,14 +556,17 @@ class ChatHistoryStore {
   Future<HistoryStats> totalStats() async {
     final list = await listThreads();
     var msgs = 0;
+    var chars = 0;
     var bytes = 0;
     for (final s in list) {
       msgs += s.messageCount;
+      chars += s.charCount;
       bytes += s.sizeBytes;
     }
     return HistoryStats(
       threadCount: list.length,
       messageCount: msgs,
+      charCount: chars,
       totalBytes: bytes,
     );
   }
@@ -643,7 +657,13 @@ class ChatHistoryStore {
       if (summary.model?.isNotEmpty == true) {
         buf.writeln('- 模型：${summary.model}');
       }
+      final totalChars = messages
+          .where((m) => m.kind == 'user' || m.kind == 'assistant')
+          .fold<int>(0, (sum, m) => sum + m.text.length);
       buf.writeln('- 消息数：${messages.length}');
+      if (totalChars > 0) {
+        buf.writeln('- 字数：$totalChars');
+      }
       buf.writeln();
     }
     for (final m in messages) {

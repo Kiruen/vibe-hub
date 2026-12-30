@@ -194,6 +194,19 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
     );
   }
 
+  static String _fmtChars(int n) {
+    if (n >= 100000000) return '${(n / 100000000).toStringAsFixed(2)}亿';
+    if (n >= 1000000) return '${(n / 10000).toStringAsFixed(0)}万';
+    if (n >= 10000) return '${(n / 10000).toStringAsFixed(1)}万';
+    final s = n.toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
+
   Widget _buildStatTile(String label, String value, Color accent) {
     return Expanded(
       child: Container(
@@ -750,6 +763,12 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                   Row(
                     children: [
                       _buildStatTile('消息', '${stats['messages'] ?? '—'}', const Color(0xFFA5B4FC)),
+                      const SizedBox(width: 6),
+                      _buildStatTile(
+                        '字数',
+                        stats['chars'] is num ? _fmtChars((stats['chars'] as num).toInt()) : '—',
+                        const Color(0xFF38BDF8),
+                      ),
                       const SizedBox(width: 6),
                       _buildStatTile('工具', '${stats['tools'] ?? '—'}', const Color(0xFF60A5FA)),
                       const SizedBox(width: 6),

@@ -143,19 +143,39 @@ export function aggregateItemStats(items = []) {
   let messages = 0;
   let userMessages = 0;
   let assistantMessages = 0;
+  let chars = 0;
+  let userChars = 0;
+  let assistantChars = 0;
   let tools = 0;
   let runningTools = 0;
   let subagents = 0;
   let activeSubagents = 0;
+  const itemTextLen = (it) => {
+    if (typeof it.text === 'string') return it.text.length;
+    if (Array.isArray(it.content)) {
+      let n = 0;
+      for (const b of it.content) {
+        if (typeof b?.text === 'string') n += b.text.length;
+      }
+      return n;
+    }
+    return 0;
+  };
   const files = new Map();
   for (const it of items) {
     if (!it) continue;
     if (it.kind === 'user') {
       messages++;
       userMessages++;
+      const n = itemTextLen(it);
+      chars += n;
+      userChars += n;
     } else if (it.kind === 'assistant') {
       messages++;
       assistantMessages++;
+      const n = itemTextLen(it);
+      chars += n;
+      assistantChars += n;
     } else if (it.kind === 'tool') {
       tools++;
       if (it.status === 'streaming' || it.status === 'inProgress') runningTools++;
@@ -188,6 +208,9 @@ export function aggregateItemStats(items = []) {
     messages,
     userMessages,
     assistantMessages,
+    chars,
+    userChars,
+    assistantChars,
     tools,
     runningTools,
     subagents,

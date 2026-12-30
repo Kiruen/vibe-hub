@@ -1042,6 +1042,14 @@ class CodexClient extends ChangeNotifier {
     return total;
   }
 
+  int get totalCharCount {
+    var total = 0;
+    for (final h in hosts.values) {
+      total += h.charCount;
+    }
+    return total;
+  }
+
   List<CodexThread> get allThreads {
     final list = <CodexThread>[];
     for (final h in hosts.values) {
@@ -1719,6 +1727,7 @@ class CodexClient extends ChangeNotifier {
               defaultModel: existing.defaultModel,
               defaultReasoningEffort: existing.defaultReasoningEffort,
               messageCount: existing.messageCount,
+              charCount: existing.charCount,
               projects: existing.projects,
               threads: existing.threads,
             );
@@ -1777,6 +1786,7 @@ class CodexClient extends ChangeNotifier {
           defaultModel: existing.defaultModel,
           defaultReasoningEffort: existing.defaultReasoningEffort,
           messageCount: existing.messageCount,
+          charCount: existing.charCount,
           projects: existing.projects,
           threads: existing.threads,
         );
@@ -1845,6 +1855,13 @@ class CodexClient extends ChangeNotifier {
                 : (msg['messageCount'] is num)
                     ? (msg['messageCount'] as num).toInt()
                     : existing.messageCount,
+        charCount: (msg['totalChars'] is num)
+            ? (msg['totalChars'] as num).toInt()
+            : (msg['chars'] is num)
+                ? (msg['chars'] as num).toInt()
+                : (msg['charCount'] is num)
+                    ? (msg['charCount'] as num).toInt()
+                    : existing.charCount,
         projects: projects,
         threads: threads,
       );
@@ -2548,6 +2565,7 @@ class CodexClient extends ChangeNotifier {
         defaultModel: h.defaultModel,
         defaultReasoningEffort: h.defaultReasoningEffort,
         messageCount: h.messageCount,
+        charCount: h.charCount,
         projects: h.projects,
         threads: h.threads,
       );
@@ -2571,6 +2589,7 @@ class CodexClient extends ChangeNotifier {
         defaultModel: h.defaultModel,
         defaultReasoningEffort: h.defaultReasoningEffort,
         messageCount: h.messageCount,
+        charCount: h.charCount,
         projects: h.projects,
         threads: h.threads,
       );

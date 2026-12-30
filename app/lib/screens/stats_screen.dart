@@ -36,6 +36,9 @@ class _StatsScreenState extends State<StatsScreen> {
   int _totalMessages = 0;
   int _userMessages = 0;
   int _assistantMessages = 0;
+  int _totalChars = 0;
+  int _userChars = 0;
+  int _assistantChars = 0;
   int _totalThreads = 0;
   int _activeThreads = 0;
   int _pinnedThreads = 0;
@@ -135,6 +138,7 @@ class _StatsScreenState extends State<StatsScreen> {
             .catchError((Object _) => null),
     };
     int totalMsg = 0, userMsg = 0, assistantMsg = 0;
+    int totalChars = 0, userChars = 0, assistantChars = 0;
     int totalThr = 0, activeThr = 0, pinnedThr = 0, totalProj = 0, tokSum = 0;
     int tokIn = 0, tokCachedIn = 0, tokCacheWr = 0, tokOut = 0, tokReas = 0;
     int responded = 0;
@@ -203,12 +207,14 @@ class _StatsScreenState extends State<StatsScreen> {
         pinnedThr += localThreads.where((t) => t.pinned).length;
         totalProj += h.projects.length;
         totalMsg += h.messageCount;
+        totalChars += h.charCount;
         hostSummaries.add(_HostSummary(
           name: h.name,
           online: false,
           projects: h.projects.length,
           threads: localThreads.length,
           messages: h.messageCount,
+          chars: h.charCount,
           tokens: 0,
         ));
         continue;
@@ -224,6 +230,9 @@ class _StatsScreenState extends State<StatsScreen> {
         final hm = _toInt(totals['messages'], fallback: h.messageCount);
         final hu = _toInt(totals['userMessages']);
         final ha = _toInt(totals['assistantMessages']);
+        final hch = _toInt(totals['chars'], fallback: h.charCount);
+        final huch = _toInt(totals['userChars']);
+        final hach = _toInt(totals['assistantChars']);
         final ht = _toInt(totals['threads'], fallback: localThreads.length);
         final hact = totals.containsKey('activeThreads') && totals['activeThreads'] != null
             ? _toInt(totals['activeThreads'])
@@ -260,6 +269,9 @@ class _StatsScreenState extends State<StatsScreen> {
         totalMsg += hm;
         userMsg += hu;
         assistantMsg += ha;
+        totalChars += hch;
+        userChars += huch;
+        assistantChars += hach;
         totalThr += ht;
         activeThr += hact;
         pinnedThr += hpin;
@@ -386,6 +398,7 @@ class _StatsScreenState extends State<StatsScreen> {
           projects: hp,
           threads: ht,
           messages: hm,
+          chars: hch,
           tokens: htok,
         ));
       } catch (_) {
@@ -395,12 +408,14 @@ class _StatsScreenState extends State<StatsScreen> {
         pinnedThr += localThreads.where((t) => t.pinned).length;
         totalProj += h.projects.length;
         totalMsg += h.messageCount;
+        totalChars += h.charCount;
         hostSummaries.add(_HostSummary(
           name: h.name,
           online: true,
           projects: h.projects.length,
           threads: localThreads.length,
           messages: h.messageCount,
+          chars: h.charCount,
           tokens: 0,
           isFallback: true,
         ));
@@ -457,6 +472,9 @@ class _StatsScreenState extends State<StatsScreen> {
       _totalMessages = totalMsg;
       _userMessages = userMsg;
       _assistantMessages = assistantMsg;
+      _totalChars = totalChars;
+      _userChars = userChars;
+      _assistantChars = assistantChars;
       _totalThreads = totalThr;
       _activeThreads = activeThr;
       _pinnedThreads = pinnedThr;
@@ -549,6 +567,13 @@ class _StatsScreenState extends State<StatsScreen> {
     if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
     if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}K';
     return '$n';
+  }
+
+  static String _fmtChars(int n) {
+    if (n >= 100000000) return '${(n / 100000000).toStringAsFixed(2)}亿';
+    if (n >= 1000000) return '${(n / 10000).toStringAsFixed(0)}万';
+    if (n >= 10000) return '${(n / 10000).toStringAsFixed(1)}万';
+    return _fmtNum(n);
   }
 
   static List<_BarPoint> _mergeHostSeries(Map<String, Map<String, _BarPoint>> byHost) {
@@ -952,6 +977,24 @@ class _StatsScreenState extends State<StatsScreen> {
           _miniKpi('均句/会话', avgPerThread, const Color(0xFFF472B6)),
         ],
       ),
+      if (_totalChars > 0) ...[
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            _miniKpi('总字数', _fmtChars(_totalChars), const Color(0xFF38BDF8)),
+            const SizedBox(width: 8),
+            _miniKpi('提问字', _userChars > 0 ? _fmtChars(_userChars) : '—', const Color(0xFF60A5FA)),
+            const SizedBox(width: 8),
+            _miniKpi('回答字', _assistantChars > 0 ? _fmtChars(_assistantChars) : '—', const Color(0xFF2DD4BF)),
+            const SizedBox(width: 8),
+            _miniKpi(
+              '均字/句',
+              _totalMessages > 0 ? _fmtNum((_totalChars / _totalMessages).round()) : '—',
+              const Color(0xFFFBBF24),
+            ),
+          ],
+        ),
+      ],
       if (_hasTokenDetail) ...[
         const SizedBox(height: 14),
         _sectionCard(
@@ -1035,6 +1078,7 @@ class _StatsScreenState extends State<StatsScreen> {
                         Text(
                           '${h.projects}项目 · ${h.threads}对话'
                           '${h.messages > 0 ? ' · ${_fmtNum(h.messages)}句' : ''}'
+                          '${h.chars > 0 ? ' · ${_fmtChars(h.chars)}字' : ''}'
                           '${h.tokens > 0 ? ' · ${_fmtTokens(h.tokens)}' : ''}'
                           '${!h.online ? ' · 离线未计入运行中/趋势' : ''}',
                           maxLines: 1,
@@ -1313,7 +1357,9 @@ class _StatsScreenState extends State<StatsScreen> {
             _heroCard(
               title: '话痨比例',
               value: replyRatio,
-              sub: '提问 : AI 回复',
+              sub: _userChars > 0
+                  ? '字数比 1 : ${(_assistantChars / _userChars).toStringAsFixed(1)}'
+                  : '提问 : AI 回复',
               accent: const Color(0xFFF472B6),
               icon: Icons.record_voice_over_rounded,
             ),
@@ -1709,6 +1755,7 @@ class _HostSummary {
   final int projects;
   final int threads;
   final int messages;
+  final int chars;
   final int tokens;
   final bool isFallback;
   const _HostSummary({
@@ -1717,6 +1764,7 @@ class _HostSummary {
     required this.projects,
     required this.threads,
     required this.messages,
+    this.chars = 0,
     required this.tokens,
     this.isFallback = false,
   });

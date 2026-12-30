@@ -846,20 +846,38 @@ function buildCatalog() {
 }
 
 let cachedCodexMsgCount = 0;
+let cachedCodexUserChars = 0;
+let cachedCodexAssistantChars = 0;
 let cachedCodexMsgCountAt = 0;
-function totalMessagesCount() {
+function refreshCodexMessageTotals() {
   const now = Date.now();
-  if (now - cachedCodexMsgCountAt >= 60_000) {
-    try {
-      const r = history
-        .prepare("SELECT COUNT(*) AS cnt FROM thread_items WHERE item_type IN ('userMessage','agentMessage')")
-        .get();
-      cachedCodexMsgCount = Number(r?.cnt) || 0;
-      cachedCodexMsgCountAt = now;
-    } catch {}
-  }
+  if (now - cachedCodexMsgCountAt < 60_000) return;
+  try {
+    const r = history
+      .prepare(`
+        SELECT
+          COUNT(*) AS cnt,
+          COALESCE(SUM(CASE WHEN item_type = 'agentMessage' THEN length(COALESCE(json_extract(item_json, '$.text'), '')) ELSE 0 END), 0) AS assistant_chars,
+          COALESCE(SUM(CASE WHEN item_type = 'userMessage' THEN COALESCE((SELECT SUM(length(COALESCE(json_extract(c.value, '$.text'), ''))) FROM json_each(item_json, '$.content') c WHERE json_extract(c.value, '$.type') = 'text'), 0) ELSE 0 END), 0) AS user_chars
+        FROM thread_items
+        WHERE item_type IN ('userMessage','agentMessage')
+      `)
+      .get();
+    cachedCodexMsgCount = Number(r?.cnt) || 0;
+    cachedCodexAssistantChars = Number(r?.assistant_chars) || 0;
+    cachedCodexUserChars = Number(r?.user_chars) || 0;
+    cachedCodexMsgCountAt = now;
+  } catch {}
+}
+function totalMessagesCount() {
+  refreshCodexMessageTotals();
   const t3Count = typeof t3Store.countMessages === 'function' ? t3Store.countMessages() : 0;
   return cachedCodexMsgCount + t3Count;
+}
+function totalCharsCount() {
+  refreshCodexMessageTotals();
+  const t3Chars = typeof t3Store.countMessageChars === 'function' ? t3Store.countMessageChars() : 0;
+  return cachedCodexUserChars + cachedCodexAssistantChars + t3Chars;
 }
 
 function buildActivitySeries({ granularity = 'hour', before = '', limit = 240 } = {}) {
@@ -960,6 +978,9 @@ function buildActivityStats() {
 
   let userMessages = 0;
   let assistantMessages = 0;
+  refreshCodexMessageTotals();
+  let userChars = cachedCodexUserChars;
+  let assistantChars = cachedCodexAssistantChars;
   const dailyMap = new Map();
   const hourly = new Array(24).fill(0);
   const hourlyUser = new Array(24).fill(0);
@@ -1004,6 +1025,8 @@ function buildActivityStats() {
   if (t3Stats) {
     userMessages += Number(t3Stats.user) || 0;
     assistantMessages += Number(t3Stats.assistant) || 0;
+    userChars += Number(t3Stats.userChars) || 0;
+    assistantChars += Number(t3Stats.assistantChars) || 0;
     for (const d of t3Stats.daily || []) bumpDaily(d.day, d.role, Number(d.cnt) || 0);
     for (let h = 0; h < 24; h++) {
       hourly[h] += Number(t3Stats.hourly?.[h]) || 0;
@@ -1150,6 +1173,9 @@ function buildActivityStats() {
       messages: userMessages + assistantMessages,
       userMessages,
       assistantMessages,
+      chars: userChars + assistantChars,
+      userChars,
+      assistantChars,
       threads: latestThreads.size,
       activeThreads: [...latestThreads.values()].filter((t) => t.status === 'active').length,
       pinnedThreads: [...latestThreads.values()].filter(t => t.pinned).length,
@@ -1206,6 +1232,7 @@ function buildDirectSnapshot() {
         defaultModel: defs.defaultModel,
         defaultReasoningEffort: defs.defaultReasoningEffort,
         totalMessages: totalMessagesCount(),
+        totalChars: totalCharsCount(),
         projects,
         threads: [...all.values()],
       },
@@ -1242,15 +1269,17 @@ function publishCatalog() {
   const projectsChanged = announcedProjects !== projectsJson;
 
   const totalMsgs = totalMessagesCount();
+  const totalCh = totalCharsCount();
   // Relay channel
   if (relaySocket?.readyState === WebSocket.OPEN) {
     if (!relayCatalogReady) {
-      sendRelay({ type: 'catalog', totalMessages: totalMsgs, projects, threads: [...all.values()] });
+      sendRelay({ type: 'catalog', totalMessages: totalMsgs, totalChars: totalCh, projects, threads: [...all.values()] });
       relayCatalogReady = true;
     } else if (upsert.length || remove.length || projectsChanged) {
       sendRelay({
         type: 'catalog.patch',
         totalMessages: totalMsgs,
+        totalChars: totalCh,
         upsert,
         remove,
         ...(projectsChanged ? { projects } : {}),
@@ -1268,6 +1297,7 @@ function publishCatalog() {
       chatgptLoggedIn: Boolean(chatgpt.readToken()),
       geminiConfigured: Boolean(gemini.getStatus().configured),
       totalMessages: totalMsgs,
+      totalChars: totalCh,
       upsert,
       remove,
       ...(projectsChanged ? { projects } : {}),
@@ -2737,6 +2767,9 @@ async function handleRequest(method, params, source, clientWs) {
             messages: Math.max(pageStats.messages, dbStats.messages),
             userMessages: Math.max(pageStats.userMessages, dbStats.userMessages),
             assistantMessages: Math.max(pageStats.assistantMessages, dbStats.assistantMessages),
+            chars: Math.max(pageStats.chars, dbStats.chars || 0),
+            userChars: Math.max(pageStats.userChars, dbStats.userChars || 0),
+            assistantChars: Math.max(pageStats.assistantChars, dbStats.assistantChars || 0),
             tools: Math.max(pageStats.tools, dbStats.tools),
             runningTools: Math.max(pageStats.runningTools, dbStats.runningTools),
             fileEdits: dbStats.fileEdits,
@@ -4461,6 +4494,7 @@ const httpServer = createServer((req, res) => {
       projects: projectData.length,
       threads: latestThreads.size,
       messages: totalMessagesCount(),
+      chars: totalCharsCount(),
       directClients: directClients.size,
       relayConnected: relaySocket?.readyState === WebSocket.OPEN,
       ...(authed ? { relayUrl: relayUrlRaw } : {}),

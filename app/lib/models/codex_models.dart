@@ -232,6 +232,7 @@ class CodexHost {
   final String defaultModel;
   final String defaultReasoningEffort;
   final int messageCount;
+  final int charCount;
   final List<CodexProject> projects;
   final Map<String, CodexThread> threads;
 
@@ -244,6 +245,7 @@ class CodexHost {
     this.defaultModel = '',
     this.defaultReasoningEffort = '',
     this.messageCount = 0,
+    this.charCount = 0,
     required this.projects,
     required this.threads,
   });
@@ -262,6 +264,7 @@ class CodexHost {
       }
     }
     final rawMsgCount = json['totalMessages'] ?? json['messages'] ?? json['messageCount'];
+    final rawCharCount = json['totalChars'] ?? json['chars'] ?? json['charCount'];
     return CodexHost(
       id: hostId,
       name: (json['name'] ?? hostId).toString(),
@@ -271,6 +274,7 @@ class CodexHost {
       defaultModel: (json['defaultModel'] ?? '').toString(),
       defaultReasoningEffort: (json['defaultReasoningEffort'] ?? '').toString(),
       messageCount: (rawMsgCount is num && rawMsgCount.isFinite) ? rawMsgCount.toInt() : 0,
+      charCount: (rawCharCount is num && rawCharCount.isFinite) ? rawCharCount.toInt() : 0,
       projects: projects,
       threads: threads,
     );
@@ -285,6 +289,7 @@ class CodexHost {
         'defaultModel': defaultModel,
         'defaultReasoningEffort': defaultReasoningEffort,
         'totalMessages': messageCount,
+        'totalChars': charCount,
         'projects': projects.map((p) => p.toJson()).toList(),
         'threads': threads.values.map((t) => t.toJson()).toList(),
       };

@@ -50,6 +50,19 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
     if (mounted) setState(() => _loadingQuotas = false);
   }
 
+  static String _fmtChars(int n) {
+    if (n >= 100000000) return '${(n / 100000000).toStringAsFixed(2)}亿';
+    if (n >= 1000000) return '${(n / 10000).toStringAsFixed(0)}万';
+    if (n >= 10000) return '${(n / 10000).toStringAsFixed(1)}万';
+    final s = n.toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
+
   String _formatResetTime(dynamic ts) {
     if (ts is! num || !ts.isFinite || ts <= 0) return '';
     final ms = (ts < 1e12 ? ts * 1000 : ts).toInt();
@@ -510,6 +523,7 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                             Text(
                               h.messageCount > 0
                                   ? '${h.projects.length} 项目 · ${h.threads.length} 对话 · ${h.messageCount} 句'
+                                      '${h.charCount > 0 ? ' · ${_fmtChars(h.charCount)} 字' : ''}'
                                   : '${h.projects.length} 项目 · ${h.threads.length} 对话',
                               style: const TextStyle(
                                 color: Color(0xFFA1A1AA),

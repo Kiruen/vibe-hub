@@ -13,6 +13,19 @@ String _fmtBytes(int bytes) {
   return '${(bytes / (1024 * 1024)).toStringAsFixed(2)}MB';
 }
 
+String _fmtChars(int n) {
+  if (n >= 100000000) return '${(n / 100000000).toStringAsFixed(2)}亿';
+  if (n >= 1000000) return '${(n / 10000).toStringAsFixed(0)}万';
+  if (n >= 10000) return '${(n / 10000).toStringAsFixed(1)}万';
+  final s = n.toString();
+  final buf = StringBuffer();
+  for (var i = 0; i < s.length; i++) {
+    if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+    buf.write(s[i]);
+  }
+  return buf.toString();
+}
+
 String _fmtFullTime(int unixSec) {
   if (unixSec <= 0) return '';
   final dt = DateTime.fromMillisecondsSinceEpoch(unixSec * 1000).toLocal();
@@ -167,7 +180,9 @@ class _ChatHistoryScreenState extends State<ChatHistoryScreen> {
         backgroundColor: const Color(0xFF1C1C1F),
         title: const Text('清空全部本地历史记录', style: TextStyle(color: Colors.white)),
         content: Text(
-          '将删除本地自动归档的 ${_stats.threadCount} 个对话、${_stats.messageCount} 条记录（${_fmtBytes(_stats.totalBytes)}），不影响电脑上的原始会话。',
+          '将删除本地自动归档的 ${_stats.threadCount} 个对话、${_stats.messageCount} 条记录'
+          '${_stats.charCount > 0 ? '（${_fmtChars(_stats.charCount)} 字）' : ''}'
+          '（${_fmtBytes(_stats.totalBytes)}），不影响电脑上的原始会话。',
           style: const TextStyle(color: Color(0xFFD4D4D8)),
         ),
         actions: [
@@ -205,7 +220,9 @@ class _ChatHistoryScreenState extends State<ChatHistoryScreen> {
           children: [
             const Text('历史对话记录管理', style: TextStyle(fontSize: 16)),
             Text(
-              '已归档 ${_stats.threadCount} 个对话 · ${_stats.messageCount} 条消息 · ${_fmtBytes(_stats.totalBytes)}',
+              '已归档 ${_stats.threadCount} 个对话 · ${_stats.messageCount} 条消息'
+              '${_stats.charCount > 0 ? ' · ${_fmtChars(_stats.charCount)} 字' : ''}'
+              ' · ${_fmtBytes(_stats.totalBytes)}',
               style: const TextStyle(color: Color(0xFF8E8E93), fontSize: 11),
             ),
           ],
@@ -387,7 +404,9 @@ class _ChatHistoryScreenState extends State<ChatHistoryScreen> {
                     ),
                     const SizedBox(width: 6),
                     Text(
-                      '${s.messageCount} 条',
+                      s.charCount > 0
+                          ? '${s.messageCount} 条 · ${_fmtChars(s.charCount)} 字'
+                          : '${s.messageCount} 条',
                       style: const TextStyle(color: Color(0xFF71717A), fontSize: 11),
                     ),
                   ],
@@ -629,7 +648,14 @@ class _ChatHistoryDetailScreenState extends State<ChatHistoryDetailScreen> {
               style: const TextStyle(fontSize: 15),
             ),
             Text(
-              '${widget.summary.hostLabel} · ${_messages.length} 条记录 · ${_fmtBytes(widget.summary.sizeBytes)}',
+              () {
+                final chars = _messages
+                    .where((m) => m.kind == 'user' || m.kind == 'assistant')
+                    .fold<int>(0, (sum, m) => sum + m.text.length);
+                return '${widget.summary.hostLabel} · ${_messages.length} 条记录'
+                    '${chars > 0 ? ' · ${_fmtChars(chars)} 字' : ''}'
+                    ' · ${_fmtBytes(widget.summary.sizeBytes)}';
+              }(),
               style: const TextStyle(color: Color(0xFF8E8E93), fontSize: 11),
             ),
           ],

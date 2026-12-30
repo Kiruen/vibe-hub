@@ -812,20 +812,29 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   }
 
   let cachedMsgCount = 0;
+  let cachedMsgChars = 0;
   let cachedMsgCountAt = 0;
-  function countMessages() {
+  function refreshMessageTotals() {
     const now = Date.now();
-    if (cachedMsgCountAt > 0 && now - cachedMsgCountAt < 60_000) return cachedMsgCount;
-    if (!ensureDb()) return cachedMsgCount;
+    if (cachedMsgCountAt > 0 && now - cachedMsgCountAt < 60_000) return;
+    if (!ensureDb()) return;
     try {
       countMessagesStmt ??= db.prepare(
-        "SELECT COUNT(*) AS cnt FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant')"
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(length(COALESCE(json_extract(payload_json, '$.text'), ''))), 0) AS chars FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant')"
       );
       const row = countMessagesStmt.get();
       cachedMsgCount = Number(row?.cnt) || 0;
+      cachedMsgChars = Number(row?.chars) || 0;
       cachedMsgCountAt = now;
     } catch {}
+  }
+  function countMessages() {
+    refreshMessageTotals();
     return cachedMsgCount;
+  }
+  function countMessageChars() {
+    refreshMessageTotals();
+    return cachedMsgChars;
   }
 
   let cachedStats = null;
@@ -833,7 +842,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   function getStats() {
     const now = Date.now();
     if (cachedStats && now - cachedStatsAt < 60_000) return cachedStats;
-    if (!ensureDb()) return { user: 0, assistant: 0, total: 0, daily: [], hourly: new Array(24).fill(0) };
+    if (!ensureDb()) return { user: 0, assistant: 0, total: 0, userChars: 0, assistantChars: 0, totalChars: 0, daily: [], hourly: new Array(24).fill(0) };
     try {
       const epochExpr = `CASE
         WHEN typeof(created_at) IN ('integer','real') AND created_at > 100000000000 THEN created_at / 1000
@@ -841,7 +850,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         ELSE CAST(strftime('%s', created_at) AS INTEGER)
       END`;
       statsRolesStmt ??= db.prepare(
-        "SELECT role, COUNT(*) AS cnt FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant') GROUP BY role"
+        "SELECT role, COUNT(*) AS cnt, COALESCE(SUM(length(COALESCE(json_extract(payload_json, '$.text'), ''))), 0) AS chars FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant') GROUP BY role"
       );
       statsDailyStmt ??= db.prepare(`
         SELECT
@@ -867,9 +876,17 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       const roles = statsRolesStmt.all();
       let user = 0;
       let assistant = 0;
+      let userChars = 0;
+      let assistantChars = 0;
       for (const r of roles) {
-        if (r.role === 'user') user = Number(r.cnt) || 0;
-        if (r.role === 'assistant') assistant = Number(r.cnt) || 0;
+        if (r.role === 'user') {
+          user = Number(r.cnt) || 0;
+          userChars = Number(r.chars) || 0;
+        }
+        if (r.role === 'assistant') {
+          assistant = Number(r.cnt) || 0;
+          assistantChars = Number(r.chars) || 0;
+        }
       }
       const cutoff = Math.floor(now / 1000) - 366 * 86400;
       const dailyRows = statsDailyStmt.all(cutoff);
@@ -889,6 +906,9 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         user,
         assistant,
         total: user + assistant,
+        userChars,
+        assistantChars,
+        totalChars: userChars + assistantChars,
         daily: dailyRows.map((r) => ({ day: r.day, role: r.role, cnt: Number(r.cnt) || 0 })),
         hourly,
         hourlyUser,
@@ -897,7 +917,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       cachedStatsAt = now;
       return cachedStats;
     } catch {
-      return { user: 0, assistant: 0, total: 0, daily: [], hourly: new Array(24).fill(0) };
+      return { user: 0, assistant: 0, total: 0, userChars: 0, assistantChars: 0, totalChars: 0, daily: [], hourly: new Array(24).fill(0) };
     }
   }
 
@@ -1228,6 +1248,8 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           SELECT
             SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS users,
             SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistants,
+            COALESCE(SUM(CASE WHEN role = 'user' THEN length(COALESCE(json_extract(payload_json, '$.text'), '')) ELSE 0 END), 0) AS user_chars,
+            COALESCE(SUM(CASE WHEN role = 'assistant' THEN length(COALESCE(json_extract(payload_json, '$.text'), '')) ELSE 0 END), 0) AS assistant_chars,
             COUNT(*) AS total
           FROM orchestration_v2_projection_messages
           WHERE thread_id = ?
@@ -1254,12 +1276,17 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         } catch {}
         const userMessages = Number(msgAgg?.users) || 0;
         const assistantMessages = Number(msgAgg?.assistants) || 0;
+        const userChars = Number(msgAgg?.user_chars) || 0;
+        const assistantChars = Number(msgAgg?.assistant_chars) || 0;
         const subCount = Math.max(Number(subAgg?.total) || 0, Number(itemAgg?.sub_items) || 0);
         const activeSubCount = Math.max(Number(subAgg?.active) || 0, Number(itemAgg?.running_sub_items) || 0);
         totalStats = {
           messages: Number(msgAgg?.total) || (userMessages + assistantMessages),
           userMessages,
           assistantMessages,
+          chars: userChars + assistantChars,
+          userChars,
+          assistantChars,
           tools: Number(itemAgg?.tools) || 0,
           runningTools: Number(itemAgg?.running_tools) || 0,
           subagents: subCount,
@@ -1288,5 +1315,5 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  return { listThreads, findThreadByNativeId, readThread, getThreadDetails, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
+  return { listThreads, findThreadByNativeId, readThread, getThreadDetails, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, countMessageChars, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
 }
