@@ -410,10 +410,10 @@ class EinkPageButtons extends StatelessWidget {
     return Container(
       decoration: BoxDecoration(
         color: Colors.black,
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.white, width: 1.0),
       ),
-      child: Column(
+      child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           _PageTapBtn(
@@ -425,7 +425,7 @@ class EinkPageButtons extends StatelessWidget {
               reverse: reverse,
             ),
           ),
-          Container(width: 24, height: 1, color: Colors.white),
+          Container(width: 1, height: 16, color: Colors.white),
           _PageTapBtn(
             tooltip: '下一页',
             icon: Icons.keyboard_arrow_down_rounded,
@@ -461,9 +461,9 @@ class _PageTapBtn extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: SizedBox(
-          width: 36,
-          height: 36,
-          child: Icon(icon, color: Colors.white, size: 22),
+          width: 34,
+          height: 30,
+          child: Icon(icon, color: Colors.white, size: 20),
         ),
       ),
     );

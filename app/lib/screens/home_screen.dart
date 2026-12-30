@@ -935,10 +935,15 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   behavior: SnackBarBehavior.floating,
                   margin: const EdgeInsets.fromLTRB(60, 0, 60, 76),
+                  backgroundColor: widget.client.einkMode
+                      ? const Color(0xFF141416)
+                      : const Color(0xE6222228),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(20),
+                    side: widget.client.einkMode
+                        ? const BorderSide(color: Colors.white, width: 1.0)
+                        : BorderSide.none,
                   ),
-                  backgroundColor: const Color(0xE6222228),
                   duration: const Duration(seconds: 2),
                 ),
               );
@@ -2283,8 +2288,8 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           if (widget.client.einkMode)
             Positioned(
-              right: 12,
-              bottom: bottomPadding + 12,
+              right: 14,
+              bottom: bottomPadding + 6,
               child: EinkPageButtons(controller: _homeScrollCtrl),
             ),
         ],
@@ -2573,9 +2578,16 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Container(
               padding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
               decoration: BoxDecoration(
-                color: const Color(0xEB222226),
+                color: widget.client.einkMode
+                    ? const Color(0xFF141416)
+                    : const Color(0xEB222226),
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: const Color(0xFF3A3A40), width: 0.7),
+                border: Border.all(
+                  color: widget.client.einkMode
+                      ? Colors.white
+                      : const Color(0xFF3A3A40),
+                  width: widget.client.einkMode ? 1.0 : 0.7,
+                ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -2620,16 +2632,25 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         Container(
           decoration: BoxDecoration(
-            color: const Color(0xEB1C1C1E),
+            color: widget.client.einkMode
+                ? const Color(0xFF141416)
+                : const Color(0xEB1C1C1E),
             borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: const Color(0xFF323236), width: 0.9),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x99000000),
-                blurRadius: 20,
-                offset: Offset(0, 6),
-              ),
-            ],
+            border: Border.all(
+              color: widget.client.einkMode
+                  ? const Color(0xFF8E8E93)
+                  : const Color(0xFF323236),
+              width: widget.client.einkMode ? 1.0 : 0.9,
+            ),
+            boxShadow: widget.client.einkMode
+                ? const []
+                : const [
+                    BoxShadow(
+                      color: Color(0x99000000),
+                      blurRadius: 20,
+                      offset: Offset(0, 6),
+                    ),
+                  ],
           ),
           padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
           child: Column(

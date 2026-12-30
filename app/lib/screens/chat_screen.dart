@@ -2600,8 +2600,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     Positioned(left: 0, bottom: 0, child: ScreenshotSuggestion(onSelect: _recent)),
                   if (widget.client.einkMode)
                     Positioned(
-                      right: 16,
-                      bottom: _showScrollDown ? 58 : 12,
+                      right: _showScrollDown ? 62 : 12,
+                      bottom: _showScrollDown ? 15 : 6,
                       child: EinkPageButtons(
                         controller: _scrollCtrl,
                         reverse: true,
