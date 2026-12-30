@@ -270,6 +270,30 @@ class EinkPageDispatcher {
     }
   }
 
+  Future<void> setDeskDashboard({
+    required bool showOverLock,
+    required bool keepScreenOn,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('setDeskDashboard', <String, bool>{
+        'showOverLock': showOverLock,
+        'keepScreenOn': keepScreenOn,
+      });
+    } catch (_) {
+      // Non-Android / unit test environments safely ignore.
+    }
+  }
+
+  Future<Map<String, dynamic>?> getBatteryInfo() async {
+    try {
+      final res =
+          await _channel.invokeMapMethod<String, dynamic>('getBatteryInfo');
+      return res;
+    } catch (_) {
+      return null;
+    }
+  }
+
   VoidCallback register({
     required ScrollController controller,
     required bool reverse,
@@ -397,11 +421,13 @@ class _EinkPageHostState extends State<EinkPageHost> {
 class EinkPageButtons extends StatelessWidget {
   final ScrollController controller;
   final bool reverse;
+  final VoidCallback? onOpenDashboard;
 
   const EinkPageButtons({
     super.key,
     required this.controller,
     this.reverse = false,
+    this.onOpenDashboard,
   });
 
   @override
@@ -416,6 +442,14 @@ class EinkPageButtons extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (onOpenDashboard != null) ...[
+            _PageTapBtn(
+              tooltip: '桌边常驻看板',
+              icon: Icons.schedule_rounded,
+              onTap: onOpenDashboard!,
+            ),
+            Container(width: 1, height: 16, color: Colors.white),
+          ],
           _PageTapBtn(
             tooltip: '上一页',
             icon: Icons.keyboard_arrow_up_rounded,

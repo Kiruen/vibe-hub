@@ -5,6 +5,7 @@ import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/app_updater.dart';
 import '../services/floating_ball_service.dart';
+import 'eink_desk_dashboard.dart';
 import '../widgets/host_backup_card.dart';
 import '../widgets/update_dialog.dart';
 import 'events_settings_screen.dart';
@@ -511,6 +512,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           onChanged: (v) {
                             HapticFeedback.selectionClick();
                             c.setEinkVolumePaging(v);
+                          },
+                        ),
+                        const Divider(color: Color(0xFF232328), height: 1),
+                        ListTile(
+                          title: const Text(
+                            '打开桌边常驻看板',
+                            style: TextStyle(color: Colors.white, fontSize: 14.5),
+                          ),
+                          subtitle: const Text(
+                            '大号时钟、电量、在线主机与额度；支持一键切换常亮/2分/10分/30分并覆盖锁屏',
+                            style: TextStyle(
+                              color: Color(0xFF71717A),
+                              fontSize: 12,
+                            ),
+                          ),
+                          trailing: const Icon(
+                            Icons.chevron_right_rounded,
+                            color: Color(0xFF71717A),
+                          ),
+                          onTap: () {
+                            Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    EinkDeskDashboardScreen(client: c),
+                              ),
+                            );
                           },
                         ),
                       ],

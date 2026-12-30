@@ -2,8 +2,10 @@ package com.capable.vibe_hub
 
 import android.app.Activity
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ContentUris
 import android.content.pm.PackageManager
+import android.os.BatteryManager
 import android.os.Build
 import android.provider.MediaStore
 import android.net.Uri
@@ -15,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import android.speech.RecognizerIntent
 import android.view.KeyEvent
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -198,6 +201,46 @@ class MainActivity : FlutterActivity() {
                 "setEinkVolumePaging" -> {
                     einkVolumePaging = call.arguments == true
                     result.success(null)
+                }
+                "setDeskDashboard" -> {
+                    val map = call.arguments as? Map<*, *>
+                    val showOverLock = map?.get("showOverLock") == true
+                    val keepScreenOn = map?.get("keepScreenOn") == true
+                    runOnUiThread {
+                        if (keepScreenOn) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                        if (Build.VERSION.SDK_INT >= 27) {
+                            setShowWhenLocked(showOverLock)
+                            setTurnScreenOn(showOverLock)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            if (showOverLock) {
+                                window.addFlags(
+                                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                                )
+                            } else {
+                                window.clearFlags(
+                                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                                )
+                            }
+                        }
+                    }
+                    result.success(null)
+                }
+                "getBatteryInfo" -> {
+                    val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                    val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                    val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                    val pct = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
+                    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL
+                    result.success(mapOf("level" to pct, "charging" to charging))
                 }
                 else -> result.notImplemented()
             }

@@ -94,6 +94,7 @@ class CodexClient extends ChangeNotifier {
   static const _kExactTime = 'codex_exact_time_v1';
   static const _kEinkMode = 'codex_eink_mode_v1';
   static const _kEinkVolumePaging = 'codex_eink_volume_paging_v1';
+  static const _kEinkDeskTimeoutMin = 'codex_eink_desk_timeout_min_v1';
   static const _kListScale = 'codex_list_scale_v1';
   static const _kUiScale = 'codex_ui_scale_v1';
   static const _kChatScale = 'codex_chat_scale_v1';
@@ -117,6 +118,8 @@ class CodexClient extends ChangeNotifier {
   bool exactTime = false;
   bool einkMode = false;
   bool einkVolumePaging = true;
+  /// Desk dashboard keep-screen-on duration in minutes (0 = always on).
+  int einkDeskTimeoutMinutes = 0;
   double uiScale = 1.0;
   double listScale = 1.0;
   double chatScale = 1.0;
@@ -402,6 +405,15 @@ class CodexClient extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kEinkVolumePaging, enabled);
+  }
+
+  Future<void> setEinkDeskTimeoutMinutes(int minutes) async {
+    final normalized = minutes <= 0 ? 0 : minutes.clamp(1, 120);
+    if (einkDeskTimeoutMinutes == normalized) return;
+    einkDeskTimeoutMinutes = normalized;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kEinkDeskTimeoutMin, normalized);
   }
 
   Future<void> setUiScale(double scale) async {
@@ -1150,6 +1162,7 @@ class CodexClient extends ChangeNotifier {
     exactTime = prefs.getBool(_kExactTime) ?? false;
     einkMode = prefs.getBool(_kEinkMode) ?? false;
     einkVolumePaging = prefs.getBool(_kEinkVolumePaging) ?? true;
+    einkDeskTimeoutMinutes = prefs.getInt(_kEinkDeskTimeoutMin) ?? 0;
     uiScale = (prefs.getDouble(_kUiScale) ?? 1.0).clamp(0.5, 1.5);
     listScale = (prefs.getDouble(_kListScale) ?? 1.0).clamp(0.5, 1.5);
     chatScale = (prefs.getDouble(_kChatScale) ?? 1.0).clamp(0.5, 1.5);

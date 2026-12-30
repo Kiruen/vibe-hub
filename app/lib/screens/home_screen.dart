@@ -11,6 +11,7 @@ import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/app_updater.dart';
 import '../services/eink_mode.dart';
+import 'eink_desk_dashboard.dart';
 import '../services/floating_ball_service.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
@@ -2290,7 +2291,17 @@ class _HomeScreenState extends State<HomeScreen> {
             Positioned(
               right: 14,
               bottom: bottomPadding + 6,
-              child: EinkPageButtons(controller: _homeScrollCtrl),
+              child: EinkPageButtons(
+                controller: _homeScrollCtrl,
+                onOpenDashboard: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          EinkDeskDashboardScreen(client: widget.client),
+                    ),
+                  );
+                },
+              ),
             ),
         ],
       ),
