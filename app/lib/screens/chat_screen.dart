@@ -24,6 +24,7 @@ import '../widgets/automation_rules_sheet.dart';
 import '../widgets/recent_photos.dart';
 import '../widgets/attachment_widgets.dart';
 import '../widgets/branch_target_sheet.dart';
+import '../widgets/chat_quotes.dart';
 import '../widgets/codex_spinner.dart';
 import '../widgets/connection_sheet.dart';
 import '../widgets/diff_viewer.dart';
@@ -656,7 +657,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String? _selectedEffort; // null = host default
   bool _userOverrodeModel = false;
   bool _wasHostOnline = false;
-  final List<({String author, String text})> _pendingQuotes = [];
+  final List<DraftQuote> _pendingQuotes = [];
 
   static String _quoteBlock(String text) =>
       '<quoted_message>\n$text\n</quoted_message>';
@@ -674,8 +675,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _flushDraft();
   }
 
-  Future<void> _editQuote(({String author, String text}) quote) async {
-    if (_sending) return;
+  void _removeQuote(DraftQuote quote) {
+    if (_sending || _restoringDraft) return;
+    setState(() => _pendingQuotes.remove(quote));
+    _flushDraft();
+  }
+
+  Future<void> _editQuote(DraftQuote quote) async {
+    if (_sending || _restoringDraft) return;
     final draftKey = _draftStorageKey;
     var edited = quote.text;
     final value = await showDialog<String>(
@@ -702,7 +709,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ),
     );
     if (!mounted || _sending || draftKey != _draftStorageKey ||
-        value == null || value.isEmpty || value == quote.text) return;
+        value == null || value.isEmpty || value == quote.text) {
+      return;
+    }
     final index = _pendingQuotes.indexOf(quote);
     if (index < 0) return;
     final updated = (author: quote.author, text: value);
@@ -3790,6 +3799,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Widget _buildItem(ChatItem item) {
     if (item.kind == 'user') {
+      final annotations = item.annotations;
+      final hasQueueMarker = item.status == 'queued' ||
+          item.id.startsWith('agy-u-') || item.id.startsWith('gcli-u-');
+      final quoteCount = hasQueueMarker &&
+              annotations.isNotEmpty &&
+              annotations.last == '已排队：当前任务完成后自动发送'
+          ? annotations.length - 1
+          : annotations.length;
       final refLinkRe = RegExp(r'\[([^\]]+)\]\(((?:thread|chatgpt|file)://[^)]+)\)');
       final refChips = <({String label, String url})>[];
       var displayText = bubbleText(item);
@@ -3892,7 +3909,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   }).toList(),
                 ),
               ),
-            if (displayText.isNotEmpty || item.annotations.isNotEmpty)
+            if (displayText.isNotEmpty || quoteCount > 0)
               Builder(builder: (_) {
                 final itemAnns = _annotationsByItem[item.id] ?? const <ChatInlineAnnotation>[];
                 final matchedIds = itemAnns.isEmpty
@@ -3931,31 +3948,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   height: 1.42,
                                 ),
                               ),
-                            if (displayText.isNotEmpty && item.annotations.isNotEmpty)
+                            if (displayText.isNotEmpty && quoteCount > 0)
                               const SizedBox(height: 4),
-                            for (final quote in item.annotations)
-                              InkWell(
-                                borderRadius: BorderRadius.circular(6),
-                                onTap: () => _showTextSelectionSheet(quote),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(vertical: 5),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(Icons.format_quote_rounded,
-                                          color: Color(0xFF93C5FD), size: 14),
-                                      const SizedBox(width: 6),
-                                      Flexible(
-                                        child: Text(
-                                          quote,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                              color: Color(0xFFBFDBFE), fontSize: 12),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
+                            for (var i = 0; i < quoteCount; i++)
+                              SentQuotePlaceholder(
+                                number: i + 1,
+                                text: annotations[i],
+                                onTap: () => _showTextSelectionSheet(
+                                  annotations[i],
+                                  title: '引用 ${i + 1}',
                                 ),
                               ),
                           ],
@@ -4496,6 +4497,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     String text, {
     bool allowQuote = false,
     ChatItem? item,
+    String? title,
   }) {
     showModalBottomSheet<void>(
       context: context,
@@ -4511,75 +4513,86 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           ),
           child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
-            child: SelectableText(
-              text,
-              contextMenuBuilder: (tctx, editableState) {
-                final value = editableState.textEditingValue;
-                final selected = value.selection.isCollapsed
-                    ? ''
-                    : value.selection.textInside(value.text).trim();
-                final buttons = List<ContextMenuButtonItem>.from(
-                    editableState.contextMenuButtonItems);
-                if (selected.isNotEmpty) {
-                  buttons.insert(
-                    0,
-                    ContextMenuButtonItem(
-                      label: '存为快捷指令',
-                      onPressed: () {
-                        ContextMenuController.removeAny();
-                        _saveQuickCommand(selected);
-                      },
-                    ),
-                  );
-                  buttons.insert(
-                    0,
-                    ContextMenuButtonItem(
-                      label: '加入收藏',
-                      onPressed: () {
-                        ContextMenuController.removeAny();
-                        _addThreadFavorite(selected, item: item, excerpt: selected);
-                      },
-                    ),
-                  );
-                  buttons.insert(
-                    0,
-                    ContextMenuButtonItem(
-                      label: '加入笔记本',
-                      onPressed: () {
-                        ContextMenuController.removeAny();
-                        _addThreadNote(selected, item: item, excerpt: selected);
-                      },
-                    ),
-                  );
-                  if (allowQuote) {
+            child: ListBody(children: [
+              if (title != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Text(title, style: const TextStyle(
+                    color: Color(0xFF8BC5FF),
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  )),
+                ),
+              SelectableText(
+                text,
+                contextMenuBuilder: (tctx, editableState) {
+                  final value = editableState.textEditingValue;
+                  final selected = value.selection.isCollapsed
+                      ? ''
+                      : value.selection.textInside(value.text).trim();
+                  final buttons = List<ContextMenuButtonItem>.from(
+                      editableState.contextMenuButtonItems);
+                  if (selected.isNotEmpty) {
                     buttons.insert(
                       0,
                       ContextMenuButtonItem(
-                        label: '引用',
+                        label: '存为快捷指令',
                         onPressed: () {
                           ContextMenuController.removeAny();
-                          Navigator.pop(sctx);
-                          if (_isReadOnlyDuplicate) {
-                            _notifyReadOnly();
-                            return;
-                          }
-                          _addQuote(selected, '引用片段');
+                          _saveQuickCommand(selected);
                         },
                       ),
                     );
+                    buttons.insert(
+                      0,
+                      ContextMenuButtonItem(
+                        label: '加入收藏',
+                        onPressed: () {
+                          ContextMenuController.removeAny();
+                          _addThreadFavorite(selected, item: item, excerpt: selected);
+                        },
+                      ),
+                    );
+                    buttons.insert(
+                      0,
+                      ContextMenuButtonItem(
+                        label: '加入笔记本',
+                        onPressed: () {
+                          ContextMenuController.removeAny();
+                          _addThreadNote(selected, item: item, excerpt: selected);
+                        },
+                      ),
+                    );
+                    if (allowQuote) {
+                      buttons.insert(
+                        0,
+                        ContextMenuButtonItem(
+                          label: '引用',
+                          onPressed: () {
+                            ContextMenuController.removeAny();
+                            Navigator.pop(sctx);
+                            if (_isReadOnlyDuplicate) {
+                              _notifyReadOnly();
+                              return;
+                            }
+                            _addQuote(selected, '引用片段');
+                          },
+                        ),
+                      );
+                    }
                   }
-                }
-                return AdaptiveTextSelectionToolbar.buttonItems(
-                  anchors: editableState.contextMenuAnchors,
-                  buttonItems: buttons,
-                );
-              },
-              style: const TextStyle(
-                color: Color(0xFFF4F4F5),
-                fontSize: 15,
-                height: 1.55,
+                  return AdaptiveTextSelectionToolbar.buttonItems(
+                    anchors: editableState.contextMenuAnchors,
+                    buttonItems: buttons,
+                  );
+                },
+                style: const TextStyle(
+                  color: Color(0xFFF4F4F5),
+                  fontSize: 15,
+                  height: 1.55,
+                ),
               ),
-            ),
+            ]),
           ),
         ),
       ),
@@ -7933,64 +7946,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         if (_pendingQuotes.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 144),
-              child: ListView.separated(
-                shrinkWrap: true,
-                padding: EdgeInsets.zero,
-                itemCount: _pendingQuotes.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 4),
-                itemBuilder: (context, index) {
-                  final quote = _pendingQuotes[index];
-                  return Material(
-                    color: const Color(0xFF18212A),
-                    borderRadius: BorderRadius.circular(10),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: () => _editQuote(quote),
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(10, 9, 0, 9),
-                              child: Row(
-                                children: [
-                                  const Icon(Icons.format_quote_rounded,
-                                      size: 16, color: Color(0xFF7DD3FC)),
-                                  const SizedBox(width: 6),
-                                  Text(quote.author,
-                                      style: const TextStyle(
-                                          color: Color(0xFFBAE6FD), fontSize: 11)),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      quote.text.replaceAll(RegExp(r'\s+'), ' '),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                          color: Color(0xFFE4E4E7), fontSize: 12),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: '移除此引用',
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.close_rounded,
-                              size: 16, color: Color(0xFFA1A1AA)),
-                          onPressed: _sending ? null : () {
-                            setState(() => _pendingQuotes.removeAt(index));
-                            _flushDraft();
-                          },
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
+            child: DraftQuoteStack(
+              quotes: _pendingQuotes,
+              onEdit: _sending ? null : _editQuote,
+              onRemove: _sending ? null : _removeQuote,
             ),
           ),
         if (_status == 'active' ||

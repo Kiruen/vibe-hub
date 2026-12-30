@@ -473,11 +473,12 @@ class ChatItem {
     final kindStr = (json['kind'] ?? 'assistant').toString();
     var textStr = (json['text'] ?? '').toString();
     if (kindStr == 'user' && textStr.trimLeft().startsWith('<quoted_message>')) {
+      final unmatchedAnnotations = List.of(anns);
       while (true) {
         final m = _quotedMessageRx.firstMatch(textStr);
         if (m == null) break;
         final q = (m.group(1) ?? '').trim();
-        if (q.isNotEmpty && !anns.contains(q)) anns.add(q);
+        if (q.isNotEmpty && !unmatchedAnnotations.remove(q)) anns.add(q);
         textStr = textStr.substring(m.end);
       }
       textStr = textStr.trim();
