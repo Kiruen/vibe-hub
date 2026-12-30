@@ -2,7 +2,7 @@ import { sanitizeAssistantText, stripContextHandoff } from './providers/handoff.
 
 const HEARTBEAT_RE = /^\s*<heartbeat\b/i;
 const SYSTEM_ONLY_START_RE =
-  /^\s*(?:<environment_context\b|<INSTRUCTIONS\b|<user_instructions\b|<permissions instructions\b|<turn_aborted\b|<SYSTEM_MESSAGE\b|The following is a <SYSTEM_MESSAGE>|#\s*AGENTS\.md instructions\b)/i;
+  /^\s*(?:<environment_context\b|<INSTRUCTIONS\b|<user_instructions\b|<permissions instructions\b|<turn_aborted\b|<SYSTEM_MESSAGE\b|The following is a <SYSTEM_MESSAGE>|The following is the Codex agent history added since your last approval assessment\b|#\s*AGENTS\.md instructions\b|以下是原对话「[^」]*」的完整内容，请在\s*T3\s*中基于此继续)/i;
 const T3_TOOL_FORWARD_RE =
   /^\s*\[T3 Code:\s*this message came through T3 Code's tools, not from the user typing in this chat\.\]/i;
 const BG_STATUS_RE =
@@ -21,7 +21,8 @@ const INLINE_T3_CITATION_RE = /\[[^\]]*\]\(t3-citation:\/\/[^)\s]+\)/g;
 const INLINE_T3_CONTEXT_IMG_RE = /!\[[^\]]*\]\(t3-context:\/\/[^)\s]+\)/g;
 const TRAILING_ATTACHMENTS_RE = /(?:^|\n\n)(?:\[Attachments\]|请查看以下附件：)\n(?:-\s+.+(?:\n|$))+\s*$/;
 const EMPTY_ATTACH_NOTICE_RE = /\[User attached one or more files without additional text\.[^\]]*\]/gi;
-const FILES_HEADER_RE = /(?:^|\n)\s*#\s*Files\s+(?:mentioned|pasted)\s+by\s+the\s+user\s*:/i;
+const FILES_HEADER_RE =
+  /(?:^|\n)\s*(?:#\s*Files\s+(?:mentioned|pasted)\s+by\s+the\s+user\s*:|#\s*Response\s+annotations\s*:|##\s*Referenced\s+chats\s+with\s+Codex\s*:)/i;
 const MY_REQUEST_RE = /##\s*My request(?:\s+for\s+Codex)?\s*:/i;
 const QUESTION_REPLY_RE = /<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>/i;
 const REALTIME_DELEGATION_RE = /<realtime_delegation\b[^>]*>[\s\S]*?<\/realtime_delegation>/i;

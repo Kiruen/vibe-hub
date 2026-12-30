@@ -52,6 +52,22 @@ test('classifyUserMessage separates system/agent/mcp/env/AGENTS/skill/T3-tool me
     classifyUserMessage("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\ncontinue").category,
     'system',
   );
+  assert.equal(
+    classifyUserMessage('The following is the Codex agent history added since your last approval assessment. Continue the same review conversation.').category,
+    'system',
+  );
+  assert.equal(
+    classifyUserMessage('以下是原对话「test」的完整内容，请在 T3 中基于此继续：\n### 助手\nhi').category,
+    'system',
+  );
+});
+
+test('classifyUserMessage strips Response annotations and Referenced chats headers before My request', () => {
+  const ann = `\n# Response annotations:\nEach item contains text\n<response-annotations>[]</response-annotations>\n\n## My request:\n这个能修吗`;
+  assert.equal(classifyUserMessage(ann).text, '这个能修吗');
+
+  const ref = `\n## Referenced chats with Codex:\nThese are live references\n## My request:\n参考这个项目`;
+  assert.equal(classifyUserMessage(ref).text, '参考这个项目');
 });
 
 test('classifyUserMessage strips Codex Files header, in-app-browser-context, and handoff wrappers', () => {
