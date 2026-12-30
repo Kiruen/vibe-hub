@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/eink_mode.dart';
+import '../widgets/connection_sheet.dart';
+import 'chat_screen.dart';
 
 /// High-contrast E-ink desk dashboard designed to stay open beside the keyboard
 /// without dropping back to the stock lock screen.
@@ -14,8 +16,15 @@ import '../services/eink_mode.dart';
 /// crisp pure-white canvas with pure-black typography and zero ghosting.
 class EinkDeskDashboardScreen extends StatefulWidget {
   final CodexClient client;
+  final void Function(String hostId)? onSelectHost;
+  final VoidCallback? onShowAllThreads;
 
-  const EinkDeskDashboardScreen({super.key, required this.client});
+  const EinkDeskDashboardScreen({
+    super.key,
+    required this.client,
+    this.onSelectHost,
+    this.onShowAllThreads,
+  });
 
   @override
   State<EinkDeskDashboardScreen> createState() =>
@@ -153,6 +162,56 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
     _refreshQuotasIfNeeded(force: true);
   }
 
+  void _openConnections() {
+    HapticFeedback.selectionClick();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => ConnectionSheet(client: widget.client),
+    );
+  }
+
+  void _openThread(CodexThread thread) {
+    HapticFeedback.selectionClick();
+    widget.client.markThreadRead(thread);
+    widget.client.recordProjectUsage(thread.hostId, thread.projectId);
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChatScreen(client: widget.client, thread: thread),
+      ),
+    );
+  }
+
+  void _showAllThreads() {
+    HapticFeedback.selectionClick();
+    if (widget.onShowAllThreads != null) {
+      widget.onShowAllThreads!();
+    } else {
+      Navigator.of(context).maybePop();
+    }
+  }
+
+  void _selectHost(String hostId) {
+    HapticFeedback.selectionClick();
+    if (widget.onSelectHost != null) {
+      widget.onSelectHost!(hostId);
+    } else {
+      _openConnections();
+    }
+  }
+
+  void _openSystemAction(String target) {
+    HapticFeedback.selectionClick();
+    unawaited(
+      EinkPageDispatcher.instance.openSystemAction(target).then((ok) {
+        if (!ok && mounted) {
+          _handleManualRefresh();
+        }
+      }),
+    );
+  }
+
   static String _weekdayZh(int weekday) {
     const names = <String>['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
     return names[(weekday - 1).clamp(0, 6)];
@@ -195,42 +254,63 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
                 // Top status strip
                 Row(
                   children: [
-                    Text(
-                      '${_now.month}月${_now.day}日 ${_weekdayZh(_now.weekday)}',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => _openSystemAction('calendar'),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Text(
+                          '${_now.month}月${_now.day}日 ${_weekdayZh(_now.weekday)}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
                     ),
                     const SizedBox(width: 10),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        border: Border.all(color: Colors.white, width: 1.0),
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Text(
-                        '$onlineCount/${hosts.length} 在线',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _openConnections,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          border: Border.all(color: Colors.white, width: 1.0),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '$onlineCount/${hosts.length} 在线',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                     ),
                     const Spacer(),
                     if (_batteryLevel >= 0)
-                      Text(
-                        '${_batteryCharging ? "⚡" : ""}$_batteryLevel%',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          fontFeatures: [FontFeature.tabularFigures()],
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => _openSystemAction('battery'),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            vertical: 4,
+                            horizontal: 2,
+                          ),
+                          child: Text(
+                            '${_batteryCharging ? "⚡" : ""}$_batteryLevel%',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
                         ),
                       ),
                     const SizedBox(width: 10),
@@ -258,15 +338,22 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
 
                 // Big crisp digital clock
                 Center(
-                  child: Text(
-                    '${_two(_now.hour)}:${_two(_now.minute)}',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 88,
-                      height: 1.0,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 2,
-                      fontFeatures: [FontFeature.tabularFigures()],
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => _openSystemAction('clock'),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text(
+                        '${_two(_now.hour)}:${_two(_now.minute)}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 88,
+                          height: 1.0,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 2,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -308,94 +395,127 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
                 const SizedBox(height: 12),
 
                 // Running tasks section
-                Row(
-                  children: [
-                    const Text(
-                      '运行中任务',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                      ),
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _showAllThreads,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        const Text(
+                          '运行中任务',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '项目 $totalProjects · 对话 ${c.allThreads.length}',
+                          style: const TextStyle(
+                            color: Color(0xFFA1A1AA),
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
                     ),
-                    const Spacer(),
-                    Text(
-                      '项目 $totalProjects · 对话 ${c.allThreads.length}',
-                      style: const TextStyle(
-                        color: Color(0xFFA1A1AA),
-                        fontSize: 12,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
                 const SizedBox(height: 8),
                 if (activeThreads.isEmpty)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 12,
-                    ),
-                    decoration: BoxDecoration(
-                      border: Border.all(
-                        color: const Color(0xFF71717A),
-                        width: 1.0,
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _showAllThreads,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 12,
                       ),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Text(
-                      '当前无运行中任务 · 待命中',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w500,
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: const Color(0xFF71717A),
+                          width: 1.0,
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '当前无运行中任务 · 待命中',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            color: Color(0xFFA1A1AA),
+                            size: 18,
+                          ),
+                        ],
                       ),
                     ),
                   )
                 else
                   ...activeThreads.take(3).map(
-                        (t) => Container(
-                          margin: const EdgeInsets.only(bottom: 7),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 9,
-                          ),
-                          decoration: BoxDecoration(
-                            border: Border.all(color: Colors.white, width: 1.0),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Row(
-                            children: [
-                              const Text(
-                                '●',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  c.getThreadMeta(t.hostId, t.id).alias ??
-                                      t.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
+                        (t) => GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _openThread(t),
+                          child: Container(
+                            margin: const EdgeInsets.only(bottom: 7),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 9,
+                            ),
+                            decoration: BoxDecoration(
+                              border:
+                                  Border.all(color: Colors.white, width: 1.0),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Row(
+                              children: [
+                                const Text(
+                                  '●',
+                                  style: TextStyle(
                                     color: Colors.white,
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w600,
+                                    fontSize: 11,
                                   ),
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                c.hostShortLabel(t.hostId),
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    c.getThreadMeta(t.hostId, t.id).alias ??
+                                        t.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 8),
+                                Text(
+                                  c.hostShortLabel(t.hostId),
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(width: 2),
+                                const Icon(
+                                  Icons.chevron_right_rounded,
+                                  color: Colors.white,
+                                  size: 17,
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -424,7 +544,7 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
                 const SizedBox(height: 6),
                 Center(
                   child: Text(
-                    '轻触空白处刷新 · 上次刷新 ${_two(_now.hour)}:${_two(_now.minute)} · 返回键退出',
+                    '轻触元素跳转 · 空白处刷新 ${_two(_now.hour)}:${_two(_now.minute)} · 返回键退出',
                     style: const TextStyle(
                       color: Color(0xFFA1A1AA),
                       fontSize: 11.5,
@@ -475,120 +595,140 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Text(
-                '${c.hostShortLabel(h.id)} (${h.name})',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const Spacer(),
-              if (planType.isNotEmpty) ...[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 1.5,
-                  ),
-                  decoration: BoxDecoration(
-                    border: Border.all(
-                      color: const Color(0xFF71717A),
-                      width: 0.9,
-                    ),
-                    borderRadius: BorderRadius.circular(5),
-                  ),
-                  child: Text(
-                    planType.toUpperCase(),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                    ),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _selectHost(h.id),
+            child: Row(
+              children: [
+                Text(
+                  '${c.hostShortLabel(h.id)} (${h.name})',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                const SizedBox(width: 8),
-              ],
-              Text(
-                h.online ? '在线' : '离线',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ),
-          if (primaryPct != null) ...[
-            const SizedBox(height: 8),
-            _EinkQuotaBar(label: 'Codex 5h', usedPct: primaryPct),
-          ],
-          if (secondaryPct != null) ...[
-            const SizedBox(height: 6),
-            _EinkQuotaBar(label: 'Codex 7d', usedPct: secondaryPct),
-          ],
-          if (showAgy) ...[
-            if (hasCodexBars)
-              const Padding(
-                padding: EdgeInsets.only(top: 9, bottom: 3),
-                child: Divider(
-                  color: Color(0xFF71717A),
-                  height: 1,
-                  thickness: 0.8,
-                ),
-              ),
-            ...agyLines.map((line) {
-              final parts = line.split('\t').map((s) => s.trim()).toList();
-              if (parts.length >= 3) {
-                final rawGroup = parts[0];
-                final rawWin = parts[1];
-                final pctMatch = _quotaPctRe.firstMatch(parts[2]);
-                if (pctMatch != null) {
-                  final rem = double.tryParse(pctMatch.group(1)!) ?? 0.0;
-                  final used = (100.0 - rem).clamp(0.0, 100.0);
-                  final grp = rawGroup.toLowerCase().contains('gemini')
-                      ? 'Gemini'
-                      : (rawGroup.toLowerCase().contains('claude')
-                          ? 'Claude / GPT'
-                          : rawGroup);
-                  final win = rawWin.toLowerCase().contains('five')
-                      ? '5h'
-                      : (rawWin.toLowerCase().contains('week')
-                          ? '7d'
-                          : rawWin);
-                  return Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: _EinkQuotaBar(
-                      label: '$grp $win',
-                      usedPct: used,
+                const Spacer(),
+                if (planType.isNotEmpty) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1.5,
                     ),
-                  );
-                }
-              }
-              return Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  line,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                    decoration: BoxDecoration(
+                      border: Border.all(
+                        color: const Color(0xFF71717A),
+                        width: 0.9,
+                      ),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      planType.toUpperCase(),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Text(
+                  h.online ? '在线' : '离线',
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 12,
-                    fontWeight: FontWeight.w500,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-              );
-            }),
-          ],
+              ],
+            ),
+          ),
+          if (hasCodexBars || showAgy)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _openConnections,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (primaryPct != null) ...[
+                    const SizedBox(height: 8),
+                    _EinkQuotaBar(label: 'Codex 5h', usedPct: primaryPct),
+                  ],
+                  if (secondaryPct != null) ...[
+                    const SizedBox(height: 6),
+                    _EinkQuotaBar(label: 'Codex 7d', usedPct: secondaryPct),
+                  ],
+                  if (showAgy) ...[
+                    if (hasCodexBars)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 9, bottom: 3),
+                        child: Divider(
+                          color: Color(0xFF71717A),
+                          height: 1,
+                          thickness: 0.8,
+                        ),
+                      ),
+                    ...agyLines.map((line) {
+                      final parts =
+                          line.split('\t').map((s) => s.trim()).toList();
+                      if (parts.length >= 3) {
+                        final rawGroup = parts[0];
+                        final rawWin = parts[1];
+                        final pctMatch = _quotaPctRe.firstMatch(parts[2]);
+                        if (pctMatch != null) {
+                          final rem =
+                              double.tryParse(pctMatch.group(1)!) ?? 0.0;
+                          final used = (100.0 - rem).clamp(0.0, 100.0);
+                          final grp = rawGroup.toLowerCase().contains('gemini')
+                              ? 'Gemini'
+                              : (rawGroup.toLowerCase().contains('claude')
+                                  ? 'Claude / GPT'
+                                  : rawGroup);
+                          final win = rawWin.toLowerCase().contains('five')
+                              ? '5h'
+                              : (rawWin.toLowerCase().contains('week')
+                                  ? '7d'
+                                  : rawWin);
+                          return Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: _EinkQuotaBar(
+                              label: '$grp $win',
+                              usedPct: used,
+                            ),
+                          );
+                        }
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          line,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                ],
+              ),
+            ),
           if (!hasCodexBars && !showAgy)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(
-                h.online ? '额度待刷新（轻触屏幕拉取）' : '主机离线',
-                style: const TextStyle(
-                  color: Color(0xFFA1A1AA),
-                  fontSize: 12,
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _openConnections,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  h.online ? '额度待刷新（轻触打开连接与额度）' : '主机离线（轻触查看连接）',
+                  style: const TextStyle(
+                    color: Color(0xFFA1A1AA),
+                    fontSize: 12,
+                  ),
                 ),
               ),
             ),

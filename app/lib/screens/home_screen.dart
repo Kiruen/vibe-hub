@@ -2343,8 +2343,37 @@ class _HomeScreenState extends State<HomeScreen> {
                 onOpenDashboard: () {
                   Navigator.of(context).push(
                     MaterialPageRoute<void>(
-                      builder: (_) =>
-                          EinkDeskDashboardScreen(client: widget.client),
+                      builder: (_) => EinkDeskDashboardScreen(
+                        client: widget.client,
+                        onSelectHost: (hostId) {
+                          setState(() {
+                            _selectedHostIds
+                              ..clear()
+                              ..add(hostId);
+                            _selectedProjectKey = null;
+                            _selectedTag = null;
+                            _onlyUnread = false;
+                            _onlyActive = false;
+                            _onlyChatGpt = false;
+                            _onlyGemini = false;
+                            _showHidden = false;
+                          });
+                          Navigator.of(context).pop();
+                        },
+                        onShowAllThreads: () {
+                          setState(() {
+                            _selectedHostIds.clear();
+                            _selectedProjectKey = null;
+                            _selectedTag = null;
+                            _onlyUnread = false;
+                            _onlyActive = false;
+                            _onlyChatGpt = false;
+                            _onlyGemini = false;
+                            _showHidden = false;
+                          });
+                          Navigator.of(context).pop();
+                        },
+                      ),
                     ),
                   );
                 },

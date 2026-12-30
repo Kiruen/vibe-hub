@@ -7,6 +7,7 @@ import android.content.ContentUris
 import android.content.pm.PackageManager
 import android.os.BatteryManager
 import android.os.Build
+import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.net.Uri
 import android.provider.Settings
@@ -241,6 +242,40 @@ class MainActivity : FlutterActivity() {
                     val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
                         status == BatteryManager.BATTERY_STATUS_FULL
                     result.success(mapOf("level" to pct, "charging" to charging))
+                }
+                "openSystemAction" -> {
+                    val target = (call.arguments as? String)?.trim()?.lowercase(Locale.ROOT) ?: ""
+                    val candidates: List<Intent> = when (target) {
+                        "battery" -> listOf(
+                            Intent(Intent.ACTION_POWER_USAGE_SUMMARY),
+                            Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS),
+                            Intent(Settings.ACTION_SETTINGS),
+                        )
+                        "clock" -> listOfNotNull(
+                            packageManager.getLaunchIntentForPackage("com.android.deskclock"),
+                            packageManager.getLaunchIntentForPackage("com.google.android.deskclock"),
+                            Intent(AlarmClock.ACTION_SHOW_ALARMS),
+                            Intent(AlarmClock.ACTION_SHOW_TIMERS),
+                        )
+                        "calendar" -> listOf(
+                            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALENDAR),
+                            Intent(Intent.ACTION_VIEW, Uri.parse("content://com.android.calendar/time")),
+                        )
+                        else -> emptyList()
+                    }
+                    var launched = false
+                    for (intent in candidates) {
+                        try {
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (intent.resolveActivity(packageManager) != null) {
+                                startActivity(intent)
+                                launched = true
+                                break
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    result.success(launched)
                 }
                 else -> result.notImplemented()
             }

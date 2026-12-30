@@ -294,6 +294,15 @@ class EinkPageDispatcher {
     }
   }
 
+  Future<bool> openSystemAction(String target) async {
+    try {
+      final ok = await _channel.invokeMethod<bool>('openSystemAction', target);
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   VoidCallback register({
     required ScrollController controller,
     required bool reverse,
