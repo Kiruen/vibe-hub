@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 
 class RemoteImageThumb extends StatefulWidget {
   final CodexClient client;
@@ -125,10 +126,12 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
           borderRadius: BorderRadius.circular(14),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 240, maxHeight: 280),
-            child: Image.network(
-              att.url!,
-              fit: BoxFit.contain,
-              errorBuilder: (_, _, _) => _expiredCard(att.name),
+            child: EinkPhotoGuard(
+              child: Image.network(
+                att.url!,
+                fit: BoxFit.contain,
+                errorBuilder: (_, _, _) => _expiredCard(att.name),
+              ),
             ),
           ),
         ),
@@ -169,11 +172,13 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
         borderRadius: BorderRadius.circular(14),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 240, maxHeight: 280),
-          child: Image.memory(
-            _bytes!,
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => _expiredCard(att.name),
-            gaplessPlayback: true,
+          child: EinkPhotoGuard(
+            child: Image.memory(
+              _bytes!,
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => _expiredCard(att.name),
+              gaplessPlayback: true,
+            ),
           ),
         ),
       ),
@@ -443,17 +448,19 @@ class _ImageLightbox extends StatelessWidget {
           child: InteractiveViewer(
             minScale: 0.6,
             maxScale: 5.0,
-            child: Image.memory(
-              bytes,
-              fit: BoxFit.contain,
-              errorBuilder: (_, _, _) => const Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.broken_image_outlined, size: 40, color: Colors.white38),
-                    SizedBox(height: 8),
-                    Text('图片解码失败', style: TextStyle(color: Colors.white54)),
-                  ],
+            child: EinkPhotoGuard(
+              child: Image.memory(
+                bytes,
+                fit: BoxFit.contain,
+                errorBuilder: (_, _, _) => const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.broken_image_outlined, size: 40, color: Colors.white38),
+                      SizedBox(height: 8),
+                      Text('图片解码失败', style: TextStyle(color: Colors.white54)),
+                    ],
+                  ),
                 ),
               ),
             ),

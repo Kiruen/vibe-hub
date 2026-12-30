@@ -1,0 +1,471 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'codex_client.dart';
+
+/// Non-invasive E-ink display mode utilities.
+///
+/// When [CodexClient.einkMode] is `false` (the default), every helper in this
+/// file acts as a strict zero-overhead pass-through so normal OLED dark mode
+/// remains completely untouched.
+class EinkScope extends InheritedWidget {
+  final bool enabled;
+  final bool volumePaging;
+
+  const EinkScope({
+    super.key,
+    required this.enabled,
+    required this.volumePaging,
+    required super.child,
+  });
+
+  static EinkScope? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<EinkScope>();
+
+  static bool isEnabled(BuildContext context) =>
+      maybeOf(context)?.enabled ?? false;
+
+  @override
+  bool updateShouldNotify(EinkScope oldWidget) =>
+      enabled != oldWidget.enabled || volumePaging != oldWidget.volumePaging;
+}
+
+class EinkTheme {
+  EinkTheme._();
+
+  // Luminance-invert high-contrast transform:
+  //   out = clamp(255 - k * (L - L0), 0, 255)
+  // Dark UI surfaces (L <= 30: #000000..#1E1E24) map to pure #FFFFFF.
+  // Card borders (L ~ 44..63: #2B2B34..#3F3F46) remain visible crisp hairlines.
+  // Secondary/primary text (L >= 140) maps to pure #000000.
+  static const double _wr = 0.2126;
+  static const double _wg = 0.7152;
+  static const double _wb = 0.0722;
+  static const double _k = 2.35;
+  static const double _l0 = 31.0;
+
+  static const List<double> outerMatrix = <double>[
+    -_k * _wr, -_k * _wg, -_k * _wb, 0, 255.0 + _k * _l0,
+    -_k * _wr, -_k * _wg, -_k * _wb, 0, 255.0 + _k * _l0,
+    -_k * _wr, -_k * _wg, -_k * _wb, 0, 255.0 + _k * _l0,
+    0, 0, 0, 1, 0,
+  ];
+
+  // Exact algebraic inverse of `outerMatrix` over [0, 255] grayscale luminance:
+  //   g(L) = (255 - L) / k + L0
+  // Stays strictly within [30.0, 138.5] so Flutter never clamps between layers,
+  // allowing photos/screenshots to render with normal polarity in E-ink mode.
+  static const List<double> photoGuardMatrix = <double>[
+    -_wr / _k, -_wg / _k, -_wb / _k, 0, 255.0 / _k + _l0,
+    -_wr / _k, -_wg / _k, -_wb / _k, 0, 255.0 / _k + _l0,
+    -_wr / _k, -_wg / _k, -_wb / _k, 0, 255.0 / _k + _l0,
+    0, 0, 0, 1, 0,
+  ];
+
+  static const ColorFilter outerFilter = ColorFilter.matrix(outerMatrix);
+  static const ColorFilter photoGuardFilter =
+      ColorFilter.matrix(photoGuardMatrix);
+
+  static const PageTransitionsTheme noTransitionsTheme = PageTransitionsTheme(
+    builders: <TargetPlatform, PageTransitionsBuilder>{
+      TargetPlatform.android: _NoTransitionsBuilder(),
+      TargetPlatform.iOS: _NoTransitionsBuilder(),
+      TargetPlatform.windows: _NoTransitionsBuilder(),
+      TargetPlatform.linux: _NoTransitionsBuilder(),
+      TargetPlatform.macOS: _NoTransitionsBuilder(),
+      TargetPlatform.fuchsia: _NoTransitionsBuilder(),
+    },
+  );
+
+  static void applySystemOverlay({required bool einkMode}) {
+    SystemChrome.setSystemUIOverlayStyle(
+      einkMode
+          ? const SystemUiOverlayStyle(
+              statusBarColor: Colors.white,
+              statusBarIconBrightness: Brightness.dark,
+              systemNavigationBarColor: Colors.white,
+              systemNavigationBarIconBrightness: Brightness.dark,
+            )
+          : const SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              statusBarIconBrightness: Brightness.light,
+              systemNavigationBarColor: Colors.black,
+              systemNavigationBarIconBrightness: Brightness.light,
+            ),
+    );
+  }
+}
+
+class _NoTransitionsBuilder extends PageTransitionsBuilder {
+  const _NoTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) =>
+      child;
+}
+
+class _EinkScrollBehavior extends MaterialScrollBehavior {
+  const _EinkScrollBehavior();
+
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) =>
+      const ClampingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
+
+  @override
+  Widget buildOverscrollIndicator(
+    BuildContext context,
+    Widget child,
+    ScrollableDetails details,
+  ) =>
+      child;
+}
+
+/// Root wrapper mounted inside `MaterialApp.builder`.
+/// Returns [child] directly untouched when [CodexClient.einkMode] is false.
+class EinkShell extends StatefulWidget {
+  final CodexClient client;
+  final Widget child;
+
+  const EinkShell({super.key, required this.client, required this.child});
+
+  @override
+  State<EinkShell> createState() => _EinkShellState();
+}
+
+class _EinkShellState extends State<EinkShell> {
+  late bool _enabled;
+  late bool _volumePaging;
+
+  @override
+  void initState() {
+    super.initState();
+    _enabled = widget.client.einkMode;
+    _volumePaging = widget.client.einkVolumePaging;
+    widget.client.addListener(_sync);
+    EinkPageDispatcher.instance.ensureBound();
+    if (_enabled) {
+      EinkTheme.applySystemOverlay(einkMode: true);
+    }
+    EinkPageDispatcher.instance
+        .syncNative(enabled: _enabled && _volumePaging);
+  }
+
+  @override
+  void didUpdateWidget(covariant EinkShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.client != widget.client) {
+      oldWidget.client.removeListener(_sync);
+      _enabled = widget.client.einkMode;
+      _volumePaging = widget.client.einkVolumePaging;
+      widget.client.addListener(_sync);
+      EinkPageDispatcher.instance
+          .syncNative(enabled: _enabled && _volumePaging);
+    }
+  }
+
+  void _sync() {
+    final nextEnabled = widget.client.einkMode;
+    final nextVol = widget.client.einkVolumePaging;
+    if (nextEnabled == _enabled && nextVol == _volumePaging) return;
+    _enabled = nextEnabled;
+    _volumePaging = nextVol;
+    EinkTheme.applySystemOverlay(einkMode: _enabled);
+    EinkPageDispatcher.instance
+        .syncNative(enabled: _enabled && _volumePaging);
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    widget.client.removeListener(_sync);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_enabled) {
+      return widget.child;
+    }
+    final mq = MediaQuery.of(context);
+    final baseTheme = Theme.of(context);
+    return EinkScope(
+      enabled: true,
+      volumePaging: _volumePaging,
+      child: MediaQuery(
+        data: mq.copyWith(disableAnimations: true),
+        child: Theme(
+          data: baseTheme.copyWith(
+            splashFactory: NoSplash.splashFactory,
+            highlightColor: Colors.transparent,
+            hoverColor: Colors.transparent,
+            shadowColor: Colors.transparent,
+            pageTransitionsTheme: EinkTheme.noTransitionsTheme,
+          ),
+          child: ScrollConfiguration(
+            behavior: const _EinkScrollBehavior(),
+            child: ColorFiltered(
+              colorFilter: EinkTheme.outerFilter,
+              child: widget.child,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Prevents photos/screenshots from rendering as negatives in E-ink mode.
+/// Returns [child] directly when E-ink mode is disabled.
+class EinkPhotoGuard extends StatelessWidget {
+  final Widget child;
+  const EinkPhotoGuard({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    if (!EinkScope.isEnabled(context)) return child;
+    return ColorFiltered(
+      colorFilter: EinkTheme.photoGuardFilter,
+      child: child,
+    );
+  }
+}
+
+/// Dispatches hardware volume key events from Android `MainActivity` to the
+/// topmost active [EinkPageHost] for zero-animation page jumping.
+class EinkPageDispatcher {
+  EinkPageDispatcher._();
+  static final EinkPageDispatcher instance = EinkPageDispatcher._();
+
+  static const MethodChannel _channel = MethodChannel('vibe/eink');
+  bool _bound = false;
+  bool? _lastNativeEnabled;
+  final List<_PageEntry> _entries = <_PageEntry>[];
+
+  void ensureBound() {
+    if (_bound) return;
+    _bound = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onVolumePage') {
+        final dir = call.arguments?.toString() ?? '';
+        if (dir == 'up') return pageUp();
+        if (dir == 'down') return pageDown();
+      }
+      return false;
+    });
+  }
+
+  Future<void> syncNative({required bool enabled}) async {
+    if (_lastNativeEnabled == enabled) return;
+    _lastNativeEnabled = enabled;
+    try {
+      await _channel.invokeMethod<void>('setEinkVolumePaging', enabled);
+    } catch (_) {
+      // Non-Android / unit test environments safely ignore.
+    }
+  }
+
+  VoidCallback register({
+    required ScrollController controller,
+    required bool reverse,
+    required bool Function() isActive,
+    double fraction = 0.88,
+  }) {
+    final entry = _PageEntry(
+      controller: controller,
+      reverse: reverse,
+      isActive: isActive,
+      fraction: fraction,
+    );
+    _entries.add(entry);
+    return () => _entries.remove(entry);
+  }
+
+  static void jumpPage(
+    ScrollController controller, {
+    required bool up,
+    required bool reverse,
+    double fraction = 0.88,
+  }) {
+    if (!controller.hasClients) return;
+    final pos = controller.position;
+    final step = (pos.viewportDimension * fraction).clamp(80.0, 2000.0);
+    // For reverse: true timelines (ChatScreen), older content lives at higher offsets.
+    final delta = up ? (reverse ? step : -step) : (reverse ? -step : step);
+    final target = (pos.pixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    if ((target - pos.pixels).abs() >= 1.0) {
+      controller.jumpTo(target);
+    }
+  }
+
+  bool pageUp() => _dispatch(up: true);
+  bool pageDown() => _dispatch(up: false);
+
+  bool _dispatch({required bool up}) {
+    for (var i = _entries.length - 1; i >= 0; i--) {
+      final e = _entries[i];
+      if (!e.isActive() || !e.controller.hasClients) continue;
+      jumpPage(
+        e.controller,
+        up: up,
+        reverse: e.reverse,
+        fraction: e.fraction,
+      );
+      return true;
+    }
+    return false;
+  }
+}
+
+class _PageEntry {
+  final ScrollController controller;
+  final bool reverse;
+  final bool Function() isActive;
+  final double fraction;
+
+  _PageEntry({
+    required this.controller,
+    required this.reverse,
+    required this.isActive,
+    required this.fraction,
+  });
+}
+
+/// Registers a [ScrollController] with [EinkPageDispatcher] while mounted.
+/// Zero visual impact in both normal and E-ink mode.
+class EinkPageHost extends StatefulWidget {
+  final ScrollController controller;
+  final bool reverse;
+  final Widget child;
+
+  const EinkPageHost({
+    super.key,
+    required this.controller,
+    this.reverse = false,
+    required this.child,
+  });
+
+  @override
+  State<EinkPageHost> createState() => _EinkPageHostState();
+}
+
+class _EinkPageHostState extends State<EinkPageHost> {
+  VoidCallback? _unregister;
+
+  @override
+  void initState() {
+    super.initState();
+    _unregister = EinkPageDispatcher.instance.register(
+      controller: widget.controller,
+      reverse: widget.reverse,
+      isActive: () => mounted && (ModalRoute.of(context)?.isCurrent ?? true),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant EinkPageHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller ||
+        oldWidget.reverse != widget.reverse) {
+      _unregister?.call();
+      _unregister = EinkPageDispatcher.instance.register(
+        controller: widget.controller,
+        reverse: widget.reverse,
+        isActive: () => mounted && (ModalRoute.of(context)?.isCurrent ?? true),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _unregister?.call();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+/// Compact tap-to-page pill shown ONLY when E-ink mode is active.
+/// Styled in dark-palette tokens so [EinkTheme.outerFilter] renders it as a
+/// crisp pure-white pill with a 1px pure-black border and black arrows.
+class EinkPageButtons extends StatelessWidget {
+  final ScrollController controller;
+  final bool reverse;
+
+  const EinkPageButtons({
+    super.key,
+    required this.controller,
+    this.reverse = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (!EinkScope.isEnabled(context)) return const SizedBox.shrink();
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.black,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.white, width: 1.0),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _PageTapBtn(
+            tooltip: '上一页',
+            icon: Icons.keyboard_arrow_up_rounded,
+            onTap: () => EinkPageDispatcher.jumpPage(
+              controller,
+              up: true,
+              reverse: reverse,
+            ),
+          ),
+          Container(width: 24, height: 1, color: Colors.white),
+          _PageTapBtn(
+            tooltip: '下一页',
+            icon: Icons.keyboard_arrow_down_rounded,
+            onTap: () => EinkPageDispatcher.jumpPage(
+              controller,
+              up: false,
+              reverse: reverse,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PageTapBtn extends StatelessWidget {
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback onTap;
+
+  const _PageTapBtn({
+    required this.tooltip,
+    required this.icon,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: tooltip,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: SizedBox(
+          width: 36,
+          height: 36,
+          child: Icon(icon, color: Colors.white, size: 22),
+        ),
+      ),
+    );
+  }
+}

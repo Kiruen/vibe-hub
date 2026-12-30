@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/app_updater.dart';
+import '../services/eink_mode.dart';
 import '../services/floating_ball_service.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
@@ -39,6 +40,7 @@ class _HomeScreenState extends State<HomeScreen> {
   DateTime? _lastBackPressAt;
   final TextEditingController _searchCtrl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
+  final ScrollController _homeScrollCtrl = ScrollController();
 
   bool _searchMode = false;
   String _searchQuery = '';
@@ -191,6 +193,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _updateCheckTimer?.cancel();
     _searchCtrl.dispose();
     _searchFocus.dispose();
+    _homeScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -2116,11 +2119,19 @@ class _HomeScreenState extends State<HomeScreen> {
       data: MediaQuery.of(context).copyWith(
         textScaler: TextScaler.linear(sysScale * listScale),
       ),
-      child: ListView.builder(
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      physics: const BouncingScrollPhysics(
-          parent: AlwaysScrollableScrollPhysics()),
-      padding: EdgeInsets.fromLTRB(16, 8 * listScale, 16, bottomPadding),
+      child: Stack(
+        children: [
+          EinkPageHost(
+            controller: _homeScrollCtrl,
+            child: ListView.builder(
+              controller: _homeScrollCtrl,
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              physics: widget.client.einkMode
+                  ? const ClampingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics())
+                  : const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics()),
+              padding: EdgeInsets.fromLTRB(16, 8 * listScale, 16, bottomPadding),
       itemCount: sections.length,
       itemBuilder: (context, idx) {
         final section = sections[idx];
@@ -2269,6 +2280,15 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       },
     ),
+          ),
+          if (widget.client.einkMode)
+            Positioned(
+              right: 12,
+              bottom: bottomPadding + 12,
+              child: EinkPageButtons(controller: _homeScrollCtrl),
+            ),
+        ],
+      ),
     );
   }
 

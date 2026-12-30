@@ -7,6 +7,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 import 'attachment_widgets.dart';
 import 'codex_spinner.dart';
 import 'rich_markdown.dart';
@@ -2014,16 +2015,19 @@ class _RemoteImagePreviewState extends State<_RemoteImagePreview> {
           title: widget.fileName,
           remotePath: widget.path,
         ),
-        child: Image.memory(
-          _bytes!,
-          fit: BoxFit.contain,
-          gaplessPlayback: true,
+        child: EinkPhotoGuard(
+          child: Image.memory(
+            _bytes!,
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+          ),
         ),
       );
     } else if (_tryNetwork && widget.streamUrl != null) {
-      imageWidget = Image.network(
-        widget.streamUrl!,
-        fit: BoxFit.contain,
+      imageWidget = EinkPhotoGuard(
+        child: Image.network(
+          widget.streamUrl!,
+          fit: BoxFit.contain,
         loadingBuilder: (_, child, progress) {
           if (progress == null) return child;
           return const Center(
@@ -2041,6 +2045,7 @@ class _RemoteImagePreviewState extends State<_RemoteImagePreview> {
             child: CodexArcSpinner(size: 24, strokeWidth: 2.2),
           );
         },
+        ),
       );
     } else {
       return const SizedBox.shrink();

@@ -92,6 +92,8 @@ class CodexClient extends ChangeNotifier {
   static const _kMetaCache = 'codex_meta_cache_v1';
   static const _kUnreadBaseline = 'codex_unread_baseline_v1';
   static const _kExactTime = 'codex_exact_time_v1';
+  static const _kEinkMode = 'codex_eink_mode_v1';
+  static const _kEinkVolumePaging = 'codex_eink_volume_paging_v1';
   static const _kListScale = 'codex_list_scale_v1';
   static const _kUiScale = 'codex_ui_scale_v1';
   static const _kChatScale = 'codex_chat_scale_v1';
@@ -113,6 +115,8 @@ class CodexClient extends ChangeNotifier {
   bool initialized = false;
   bool demoMode = const bool.fromEnvironment('CODEX_DEMO', defaultValue: false);
   bool exactTime = false;
+  bool einkMode = false;
+  bool einkVolumePaging = true;
   double uiScale = 1.0;
   double listScale = 1.0;
   double chatScale = 1.0;
@@ -380,6 +384,24 @@ class CodexClient extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kExactTime, enabled);
+  }
+
+  /// Device-local E-ink mode (not included in cloud config export/import so
+  /// enabling it on an E-ink reader never affects OLED phones).
+  Future<void> setEinkMode(bool enabled) async {
+    if (einkMode == enabled) return;
+    einkMode = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kEinkMode, enabled);
+  }
+
+  Future<void> setEinkVolumePaging(bool enabled) async {
+    if (einkVolumePaging == enabled) return;
+    einkVolumePaging = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kEinkVolumePaging, enabled);
   }
 
   Future<void> setUiScale(double scale) async {
@@ -1118,6 +1140,8 @@ class CodexClient extends ChangeNotifier {
     }
     mode = ConnectionMode.fromString(prefs.getString(_kMode));
     exactTime = prefs.getBool(_kExactTime) ?? false;
+    einkMode = prefs.getBool(_kEinkMode) ?? false;
+    einkVolumePaging = prefs.getBool(_kEinkVolumePaging) ?? true;
     uiScale = (prefs.getDouble(_kUiScale) ?? 1.0).clamp(0.5, 1.5);
     listScale = (prefs.getDouble(_kListScale) ?? 1.0).clamp(0.5, 1.5);
     chatScale = (prefs.getDouble(_kChatScale) ?? 1.0).clamp(0.5, 1.5);

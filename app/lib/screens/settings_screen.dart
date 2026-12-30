@@ -465,6 +465,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       SwitchListTile.adaptive(
                         activeColor: const Color(0xFFA5B4FC),
                         title: const Text(
+                          '墨水屏模式（仅本机）',
+                          style: TextStyle(color: Colors.white, fontSize: 14.5),
+                        ),
+                        subtitle: const Text(
+                          '白底纯黑字、去动画残影、照片反色保护、整页翻页；不同步到其他设备',
+                          style: TextStyle(
+                            color: Color(0xFF71717A),
+                            fontSize: 12,
+                          ),
+                        ),
+                        value: c.einkMode,
+                        onChanged: (v) {
+                          HapticFeedback.selectionClick();
+                          c.setEinkMode(v);
+                        },
+                      ),
+                      if (c.einkMode) ...[
+                        const Divider(color: Color(0xFF232328), height: 1),
+                        SwitchListTile.adaptive(
+                          activeColor: const Color(0xFFA5B4FC),
+                          title: const Text(
+                            '音量键整页翻页',
+                            style: TextStyle(color: Colors.white, fontSize: 14.5),
+                          ),
+                          subtitle: const Text(
+                            '在对话列表与聊天页中用音量加/减键零动画整页跳翻',
+                            style: TextStyle(
+                              color: Color(0xFF71717A),
+                              fontSize: 12,
+                            ),
+                          ),
+                          value: c.einkVolumePaging,
+                          onChanged: (v) {
+                            HapticFeedback.selectionClick();
+                            c.setEinkVolumePaging(v);
+                          },
+                        ),
+                      ],
+                      const Divider(color: Color(0xFF232328), height: 1),
+                      SwitchListTile.adaptive(
+                        activeColor: const Color(0xFFA5B4FC),
+                        title: const Text(
                           '演示模式（虚拟数据）',
                           style: TextStyle(color: Colors.white, fontSize: 14.5),
                         ),

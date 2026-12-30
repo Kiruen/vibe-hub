@@ -7,6 +7,7 @@ import '../screens/chat_history_screen.dart';
 import '../screens/quick_commands_screen.dart';
 import '../services/chat_history_store.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 import '../services/thread_notes.dart';
 import 'attachment_widgets.dart';
 import 'rich_markdown.dart';
@@ -430,11 +431,13 @@ class _NoteEditorState extends State<_NoteEditor> {
       if (file.isImage) {
         children.add(GestureDetector(
           onTap: () => _open(file),
-          child: Image.memory(
-            file.bytes is Uint8List ? file.bytes as Uint8List : Uint8List.fromList(file.bytes),
-            height: 130,
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => const Icon(Icons.broken_image_outlined, size: 28, color: Colors.white38),
+          child: EinkPhotoGuard(
+            child: Image.memory(
+              file.bytes is Uint8List ? file.bytes as Uint8List : Uint8List.fromList(file.bytes),
+              height: 130,
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => const Icon(Icons.broken_image_outlined, size: 28, color: Colors.white38),
+            ),
           ),
         ));
       } else {

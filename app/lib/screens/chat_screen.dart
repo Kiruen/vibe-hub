@@ -10,6 +10,7 @@ import '../models/codex_models.dart';
 import '../models/chat_timeline.dart';
 import '../models/harness_spec.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 import '../jarvis/controls.dart';
 import 'stats_screen.dart';
 import '../services/floating_ball_service.dart';
@@ -2590,9 +2591,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             Expanded(
               child: Stack(
                 children: [
-                  _buildTimeline(),
+                  EinkPageHost(
+                    controller: _scrollCtrl,
+                    reverse: true,
+                    child: _buildTimeline(),
+                  ),
                   if (Platform.isAndroid && !_sending)
                     Positioned(left: 0, bottom: 0, child: ScreenshotSuggestion(onSelect: _recent)),
+                  if (widget.client.einkMode)
+                    Positioned(
+                      right: 16,
+                      bottom: _showScrollDown ? 58 : 12,
+                      child: EinkPageButtons(
+                        controller: _scrollCtrl,
+                        reverse: true,
+                      ),
+                    ),
                   if (_showScrollDown)
                     Positioned(
                       right: 16,
@@ -3228,8 +3242,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         reverse: true,
         shrinkWrap: true,
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        physics: const BouncingScrollPhysics(
-            parent: AlwaysScrollableScrollPhysics()),
+        physics: widget.client.einkMode
+            ? const ClampingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics())
+            : const BouncingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics()),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
         itemCount: total,
         findChildIndexCallback: (key) {
@@ -5534,17 +5551,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(12),
-                    child: Image.memory(
-                      _thumbBytes[att] ??= att.bytes is Uint8List
-                          ? att.bytes as Uint8List
-                          : Uint8List.fromList(att.bytes),
-                      cacheWidth: 192,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, __, ___) =>
-                          const Icon(Icons.broken_image_outlined),
-                      width: 64,
-                      height: 64,
-                      fit: BoxFit.cover,
+                    child: EinkPhotoGuard(
+                      child: Image.memory(
+                        _thumbBytes[att] ??= att.bytes is Uint8List
+                            ? att.bytes as Uint8List
+                            : Uint8List.fromList(att.bytes),
+                        cacheWidth: 192,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) =>
+                            const Icon(Icons.broken_image_outlined),
+                        width: 64,
+                        height: 64,
+                        fit: BoxFit.cover,
+                      ),
                     ),
                   ),
                 )

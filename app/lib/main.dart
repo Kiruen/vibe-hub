@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'screens/home_screen.dart';
 import 'services/codex_client.dart';
+import 'services/eink_mode.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -140,9 +141,12 @@ class _CodexMobileAppState extends State<CodexMobileApp>
         useMaterial3: true,
         splashFactory: InkRipple.splashFactory,
       ),
-      builder: (context, child) => _UiScaleMediaQuery(
+      builder: (context, child) => EinkShell(
         client: _client,
-        child: child ?? const SizedBox.shrink(),
+        child: _UiScaleMediaQuery(
+          client: _client,
+          child: child ?? const SizedBox.shrink(),
+        ),
       ),
       home: HomeScreen(client: _client),
     );

@@ -14,6 +14,7 @@ import android.graphics.Bitmap
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import android.speech.RecognizerIntent
+import android.view.KeyEvent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -22,9 +23,12 @@ import java.util.Locale
 class MainActivity : FlutterActivity() {
     private var voice: JarvisVoice? = null
     private var floatingBallChannel: MethodChannel? = null
+    private var einkChannel: MethodChannel? = null
+    private var einkVolumePaging: Boolean = false
     private val VOICE_CHANNEL = "com.capable.vibe_hub/voice"
     private val APP_CHANNEL = "com.capable.vibe_hub/app"
     private val FLOATING_BALL_CHANNEL = "vibe/floating_ball"
+    private val EINK_CHANNEL = "vibe/eink"
     private val REQ_VOICE = 10912
     private val REQ_PHOTO_PERM = 10913
     private val REQ_JARVIS_PERM = 10914
@@ -120,6 +124,7 @@ class MainActivity : FlutterActivity() {
         captureResult = null
         FloatingBallService.onEvent = null
         floatingBallChannel = null
+        einkChannel = null
         voice?.close()
         mediaWorker.shutdown()
         super.onDestroy()
@@ -173,8 +178,30 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (einkVolumePaging &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            val dir = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) "up" else "down"
+            einkChannel?.invokeMethod("onVolumePage", dir)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val eChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, EINK_CHANNEL)
+        einkChannel = eChannel
+        eChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setEinkVolumePaging" -> {
+                    einkVolumePaging = call.arguments == true
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
         voice = JarvisVoice(this, flutterEngine.dartExecutor.binaryMessenger)
         val fbChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FLOATING_BALL_CHANNEL)
         floatingBallChannel = fbChannel

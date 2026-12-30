@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/attachment_drafts.dart';
+import '../services/eink_mode.dart';
 
 class PhotoThumb extends StatefulWidget {
   final int id;
@@ -36,13 +37,15 @@ class _PhotoThumbState extends State<PhotoThumb> {
         );
       }
       if (snap.hasData && snap.data != null) {
-        return Image.memory(
-          snap.data!,
-          fit: BoxFit.cover,
-          errorBuilder: (_, _, _) => const ColoredBox(
-            color: Color(0xff29292b),
-            child: Center(
-              child: Icon(Icons.broken_image_outlined, size: 18, color: Colors.white38),
+        return EinkPhotoGuard(
+          child: Image.memory(
+            snap.data!,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => const ColoredBox(
+              color: Color(0xff29292b),
+              child: Center(
+                child: Icon(Icons.broken_image_outlined, size: 18, color: Colors.white38),
+              ),
             ),
           ),
         );
