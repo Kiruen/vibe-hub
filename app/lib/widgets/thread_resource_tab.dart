@@ -108,6 +108,7 @@ class _ResourceState extends State<ThreadResourceTab> {
         filtered.add(r);
       }
     }
+    filtered.sort((a, b) => b.timestamp.compareTo(a.timestamp));
     return LayoutBuilder(
       builder: (context, box) => Column(
         children: [
@@ -121,7 +122,7 @@ class _ResourceState extends State<ThreadResourceTab> {
                 isDense: true,
                 filled: true,
                 fillColor: const Color(0xff202127),
-                hintText: '搜索名称、网址或路径',
+                hintText: '搜名称、地址或时间',
                 hintStyle: const TextStyle(color: Colors.white54),
                 prefixIcon: const Icon(
                   Icons.search,
@@ -263,13 +264,28 @@ class _ResourceState extends State<ThreadResourceTab> {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(color: Colors.white, fontSize: 14),
                   ),
-                  subtitle: Text(
-                    r.target.isEmpty || r.name == r.target
-                        ? r.type.label
-                        : r.target,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white60, fontSize: 12),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (r.target.isNotEmpty && r.name != r.target)
+                        Text(
+                          r.target,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white54,
+                            fontSize: 11,
+                          ),
+                        ),
+                      Text(
+                        r.timeLabel,
+                        style: const TextStyle(
+                          color: Color(0xffa6bad3),
+                          fontSize: 11.5,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
                   ),
                   onTap: () => widget.open(r),
                   trailing: Row(

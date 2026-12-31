@@ -7,6 +7,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 import '../services/codex_client.dart';
+import '../models/preview_path.dart';
 import '../services/eink_mode.dart';
 import 'attachment_widgets.dart';
 import 'codex_spinner.dart';
@@ -36,7 +37,7 @@ Future<void> showFilePreviewSheet({
       builder: (_, scrollController) => FilePreviewSheet(
         client: client,
         hostId: hostId,
-        path: path,
+        path: previewPath(path),
         label: label,
         scrollController: scrollController,
         onTapLink: onTapLink,
@@ -175,6 +176,7 @@ class _FilePreviewSheetState extends State<FilePreviewSheet> {
   @override
   void initState() {
     super.initState();
+    _kind = _inferKind(const {}, widget.path);
     _loadMeta();
   }
 
@@ -195,7 +197,12 @@ class _FilePreviewSheetState extends State<FilePreviewSheet> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _error = e.toString().replaceFirst('Exception: ', '');
+        final message = e.toString().replaceFirst('Exception: ', '');
+        _error = message.contains('无权访问')
+            ? '主机未授权此路径，请确认文件在已授权的工作区内'
+            : message.contains('ENOENT') || message.contains('文件不存在')
+                ? '文件已移动或删除，请回到原消息确认路径'
+                : message;
         _loading = false;
       });
     }
@@ -379,7 +386,7 @@ class _FilePreviewSheetState extends State<FilePreviewSheet> {
     }
     if (_error != null) {
       return Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,

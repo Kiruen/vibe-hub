@@ -2,9 +2,57 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/thread_resources.dart';
+import 'package:vibe_hub/models/preview_path.dart';
 import 'package:vibe_hub/widgets/thread_resource_tab.dart';
 
 void main() {
+  test('Windows aliases merge with exact latest time and source', () {
+    final now = DateTime(2026, 12, 31, 15, 30, 7).millisecondsSinceEpoch;
+    final index = ResourceIndex()
+      ..add(
+        r'C:\sample\clip one.mp4',
+        itemId: 'old',
+        createdAt: now ~/ 1000 - 1,
+      )
+      ..add(
+        'file:///C:/sample/clip%20one.mp4',
+        itemId: 'latest',
+        createdAt: now,
+      )
+      ..add('/C:/sample/clip%20one.mp4', createdAt: now ~/ 1000 - 2);
+    final r = index.entries.values.single;
+    expect(r.itemId, 'latest');
+    expect(r.name, 'clip one.mp4');
+    expect(r.target, 'C:/sample/clip one.mp4');
+    expect(r.timeLabel, '2026-12-31 15:30:07');
+    expect(r.matches('15:30'), isTrue);
+    expect(r.type, ResourceType.media);
+    final seconds = ResourceIndex()..add('/tmp/test', createdAt: now ~/ 1000);
+    expect(seconds.entries.values.single.timeLabel, r.timeLabel);
+  });
+  test('preview keeps web links intact and normalizes local links', () {
+    expect(previewPath('/C:/demo/video.mp4'), 'C:/demo/video.mp4');
+    expect(previewPath('file:///tmp/a%20b.txt#L22'), '/tmp/a b.txt');
+    expect(
+      previewPath('https://example.org/a%20b#L22'),
+      'https://example.org/a%20b#L22',
+    );
+    expect(previewPath('/tmp/100%.txt'), '/tmp/100%.txt');
+    expect(previewPath(r'C:\src\a.dart:11:3'), 'C:/src/a.dart');
+  });
+  test('PowerShell conversions are not files; true paths still work', () {
+    final index = ResourceIndex()
+      ..scan([
+        const ChatItem(
+          id: 'cmd',
+          kind: 'tool',
+          status: 'completed',
+          text:
+              r'[int]($img.Width * 0.22) [int]($img.Height * 0.08) [double](0.52) [int](42) [string]($img.Width) [guide](docs/readme.md) [clip](/C:/demo/a.mp4)',
+        ),
+      ]);
+    expect(index.entries.values.map((r) => r.name), ['guide', 'clip']);
+  });
   const item = ChatItem(
     id: 'new',
     kind: 'assistant',

@@ -1,4 +1,5 @@
 import 'codex_models.dart';
+import 'preview_path.dart';
 
 enum ResourceType {
   web('网址'),
@@ -21,16 +22,24 @@ class ThreadResource {
     this.itemId,
     this.before,
     this.attachment,
+    this.timestamp,
   );
   String name;
   final String target;
   final ResourceType type;
+  final int timestamp;
+  String get timeLabel => timestamp == 0
+      ? '时间未知'
+      : DateTime.fromMillisecondsSinceEpoch(
+          timestamp,
+        ).toString().substring(0, 19);
   final String itemId;
   final int? before;
   final ChatAttachment? attachment;
   final aliases = <String>{};
   bool matches(String q) =>
       q.isEmpty ||
+      timeLabel.contains(q) ||
       name.toLowerCase().contains(q) ||
       target.toLowerCase().contains(q) ||
       aliases.any((s) => s.toLowerCase().contains(q));
@@ -54,6 +63,27 @@ final _media = RegExp(
   r'\.(mp4|m4v|mov|webm|mkv|ogv|mp3|wav|ogg|m4a|flac|aac)$',
 );
 
+// PowerShell casts and array calls also use [label](expression).
+// Validate inferred Markdown only; explicit attachments and diffs are trusted sources.
+final _pathStart = RegExp(
+  r'^(?:[a-z]:[\\/]|/|\.{1,2}[\\/])',
+  caseSensitive: false,
+);
+final _relativeFile = RegExp(
+  r'\.[a-z][a-z0-9_-]{0,15}(?:[:#?].*)?$',
+  caseSensitive: false,
+);
+bool _isResourceLink(String value) {
+  final s = value.trim();
+  if (s.isEmpty || s.startsWith('#') || s.startsWith(r'$')) return false;
+  if (_scheme.hasMatch(s) || _pathStart.hasMatch(s)) return true;
+  if (RegExp(r'[\x00-\x1f*|<>]|\s[-+=/]\s').hasMatch(s)) return false;
+  return _relativeFile.hasMatch(s) ||
+      s.contains('/') ||
+      s.contains('\\') ||
+      const {'README', 'Dockerfile', 'LICENSE', 'Makefile'}.contains(s);
+}
+
 class ResourceIndex {
   final entries = <Object, ThreadResource>{};
   final _seen = <String>{};
@@ -62,11 +92,15 @@ class ResourceIndex {
     String target, {
     String name = '',
     String itemId = '',
+    int createdAt = 0,
     int? before,
     ChatAttachment? attachment,
     bool image = false,
   }) {
-    target = target.trim();
+    final raw = target.trim();
+    target = previewPath(raw);
+    final ms = createdAt < 100000000000 ? createdAt * 1000 : createdAt;
+    final timestamp = ms > 0 && ms < 253402300800000 ? ms : 0;
     if (target.startsWith('#')) return;
     target = target.replaceFirstMapped(
       RegExp(r'^(https?://|mailto:|www\.)', caseSensitive: false),
@@ -90,9 +124,15 @@ class ResourceIndex {
         }.contains(scheme)) {
       return;
     }
-    final Object key = inline ? attachment! : target;
+    final windows = RegExp(r'^[A-Za-z]:/').hasMatch(target);
+    final Object key = inline
+        ? attachment!
+        : windows
+        ? target.toLowerCase()
+        : target;
     final old = entries[key];
-    if (old != null) {
+    if (old != null && old.timestamp >= timestamp) {
+      if (raw != target) old.aliases.add(raw);
       if (name.isNotEmpty && name != old.name) {
         old.aliases.add(name);
         if (old.name == target) old.name = name;
@@ -114,14 +154,27 @@ class ResourceIndex {
       'http:' || 'https:' => ResourceType.web,
       _ => ResourceType.file,
     };
-    entries[key] = ThreadResource(
-      name.isEmpty ? target : name,
+    final basename = windows || target.startsWith('/')
+        ? target.split('/').last
+        : target;
+    final resource = ThreadResource(
+      name.isEmpty || name == raw
+          ? (basename.isEmpty ? target : basename)
+          : name,
       target,
       type,
       itemId,
       before,
       attachment,
+      timestamp,
     );
+    if (raw != target) resource.aliases.add(raw);
+    if (old != null) {
+      resource.aliases
+        ..addAll(old.aliases)
+        ..add(old.name);
+    }
+    entries[key] = resource;
   }
 
   void scan(List<ChatItem> items, {int? before}) {
@@ -136,6 +189,7 @@ class ResourceIndex {
         url,
         name: name,
         itemId: item.id,
+        createdAt: item.createdAt,
         before: before,
         attachment: attachment,
         image: image,
@@ -157,7 +211,8 @@ class ResourceIndex {
         ...item.annotations,
       ]) {
         for (final ref in _definitions.allMatches(text)) {
-          collect(ref[2] ?? ref[3]!, ref[1]!);
+          final value = ref[2] ?? ref[3]!;
+          if (_isResourceLink(value)) collect(value, ref[1]!);
         }
         for (final m in _links.allMatches(text)) {
           var url = m[2] ?? m[4] ?? m[0]!;
@@ -166,6 +221,7 @@ class ResourceIndex {
             if (url.startsWith('<') && url.endsWith('>')) {
               url = url.substring(1, url.length - 1);
             }
+            if (!_isResourceLink(url)) continue;
           } else if (m[4] == null) {
             url = url.replaceFirst(_end, '');
             var balance =
