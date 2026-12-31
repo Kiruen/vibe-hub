@@ -4,6 +4,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/app_updater.dart';
+import '../services/eink_mode.dart';
 import '../services/floating_ball_service.dart';
 import 'eink_desk_dashboard.dart';
 import '../widgets/host_backup_card.dart';
@@ -1592,7 +1593,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _settingsTab(String id, List<Widget> children) => ListView(
     key: PageStorageKey<String>('settings-$id'),
-    physics: const BouncingScrollPhysics(),
+    physics: EinkTheme.scrollPhysicsFor(context),
     keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
     padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
     children: children,
@@ -1739,7 +1740,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           c.setMode(m);
         },
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
+          duration: EinkTheme.animDurationFor(
+            context,
+            const Duration(milliseconds: 150),
+          ),
           padding: const EdgeInsets.symmetric(vertical: 9),
           decoration: BoxDecoration(
             color: selected ? const Color(0xFF34343B) : Colors.transparent,

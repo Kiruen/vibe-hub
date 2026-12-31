@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
+import '../services/eink_mode.dart';
 
 /// Compact centered summary pill: "5 个文件已更改 +230 -5"
 class ChangedFilesSummaryPill extends StatelessWidget {
@@ -361,7 +362,7 @@ class _DiffDetailScreenState extends State<DiffDetailScreen> {
                   )
                 : SelectionArea(
                     child: ListView.builder(
-                      physics: const BouncingScrollPhysics(),
+                      physics: EinkTheme.scrollPhysicsFor(context),
                       itemCount: lines.length,
                       itemBuilder: (_, idx) {
                         final line = lines[idx];

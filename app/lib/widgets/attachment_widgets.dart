@@ -533,7 +533,10 @@ class _AnnotationPillState extends State<AnnotationPill> {
         setState(() => _expanded = !_expanded);
       },
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
+        duration: EinkTheme.animDurationFor(
+          context,
+          const Duration(milliseconds: 160),
+        ),
         constraints: BoxConstraints(
           maxWidth: MediaQuery.of(context).size.width * 0.82,
         ),
@@ -745,7 +748,10 @@ class _InteractiveQuestionCardState extends State<InteractiveQuestionCard> {
                 });
               },
               child: AnimatedContainer(
-                duration: const Duration(milliseconds: 120),
+                duration: EinkTheme.animDurationFor(
+                  context,
+                  const Duration(milliseconds: 120),
+                ),
                 margin: const EdgeInsets.only(bottom: 7),
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 9),

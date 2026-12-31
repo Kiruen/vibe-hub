@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 import '../jarvis/controls.dart';
 import '../widgets/page_action_button.dart';
 
@@ -1522,7 +1523,10 @@ class _StatsScreenState extends State<StatsScreen> {
               setState(() => _granularity = item.$1);
             },
             child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
+              duration: EinkTheme.animDurationFor(
+                context,
+                const Duration(milliseconds: 160),
+              ),
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
                 color: active ? const Color(0xFF2DD4BF) : Colors.transparent,
@@ -2012,7 +2016,7 @@ class _InteractiveBarChartState extends State<_InteractiveBarChart> {
                 controller: _scrollController,
                 scrollDirection: Axis.horizontal,
                 reverse: true,
-                physics: const BouncingScrollPhysics(),
+                physics: EinkTheme.scrollPhysicsFor(context),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [

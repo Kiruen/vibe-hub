@@ -27,13 +27,88 @@ class EinkDeskDashboardScreen extends StatefulWidget {
     this.onShowAllThreads,
   });
 
+  /// Computes the delay until just past the next wall-clock minute boundary
+  /// so the `HH:mm` clock flips accurately with half the wakeups of a 30s poll.
+  @visibleForTesting
+  static Duration nextMinuteDelay(DateTime now) {
+    final msIntoMinute = now.second * 1000 + now.millisecond;
+    final remainingMs = 60000 - msIntoMinute + 120;
+    return Duration(milliseconds: remainingMs.clamp(120, 60120));
+  }
+
+  /// Compact signature covering only the client fields displayed on this
+  /// dashboard, preventing unrelated WebSocket updates from repainting E-ink.
+  @visibleForTesting
+  static String buildSignature(CodexClient c) {
+    final buf = StringBuffer()
+      ..write(c.einkDeskTimeoutMinutes)
+      ..write('|')
+      ..write(c.allThreads.length)
+      ..write('|');
+    final hosts = c.hosts.values.toList()
+      ..sort((a, b) => a.id.compareTo(b.id));
+    for (final h in hosts) {
+      buf
+        ..write(h.id)
+        ..write(':')
+        ..write(h.name)
+        ..write(':')
+        ..write(h.online ? 1 : 0)
+        ..write(':')
+        ..write(h.projects.length)
+        ..write(':')
+        ..write(c.transportForHost(h.id).index)
+        ..write(':');
+      final q = c.getCachedHostQuota(h.id);
+      if (q != null) {
+        final codex = q['codex'];
+        if (codex is Map) {
+          buf
+            ..write(codex['loggedIn'])
+            ..write(',')
+            ..write(codex['planType'])
+            ..write(',')
+            ..write(codex['primaryUsedPct'])
+            ..write(',')
+            ..write(codex['secondaryUsedPct']);
+        }
+        buf.write('/');
+        final agy = q['antigravity'];
+        if (agy is Map) {
+          buf
+            ..write(agy['loggedIn'])
+            ..write(',')
+            ..write(((agy['lines'] as List?) ?? const []).join('~'));
+        }
+      }
+      buf.write(';');
+    }
+    for (final t in c.allThreads) {
+      if (t.isArchived || !t.isActive) continue;
+      if (c.transportForHost(t.hostId) == ActiveTransport.disconnected) {
+        continue;
+      }
+      final alias = c.getThreadMeta(t.hostId, t.id).alias ?? t.title;
+      buf
+        ..write(t.hostId)
+        ..write('#')
+        ..write(t.id)
+        ..write('=')
+        ..write(alias)
+        ..write(';');
+    }
+    return buf.toString();
+  }
+
   @override
   State<EinkDeskDashboardScreen> createState() =>
       _EinkDeskDashboardScreenState();
 }
 
-class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
+class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen>
+    with WidgetsBindingObserver {
   static const List<int> _timeoutOptions = <int>[0, 2, 10, 30];
+  static const Duration _quotaRefreshInterval = Duration(seconds: 180);
   static final RegExp _quotaPctRe = RegExp(r'(\d+(?:\.\d+)?)%');
 
   Timer? _tickTimer;
@@ -43,6 +118,8 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
   int _batteryLevel = -1;
   bool _batteryCharging = false;
   bool _keepScreenOn = true;
+  bool _resumed = true;
+  String _lastClientSignature = '';
   DateTime? _sleepAt;
   EinkWeatherData? _weather;
   bool _weatherLoading = false;
@@ -50,23 +127,66 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final life = WidgetsBinding.instance.lifecycleState;
+    _resumed = life == null || life == AppLifecycleState.resumed;
+    _lastClientSignature =
+        EinkDeskDashboardScreen.buildSignature(widget.client);
     widget.client.addListener(_onClientChanged);
     _applyTimeoutPolicy(resetTimer: true);
-    _refreshBattery();
-    _loadAndRefreshWeather();
-    _refreshQuotasIfNeeded(force: false);
-    _tickTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (!mounted) return;
+    if (_resumed) {
+      _refreshBattery();
+      _loadAndRefreshWeather();
+      _refreshQuotasIfNeeded(force: false);
+      _scheduleNextMinuteTick();
+    } else {
+      unawaited(_loadCachedWeatherOnly());
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_resumed) return;
+      _resumed = true;
       final now = DateTime.now();
       setState(() => _now = now);
       _refreshBattery();
       _refreshWeatherIfNeeded(force: false);
       _refreshQuotasIfNeeded(force: false);
+      _scheduleNextMinuteTick();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _resumed = false;
+      _tickTimer?.cancel();
+      _tickTimer = null;
+    }
+  }
+
+  void _scheduleNextMinuteTick() {
+    _tickTimer?.cancel();
+    _tickTimer = null;
+    if (!mounted || !_resumed) return;
+    final delay = EinkDeskDashboardScreen.nextMinuteDelay(DateTime.now());
+    _tickTimer = Timer(delay, () {
+      if (!mounted || !_resumed) return;
+      final now = DateTime.now();
+      if (now.minute != _now.minute ||
+          now.hour != _now.hour ||
+          now.day != _now.day) {
+        setState(() => _now = now);
+      }
+      _refreshBattery();
+      _refreshWeatherIfNeeded(force: false);
+      _refreshQuotasIfNeeded(force: false);
+      _scheduleNextMinuteTick();
     });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _tickTimer?.cancel();
     _sleepTimer?.cancel();
     widget.client.removeListener(_onClientChanged);
@@ -81,6 +201,9 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
 
   void _onClientChanged() {
     if (!mounted) return;
+    final nextSig = EinkDeskDashboardScreen.buildSignature(widget.client);
+    if (nextSig == _lastClientSignature) return;
+    _lastClientSignature = nextSig;
     setState(() {});
   }
 
@@ -138,10 +261,11 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
   }
 
   void _refreshQuotasIfNeeded({required bool force}) {
+    if (!force && !_resumed) return;
     final now = DateTime.now();
     if (!force &&
         _lastQuotaRefresh != null &&
-        now.difference(_lastQuotaRefresh!).inSeconds < 90) {
+        now.difference(_lastQuotaRefresh!) < _quotaRefreshInterval) {
       return;
     }
     _lastQuotaRefresh = now;
@@ -168,17 +292,20 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
     _refreshQuotasIfNeeded(force: true);
   }
 
-  Future<void> _loadAndRefreshWeather() async {
+  Future<void> _loadCachedWeatherOnly() async {
     final cached = await EinkWeatherService.loadCached();
-    if (!mounted) return;
-    if (cached != null) {
-      setState(() => _weather = cached);
-    }
+    if (!mounted || cached == null) return;
+    setState(() => _weather = cached);
+  }
+
+  Future<void> _loadAndRefreshWeather() async {
+    await _loadCachedWeatherOnly();
+    if (!mounted || !_resumed) return;
     await _refreshWeatherIfNeeded(force: false);
   }
 
   Future<void> _refreshWeatherIfNeeded({required bool force}) async {
-    if (_weatherLoading) return;
+    if (_weatherLoading || (!force && !_resumed)) return;
     _weatherLoading = true;
     try {
       final data = await EinkWeatherService.fetchIfNeeded(force: force);
@@ -381,22 +508,24 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
 
                 const SizedBox(height: 12),
 
-                // Big crisp digital clock
-                Center(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => _openSystemAction('clock'),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      child: Text(
-                        '${_two(_now.hour)}:${_two(_now.minute)}',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 88,
-                          height: 1.0,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 2,
-                          fontFeatures: [FontFeature.tabularFigures()],
+                // Big crisp digital clock (isolated repaint boundary for E-ink)
+                RepaintBoundary(
+                  child: Center(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => _openSystemAction('clock'),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        child: Text(
+                          '${_two(_now.hour)}:${_two(_now.minute)}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 88,
+                            height: 1.0,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 2,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
                         ),
                       ),
                     ),
@@ -605,11 +734,13 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen> {
                 ),
                 const SizedBox(height: 8),
                 Expanded(
-                  child: ListView.separated(
-                    physics: const ClampingScrollPhysics(),
-                    itemCount: hosts.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 8),
-                    itemBuilder: (_, idx) => _buildHostCard(c, hosts[idx]),
+                  child: RepaintBoundary(
+                    child: ListView.separated(
+                      physics: const ClampingScrollPhysics(),
+                      itemCount: hosts.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      itemBuilder: (_, idx) => _buildHostCard(c, hosts[idx]),
+                    ),
                   ),
                 ),
 

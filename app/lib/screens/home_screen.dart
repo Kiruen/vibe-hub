@@ -1762,7 +1762,10 @@ class _HomeScreenState extends State<HomeScreen> {
         onTap();
       },
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 140),
+        duration: EinkTheme.animDurationFor(
+          context,
+          const Duration(milliseconds: 140),
+        ),
         padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
         decoration: BoxDecoration(
           color: selected ? const Color(0xFF28282D) : const Color(0xFF141417),
@@ -1802,8 +1805,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final isDesktop = MediaQuery.of(context).size.width >= 860;
       return ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        physics: const BouncingScrollPhysics(
-            parent: AlwaysScrollableScrollPhysics()),
+        physics: EinkTheme.scrollPhysicsFor(context, alwaysScrollable: true),
         padding: EdgeInsets.fromLTRB(16, 10, 16, bottomPadding),
         children: [
           Wrap(
@@ -1921,8 +1923,7 @@ class _HomeScreenState extends State<HomeScreen> {
           widget.client.hostList.where((h) => h.online).firstOrNull;
       return ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        physics: const BouncingScrollPhysics(
-            parent: AlwaysScrollableScrollPhysics()),
+        physics: EinkTheme.scrollPhysicsFor(context, alwaysScrollable: true),
         padding: EdgeInsets.fromLTRB(16, 10, 16, bottomPadding),
         children: [
           Wrap(
@@ -2768,127 +2769,173 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  IconButton(
-                    tooltip: '添加附件',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => _openDraftChat(initialAction: 'attach'),
-                    icon: const Icon(Icons.add_rounded, color: Colors.white, size: 20),
-                  ),
-                  IconButton(
-                    tooltip: '引用 @',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => _openDraftChat(initialAction: 'mention'),
-                    icon: const Icon(Icons.alternate_email_rounded,
-                        color: Color(0xFFD4D4D8), size: 17),
-                  ),
-                  SizedBox(
-                    width: 32,
-                    height: 36,
-                    child: NotebookMenu(
-                      client: widget.client,
-                      scope: const NoteScope.global(),
-                      readDraft: _notebookDraft,
-                      onRestore: _restoreNotebookDraft,
-                      onJump: _openThread,
-                      onJumpToAnchor: _openThreadAtAnchor,
-                      onChanged: _refreshDraftKeys,
-                    ),
-                  ),
-                  SizedBox(
-                    width: 32,
-                    height: 36,
-                    child: NotebookMenu(
-                      client: widget.client,
-                      scope: const NoteScope.global(kind: NoteKind.favorite),
-                      readDraft: _notebookDraft,
-                      onRestore: _restoreNotebookDraft,
-                      onJump: _openThread,
-                      onJumpToAnchor: _openThreadAtAnchor,
-                      onChanged: _refreshDraftKeys,
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '定时任务',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () {
-                      final ref = _draftTarget;
-                      final hostId = ref?.hostId ?? widget.client.defaultHostId;
-                      if (hostId == null) {
-                        _openConnectionSheet();
-                        return;
-                      }
-                      showAutomationRulesSheet(
-                        context: context,
-                        client: widget.client,
-                        hostId: hostId,
-                        scope: 'global',
-                        cwd: ref?.project.path ?? '',
-                        initialDraftText: '',
-                      );
-                    },
-                    icon: const Icon(
-                      Icons.schedule_send_rounded,
-                      color: Color(0xFF65DCBA),
-                      size: 16.5,
-                    ),
-                  ),
-                  const Spacer(),
-                  IconButton(
-                    tooltip: '选择项目',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _pickProjectForNewThread,
-                    icon: Icon(
-                      Icons.folder_outlined,
-                      color: selectedRef != null
-                          ? const Color(0xFF60A5FA)
-                          : const Color(0xFFA1A1AA),
-                      size: 17,
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '模型与参数',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => _openDraftChat(initialAction: 'model'),
-                    icon: const Icon(Icons.tune_rounded,
-                        color: Color(0xFFA1A1AA), size: 17),
-                  ),
-                  IconButton(
-                    tooltip: '语音输入',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => _openDraftChat(initialAction: 'voice'),
-                    icon: const Icon(Icons.mic_none_rounded,
-                        color: Color(0xFFA1A1AA), size: 18),
-                  ),
-                  IconButton(
-                    tooltip: '连接状态',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _openConnectionSheet,
-                    icon: Icon(
-                      widget.client.transport == ActiveTransport.direct
-                          ? Icons.bolt_rounded
-                          : Icons.cloud_outlined,
-                      color: _transportDotColor(),
-                      size: 18,
-                    ),
-                  ),
-                ],
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  // On narrow displays (e.g. 360dp / 720px phones where inner width
+                  // is ~310dp), Material 3 IconButton defaults push the last icon
+                  // past the border. Clamp button widths proportionally when tight.
+                  final compact = constraints.maxWidth < 340;
+                  final iconW = compact
+                      ? (constraints.maxWidth / 9.4).clamp(28.0, 32.0)
+                      : 36.0;
+                  final leftW = compact ? iconW : 32.0;
+                  final btnStyle = compact
+                      ? IconButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          minimumSize: Size(iconW, 36),
+                          maximumSize: Size(iconW, 36),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        )
+                      : null;
+                  final leftBtnStyle = compact
+                      ? IconButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          minimumSize: Size(leftW, 36),
+                          maximumSize: Size(leftW, 36),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        )
+                      : null;
+                  final iconBox = compact
+                      ? BoxConstraints.tightFor(width: iconW, height: 36)
+                      : const BoxConstraints(minWidth: 36, minHeight: 36);
+                  final leftBox = compact
+                      ? BoxConstraints.tightFor(width: leftW, height: 36)
+                      : const BoxConstraints(minWidth: 32, minHeight: 36);
+
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      IconButton(
+                        tooltip: '添加附件',
+                        style: leftBtnStyle,
+                        padding: EdgeInsets.zero,
+                        constraints: leftBox,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => _openDraftChat(initialAction: 'attach'),
+                        icon: const Icon(Icons.add_rounded,
+                            color: Colors.white, size: 20),
+                      ),
+                      IconButton(
+                        tooltip: '引用 @',
+                        style: leftBtnStyle,
+                        padding: EdgeInsets.zero,
+                        constraints: leftBox,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () =>
+                            _openDraftChat(initialAction: 'mention'),
+                        icon: const Icon(Icons.alternate_email_rounded,
+                            color: Color(0xFFD4D4D8), size: 17),
+                      ),
+                      SizedBox(
+                        width: leftW,
+                        height: 36,
+                        child: NotebookMenu(
+                          client: widget.client,
+                          scope: const NoteScope.global(),
+                          readDraft: _notebookDraft,
+                          onRestore: _restoreNotebookDraft,
+                          onJump: _openThread,
+                          onJumpToAnchor: _openThreadAtAnchor,
+                          onChanged: _refreshDraftKeys,
+                        ),
+                      ),
+                      SizedBox(
+                        width: leftW,
+                        height: 36,
+                        child: NotebookMenu(
+                          client: widget.client,
+                          scope:
+                              const NoteScope.global(kind: NoteKind.favorite),
+                          readDraft: _notebookDraft,
+                          onRestore: _restoreNotebookDraft,
+                          onJump: _openThread,
+                          onJumpToAnchor: _openThreadAtAnchor,
+                          onChanged: _refreshDraftKeys,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '定时任务',
+                        style: btnStyle,
+                        padding: EdgeInsets.zero,
+                        constraints: iconBox,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () {
+                          final ref = _draftTarget;
+                          final hostId =
+                              ref?.hostId ?? widget.client.defaultHostId;
+                          if (hostId == null) {
+                            _openConnectionSheet();
+                            return;
+                          }
+                          showAutomationRulesSheet(
+                            context: context,
+                            client: widget.client,
+                            hostId: hostId,
+                            scope: 'global',
+                            cwd: ref?.project.path ?? '',
+                            initialDraftText: '',
+                          );
+                        },
+                        icon: const Icon(
+                          Icons.schedule_send_rounded,
+                          color: Color(0xFF65DCBA),
+                          size: 16.5,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        tooltip: '选择项目',
+                        style: btnStyle,
+                        padding: EdgeInsets.zero,
+                        constraints: iconBox,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _pickProjectForNewThread,
+                        icon: Icon(
+                          Icons.folder_outlined,
+                          color: selectedRef != null
+                              ? const Color(0xFF60A5FA)
+                              : const Color(0xFFA1A1AA),
+                          size: 17,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '模型与参数',
+                        style: btnStyle,
+                        padding: EdgeInsets.zero,
+                        constraints: iconBox,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => _openDraftChat(initialAction: 'model'),
+                        icon: const Icon(Icons.tune_rounded,
+                            color: Color(0xFFA1A1AA), size: 17),
+                      ),
+                      IconButton(
+                        tooltip: '语音输入',
+                        style: btnStyle,
+                        padding: EdgeInsets.zero,
+                        constraints: iconBox,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => _openDraftChat(initialAction: 'voice'),
+                        icon: const Icon(Icons.mic_none_rounded,
+                            color: Color(0xFFA1A1AA), size: 18),
+                      ),
+                      IconButton(
+                        tooltip: '连接状态',
+                        style: btnStyle,
+                        padding: EdgeInsets.zero,
+                        constraints: iconBox,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _openConnectionSheet,
+                        icon: Icon(
+                          widget.client.transport == ActiveTransport.direct
+                              ? Icons.bolt_rounded
+                              : Icons.cloud_outlined,
+                          color: _transportDotColor(),
+                          size: 18,
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
             ],
           ),

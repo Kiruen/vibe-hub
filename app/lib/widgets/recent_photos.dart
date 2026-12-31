@@ -64,25 +64,45 @@ class ScreenshotSuggestion extends StatefulWidget {
 
 class _ScreenshotSuggestionState extends State<ScreenshotSuggestion>
     with WidgetsBindingObserver {
+  static const Duration _normalPollInterval = Duration(seconds: 3);
+  static const Duration _einkPollInterval = Duration(seconds: 15);
   Timer? timer;
   Map? current;
   static int? dismissed;
   bool busy = false;
+  bool _isEink = false;
   @override
   void initState() {
     super.initState();
     if (Platform.isAndroid) {
       WidgetsBinding.instance.addObserver(this);
       if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          _startPolling();
+          unawaited(refresh());
+        });
+      }
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextEink = EinkScope.isEnabled(context);
+    if (nextEink != _isEink) {
+      _isEink = nextEink;
+      if (timer?.isActive == true) {
+        _stopPolling();
         _startPolling();
-        WidgetsBinding.instance.addPostFrameCallback((_) => refresh());
       }
     }
   }
 
   void _startPolling() {
     if (timer?.isActive == true) return;
-    timer = Timer.periodic(const Duration(seconds: 3), (_) => refresh());
+    final interval = _isEink ? _einkPollInterval : _normalPollInterval;
+    timer = Timer.periodic(interval, (_) => refresh());
   }
 
   void _stopPolling() {

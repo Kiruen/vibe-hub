@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../screens/settings_screen.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 
 class ConnectionSheet extends StatefulWidget {
   final CodexClient client;
@@ -828,7 +829,10 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
           c.setMode(m);
         },
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
+          duration: EinkTheme.animDurationFor(
+            context,
+            const Duration(milliseconds: 160),
+          ),
           padding: const EdgeInsets.symmetric(vertical: 10),
           decoration: BoxDecoration(
             color: selected ? const Color(0xFF343438) : Colors.transparent,

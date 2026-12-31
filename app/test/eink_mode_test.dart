@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vibe_hub/screens/eink_desk_dashboard.dart';
 import 'package:vibe_hub/services/codex_client.dart';
 import 'package:vibe_hub/services/eink_mode.dart';
 
@@ -291,6 +292,154 @@ void main() {
       expect(ctrl.offset, 0.0);
 
       ctrl.dispose();
+      client.dispose();
+    });
+  });
+
+  group('EinkTheme scroll & animation helpers', () {
+    testWidgets('returns normal physics and durations when einkMode=false',
+        (tester) async {
+      final client = CodexClient();
+      ScrollPhysics? physics;
+      ScrollPhysics? alwaysPhysics;
+      Duration? dur;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: EinkShell(
+            client: client,
+            child: Builder(
+              builder: (context) {
+                physics = EinkTheme.scrollPhysicsFor(context);
+                alwaysPhysics = EinkTheme.scrollPhysicsFor(
+                  context,
+                  alwaysScrollable: true,
+                );
+                dur = EinkTheme.animDurationFor(
+                  context,
+                  const Duration(milliseconds: 160),
+                );
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+
+      expect(physics, isA<BouncingScrollPhysics>());
+      expect(alwaysPhysics, isA<BouncingScrollPhysics>());
+      expect(alwaysPhysics?.parent, isA<AlwaysScrollableScrollPhysics>());
+      expect(dur, const Duration(milliseconds: 160));
+      client.dispose();
+    });
+
+    testWidgets('returns clamping physics and zero duration when einkMode=true',
+        (tester) async {
+      final client = CodexClient();
+      await client.setEinkMode(true);
+      ScrollPhysics? physics;
+      ScrollPhysics? alwaysPhysics;
+      Duration? dur;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: EinkShell(
+            client: client,
+            child: Builder(
+              builder: (context) {
+                physics = EinkTheme.scrollPhysicsFor(context);
+                alwaysPhysics = EinkTheme.scrollPhysicsFor(
+                  context,
+                  alwaysScrollable: true,
+                );
+                dur = EinkTheme.animDurationFor(
+                  context,
+                  const Duration(milliseconds: 160),
+                );
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+
+      expect(physics, isA<ClampingScrollPhysics>());
+      expect(alwaysPhysics, isA<ClampingScrollPhysics>());
+      expect(alwaysPhysics?.parent, isA<AlwaysScrollableScrollPhysics>());
+      expect(dur, Duration.zero);
+      client.dispose();
+    });
+  });
+
+  group('EinkDeskDashboardScreen power efficiency helpers', () {
+    test('nextMinuteDelay aligns cleanly just past the next minute boundary',
+        () {
+      expect(
+        EinkDeskDashboardScreen.nextMinuteDelay(DateTime(2026, 12, 31, 15, 0, 0)),
+        const Duration(milliseconds: 60120),
+      );
+      expect(
+        EinkDeskDashboardScreen.nextMinuteDelay(
+          DateTime(2026, 12, 31, 15, 0, 30, 500),
+        ),
+        const Duration(milliseconds: 29620),
+      );
+      expect(
+        EinkDeskDashboardScreen.nextMinuteDelay(
+          DateTime(2026, 12, 31, 15, 0, 59, 990),
+        ),
+        const Duration(milliseconds: 130),
+      );
+    });
+
+    test('buildSignature stays stable across unrelated state and changes on timeout',
+        () async {
+      final client = CodexClient();
+      final sig1 = EinkDeskDashboardScreen.buildSignature(client);
+      final sig2 = EinkDeskDashboardScreen.buildSignature(client);
+      expect(sig2, sig1);
+
+      await client.setEinkDeskTimeoutMinutes(10);
+      final sig3 = EinkDeskDashboardScreen.buildSignature(client);
+      expect(sig3, isNot(sig1));
+      client.dispose();
+    });
+
+    testWidgets('pauses battery polling while paused and resumes cleanly',
+        (tester) async {
+      var batteryCalls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('vibe/eink'),
+        (call) async {
+          if (call.method == 'getBatteryInfo') {
+            batteryCalls++;
+            return <String, Object>{'level': 88, 'charging': false};
+          }
+          return null;
+        },
+      );
+
+      final client = CodexClient();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: EinkDeskDashboardScreen(client: client),
+        ),
+      );
+      await tester.pump();
+      expect(batteryCalls, 1);
+
+      // Simulate screen off / backgrounding: advancing 5 minutes should NOT poll battery.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(minutes: 5));
+      expect(batteryCalls, 1);
+
+      // Resuming should immediately sync battery once and resume minute ticks.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(batteryCalls, 2);
+
+      // Reset lifecycle state cleanly for subsequent tests.
       client.dispose();
     });
   });

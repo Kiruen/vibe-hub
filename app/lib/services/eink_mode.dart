@@ -93,6 +93,23 @@ class EinkTheme {
     systemNavigationBarIconBrightness: Brightness.light,
   );
 
+  static ScrollPhysics scrollPhysicsFor(
+    BuildContext context, {
+    bool alwaysScrollable = false,
+  }) {
+    if (EinkScope.isEnabled(context)) {
+      return alwaysScrollable
+          ? const ClampingScrollPhysics(parent: AlwaysScrollableScrollPhysics())
+          : const ClampingScrollPhysics();
+    }
+    return alwaysScrollable
+        ? const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics())
+        : const BouncingScrollPhysics();
+  }
+
+  static Duration animDurationFor(BuildContext context, Duration normal) =>
+      EinkScope.isEnabled(context) ? Duration.zero : normal;
+
   static void applySystemOverlay({required bool einkMode}) {
     SystemChrome.setEnabledSystemUIMode(
       SystemUiMode.manual,
