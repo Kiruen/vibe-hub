@@ -45,6 +45,9 @@ class _Group {
   final String? hostId;
   final String? subtitle;
   final HostProjectRef? project;
+  final List<String> aiPath;
+  final bool hasAiChildren;
+  final int depth;
 
   const _Group(
     this.id,
@@ -53,6 +56,9 @@ class _Group {
     this.hostId,
     this.subtitle,
     this.project,
+    this.aiPath = const [],
+    this.hasAiChildren = false,
+    this.depth = 0,
   });
 }
 
@@ -71,6 +77,9 @@ class HomeThreadSection {
   String? get hostId => _group.hostId;
   String? get subtitle => _group.subtitle;
   HostProjectRef? get projectRef => _group.project;
+  List<String> get aiPath => _group.aiPath;
+  bool get hasAiChildren => _group.hasAiChildren;
+  int get depth => _group.depth;
 }
 
 int _millis(int timestamp) =>
@@ -90,6 +99,7 @@ List<HomeThreadSection> buildHomeThreadSections(
   required DateTime now,
   HomeGroupShortcut? shortcut,
   ActiveThreadRuns? activeRuns,
+  List<String> aiPath = const [],
   Set<String> favoriteKeys = const {},
   Set<String> draftKeys = const {},
   Set<String> noteKeys = const {},
@@ -172,11 +182,33 @@ List<HomeThreadSection> buildHomeThreadSections(
   // Apply shortcuts before expanding memberships so the overview counts each thread once.
   // Buckets are exclusive within each group. Persist their enum names, not indices.
   // Keep ids stable across renames. Time and project retain old collapse keys.
+  // Precompute which AI tree nodes have descendant children at each prefix.
+  final aiChildrenByParent = <String, Set<String>>{};
+  if (dimension == HomeDimension.ai) {
+    for (final row in ordered) {
+      final segs = aiCategorySegments(row.meta.aiCategory);
+      for (var i = 0; i < segs.length - 1; i++) {
+        final parentKey = aiCategoryPathKey(segs.sublist(0, i + 1));
+        aiChildrenByParent
+            .putIfAbsent(parentKey, () => <String>{})
+            .add(segs[i + 1].toLowerCase());
+      }
+    }
+  }
+
   for (final row in ordered) {
     final thread = row.thread;
     final meta = row.meta;
     final unread = client.isThreadUnread(thread);
     final localKey = '${thread.hostId}_${thread.id}';
+
+    // Strict tree invariant: when drilled into an AI category node, only
+    // descendants of `aiPath` are eligible to appear.
+    if (dimension == HomeDimension.ai &&
+        aiPath.isNotEmpty &&
+        !isAiCategoryDescendant(meta.aiCategory, aiPath)) {
+      continue;
+    }
 
     void add(String key, _Group group) {
       final section = byKey.putIfAbsent(
@@ -193,7 +225,15 @@ List<HomeThreadSection> buildHomeThreadSections(
     }
 
     if (shortcut == HomeGroupShortcut.overview) {
-      add(shortcutKey!, const _Group('overview', '全部', order: -1));
+      add(
+        shortcutKey!,
+        _Group(
+          'overview',
+          aiPath.isEmpty ? '全部' : '${aiPath.last} · 全部',
+          order: -1,
+          aiPath: aiPath,
+        ),
+      );
     } else if (shortcut == HomeGroupShortcut.pinned && row.pinned) {
       add(shortcutKey!, const _Group('pinned', '置顶', order: -1));
     }
@@ -216,12 +256,47 @@ List<HomeThreadSection> buildHomeThreadSections(
                 for (final tag in meta.tags.toSet())
                   _Group('tag:$tag', formatTagLabel(tag)),
               ],
-      HomeDimension.ai => [
-        if (normalizeAiCategory(meta.aiCategory) case final category?)
-          _Group('category:${category.toLowerCase()}', category)
-        else
-          const _Group('none', '待分类'),
-      ],
+      HomeDimension.ai => () {
+        final segs = aiCategorySegments(meta.aiCategory);
+        if (segs.isEmpty) {
+          return const [_Group('none', '待分类', order: 2)];
+        }
+        if (shortcut == HomeGroupShortcut.overview) {
+          if (segs.length > aiPath.length) {
+            final childPath = segs.sublist(0, aiPath.length + 1);
+            final childKey = aiCategoryPathKey(childPath);
+            final hasChildren = aiChildrenByParent[childKey]?.isNotEmpty ?? false;
+            return [
+              _Group(
+                'category:$childKey',
+                childPath.last,
+                aiPath: childPath,
+                hasAiChildren: hasChildren,
+                depth: aiPath.length,
+              ),
+            ];
+          }
+          return [
+            _Group(
+              'direct:${aiCategoryPathKey(aiPath)}',
+              '当前层级',
+              order: 1,
+              aiPath: aiPath,
+              depth: aiPath.length,
+            ),
+          ];
+        }
+        final fullKey = aiCategoryPathKey(segs);
+        return [
+          _Group(
+            'category:$fullKey',
+            segs.last,
+            aiPath: segs,
+            hasAiChildren: aiChildrenByParent[fullKey]?.isNotEmpty ?? false,
+            depth: segs.length - 1,
+          ),
+        ];
+      }(),
       HomeDimension.host => [
         _Group(thread.hostId, client.hostShortLabel(thread.hostId)),
       ],
@@ -280,6 +355,12 @@ List<HomeThreadSection> buildHomeThreadSections(
   return byKey.values.toList()..sort((a, b) {
     final order = a._group.order.compareTo(b._group.order);
     if (order != 0) return order;
+    // In vertical AI mode, sort by tree path so children stay directly under ancestors.
+    if (dimension == HomeDimension.ai && shortcut != HomeGroupShortcut.overview) {
+      final pathCmp = aiCategoryPathKey(a.aiPath)
+          .compareTo(aiCategoryPathKey(b.aiPath));
+      if (pathCmp != 0) return pathCmp;
+    }
     final recent = b._latestUpdate!.compareTo(a._latestUpdate!);
     return recent == 0 ? a.key.compareTo(b.key) : recent;
   });

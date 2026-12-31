@@ -1047,11 +1047,11 @@ void main() {
       );
       expect(done, 6);
       expect(calls, hasLength(2));
-      expect(client.getThreadMeta('host', capclip.id).aiCategory, 'Capclip生态');
-      expect(client.getThreadMeta('host', capableApp.id).aiCategory, 'Capclip生态');
+      expect(client.getThreadMeta('host', capclip.id).aiCategory, 'Capable/Capclip生态');
+      expect(client.getThreadMeta('host', capableApp.id).aiCategory, 'Capable/Capclip生态');
       expect(client.getThreadMeta('host', radar.id).aiCategory, 'tg-signal-radar');
       expect(client.getThreadMeta('host', wrapped.id).aiCategory, 'tg-signal-radar');
-      expect(client.getThreadMeta('host', ambiguousRoot.id).aiCategory, 'tg-signal-radar');
+      expect(client.getThreadMeta('host', ambiguousRoot.id).aiCategory, 'Capable/tg-signal-radar');
       expect(client.getThreadMeta('host', capableWeb.id).aiCategory, 'Capable/portal');
       expect(client.getThreadMeta('host', otherWeb.id).aiCategory, 'OtherProj/portal');
     },
@@ -1091,8 +1091,114 @@ void main() {
       isCancelled: () => false,
       onProgress: (_) {},
     );
-    expect(client.getThreadMeta('host', a.id).aiCategory, 'Capclip');
-    expect(client.getThreadMeta('host', b.id).aiCategory, 'Cap-able');
-    expect(client.getThreadMeta('host', c.id).aiCategory, 'tg-signal-radar');
+    expect(client.getThreadMeta('host', a.id).aiCategory, 'Capable/Capclip');
+    expect(client.getThreadMeta('host', b.id).aiCategory, 'Capable/Cap-able');
+    expect(client.getThreadMeta('host', c.id).aiCategory, 'Capable/tg-signal-radar');
   });
+
+  test(
+    'extended Windows paths, oversized root splitting, and tree drill-down work generically',
+    () async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      client.hosts['host'] = CodexHost(
+        id: 'host',
+        name: '主机 1',
+        online: true,
+        projects: const [],
+        threads: {},
+      );
+
+      // Extended-length Windows path prefix + ChatGPT folder + scratch date dir.
+      final study = thread('study', now).copyWith(
+        cwd: r'\\?\c:\users\39237\documents\chatgpt\学习',
+      );
+      expect(resolveThreadProjectScope(client, study).parentLabel, '学习');
+      final scratch = thread('scratch', now).copyWith(
+        cwd: r'\\?\c:\users\39237\documents\codex\2026-07-25\new-chat',
+      );
+      expect(resolveThreadProjectScope(client, scratch).isScoped, isFalse);
+
+      // Generic oversized project (30 root threads -> must split into a strict tree).
+      final items = List.generate(
+        30,
+        (i) => thread('task-$i', now).copyWith(
+          cwd: r'\\?\C:\Projects\AlphaLab',
+          title: i == 0
+              ? '# Files mentioned by the user:\n## codex-clipboard-abc.png\n修复渲染BUG'
+              : (i < 15 ? '前端模块任务 $i' : '后端接口任务 $i'),
+        ),
+      );
+      client.hosts['host']!.threads.addAll({for (final t in items) t.id: t});
+      // Simulate an old flat auto-category + one manual move that must survive.
+      client.setThreadAiCategory(items[0], 'AlphaLab', manual: false);
+      client.setThreadAiCategory(items[1], '手工夹', manual: true);
+
+      final gateway = Gateway()
+        ..base = 'https://gateway.test/v1'
+        ..proxyBase = 'https://gateway.test/v1'
+        ..model = 'test'
+        ..proxy = (_, body) async {
+          final input =
+              jsonDecode((body['messages'] as List).last['content'] as String)
+                  as Map;
+          if (input.containsKey('sampleTitles')) {
+            expect(input['parentNode'], 'AlphaLab');
+            expect(
+              (input['sampleTitles'] as List).join(' '),
+              isNot(contains('codex-clipboard-abc')),
+            );
+            return _aiReply('{"categories":["前端","后端"]}');
+          }
+          return _aiReply(jsonEncode({
+            for (final entry in input.entries)
+              entry.key: entry.value.toString().contains('前端') ? '前端' : '后端',
+          }));
+        };
+
+      final targets = items
+          .where((t) => !client.getThreadMeta('host', t.id).aiCategoryManual)
+          .toList();
+      await classifyHomeThreads(
+        client: client,
+        gateway: gateway,
+        threads: targets,
+        reclassifyAuto: true,
+        isCancelled: () => false,
+        onProgress: (_) {},
+      );
+      // Manual category preserved untouched.
+      expect(client.getThreadMeta('host', items[1].id).aiCategory, '手工夹');
+      // All auto-classified items are strict descendants of AlphaLab/.
+      for (final t in targets) {
+        final cat = client.getThreadMeta('host', t.id).aiCategory;
+        expect(cat, isNotNull);
+        expect(isAiCategoryDescendant(cat, const ['AlphaLab']), isTrue, reason: cat);
+      }
+
+      // Horizontal tree drill-down shows descendants strictly under the chosen node.
+      final rootSections = buildHomeThreadSections(
+        items,
+        dimension: HomeDimension.ai,
+        client: client,
+        now: now,
+        shortcut: HomeGroupShortcut.overview,
+      );
+      final alphaRoot = rootSections.firstWhere((s) => s.title == 'AlphaLab');
+      expect(alphaRoot.hasAiChildren, isTrue);
+      expect(alphaRoot.threads, hasLength(29));
+
+      final childSections = buildHomeThreadSections(
+        items,
+        dimension: HomeDimension.ai,
+        client: client,
+        now: now,
+        shortcut: HomeGroupShortcut.overview,
+        aiPath: alphaRoot.aiPath,
+      );
+      expect(childSections.any((s) => s.title == '前端'), isTrue);
+      expect(childSections.any((s) => s.title == '后端'), isTrue);
+      expect(childSections.any((s) => s.title == '手工夹'), isFalse);
+    },
+  );
 }

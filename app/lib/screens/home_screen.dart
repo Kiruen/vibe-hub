@@ -73,6 +73,7 @@ class _HomeScreenState extends State<HomeScreen> {
   static const _groupViewPrefsKey = 'home_group_view_v2';
   final Set<String> _collapsedSections = {};
   final Map<String, bool> _bucketVisibility = {};
+  List<String> _aiDrillPath = const [];
   final Map<HomeDimension, GlobalKey> _dimensionTabKeys = {
     for (final dimension in HomeDimension.values) dimension: GlobalKey(),
   };
@@ -167,6 +168,10 @@ class _HomeScreenState extends State<HomeScreen> {
             if (key is String && visible is bool) _bucketVisibility[key] = visible;
           }
         }
+        final drill = state['aiDrillPath'];
+        if (drill is List) {
+          _aiDrillPath = drill.whereType<String>().where((s) => s.isNotEmpty).toList();
+        }
       });
       _scrollDimensionIntoView(_dimension);
     } catch (_) {}
@@ -180,6 +185,7 @@ class _HomeScreenState extends State<HomeScreen> {
       'selected': {for (final entry in _selectedGroups.entries) entry.key.name: entry.value},
       'collapsed': _collapsedSections.toList()..sort(),
       'bucketVisibility': _bucketVisibility,
+      'aiDrillPath': _aiDrillPath,
     });
     unawaited(() async {
       try {
@@ -919,7 +925,10 @@ class _HomeScreenState extends State<HomeScreen> {
         final threads = _filteredThreads(source: all, activeRuns: activeRuns);
         final grouped = !_onlyChatGpt && !_onlyGemini;
         final horizontal = _horizontalGroups ?? true;
-        final sections = grouped
+        final activeAiPath = (_dimension == HomeDimension.ai && horizontal)
+            ? _aiDrillPath
+            : const <String>[];
+        var sections = grouped
             ? buildHomeThreadSections(
                 threads,
                 dimension: _dimension,
@@ -927,11 +936,26 @@ class _HomeScreenState extends State<HomeScreen> {
                 now: DateTime.now(),
                 shortcut: horizontal ? HomeGroupShortcut.overview : HomeGroupShortcut.pinned,
                 activeRuns: activeRuns,
+                aiPath: activeAiPath,
                 favoriteKeys: _favThreadKeys,
                 draftKeys: _draftThreadKeys,
                 noteKeys: _noteThreadKeys,
               )
             : const <HomeThreadSection>[];
+        // If a drilled AI folder has no matching threads, fall back to root.
+        if (activeAiPath.isNotEmpty && sections.isEmpty) {
+          sections = buildHomeThreadSections(
+            threads,
+            dimension: _dimension,
+            client: widget.client,
+            now: DateTime.now(),
+            shortcut: HomeGroupShortcut.overview,
+            activeRuns: activeRuns,
+            favoriteKeys: _favThreadKeys,
+            draftKeys: _draftThreadKeys,
+            noteKeys: _noteThreadKeys,
+          );
+        }
         final selected = sections
                 .where((section) => section.key == _selectedGroups[_dimension])
                 .firstOrNull ??
@@ -1919,14 +1943,18 @@ class _HomeScreenState extends State<HomeScreen> {
       final meta = client.getThreadMeta(thread.hostId, thread.id);
       return meta.aiCategory == null && !meta.aiCategoryManual;
     }).toList();
-    if (pending.isEmpty) {
+    final autoCount = threads.where((thread) {
+      final meta = client.getThreadMeta(thread.hostId, thread.id);
+      return !meta.aiCategoryManual;
+    }).length;
+    if (pending.isEmpty && autoCount == 0) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('全部已同步会话均已处理')),
+        const SnackBar(content: Text('全部已同步会话均为手动分类')),
       );
       return;
     }
     final alreadyClassified = threads.length - pending.length;
-    final confirmed = await showDialog<bool>(
+    final mode = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('智能分类'),
@@ -1937,9 +1965,8 @@ class _HomeScreenState extends State<HomeScreen> {
             Text('全部 ${threads.length} 个会话 · 待分类 ${pending.length} 个'),
             const SizedBox(height: 8),
             const Text(
-              '优先按项目、子项目和分支继承等元数据自动归类，'
-              '再由 AI 辅助判断同项目下的子项目关联及待定会话（不跨项目合并）。'
-              '待分类会话的元数据与摘要将发送给已配置的 AI。已有分类会保留。',
+              '采用树形结构（项目/子项目/细分类），超大节点自动递归拆分。'
+              '「重分自动类目」会重新拆分旧的粗分类，同时保留全部手动分类。',
             ),
           ],
         ),
@@ -1948,20 +1975,37 @@ class _HomeScreenState extends State<HomeScreen> {
             onPressed: () => Navigator.pop(context),
             child: const Text('取消'),
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('开始分类'),
-          ),
+          if (autoCount > 0 && pending.length < autoCount)
+            TextButton(
+              onPressed: () => Navigator.pop(context, 'reclassify'),
+              child: const Text('重分自动类目'),
+            ),
+          if (pending.isNotEmpty)
+            FilledButton(
+              onPressed: () => Navigator.pop(context, 'pending'),
+              child: const Text('开始分类'),
+            ),
         ],
       ),
     );
-    if (!mounted || confirmed != true || _classification?.busy == true) return;
+    if (!mounted || mode == null || _classification?.busy == true) return;
+    final reclassifyAuto = mode == 'reclassify';
+    final targets = reclassifyAuto
+        ? threads
+            .where((t) => !client.getThreadMeta(t.hostId, t.id).aiCategoryManual)
+            .toList()
+        : pending;
     final run = AiClassificationRun(
       total: threads.length,
-      alreadyClassified: alreadyClassified,
+      alreadyClassified: reclassifyAuto
+          ? threads.length - targets.length
+          : alreadyClassified,
     );
     final previous = _classification;
-    setState(() => _classification = run);
+    setState(() {
+      _classification = run;
+      if (reclassifyAuto) _aiDrillPath = const [];
+    });
     previous?.dispose();
     run.addListener(() {
       if (mounted) setState(() {});
@@ -1969,7 +2013,8 @@ class _HomeScreenState extends State<HomeScreen> {
     _showClassificationDetails(run);
     await run.start(
       client: client,
-      threads: pending,
+      threads: targets,
+      reclassifyAuto: reclassifyAuto,
       openGateway: () async {
         final session = JarvisSession.of(client);
         await session.loadGatewaySettings();
@@ -2138,12 +2183,44 @@ class _HomeScreenState extends State<HomeScreen> {
     HomeThreadSection selected,
   ) {
     final project = selected.projectRef;
+    final showAiBack = _dimension == HomeDimension.ai && _aiDrillPath.isNotEmpty;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: SizedBox(
         height: _compactStripHeight,
         child: Row(
           children: [
+            if (showAiBack) ...[
+              _pill(
+                selected: false,
+                accentColor: const Color(0xFF818CF8),
+                minWidth: 0,
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  setState(() {
+                    _aiDrillPath = _aiDrillPath.sublist(0, _aiDrillPath.length - 1);
+                    _selectedGroups.remove(HomeDimension.ai);
+                  });
+                  _saveGroupView();
+                  _resetThreadScroll();
+                },
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.chevron_left_rounded,
+                      size: 14,
+                      color: Color(0xFFA5B4FC),
+                    ),
+                    Text(_aiDrillPath.length > 1
+                        ? _aiDrillPath[_aiDrillPath.length - 2]
+                        : '上级'),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
             KeyedSubtree(
               key: const ValueKey('all-subgroup-tab'),
               child: _buildGroupTab(sections.first, selected),
@@ -2153,7 +2230,9 @@ class _HomeScreenState extends State<HomeScreen> {
               child: ScrollConfiguration(
                 behavior: _tabScrollBehavior,
                 child: ListView.separated(
-                  key: PageStorageKey('home-group-tabs-${_dimension.name}'),
+                  key: PageStorageKey(
+                    'home-group-tabs-${_dimension.name}-${_aiDrillPath.join('/')}',
+                  ),
                   scrollDirection: Axis.horizontal,
                   physics: EinkTheme.scrollPhysicsFor(
                     context,
@@ -2179,6 +2258,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildGroupTab(HomeThreadSection section, HomeThreadSection selected) {
     final hostId = section.hostId;
+    final canDrillAi =
+        _dimension == HomeDimension.ai &&
+        section.hasAiChildren &&
+        section.aiPath.length > _aiDrillPath.length;
     return GestureDetector(
       onLongPress: section.projectRef == null
           ? null
@@ -2187,6 +2270,16 @@ class _HomeScreenState extends State<HomeScreen> {
         selected: section.key == selected.key,
         accentColor: const Color(0xFF818CF8),
         onTap: () {
+          if (canDrillAi) {
+            HapticFeedback.selectionClick();
+            setState(() {
+              _aiDrillPath = section.aiPath;
+              _selectedGroups.remove(HomeDimension.ai);
+            });
+            _saveGroupView();
+            _resetThreadScroll();
+            return;
+          }
           if (section.key == selected.key) return;
           setState(() => _selectedGroups[_dimension] = section.key);
           _saveGroupView();
@@ -2217,6 +2310,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 fontSize: 10,
               ),
             ),
+            if (canDrillAi) ...[
+              const SizedBox(width: 1),
+              const Icon(
+                Icons.chevron_right_rounded,
+                size: 13,
+                color: Color(0xFFA5B4FC),
+              ),
+            ],
           ],
         ),
       ),
@@ -2792,7 +2893,7 @@ class _HomeScreenState extends State<HomeScreen> {
               : null,
           child: Padding(
             padding: EdgeInsets.fromLTRB(
-              6,
+              6 + (section.depth * 10.0).clamp(0.0, 30.0),
               10 * listScale,
               6,
               9 * listScale,
