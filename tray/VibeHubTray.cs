@@ -227,44 +227,88 @@ namespace VibeHubTray
             }
         }
 
+        private int _checking;
+        private int _failedPid;
+        private int _failures;
+        private const int FailureLimit = 4;
+
         private void Tick(object state)
         {
-            if (_disposed) return;
-            HealthSnapshot h = CheckHealth();
-            if (h.Online)
+            if (_disposed || Interlocked.Exchange(ref _checking, 1) != 0) return;
+            try
             {
-                _backoffSec = 3;
-                _nextRestartAt = DateTime.MinValue;
-                LastHealth = h;
-                Notify(h);
-                return;
-            }
+                lock (_lock)
+                {
+                    if (_disposed) return;
+                    HealthSnapshot h = CheckHealth();
+                    if (h.Online)
+                    {
+                        ReportHealthy(h);
+                        return;
+                    }
+                    LastHealth = h;
+                    Notify(h);
+                    if (UserStopped || DateTime.UtcNow < _nextRestartAt) return;
 
+                    // The tray and the headless watchdog may run in different sessions.
+                    using (var gate = new Mutex(false, @"Global\VibeHubRecovery_" + _port))
+                    {
+                        try { if (!gate.WaitOne(0)) return; }
+                        catch (AbandonedMutexException) { }
+                        try { RecoverLocked(); }
+                        finally { gate.ReleaseMutex(); }
+                    }
+                }
+            }
+            catch (Exception ex) { Log("Watchdog check failed: " + ex.Message); }
+            finally { Interlocked.Exchange(ref _checking, 0); }
+        }
+
+        private void ReportHealthy(HealthSnapshot h)
+        {
+            if (_failures > 0) Log("Bridge healthy again after " + _failures + " failed probes");
+            _failures = 0;
+            _backoffSec = 3;
+            _nextRestartAt = DateTime.MinValue;
             LastHealth = h;
             Notify(h);
+        }
 
-            if (UserStopped) return;
-
-            lock (_lock)
+        private void RecoverLocked()
+        {
+            int pid = FindBridgePid();
+            if (pid < 0) return; // Discovery failed. Never start a competing process.
+            if (pid != _failedPid)
             {
-                if (_child != null && !_child.HasExited)
-                {
-                    // Warming up; wait for next poll.
-                    return;
-                }
-                if (IsExternalBridgeProcessRunning())
-                {
-                    // Another instance is running / warming up.
-                    return;
-                }
-                if (DateTime.UtcNow < _nextRestartAt)
-                {
-                    return;
-                }
-                StartBridgeProcessLocked();
-                _nextRestartAt = DateTime.UtcNow.AddSeconds(_backoffSec);
-                _backoffSec = Math.Min(_backoffSec * 2, 30);
+                _failedPid = pid;
+                _failures = 0;
             }
+            if (pid > 0)
+            {
+                ++_failures;
+                Log(string.Format("Health failed PID={0} probe={1}/{2}", pid, _failures, FailureLimit));
+                if (_failures < FailureLimit) return;
+            }
+            var last = CheckHealth();
+            if (last.Online) { ReportHealthy(last); return; }
+            if (UserStopped || _disposed) return;
+            if (pid > 0)
+            {
+                using (var process = Process.GetProcessById(pid))
+                {
+                    if (process.StartTime.ToUniversalTime() > DateTime.UtcNow.AddSeconds(-30)) return;
+                    if (FindBridgePid() != pid || process.HasExited || UserStopped) return;
+                    Log("Restarting unresponsive Bridge PID=" + pid);
+                    process.Kill();
+                    if (!process.WaitForExit(5000)) return;
+                }
+                if (FindBridgePid() != 0) return;
+            }
+            if (UserStopped || _disposed) return;
+            _failures = 0;
+            StartBridgeProcessLocked();
+            _nextRestartAt = DateTime.UtcNow.AddSeconds(_backoffSec);
+            _backoffSec = Math.Min(_backoffSec * 2, 30);
         }
 
         public void RestartNow()
@@ -296,7 +340,7 @@ namespace VibeHubTray
             {
                 lock (_lock)
                 {
-                    if (!CheckHealth().Online && !IsExternalBridgeProcessRunning())
+                    if (!CheckHealth().Online && FindBridgePid() == 0)
                     {
                         StartBridgeProcessLocked();
                     }
@@ -394,24 +438,8 @@ namespace VibeHubTray
                 try { _child.Dispose(); } catch { }
                 _child = null;
             }
-            try
-            {
-                // Clean up any detached node.exe pointing at this bridge directory
-                string ps = string.Format(
-                    "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object {{ $_.CommandLine -like '*{0}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }}",
-                    _bridgeDir.Replace("'", "''")
-                );
-                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"" + ps.Replace("\"", "\\\"") + "\"")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                using (var p = Process.Start(psi))
-                {
-                    if (p != null) p.WaitForExit(5000);
-                }
-            }
-            catch { }
+            int detached = FindBridgePid();
+            if (detached > 0) KillTree(detached);
             Log("Stopped bridge processes for " + _bridgeDir);
         }
 
@@ -432,29 +460,42 @@ namespace VibeHubTray
             catch { }
         }
 
-        private bool IsExternalBridgeProcessRunning()
+        private int FindBridgePid()
         {
-            try
+            if (_child != null)
             {
-                string ps = string.Format(
-                    "if (Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" -EA SilentlyContinue | Where-Object {{ $_.CommandLine -like '*{0}*' }} | Select-Object -First 1) {{ 'YES' }}",
-                    Path.Combine(_bridgeDir, "index.mjs").Replace("'", "''")
-                );
-                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"" + ps.Replace("\"", "\\\"") + "\"")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true
-                };
-                using (var p = Process.Start(psi))
-                {
-                    if (p == null) return false;
-                    string outText = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(4000);
-                    return outText.IndexOf("YES", StringComparison.OrdinalIgnoreCase) >= 0;
-                }
+                if (!_child.HasExited) return _child.Id;
+                _child.Dispose();
+                _child = null;
             }
-            catch { return false; }
+            // Only accept a node entry point, never an arbitrary command mentioning this directory.
+            string entry = Regex.Escape(Path.GetFullPath(Path.Combine(_bridgeDir, "index.mjs")));
+            string pattern = @"^\s*(?:""[^""]*node(?:\.exe)?""|\S*node(?:\.exe)?)\s+(?:--env-file=(?:""[^""]+""|\S+)\s+)?""?" +
+                entry + @"""?(?:\s|$)";
+            string ps = "$ErrorActionPreference='Stop'; $pattern='" + pattern.Replace("'", "''") +
+                "'; Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match $pattern } | Select-Object -First 1 -ExpandProperty ProcessId";
+            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -EncodedCommand " +
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(ps)))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                if (p == null) return -1;
+                if (!p.WaitForExit(5000))
+                {
+                    p.Kill();
+                    Log("Bridge discovery timed out");
+                    return -1;
+                }
+                if (p.ExitCode != 0) { Log("Bridge discovery failed"); return -1; }
+                string output = p.StandardOutput.ReadToEnd().Trim();
+                if (output.Length == 0) return 0;
+                int pid;
+                return int.TryParse(output, out pid) ? pid : -1;
+            }
         }
 
         private HealthSnapshot CheckHealth()
@@ -464,6 +505,8 @@ namespace VibeHubTray
             {
                 var req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/health", _port));
                 req.Proxy = null;
+                req.KeepAlive = false;
+                req.AllowAutoRedirect = false;
                 req.Timeout = 3500;
                 req.ReadWriteTimeout = 3500;
                 using (var resp = (HttpWebResponse)req.GetResponse())
@@ -471,7 +514,8 @@ namespace VibeHubTray
                 using (var sr = new StreamReader(stream, Encoding.UTF8))
                 {
                     string json = sr.ReadToEnd();
-                    snap.Online = true;
+                    snap.Online = Regex.IsMatch(json, @"""ok""\s*:\s*true\b") &&
+                        MatchInt(json, "directPort") == _port;
                     snap.RelayConnected = Regex.IsMatch(json, "\"relayConnected\"\\s*:\\s*true", RegexOptions.IgnoreCase);
                     snap.HostName = MatchString(json, "hostName");
                     snap.Projects = MatchInt(json, "projects");
