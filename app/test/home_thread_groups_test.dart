@@ -824,4 +824,64 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 550));
   });
+
+  testWidgets('narrow dimension bar shows all tabs unclipped and drags horizontally', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 740);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final client = _Client();
+    addTearDown(client.dispose);
+    final sample = thread('样例会话', DateTime.now());
+    client.hosts['host'] = CodexHost(
+      id: 'host',
+      name: '主机 1',
+      online: true,
+      projects: [],
+      threads: {sample.id: sample},
+    );
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+    await tester.pumpAndSettle();
+    // Switch to AI + vertical so all 3 action icons (classify, fold all, layout) are visible.
+    await tester.tap(find.text('AI 分类'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('切换为竖排分组'));
+    await tester.pumpAndSettle();
+
+    final aiRect = tester.getRect(find.text('AI 分类'));
+    final moreRect = tester.getRect(find.byTooltip('更多分类维度'));
+    final scrollRect = tester.getRect(
+      find.byKey(const ValueKey('dimension-tabs-scroll')),
+    );
+    expect(aiRect.right, lessThanOrEqualTo(scrollRect.right));
+    expect(scrollRect.right, lessThan(moreRect.left));
+
+    final aiBtn = tester.getRect(find.byTooltip('智能分类'));
+    final foldBtn = tester.getRect(find.byTooltip('全部折叠'));
+    final layoutBtn = tester.getRect(find.byTooltip('切换为横排分组'));
+    expect(aiBtn.width, lessThanOrEqualTo(28));
+    expect(foldBtn.width, lessThanOrEqualTo(28));
+    expect(layoutBtn.width, lessThanOrEqualTo(28));
+
+    // The left tab list uses always-scrollable physics and supports drag gestures.
+    final listView = tester.widget<ListView>(
+      find.byKey(const ValueKey('dimension-tabs-scroll')),
+    );
+    expect(listView.scrollDirection, Axis.horizontal);
+    expect(
+      listView.physics?.shouldAcceptUserOffset(
+        FixedScrollMetrics(
+          minScrollExtent: 0,
+          maxScrollExtent: 0,
+          pixels: 0,
+          viewportDimension: scrollRect.width,
+          axisDirection: AxisDirection.right,
+          devicePixelRatio: 1,
+        ),
+      ),
+      isTrue,
+    );
+  });
 }

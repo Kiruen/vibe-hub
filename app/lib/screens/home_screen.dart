@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import '../jarvis/screen.dart';
 import '../jarvis/controls.dart';
@@ -1800,6 +1801,11 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _pill({
     required bool selected,
     Color? accentColor,
+    double minWidth = 40,
+    EdgeInsetsGeometry padding = const EdgeInsets.symmetric(
+      horizontal: 6,
+      vertical: 2,
+    ),
     required VoidCallback onTap,
     required Widget child,
   }) {
@@ -1812,7 +1818,13 @@ class _HomeScreenState extends State<HomeScreen> {
           HapticFeedback.selectionClick();
           onTap();
         },
-        child: _pillSurface(selected: selected, accentColor: accentColor, child: child),
+        child: _pillSurface(
+          selected: selected,
+          accentColor: accentColor,
+          minWidth: minWidth,
+          padding: padding,
+          child: child,
+        ),
       ),
     );
   }
@@ -1823,16 +1835,21 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _pillSurface({
     required bool selected,
     Color? accentColor,
+    double minWidth = 40,
+    EdgeInsetsGeometry padding = const EdgeInsets.symmetric(
+      horizontal: 6,
+      vertical: 2,
+    ),
     required Widget child,
   }) {
     return ConstrainedBox(
-      constraints: const BoxConstraints(minWidth: 40),
+      constraints: BoxConstraints(minWidth: minWidth),
       child: Center(child: AnimatedContainer(
         duration: EinkTheme.animDurationFor(
           context,
           const Duration(milliseconds: 140),
         ),
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        padding: padding,
         decoration: BoxDecoration(
           color: selected ? const Color(0xFF28282D) : const Color(0xFF141417),
           borderRadius: BorderRadius.circular(10),
@@ -1937,30 +1954,57 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  static final _tabScrollBehavior = const MaterialScrollBehavior().copyWith(
+    dragDevices: const {
+      PointerDeviceKind.touch,
+      PointerDeviceKind.mouse,
+      PointerDeviceKind.trackpad,
+      PointerDeviceKind.stylus,
+    },
+  );
+
   Widget _buildDimensionBar(List<HomeThreadSection> sections) {
     final extraSelected = !HomeDimension.primary.contains(_dimension);
     final horizontal = _horizontalGroups ?? true;
+    final showAiAction =
+        _dimension == HomeDimension.ai || _classification?.busy == true;
+    final showFoldAll = !horizontal && sections.isNotEmpty;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
       child: SizedBox(
         height: _compactStripHeight,
         child: Row(
           children: [
             Expanded(
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                children: [
-                  for (final dimension in HomeDimension.primary)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 4),
-                      child: _pill(
-                        selected: dimension == _dimension,
-                        accentColor: const Color(0xFF818CF8),
-                        onTap: () => _selectDimension(dimension),
-                        child: Text(dimension.label),
-                      ),
+              child: ClipRect(
+                child: ScrollConfiguration(
+                  behavior: _tabScrollBehavior,
+                  child: ListView(
+                    key: const ValueKey('dimension-tabs-scroll'),
+                    scrollDirection: Axis.horizontal,
+                    physics: EinkTheme.scrollPhysicsFor(
+                      context,
+                      alwaysScrollable: true,
                     ),
-                ],
+                    children: [
+                      for (final dimension in HomeDimension.primary)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 4),
+                          child: _pill(
+                            selected: dimension == _dimension,
+                            accentColor: const Color(0xFF818CF8),
+                            minWidth: 0,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            onTap: () => _selectDimension(dimension),
+                            child: Text(dimension.label),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
             ),
             const SizedBox(width: 4),
@@ -1976,20 +2020,25 @@ class _HomeScreenState extends State<HomeScreen> {
               child: _pillSurface(
                 selected: extraSelected,
                 accentColor: const Color(0xFF818CF8),
+                minWidth: 0,
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(extraSelected ? _dimension.label : '更多'),
                     const Icon(Icons.expand_more_rounded,
-                        size: 14, color: Color(0xFFA1A1AA)),
+                        size: 13, color: Color(0xFFA1A1AA)),
                   ],
                 ),
               ),
             ),
-            if (_dimension == HomeDimension.ai || _classification?.busy == true)
+            const SizedBox(width: 3),
+            if (showAiAction) ...[
               _groupIconButton(
                 _classification == null ? '智能分类' : 'AI 分类详情',
-                _classification?.busy == true ? Icons.timelapse_rounded : Icons.auto_awesome_outlined,
+                _classification?.busy == true
+                    ? Icons.timelapse_rounded
+                    : Icons.auto_awesome_outlined,
                 () {
                   final run = _classification;
                   if (run == null) {
@@ -1999,7 +2048,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   }
                 },
               ),
-            if (!horizontal && sections.isNotEmpty)
+              const SizedBox(width: 2),
+            ],
+            if (showFoldAll) ...[
               _groupIconButton(
                 sections.every(_isSectionCollapsed)
                     ? '全部展开' : '全部折叠',
@@ -2010,6 +2061,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   sections.every(_isSectionCollapsed),
                 ),
               ),
+              const SizedBox(width: 2),
+            ],
             _groupIconButton(
               horizontal ? '切换为竖排分组' : '切换为横排分组',
               horizontal ? Icons.view_agenda_outlined : Icons.view_week_outlined,
@@ -2024,11 +2077,19 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _groupIconButton(String label, IconData icon, VoidCallback onTap) {
     return Tooltip(
       message: label,
-      child: IconButton(
-        constraints: BoxConstraints.tightFor(width: 36, height: _compactStripHeight),
-        padding: EdgeInsets.zero,
-        icon: Icon(icon, size: 17, color: const Color(0xFFA5B4FC)),
-        onPressed: onTap,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(7),
+          onTap: onTap,
+          child: SizedBox(
+            width: 26,
+            height: _compactStripHeight,
+            child: Center(
+              child: Icon(icon, size: 16, color: const Color(0xFFA5B4FC)),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -2039,7 +2100,7 @@ class _HomeScreenState extends State<HomeScreen> {
   ) {
     final project = selected.projectRef;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
       child: SizedBox(
         height: _compactStripHeight,
         child: Row(
@@ -2050,17 +2111,27 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(width: 4),
             Expanded(
-              child: ListView.separated(
-                key: PageStorageKey('home-group-tabs-${_dimension.name}'),
-                scrollDirection: Axis.horizontal,
-                itemCount: sections.length - 1,
-                separatorBuilder: (_, __) => const SizedBox(width: 4),
-                itemBuilder: (_, index) => _buildGroupTab(sections[index + 1], selected),
+              child: ScrollConfiguration(
+                behavior: _tabScrollBehavior,
+                child: ListView.separated(
+                  key: PageStorageKey('home-group-tabs-${_dimension.name}'),
+                  scrollDirection: Axis.horizontal,
+                  physics: EinkTheme.scrollPhysicsFor(
+                    context,
+                    alwaysScrollable: true,
+                  ),
+                  itemCount: sections.length - 1,
+                  separatorBuilder: (_, __) => const SizedBox(width: 4),
+                  itemBuilder: (_, index) =>
+                      _buildGroupTab(sections[index + 1], selected),
+                ),
               ),
             ),
-            if (project != null)
+            if (project != null) ...[
+              const SizedBox(width: 2),
               _groupIconButton('在此项目新建对话', Icons.add_rounded,
                   () => _openNewThreadForProject(project)),
+            ],
           ],
         ),
       ),
