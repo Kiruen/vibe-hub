@@ -12,6 +12,7 @@ import 'package:vibe_hub/screens/chat_screen.dart';
 import 'package:vibe_hub/screens/home_screen.dart';
 import 'package:vibe_hub/screens/home_thread_groups.dart';
 import 'package:vibe_hub/screens/settings_screen.dart';
+import 'package:vibe_hub/services/active_thread_runs.dart';
 import 'package:vibe_hub/services/codex_client.dart';
 import 'package:vibe_hub/services/thread_ai_categories.dart';
 import 'package:vibe_hub/services/thread_notes.dart';
@@ -130,8 +131,14 @@ void main() {
           expect(path, 'chat/completions');
           final messages = body['messages'] as List;
           if ((messages.last['content'] as String).contains('sampleTitles')) {
-            return _aiReply('["开发"]');
+            expect(body['response_format'], isA<Map>());
+            return _aiReply('{"categories":["开发"]}');
           }
+          expect(body['response_format']?['type'], 'json_schema');
+          final schema =
+              (body['response_format'] as Map)['json_schema']['schema'] as Map;
+          expect(schema['required'], ['0', '1']);
+          expect(schema['properties']['0']['enum'], ['其他', '开发']);
           expect(messages.last['content'], contains('A note about first'));
           batchRequested.complete();
           return response.future;
@@ -145,7 +152,7 @@ void main() {
       );
       await batchRequested.future;
       client.setThreadAiCategory(first, '自定义', manual: true);
-      response.complete(_aiReply('[1, 1]'));
+      response.complete(_aiReply('{"0":"开发","1":"开发"}'));
       expect(await result, 2);
       expect(client.getThreadMeta('host', first.id).aiCategory, '自定义');
       expect(client.getThreadMeta('host', second.id).aiCategory, '开发');
@@ -174,10 +181,12 @@ void main() {
             planningCalls++;
             return _aiReply('建议类目\n```json\n["开发"]\n```');
           }
-          expect(input['categories'], ['其他', '开发']);
-          final size = (input['conversations'] as List).length;
+          final size = input.length;
           sizes.add(size);
-          return _aiReply(size == 2 ? '[1]' : '{"indices":[1]}');
+          final schema =
+              (body['response_format'] as Map)['json_schema']['schema'] as Map;
+          expect(schema['properties']['0']['enum'], ['其他', '开发']);
+          return _aiReply(size == 2 ? '{"0":"开发"}' : '{"0":"开发"}');
         };
       final recovery = <String>[];
       expect(
@@ -225,7 +234,7 @@ void main() {
         ..base = 'https://gateway.test/v1'
         ..proxyBase = 'https://gateway.test/v1'
         ..model = 'test'
-        ..outputTokens = 32
+        ..outputTokens = 12
         ..proxy = (_, body) async {
           final input =
               jsonDecode((body['messages'] as List).last['content'] as String)
@@ -233,11 +242,20 @@ void main() {
           if (input.containsKey('sampleTitles')) {
             expect(input['existingCategories'], ['其他', '开发']);
             return _aiReply(
-              jsonEncode(['开 发', ...List.generate(30, (i) => '主题 $i')]),
+              jsonEncode({
+                'categories': [
+                  '开 发',
+                  ...List.generate(30, (i) => '主题 $i'),
+                ],
+              }),
             );
           }
-          seenCatalogues.add(input['categories'] as List);
-          return _aiReply(seenCatalogues.length == 1 ? '[2]' : '["新建近义类目"]');
+          final schema =
+              (body['response_format'] as Map)['json_schema']['schema'] as Map;
+          seenCatalogues.add(schema['properties']['0']['enum'] as List);
+          return _aiReply(
+            seenCatalogues.length == 1 ? '{"0":"主题 0"}' : '{"0":"新建近义类目"}',
+          );
         };
       expect(
         await classifyHomeThreads(
@@ -553,8 +571,10 @@ void main() {
           final input =
               jsonDecode((body['messages'] as List).last['content'] as String)
                   as Map;
-          if (input.containsKey('sampleTitles')) return _aiReply('["开发"]');
-          expect(input['conversations'], hasLength(2));
+          if (input.containsKey('sampleTitles')) {
+            return _aiReply('{"categories":["开发"]}');
+          }
+          expect(input, hasLength(2));
           return response.future;
         };
       final current = thread('待分类会话', DateTime.now());
@@ -603,7 +623,7 @@ void main() {
       await tester.tap(find.text('停止分类'));
       await tester.pumpAndSettle();
       expect(find.text('正在停止 · 1 / 3 个对话'), findsOneWidget);
-      response.complete(_aiReply('[1, 1]'));
+      response.complete(_aiReply('{"0":"开发","1":"开发"}'));
       await tester.pumpAndSettle();
       expect(find.text('已停止 · 1 / 3 个对话'), findsOneWidget);
       expect(client.getThreadMeta('host', current.id).aiCategory, isNull);
@@ -625,10 +645,10 @@ void main() {
         ..base = 'https://gateway.test/v1'
         ..proxyBase = 'https://gateway.test/v1'
         ..model = 'test'
-        ..outputTokens = 32
+        ..outputTokens = 12
         ..proxy = (_, __) async => _aiReply(switch (++calls) {
-          1 => '["开发"]',
-          2 => '[1]',
+          1 => '{"categories":["开发"]}',
+          2 => '{"0":"开发"}',
           _ => 'untrusted output',
         });
       await run.start(
@@ -667,5 +687,141 @@ void main() {
       'shared-model',
     );
     expect(JarvisSession.of(client).d.ai.model, 'shared-model');
+  });
+
+  test(
+    'classification falls back cleanly when provider rejects json_schema',
+    () async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      final first = thread('first', now);
+      var schemaErrors = 0;
+      var legacyCalls = 0;
+      final gateway = Gateway()
+        ..base = 'https://gateway.test/v1'
+        ..proxyBase = 'https://gateway.test/v1'
+        ..model = 'test'
+        ..proxy = (_, body) async {
+          if (body.containsKey('response_format')) {
+            schemaErrors++;
+            throw Exception('Inference HTTP 400');
+          }
+          legacyCalls++;
+          final input =
+              jsonDecode((body['messages'] as List).last['content'] as String)
+                  as Map;
+          if (input.containsKey('sampleTitles')) {
+            return _aiReply('["开发"]');
+          }
+          return _aiReply('[1]');
+        };
+      expect(
+        await classifyHomeThreads(
+          client: client,
+          gateway: gateway,
+          threads: [first],
+          isCancelled: () => false,
+          onProgress: (_) {},
+        ),
+        1,
+      );
+      expect(schemaErrors, 2);
+      expect(legacyCalls, 2);
+      expect(client.getThreadMeta('host', first.id).aiCategory, '开发');
+    },
+  );
+
+  test(
+    'active run stats deduplicate native and T3 aggregate pairs while marking both',
+    () {
+      final nativeA = thread('native-a', now).copyWith(status: 'active');
+      final nativeB = thread(
+        'native-b',
+        now.subtract(const Duration(minutes: 1)),
+      );
+      final t3A = thread('t3:a', now).copyWith(
+        nativeThreadIds: const ['native-a'],
+      );
+      final t3B = thread('t3:b', now).copyWith(
+        status: 'active',
+        nativeThreadIds: const ['native-b'],
+      );
+      final nativeC1 = thread('native-c1', now).copyWith(status: 'active');
+      final nativeC2 = thread('native-c2', now).copyWith(status: 'active');
+      final t3C = thread('t3:c', now).copyWith(
+        nativeThreadIds: const ['native-c1', 'native-c2'],
+      );
+      final standalone = thread('standalone', now).copyWith(status: 'active');
+      final all = [
+        nativeA,
+        nativeB,
+        t3A,
+        t3B,
+        nativeC1,
+        nativeC2,
+        t3C,
+        standalone,
+      ];
+      final runs = ActiveThreadRuns(all);
+
+      for (final item in all) {
+        expect(runs.isRunning(item), isTrue, reason: item.id);
+      }
+      expect(runs.count([nativeA, t3A]), 1);
+      expect(runs.count([nativeB, t3B]), 1);
+      expect(runs.count([nativeC1, nativeC2, t3C]), 2);
+      expect(runs.count(all), 5);
+      expect(
+        runs.representatives([nativeA, t3A]).single.id,
+        t3A.id,
+      );
+      expect(
+        runs.representatives([nativeB, t3B]).single.id,
+        t3B.id,
+      );
+      // If the aggregate is hidden, the visible native still counts once.
+      expect(runs.representatives([nativeA]).single.id, nativeA.id);
+    },
+  );
+
+  testWidgets('home badges both native and T3 rows but counts them once', (
+    tester,
+  ) async {
+    final client = _Client();
+    addTearDown(client.dispose);
+    final native = thread('原生会话', DateTime.now()).copyWith(status: 'active');
+    final t3 = thread('t3:wrapped', DateTime.now()).copyWith(
+      title: 'T3 聚合会话',
+      nativeThreadIds: const ['原生会话'],
+    );
+    final other = thread('独立会话', DateTime.now()).copyWith(status: 'active');
+    client.hosts['host'] = CodexHost(
+      id: 'host',
+      name: '主机 1',
+      online: true,
+      projects: [],
+      threads: {native.id: native, t3.id: t3, other.id: other},
+    );
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+    await tester.pump();
+    // Pill and banner count 2 distinct runs, not 3 rows.
+    expect(find.text('运行中 2'), findsWidgets);
+    expect(find.text('运行中 3'), findsNothing);
+    // Bucket header also counts 2 distinct runs, while all 3 rows carry the badge.
+    expect(find.text('正在运行 · 2'), findsOneWidget);
+    expect(find.text('运行中'), findsNWidgets(3));
+    await tester.tap(find.text('运行中 2').first);
+    await tester.pumpAndSettle();
+    expect(find.text('运行中的会话 · 2'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey(('running-thread', 'host', 't3:wrapped'))),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey(('running-thread', 'host', '原生会话'))),
+      findsNothing,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 550));
   });
 }

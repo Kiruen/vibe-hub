@@ -27,6 +27,7 @@ import '../widgets/rich_markdown.dart';
 import '../widgets/update_dialog.dart';
 import 'chat_screen.dart';
 import 'home_thread_groups.dart';
+import '../services/active_thread_runs.dart';
 import 'settings_screen.dart';
 import 'stats_screen.dart';
 
@@ -791,9 +792,17 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  List<CodexThread> _filteredThreads() {
+  List<CodexThread> _filteredThreads({
+    List<CodexThread>? source,
+    ActiveThreadRuns? activeRuns,
+  }) {
     final c = widget.client;
-    var list = c.allThreads.where((t) {
+    final all = source ?? c.allThreads;
+    final active = _onlyActive
+        ? activeRuns ?? ActiveThreadRuns(all, isHostAvailable: (hostId) =>
+            c.transportForHost(hostId) != ActiveTransport.disconnected)
+        : null;
+    var list = all.where((t) {
       if (t.isArchived) return false;
       final meta = c.getThreadMeta(t.hostId, t.id);
       if (_showHidden) {
@@ -808,7 +817,7 @@ class _HomeScreenState extends State<HomeScreen> {
         final key = '${t.hostId}::${t.projectId ?? ""}';
         if (key != _selectedProjectKey) return false;
       }
-      if (_onlyActive && (!t.isActive || c.transportForHost(t.hostId) == ActiveTransport.disconnected)) return false;
+      if (active != null && !active.isRunning(t)) return false;
       if (_onlyChatGpt &&
           !t.cwd.toLowerCase().contains('chatgpt-chats')) {
         return false;
@@ -878,7 +887,11 @@ class _HomeScreenState extends State<HomeScreen> {
     return AnimatedBuilder(
       animation: widget.client,
       builder: (context, _) {
-        final threads = _filteredThreads();
+        final client = widget.client;
+        final all = client.allThreads;
+        final activeRuns = ActiveThreadRuns(all, isHostAvailable: (hostId) =>
+            client.transportForHost(hostId) != ActiveTransport.disconnected);
+        final threads = _filteredThreads(source: all, activeRuns: activeRuns);
         final grouped = !_onlyChatGpt && !_onlyGemini;
         final horizontal = _horizontalGroups ?? true;
         final sections = grouped
@@ -888,6 +901,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 client: widget.client,
                 now: DateTime.now(),
                 shortcut: horizontal ? HomeGroupShortcut.overview : HomeGroupShortcut.pinned,
+                activeRuns: activeRuns,
                 favoriteKeys: _favThreadKeys,
                 draftKeys: _draftThreadKeys,
                 noteKeys: _noteThreadKeys,
@@ -897,13 +911,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 .where((section) => section.key == _selectedGroups[_dimension])
                 .firstOrNull ??
             sections.firstOrNull;
-        final activeThreads = widget.client.allThreads
-            .where((t) =>
-                isHomeThreadRunning(widget.client, t) &&
-                !t.isArchived &&
-                !widget.client.getThreadMeta(t.hostId, t.id).hidden)
-            .toList()
+        final visibleRunning = all.where((thread) =>
+            activeRuns.isRunning(thread) &&
+            !client.getThreadMeta(thread.hostId, thread.id).hidden).toList()
           ..sort(compareHomeThreadRecency);
+        final activeThreads = activeRuns.representatives(visibleRunning);
 
         final isDesktop = MediaQuery.of(context).size.width >= 860;
         final leftPane = Stack(
@@ -911,7 +923,7 @@ class _HomeScreenState extends State<HomeScreen> {
             Column(
               children: [
                 _buildHeader(),
-                _buildFilterPills(),
+                _buildFilterPills(activeThreads.length),
                 if (_availableUpdate != null && !_updateBannerDismissed)
                   _buildUpdateAvailableBanner(_availableUpdate!),
                 if (activeThreads.isNotEmpty && !_onlyActive && !_searchMode)
@@ -932,6 +944,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: _buildThreadList(
                       horizontal && selected != null ? [selected] : sections,
                       threads: threads,
+                      activeRuns: activeRuns,
                       horizontal: horizontal,
                       bottomPadding: isDesktop ? 16 : 98,
                     ),
@@ -1539,7 +1552,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildFilterPills() {
+  Widget _buildFilterPills(int activeCount) {
     final c = widget.client;
     final hosts = c.hostList;
     final unreadCount = c.allThreads
@@ -1547,13 +1560,6 @@ class _HomeScreenState extends State<HomeScreen> {
             !t.isArchived &&
             c.isThreadUnread(t) &&
             (_showHidden || !c.getThreadMeta(t.hostId, t.id).hidden))
-        .length;
-    final activeCount = c.allThreads
-        .where((t) =>
-            t.isActive &&
-            c.transportForHost(t.hostId) != ActiveTransport.disconnected &&
-            !t.isArchived &&
-            !c.getThreadMeta(t.hostId, t.id).hidden)
         .length;
     final userTags = c.allUserTags.toList()..sort();
 
@@ -2110,6 +2116,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildThreadList(
     List<HomeThreadSection> sections, {
     required List<CodexThread> threads,
+    required ActiveThreadRuns activeRuns,
     required bool horizontal,
     required double bottomPadding,
   }) {
@@ -2222,7 +2229,10 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             )
           else
-            ...items.map(_buildThreadRow),
+            ...items.map(
+              (thread) =>
+                  _buildThreadRow(thread, running: activeRuns.isRunning(thread)),
+            ),
         ],
       );
     }
@@ -2328,7 +2338,10 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ],
           ),
-          ...threads.map(_buildThreadRow),
+          ...threads.map(
+            (thread) =>
+                _buildThreadRow(thread, running: activeRuns.isRunning(thread)),
+          ),
           if (_cloudChatGptError != null)
             Container(
               margin: const EdgeInsets.only(top: 10),
@@ -2527,7 +2540,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 if (thread != null) {
                   return KeyedSubtree(
                     key: ValueKey((section.key, thread.hostId, thread.id)),
-                    child: _buildThreadRow(thread),
+                    child: _buildThreadRow(thread, running: activeRuns.isRunning(thread)),
                   );
                 }
                 if (bucket != null) return _buildBucketHeader(section, bucket);
@@ -2599,6 +2612,9 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildBucketHeader(HomeThreadSection section, HomeThreadBucket bucket) {
     final expanded = _isBucketVisible(section, bucket);
     final key = _bucketKey(section, bucket);
+    final count = bucket == HomeThreadBucket.running
+        ? section.activeCount
+        : section.buckets[bucket]!.length;
     final color = bucket == HomeThreadBucket.running
         ? const Color(0xFFFBBF24)
         : const Color(0xFFA1A1AA);
@@ -2626,7 +2642,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(width: 4),
                 Expanded(
                   child: Text(
-                    '${bucket.label} · ${section.buckets[bucket]!.length}',
+                    '${bucket.label} · $count',
                     style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600),
                   ),
                 ),
@@ -2779,7 +2795,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildThreadRow(CodexThread thread) {
+  Widget _buildThreadRow(CodexThread thread, {required bool running}) {
     final c = widget.client;
     final listScale = c.listScale.clamp(0.5, 1.5);
     final meta = c.getThreadMeta(thread.hostId, thread.id);
@@ -2796,9 +2812,6 @@ class _HomeScreenState extends State<HomeScreen> {
     final relTime = _formatTime(thread.updatedAt);
     final owningT3 = c.findOwningT3Thread(thread.hostId, thread.id);
     final isShadowedNative = owningT3 != null;
-    final isActive = !isShadowedNative &&
-        thread.isActive &&
-        c.transportForHost(thread.hostId) != ActiveTransport.disconnected;
     final isPaused = !isShadowedNative && thread.status == 'paused';
     final isStopped = !isShadowedNative && thread.status == 'stopped';
 
@@ -3020,11 +3033,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
-            if (isActive || isPaused || isStopped || !c.exactTime) ...[
+            if (running || isPaused || isStopped || !c.exactTime) ...[
               const SizedBox(width: 10),
               Padding(
                 padding: const EdgeInsets.only(top: 2),
-                child: isActive
+                child: running
                     ? _microHostBadge('运行中', const Color(0xFFFBBF24))
                     : isPaused
                     ? _microHostBadge('已暂停', const Color(0xFFFCD77A))

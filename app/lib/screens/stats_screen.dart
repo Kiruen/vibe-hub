@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../services/active_thread_runs.dart';
 import '../services/codex_client.dart';
 import '../services/eink_mode.dart';
 import '../jarvis/controls.dart';
@@ -226,6 +227,7 @@ class _StatsScreenState extends State<StatsScreen> {
         ));
         continue;
       }
+      final localActive = ActiveThreadRuns(localThreads).count(localThreads);
 
       try {
         final res = await pending[h.id];
@@ -246,9 +248,7 @@ class _StatsScreenState extends State<StatsScreen> {
         sysChars += _toInt(totals['systemChars']);
         wrapChars += _toInt(totals['wrapperChars']);
         final ht = _toInt(totals['threads'], fallback: localThreads.length);
-        final hact = totals.containsKey('activeThreads') && totals['activeThreads'] != null
-            ? _toInt(totals['activeThreads'])
-            : localThreads.where((t) => t.isActive).length;
+        final hact = localThreads.isEmpty ? _toInt(totals['activeThreads']) : localActive;
         final hpin = _toInt(totals['pinnedThreads'],
             fallback: localThreads.where((t) => t.pinned).length);
         final hp = _toInt(totals['projects'], fallback: h.projects.length);
@@ -416,7 +416,7 @@ class _StatsScreenState extends State<StatsScreen> {
       } catch (_) {
         // Fallback to local cached metadata if host Bridge doesn't support stats.get yet
         totalThr += localThreads.length;
-        activeThr += localThreads.where((t) => t.isActive).length;
+        activeThr += localActive;
         pinnedThr += localThreads.where((t) => t.pinned).length;
         totalProj += h.projects.length;
         totalMsg += h.messageCount;

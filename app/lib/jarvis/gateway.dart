@@ -76,6 +76,7 @@ class Gateway {
     Object data, {
     int? maxTokens,
     double? randomness,
+    Map<String, Object?>? responseFormat,
   }) async {
     final messages = [
       {'role': 'system', 'content': system},
@@ -96,6 +97,7 @@ class Gateway {
       'max_tokens': tokenLimit,
       'temperature': randomness ?? temperature,
       'top_p': topP,
+      if (responseFormat != null) 'response_format': responseFormat,
       if (provider == 'deepseek') 'thinking': {'type': 'disabled'},
     });
     final count = res['usage']?['prompt_tokens_details']?['cached_tokens'];

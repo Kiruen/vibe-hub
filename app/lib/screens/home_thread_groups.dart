@@ -1,5 +1,6 @@
 import '../models/codex_models.dart';
 import '../models/harness_spec.dart';
+import '../services/active_thread_runs.dart';
 import '../services/codex_client.dart';
 import '../services/thread_ai_categories.dart';
 import '../widgets/meta_sheets.dart' show formatTagLabel;
@@ -82,20 +83,21 @@ int compareHomeThreadRecency(CodexThread a, CodexThread b) {
   return host == 0 ? a.id.compareTo(b.id) : host;
 }
 
-bool isHomeThreadRunning(CodexClient client, CodexThread thread) =>
-    thread.isActive &&
-    client.transportForHost(thread.hostId) != ActiveTransport.disconnected;
-
 List<HomeThreadSection> buildHomeThreadSections(
   Iterable<CodexThread> threads, {
   required HomeDimension dimension,
   required CodexClient client,
   required DateTime now,
   HomeGroupShortcut? shortcut,
+  ActiveThreadRuns? activeRuns,
   Set<String> favoriteKeys = const {},
   Set<String> draftKeys = const {},
   Set<String> noteKeys = const {},
 }) {
+  final runs = activeRuns ?? ActiveThreadRuns(
+    threads,
+    isHostAvailable: (hostId) => client.transportForHost(hostId) != ActiveTransport.disconnected,
+  );
   DateTime midnight(int daysAgo) =>
       DateTime(now.year, now.month, now.day - daysAgo);
   final today = midnight(0);
@@ -142,7 +144,7 @@ List<HomeThreadSection> buildHomeThreadSections(
   final ordered =
       threads.map((thread) {
         final meta = client.getThreadMeta(thread.hostId, thread.id);
-        final running = isHomeThreadRunning(client, thread);
+        final running = runs.isRunning(thread);
         final pinned = meta.pinned ?? thread.pinned;
         final bucket = running
             ? HomeThreadBucket.running
@@ -174,7 +176,6 @@ List<HomeThreadSection> buildHomeThreadSections(
     final thread = row.thread;
     final meta = row.meta;
     final unread = client.isThreadUnread(thread);
-    final running = row.running;
     final localKey = '${thread.hostId}_${thread.id}';
 
     void add(String key, _Group group) {
@@ -189,7 +190,6 @@ List<HomeThreadSection> buildHomeThreadSections(
         section._latestUpdate = row.updated;
       }
       if (unread) section.unreadCount++;
-      if (running) section.activeCount++;
     }
 
     if (shortcut == HomeGroupShortcut.overview) {
@@ -227,7 +227,7 @@ List<HomeThreadSection> buildHomeThreadSections(
       ],
       HomeDimension.assistant => [_assistantGroup(thread)],
       HomeDimension.status => [
-        if (running)
+        if (row.running)
           const _Group('running', '运行中')
         else if (thread.isActive)
           const _Group('offline', '状态待同步', order: 4)
@@ -274,6 +274,9 @@ List<HomeThreadSection> buildHomeThreadSections(
     }
   }
 
+  for (final section in byKey.values) {
+    section.activeCount = runs.count(section.buckets[HomeThreadBucket.running] ?? const []);
+  }
   return byKey.values.toList()..sort((a, b) {
     final order = a._group.order.compareTo(b._group.order);
     if (order != 0) return order;
