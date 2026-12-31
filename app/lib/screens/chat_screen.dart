@@ -1563,6 +1563,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _locateQuote(String text, {ChatItem? reply, int? number}) async {
+    _unfocus();
+    final timeline = _reading ?? _items;
+    final replyIndex = reply == null ? -1 : timeline.indexWhere((e) => e.id == reply.id);
+    final found = await _openAnchor(
+      replyIndex < 0 ? timeline : timeline.sublist(0, replyIndex),
+      anchorId: '',
+      anchorExcerpt: text,
+      fromQuote: true,
+    );
+    if (!found && mounted) {
+      _showTextSelectionSheet(text, title: number == null ? '引用' : '引用 $number');
+    }
+  }
+
   Future<bool> _openAnchor(
     List<ChatItem> items, {
     String? anchorId,
@@ -1570,16 +1585,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     int? pageCursor,
     String? anchorExcerpt,
     ThreadResource? resource,
+    bool fromQuote = false,
   }) async {
     final id = (anchorId ?? widget.initialAnchorId ?? '').trim();
-    final ordinal = anchorOrdinal ?? widget.initialAnchorOrdinal;
+    final ordinal = fromQuote ? null : anchorOrdinal ?? widget.initialAnchorOrdinal;
     final excerpt = (anchorExcerpt ?? widget.initialAnchorExcerpt ?? '').trim();
     if (id.isEmpty && excerpt.isEmpty) return false;
     var page = List<ChatItem>.of(items);
     var more = _hasMore;
     var before = _beforeOrdinal;
 
+    final quote = fromQuote ? QuoteMatch(excerpt) : null;
     int findIndex(List<ChatItem> list) {
+      if (quote != null) return list.lastIndexWhere(quote.matches);
       if (id.isNotEmpty) {
         final byId = list.indexWhere((item) => item.id == id);
         if (byId >= 0) return byId;
@@ -1630,6 +1648,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
     }
     if (!mounted) return false;
+    if (index < 0 && fromQuote) return false;
     if (index < 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('未找到引用消息，已显示最新位置')),
@@ -3707,42 +3726,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
         final item = row.item!;
         final rowChild = _buildItem(item);
-        if (item.id == _highlightedItemId && _sourceResource != null) {
+        if (item.id == _highlightedItemId) {
           return KeyedSubtree(
             key: ValueKey(row.key),
             child: ResourceSourceFlash(
               key: ValueKey(_sourceFlashId),
-              resource: _sourceResource!,
+              resource: _sourceResource,
+              excerpt: _highlightedExcerpt,
               child: rowChild,
             ),
           );
         }
-        return KeyedSubtree(key: ValueKey(row.key), child: item.id==_highlightedItemId
-            ? Container(
-                margin:const EdgeInsets.symmetric(vertical:4),
-                padding:const EdgeInsets.all(8),
-                decoration:BoxDecoration(color:const Color(0xFF143F38),
-                  border:Border.all(color:const Color(0xFF65DCBA)),borderRadius:BorderRadius.circular(8)),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    rowChild,
-                    if ((_highlightedExcerpt ?? widget.initialAnchorExcerpt)?.isNotEmpty == true &&
-                        !(_annotationsByItem[item.id]?.isNotEmpty ?? false))
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF275D50),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: SelectableText(
-                          _highlightedExcerpt ?? widget.initialAnchorExcerpt!,
-                          style: const TextStyle(color: Color(0xFFD5FFF1)),
-                        ),
-                      ),
-                  ],
-                ))
-            : rowChild);
+        return KeyedSubtree(key: ValueKey(row.key), child: rowChild);
       },
       ),
     ),
@@ -4055,7 +4050,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               SentQuotePlaceholder(
                                 number: i + 1,
                                 text: annotations[i],
-                                onTap: () => _showTextSelectionSheet(
+                                onTap: () => _locateQuote(annotations[i], reply: item, number: i + 1),
+                                onLongPress: () => _showTextSelectionSheet(
                                   annotations[i],
                                   title: '引用 ${i + 1}',
                                 ),
@@ -8107,6 +8103,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
             child: DraftQuoteStack(
               quotes: _pendingQuotes,
+              onLocate: (quote) => _locateQuote(quote.text),
               onEdit: _sending ? null : _editQuote,
               onRemove: _sending ? null : _removeQuote,
             ),

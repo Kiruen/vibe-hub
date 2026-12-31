@@ -15,11 +15,13 @@ class DraftQuoteStack extends StatelessWidget {
     required this.quotes,
     required this.onEdit,
     required this.onRemove,
+    this.onLocate,
   });
 
   final List<DraftQuote> quotes;
   final Future<void> Function(DraftQuote)? onEdit;
   final ValueChanged<DraftQuote>? onRemove;
+  final ValueChanged<DraftQuote>? onLocate;
 
   void _openQuotes(BuildContext context) {
     showModalBottomSheet<void>(
@@ -92,7 +94,16 @@ class DraftQuoteStack extends StatelessWidget {
                               fontSize: 13,
                             ),
                           ),
-                          onTap: onEdit == null
+                          onTap: onLocate == null
+                              ? () async {
+                                  await onEdit?.call(quote);
+                                  if (sheetContext.mounted) refresh(() {});
+                                }
+                              : () {
+                                  Navigator.pop(sheetContext);
+                                  onLocate!(quote);
+                                },
+                          onLongPress: onEdit == null
                               ? null
                               : () async {
                                   await onEdit!(quote);
@@ -142,6 +153,8 @@ class DraftQuoteStack extends StatelessWidget {
     );
     final VoidCallback? open = layers > 0
         ? () => _openQuotes(context)
+        : onLocate != null
+        ? () => onLocate!(first)
         : onEdit == null
         ? null
         : () => onEdit!(first);
@@ -175,6 +188,9 @@ class DraftQuoteStack extends StatelessWidget {
                 Expanded(
                   child: InkWell(
                     onTap: open,
+                    onLongPress: layers == 0 && onEdit != null
+                        ? () => onEdit!(first)
+                        : null,
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(minHeight: 40),
                       child: Padding(
@@ -262,11 +278,13 @@ class SentQuotePlaceholder extends StatelessWidget {
     required this.number,
     required this.text,
     required this.onTap,
+    this.onLongPress,
   });
 
   final int number;
   final String text;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -275,6 +293,7 @@ class SentQuotePlaceholder extends StatelessWidget {
       child: InkWell(
         borderRadius: _radius,
         onTap: onTap,
+        onLongPress: onLongPress,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 5),
           child: Row(

@@ -3,7 +3,78 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/widgets/chat_quotes.dart';
 
+import 'package:vibe_hub/widgets/resource_source_flash.dart';
+import 'package:vibe_hub/widgets/rich_markdown.dart';
+
 void main() {
+  testWidgets('quote selection spans rendered paragraphs and flashes again', (
+    tester,
+  ) async {
+    const quote = '选中的文字\n下一段';
+    const item = ChatItem(
+      id: 'source',
+      kind: 'assistant',
+      status: 'completed',
+      text: '前文**选中的文字**\n\n[下一段](https://example.org)结束',
+    );
+    expect(QuoteMatch(quote).matches(item), isTrue);
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    for (final visit in [1, 2]) {
+      if (controller.hasClients) controller.jumpTo(0);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListView(
+              reverse: true,
+              controller: controller,
+              children: [
+                ResourceSourceFlash(
+                  key: ValueKey(visit),
+                  excerpt: quote,
+                  child: RichMarkdownView(data: item.text + ('\n\n后文' * 60)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(controller.offset, greaterThan(0));
+      final flash = find.byWidgetPredicate(
+        (widget) =>
+            widget is CustomPaint &&
+            widget.painter.runtimeType.toString() == '_FlashPainter',
+      );
+      expect(flash, findsOneWidget);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+      expect(flash, findsNothing);
+    }
+  });
+
+  testWidgets('draft tap locates and long press still edits', (tester) async {
+    var action = '';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DraftQuoteStack(
+            quotes: const [(author: '助手', text: '原句')],
+            onLocate: (quote) => action = quote.text,
+            onEdit: (quote) async {
+              action = 'edit';
+            },
+            onRemove: null,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('原句'));
+    expect(action, '原句');
+    await tester.longPress(find.text('原句'));
+    expect(action, 'edit');
+  });
+
   testWidgets('draft cards overlap in one compact row and open for editing', (
     tester,
   ) async {
