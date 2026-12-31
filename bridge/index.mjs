@@ -12,7 +12,8 @@ import { recall } from './recall.mjs';
 import { nlsToken } from './jarvis_nls.mjs';
 import { answersFor, listQueuedItems, once, resumeOrQueue, startOrQueue, startQueuedItem, steer, validateUploads } from './delivery.mjs';
 import { boundDelta, guessMime, toMobileItem, visibleItemTypes } from './presentation.mjs';
-import { inspectFileForPreview, parseByteRange, readFileChunk, resolvePreviewFile } from './file_preview.mjs';
+import { isSessionArtifact } from './session_artifacts.mjs';
+import { inspectFileForPreview, normalizeLocalFilePath, parseByteRange, readFileChunk, resolvePreviewFile } from './file_preview.mjs';
 import { createChatGptModule } from './chatgpt.mjs';
 import { createGeminiWebModule, GEMINI_WEB_MODELS } from './gemini.mjs';
 import { createGeminiBrowser } from './gemini_browser.mjs';
@@ -2303,6 +2304,13 @@ function isSensitiveLocalPath(p) {
   return false;
 }
 
+function canPreviewFile(rawPath) {
+  if (typeof rawPath !== 'string') return false;
+  const path = normalizeLocalFilePath(rawPath);
+  if (!path || isSensitiveLocalPath(path)) return false;
+  return isAllowedLocalFilePath(path) || isSessionArtifact(path);
+}
+
 function isAllowedLocalFilePath(rawPath, { includeProjectRoots = true } = {}) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
   const fullPath = resolve(rawPath);
@@ -3530,7 +3538,7 @@ async function handleRequest(method, params, source, clientWs) {
     const tempRoot = normalize(resolve(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Temp'));
     const inCodexAttachments = norm.startsWith(attachmentsRoot + '/');
     const inTempCodex = norm.startsWith(tempRoot + '/codex-');
-    if (!rawPath || (!allowedMediaPaths.has(norm) && !inCodexAttachments && !inTempCodex)) {
+    if (!rawPath || (!allowedMediaPaths.has(norm) && !inCodexAttachments && !inTempCodex && !isSessionArtifact(fullPath))) {
       throw new Error('无权访问该文件路径');
     }
     if (!existsSync(fullPath)) {
@@ -4012,13 +4020,13 @@ async function handleRequest(method, params, source, clientWs) {
     return chatgpt.readConversation(convId);
   }
   if (method === 'file.read') {
-    if (!isAllowedLocalFilePath(params?.path)) throw new Error('无权访问该文件路径');
+    if (!canPreviewFile(params?.path)) throw new Error('无权访问该文件路径');
     return inspectFileForPreview(params?.path, {
       maxTextBytes: Math.min(1024 * 1024, Math.max(16 * 1024, Number(params?.maxBytes || 256 * 1024))),
     });
   }
   if (method === 'file.readChunk') {
-    if (!isAllowedLocalFilePath(params?.path)) throw new Error('无权访问该文件路径');
+    if (!canPreviewFile(params?.path)) throw new Error('无权访问该文件路径');
     return readFileChunk(params?.path, {
       offset: params?.offset,
       length: params?.length,
@@ -5346,7 +5354,7 @@ refresh();refreshAccounts(false);refreshBackups();setInterval(refresh,3000);
     }
     const rawPath = url.searchParams.get('path') || '';
     const forceDownload = url.searchParams.get('download') === '1';
-    if (!isAllowedLocalFilePath(rawPath)) {
+    if (!canPreviewFile(rawPath)) {
       return sendJson(res, 403, { error: '无权访问该文件路径' });
     }
     try {
