@@ -7,16 +7,23 @@ import 'package:vibe_hub/jarvis/gateway.dart';
 import 'package:vibe_hub/jarvis/session.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/meta_models.dart';
+import 'package:vibe_hub/screens/chat_screen.dart';
 import 'package:vibe_hub/screens/home_screen.dart';
 import 'package:vibe_hub/screens/home_thread_groups.dart';
 import 'package:vibe_hub/screens/settings_screen.dart';
 import 'package:vibe_hub/services/codex_client.dart';
 import 'package:vibe_hub/services/thread_ai_categories.dart';
 import 'package:vibe_hub/services/thread_notes.dart';
+import 'package:vibe_hub/widgets/meta_sheets.dart';
 
 class _Client extends CodexClient {
   @override
   bool get initialized => true;
+
+  @override
+  ActiveTransport transportForHost(String hostId) => hostId == 'offline'
+      ? ActiveTransport.disconnected
+      : ActiveTransport.direct;
 }
 
 CodexThread thread(String title, DateTime updated, {bool pinned = false}) =>
@@ -38,7 +45,7 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   test(
-    'shared groups, overlapping tags, date cutoffs and mixed timestamp units',
+    'pins stay in their groups with overlapping tags and mixed timestamp units',
     () {
       final older = thread('older', now.subtract(const Duration(days: 7)));
       final pinned = thread('pinned', now, pinned: true);
@@ -62,14 +69,19 @@ void main() {
           );
 
       final time = groups(HomeDimension.time);
-      expect(time.map((group) => group.title), ['置顶', '今天', '过去 7 天']);
-      expect(time[1].threads.map((item) => item.id), ['pinned', 'recent']);
+      expect(time.map((group) => group.title), ['今天', '过去 7 天']);
+      expect(time.first.threads.map((item) => item.id), ['pinned', 'recent']);
       final tags = groups(HomeDimension.tag);
-      expect(tags.map((group) => group.title), ['置顶', '#a', '#b', '无标签']);
-      expect(tags[1].threads.map((item) => item.id), ['pinned', 'recent']);
-      expect(tags[2].threads.single.id, 'pinned');
+      expect(tags.map((group) => group.title), ['#a', '#b', '无标签']);
+      expect(tags[0].threads.map((item) => item.id), ['pinned', 'recent']);
+      expect(tags[1].threads.single.id, 'pinned');
       expect(tags.first.key, isNot(time.first.key));
-      expect(groups(HomeDimension.project).first.threads.single.id, 'pinned');
+      expect(
+        groups(
+          HomeDimension.project,
+        ).single.buckets[HomeThreadBucket.pinned]!.single.id,
+        'pinned',
+      );
     },
   );
 
@@ -182,11 +194,26 @@ void main() {
     await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
     await tester.pumpAndSettle();
     expect(find.text('当前对话'), findsOneWidget);
+    expect(find.text('旧会话'), findsNothing);
+    await tester.tap(find.byTooltip('切换为竖排分组'));
+    await tester.pumpAndSettle();
+    expect(find.text('旧会话'), findsOneWidget);
+    await tester.tap(find.byTooltip('全部折叠'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前对话'), findsNothing);
+    expect(find.text('旧会话'), findsNothing);
+    await tester.tap(find.byTooltip('全部展开'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前对话'), findsOneWidget);
     expect(find.text('旧会话'), findsOneWidget);
     await tester.tap(find.byTooltip('切换为横排分组'));
     await tester.pumpAndSettle();
-    expect(find.text('旧会话'), findsNothing);
     await tester.tap(find.text('过去 7 天'));
+    await tester.pumpAndSettle();
+    expect(find.text('旧会话'), findsOneWidget);
+    expect(find.text('当前对话'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
     await tester.pumpAndSettle();
     expect(find.text('旧会话'), findsOneWidget);
     expect(find.text('当前对话'), findsNothing);
@@ -203,9 +230,256 @@ void main() {
     await tester.pumpAndSettle();
     expect(client.getThreadMeta('host', today.id).aiCategory, '产品');
     expect(tester.takeException(), isNull);
+    Navigator.of(tester.element(find.byType(ThreadActionSheet))).pop();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多分类维度'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('harness'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('切换为竖排分组'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('全部折叠'));
+    await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(milliseconds: 550));
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+    await tester.pumpAndSettle();
+    expect(find.text('harness'), findsOneWidget);
+    expect(find.byTooltip('切换为横排分组'), findsOneWidget);
+    expect(find.byTooltip('全部展开'), findsOneWidget);
+    expect(find.text('当前对话'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 550));
   });
+
+  test(
+    'subgroup sort uses running status, pinned status and latest update',
+    () {
+      final client = _Client();
+      addTearDown(client.dispose);
+      final pinnedIdle = thread(
+        'pinned idle',
+        now.subtract(const Duration(hours: 3)),
+        pinned: true,
+      );
+      final pinnedActive = thread(
+        'pinned running',
+        now.subtract(const Duration(hours: 4)),
+        pinned: true,
+      ).copyWith(status: 'active');
+      final running = thread(
+        'running',
+        now.subtract(const Duration(hours: 2)),
+      ).copyWith(status: 'active');
+      final recent = thread('idle', now);
+      final offline = thread(
+        'offline',
+        now.subtract(const Duration(hours: 1)),
+      ).copyWith(status: 'active', hostId: 'offline');
+      final group = buildHomeThreadSections(
+        [recent, offline, running, pinnedIdle, pinnedActive],
+        dimension: HomeDimension.time,
+        client: client,
+        now: now,
+      ).last;
+      expect(group.threads, [
+        running,
+        pinnedActive,
+        pinnedIdle,
+        recent,
+        offline,
+      ]);
+      expect(group.buckets[HomeThreadBucket.running], [running, pinnedActive]);
+      expect(group.buckets[HomeThreadBucket.pinned], [pinnedIdle]);
+      expect(group.buckets[HomeThreadBucket.conversations], [recent, offline]);
+      expect(group.activeCount, 2);
+    },
+  );
+
+  testWidgets(
+    'many pins leave recent conversations visible and folds persist',
+    (tester) async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      final latest = DateTime.now();
+      final pins = List.generate(
+        18,
+        (index) => thread('固定 $index', latest, pinned: true),
+      );
+      final running = thread('最新运行', latest).copyWith(status: 'active');
+      final recent = thread('最新会话', latest);
+      client.hosts['host'] = CodexHost(
+        id: 'host',
+        name: '主机 1',
+        online: true,
+        projects: [],
+        threads: {
+          for (final entry in [...pins, running, recent]) entry.id: entry,
+        },
+      );
+      Future<void> openHome() async {
+        await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+        await tester.pumpAndSettle();
+      }
+
+      await openHome();
+      expect(find.text('置顶'), findsNothing);
+      expect(find.text('置顶 · 18'), findsOneWidget);
+      expect(find.text('固定 0'), findsNothing);
+      expect(find.text('最新会话'), findsOneWidget);
+      await tester.tap(find.text('正在运行 · 1'));
+      await tester.pumpAndSettle();
+      expect(find.text('最新运行'), findsOneWidget);
+      await tester.tap(find.text('会话 · 1'));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await openHome();
+      expect(find.text('最新运行'), findsOneWidget);
+      expect(find.text('最新会话'), findsNothing);
+      await tester.tap(find.text('置顶 · 18'));
+      await tester.pumpAndSettle();
+      expect(find.text('固定 0'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 550));
+    },
+  );
+
+  testWidgets('home asks which running conversation to open', (tester) async {
+    final client = _Client();
+    addTearDown(client.dispose);
+    final first = thread(
+      '运行甲',
+      DateTime.now().subtract(const Duration(minutes: 1)),
+      pinned: true,
+    ).copyWith(status: 'active');
+    final second = thread('运行乙', DateTime.now()).copyWith(status: 'active');
+    client.hosts['host'] = CodexHost(
+      id: 'host',
+      name: '主机 1',
+      online: true,
+      projects: [],
+      threads: {first.id: first, second.id: second},
+    );
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+    await tester.pump();
+    await tester.tap(find.text('运行中 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('运行中的会话 · 2'), findsOneWidget);
+    expect(find.byType(ChatScreen), findsNothing);
+    expect(
+      tester
+          .getTopLeft(
+            find.byKey(const ValueKey(('running-thread', 'host', '运行乙'))),
+          )
+          .dy,
+      lessThan(
+        tester
+            .getTopLeft(
+              find.byKey(const ValueKey(('running-thread', 'host', '运行甲'))),
+            )
+            .dy,
+      ),
+    );
+    await tester.tap(
+      find.byKey(const ValueKey(('running-thread', 'host', '运行乙'))),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(
+      tester.widget<ChatScreen>(find.byType(ChatScreen)).thread.id,
+      second.id,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 550));
+  });
+
+  testWidgets(
+    'AI details can be minimized, reopened and stopped during a batch',
+    (tester) async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      final session = JarvisSession.of(client);
+      await session.loadGatewaySettings();
+      final response = Completer<Map>();
+      session.d.ai
+        ..base = 'https://gateway.test/v1'
+        ..proxyBase = 'https://gateway.test/v1'
+        ..model = 'test'
+        ..proxy = (_, __) => response.future;
+      final current = thread('待分类会话', DateTime.now());
+      client.hosts['host'] = CodexHost(
+        id: 'host',
+        name: '主机 1',
+        online: true,
+        projects: [],
+        threads: {current.id: current},
+      );
+      await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('AI 分类'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('智能分类'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('开始分类'));
+      await tester.pumpAndSettle();
+      expect(find.text('分类中 · 0 / 1 个对话'), findsOneWidget);
+      expect(find.textContaining('第 1 批'), findsOneWidget);
+      await tester.tap(find.text('收起'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('AI 分类详情'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('停止分类'));
+      await tester.pumpAndSettle();
+      expect(find.text('正在停止 · 0 / 1 个对话'), findsOneWidget);
+      response.complete({
+        'choices': [
+          {
+            'message': {'content': '["开发"]'},
+          },
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('已停止 · 0 / 1 个对话'), findsOneWidget);
+      expect(client.getThreadMeta('host', current.id).aiCategory, isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  test(
+    'AI batches retain completed progress and record malformed replies safely',
+    () async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      final first = thread('first', now);
+      final second = thread('second', now);
+      final run = AiClassificationRun(total: 2);
+      addTearDown(run.dispose);
+      var calls = 0;
+      final gateway = Gateway()
+        ..base = 'https://gateway.test/v1'
+        ..proxyBase = 'https://gateway.test/v1'
+        ..model = 'test'
+        ..outputTokens = 32
+        ..proxy = (_, __) async => {
+          'choices': [
+            {
+              'message': {
+                'content': ++calls == 1 ? '["开发"]' : 'untrusted output',
+              },
+            },
+          ],
+        };
+      await run.start(
+        client: client,
+        threads: [first, second],
+        openGateway: () async => gateway,
+      );
+      expect(run.status, AiClassificationStatus.failed);
+      expect(run.completed, 1);
+      expect(client.getThreadMeta('host', first.id).aiCategory, '开发');
+      expect(client.getThreadMeta('host', second.id).aiCategory, isNull);
+      expect(run.log.first.$2, contains('分类格式'));
+      expect(run.log.first.$2, isNot(contains('untrusted output')));
+    },
+  );
 
   testWidgets('AI settings opens directly and saves the shared Jarvis config', (
     tester,

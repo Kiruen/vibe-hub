@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../jarvis/screen.dart';
@@ -17,6 +18,7 @@ import '../services/floating_ball_service.dart';
 import '../services/thread_notes.dart';
 import '../services/thread_ai_categories.dart';
 import '../widgets/notebook_menu.dart';
+import '../widgets/ai_classification_dialog.dart';
 import '../widgets/automation_rules_sheet.dart';
 import '../widgets/codex_spinner.dart';
 import '../widgets/connection_sheet.dart';
@@ -57,9 +59,8 @@ class _HomeScreenState extends State<HomeScreen> {
   HomeDimension _dimension = HomeDimension.time;
   bool? _horizontalGroups;
   final Map<HomeDimension, String> _selectedGroups = {};
-  bool _classifying = false;
-  bool _cancelClassification = false;
-  int _classifiedCount = 0;
+  AiClassificationRun? _classification;
+  bool _groupPreferencesChanged = false;
   bool _onlyChatGpt = false;
   bool _onlyGemini = false;
   List<Map<String, dynamic>> _cloudChatGptList = [];
@@ -67,7 +68,9 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _cloudChatGptError;
   static const _collapsedSectionsPrefsKey = 'home_collapsed_sections_v1';
   static const _horizontalGroupsPrefsKey = 'home_horizontal_groups_v1';
+  static const _groupViewPrefsKey = 'home_group_view_v2';
   final Set<String> _collapsedSections = {};
+  final Map<String, bool> _bucketVisibility = {};
 
   String? _newThreadHostId;
   String? _newThreadProjectPath;
@@ -122,46 +125,94 @@ class _HomeScreenState extends State<HomeScreen> {
       } catch (_) {}
     });
     _refreshDraftKeys();
-    _loadCollapsedSections();
+    _loadGroupView();
     _loadAppVersion();
   }
 
-  Future<void> _loadCollapsedSections() async {
+  Future<void> _loadGroupView() async {
     try {
       final prefs = _draftPrefs ?? await SharedPreferences.getInstance();
-      final saved = prefs.getStringList(_collapsedSectionsPrefsKey);
-      if (!mounted) return;
+      if (!mounted || _groupPreferencesChanged) return;
+      final raw = prefs.getString(_groupViewPrefsKey);
+      final state = raw == null ? null : jsonDecode(raw);
       setState(() {
-        _horizontalGroups ??= prefs.getBool(_horizontalGroupsPrefsKey) ?? false;
-        if (saved != null) _collapsedSections.addAll(saved);
+        if (state is! Map) {
+          _horizontalGroups = prefs.getBool(_horizontalGroupsPrefsKey) ?? true;
+          _collapsedSections.addAll(prefs.getStringList(_collapsedSectionsPrefsKey) ?? []);
+          return;
+        }
+        _dimension = HomeDimension.values
+            .where((dimension) => dimension.name == state['dimension'])
+            .firstOrNull ?? HomeDimension.time;
+        _horizontalGroups = state['horizontal'] != false;
+        final selected = state['selected'];
+        if (selected is Map) {
+          for (final dimension in HomeDimension.values) {
+            final key = selected[dimension.name];
+            if (key is String) _selectedGroups[dimension] = key;
+          }
+        }
+        final collapsed = state['collapsed'];
+        if (collapsed is List) _collapsedSections.addAll(collapsed.whereType<String>());
+        final buckets = state['bucketVisibility'];
+        if (buckets is Map) {
+          for (final entry in buckets.entries) {
+            final key = entry.key;
+            final visible = entry.value;
+            if (key is String && visible is bool) _bucketVisibility[key] = visible;
+          }
+        }
       });
     } catch (_) {}
   }
 
-  void _saveCollapsedSections() {
-    final snapshot = _collapsedSections.toList()..sort();
+  void _saveGroupView() {
+    _groupPreferencesChanged = true;
+    final snapshot = jsonEncode({
+      'dimension': _dimension.name,
+      'horizontal': _horizontalGroups ?? true,
+      'selected': {for (final entry in _selectedGroups.entries) entry.key.name: entry.value},
+      'collapsed': _collapsedSections.toList()..sort(),
+      'bucketVisibility': _bucketVisibility,
+    });
     unawaited(() async {
       try {
         final prefs = _draftPrefs ?? await SharedPreferences.getInstance();
-        await prefs.setStringList(_collapsedSectionsPrefsKey, snapshot);
+        await prefs.setString(_groupViewPrefsKey, snapshot);
       } catch (_) {}
     }());
   }
 
-  Future<void> _toggleGroupLayout(HomeThreadSection? selected) async {
-    final horizontal = !(_horizontalGroups ?? false);
-    if (!horizontal && selected != null) {
-      _collapsedSections.remove(selected.key);
-      _saveCollapsedSections();
-    }
+  void _toggleGroupLayout() {
     HapticFeedback.selectionClick();
-    setState(() => _horizontalGroups = horizontal);
+    setState(() => _horizontalGroups = !(_horizontalGroups ?? true));
+    _saveGroupView();
     _resetThreadScroll();
-    try {
-      final prefs = _draftPrefs ?? await SharedPreferences.getInstance();
-      await prefs.setBool(_horizontalGroupsPrefsKey, horizontal);
-    } catch (_) {}
   }
+
+  void _toggleAllGroups(List<HomeThreadSection> sections, bool expand) {
+    HapticFeedback.selectionClick();
+    final keys = sections.map((section) => section.key);
+    setState(() {
+      if (expand) {
+        _collapsedSections.removeAll(keys);
+      } else {
+        _collapsedSections.addAll(keys);
+      }
+    });
+    _saveGroupView();
+    _resetThreadScroll();
+  }
+
+  bool _isSectionCollapsed(HomeThreadSection section) =>
+      _collapsedSections.contains(section.key);
+
+  String _bucketKey(HomeThreadSection section, HomeThreadBucket bucket) =>
+      '${section.key}::${bucket.name}';
+
+  bool _isBucketVisible(HomeThreadSection section, HomeThreadBucket bucket) =>
+      _bucketVisibility[_bucketKey(section, bucket)] ??
+      (bucket != HomeThreadBucket.pinned);
 
   void _resetThreadScroll() {
     if (_homeScrollCtrl.hasClients) _homeScrollCtrl.jumpTo(0);
@@ -170,6 +221,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void _selectDimension(HomeDimension dimension) {
     if (_dimension == dimension) return;
     setState(() => _dimension = dimension);
+    _saveGroupView();
     _resetThreadScroll();
   }
 
@@ -242,6 +294,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _updateCheckTimer?.cancel();
     _searchCtrl.dispose();
     _searchFocus.dispose();
+    _classification?.dispose();
     _homeScrollCtrl.dispose();
     super.dispose();
   }
@@ -390,7 +443,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _selectedHostIds.clear();
           _collapsedSections.clear();
         });
-        _saveCollapsedSections();
+        _saveGroupView();
         return '首页已更新，显示${_filteredThreads().length}个会话。';
       default:
         return null;
@@ -838,18 +891,18 @@ class _HomeScreenState extends State<HomeScreen> {
                 noteKeys: _noteThreadKeys,
               )
             : const <HomeThreadSection>[];
-        final horizontal = _horizontalGroups ?? false;
+        final horizontal = _horizontalGroups ?? true;
         final selected = sections
                 .where((section) => section.key == _selectedGroups[_dimension])
                 .firstOrNull ??
             sections.firstOrNull;
         final activeThreads = widget.client.allThreads
             .where((t) =>
-                t.isActive &&
-                widget.client.transportForHost(t.hostId) != ActiveTransport.disconnected &&
+                isHomeThreadRunning(widget.client, t) &&
                 !t.isArchived &&
                 !widget.client.getThreadMeta(t.hostId, t.id).hidden)
-            .toList();
+            .toList()
+          ..sort(compareHomeThreadRecency);
 
         final isDesktop = MediaQuery.of(context).size.width >= 860;
         final leftPane = Stack(
@@ -864,7 +917,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   _buildLiveActiveBanner(activeThreads),
                 if (_showHidden) _buildHiddenBanner(),
                 if (grouped) ...[
-                  _buildDimensionBar(selected, threads),
+                  _buildDimensionBar(sections, threads),
                   if (horizontal && selected != null)
                     _buildGroupTabs(sections, selected),
                 ],
@@ -1076,14 +1129,66 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _openRunningThreads(List<CodexThread> threads) async {
+    if (threads.length == 1) {
+      _openThread(threads.single);
+      return;
+    }
+    final client = widget.client;
+    final selected = await showModalBottomSheet<CodexThread>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: math.min(460, MediaQuery.sizeOf(context).height * .6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: Text('运行中的会话 · ${threads.length}',
+                    style: Theme.of(context).textTheme.titleMedium),
+              ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: threads.length,
+                  itemBuilder: (context, index) {
+                    final thread = threads[index];
+                    final title = client.getThreadMeta(thread.hostId, thread.id).alias ?? thread.title;
+                    final project = client.findProjectForHost(thread.hostId, thread.projectId);
+                    return ListTile(
+                      key: ValueKey(('running-thread', thread.hostId, thread.id)),
+                      title: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(
+                        [client.hostShortLabel(thread.hostId), if (project != null) project.name].join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => Navigator.pop(context, thread),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (mounted && selected != null) _openThread(selected);
+  }
+
   Widget _buildLiveActiveBanner(List<CodexThread> activeThreads) {
     final first = activeThreads.first;
+    final title = widget.client.getThreadMeta(first.hostId, first.id).alias ??
+        first.title;
     final hostLabel = widget.client.hostShortLabel(first.hostId);
     final hostColor = widget.client.hostColor(first.hostId);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
       child: GestureDetector(
-        onTap: () => _openThread(first),
+        onTap: () => _openRunningThreads(activeThreads),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(
@@ -1095,15 +1200,16 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           child: Row(
             children: [
-              _microHostBadge('运行中', const Color(0xFFFBBF24)),
+              _microHostBadge(
+                activeThreads.length == 1 ? '运行中' : '运行中 ${activeThreads.length}',
+                const Color(0xFFFBBF24),
+              ),
               const SizedBox(width: 9),
               _microHostBadge(hostLabel, hostColor),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  activeThreads.length == 1
-                      ? first.title
-                      : '${first.title} 等 ${activeThreads.length} 个任务运行中',
+                  title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -1744,86 +1850,93 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _classifyThreads(List<CodexThread> threads) async {
-    if (_classifying) {
-      _cancelClassification = true;
-      return;
-    }
+  void _showClassificationDetails(AiClassificationRun run, List<CodexThread> threads) {
+    unawaited(showDialog<void>(
+      context: context,
+      builder: (_) => AiClassificationDialog(
+        run: run,
+        restart: () => _startClassification(threads),
+        openSettings: () => Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => SettingsScreen(client: widget.client, openAi: true),
+        )),
+      ),
+    ));
+  }
+
+  Future<void> _startClassification(List<CodexThread> threads) async {
+    if (_classification?.busy == true) return;
     final client = widget.client;
     final pending = threads.where((thread) {
       final meta = client.getThreadMeta(thread.hostId, thread.id);
       return meta.aiCategory == null && !meta.aiCategoryManual;
     }).toList();
-    final messenger = ScaffoldMessenger.of(context);
     if (pending.isEmpty) {
-      messenger.showSnackBar(const SnackBar(content: Text('当前筛选下没有待分类的对话')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前筛选下没有待分类的对话')),
+      );
       return;
     }
-    final confirmed = await showDialog<bool>(
+    var count = pending.length;
+    final selectedCount = await showDialog<int>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('智能分类'),
-        content: Text('将向已配置的 AI 接口分批发送 ${pending.length} 个对话的标题和预览摘要。'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('开始分类'),
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('智能分类'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('将向已配置的 AI 接口发送选定对话的标题和预览摘要。'),
+              if (pending.length > 1)
+                DropdownButton<int>(
+                  value: count,
+                  isExpanded: true,
+                  items: [
+                    DropdownMenuItem(value: pending.length, child: Text('全部待分类 · ${pending.length} 个')),
+                    const DropdownMenuItem(value: 1, child: Text('先试 1 个')),
+                    if (pending.length > 8)
+                      const DropdownMenuItem(value: 8, child: Text('先试 8 个')),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) update(() => count = value);
+                  },
+                ),
+            ],
           ),
-        ],
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, count),
+              child: const Text('开始分类'),
+            ),
+          ],
+        ),
       ),
     );
-    if (!mounted || confirmed != true || _classifying) return;
-    setState(() {
-      _classifying = true;
-      _cancelClassification = false;
-      _classifiedCount = 0;
+    if (!mounted || selectedCount == null || _classification?.busy == true) return;
+    final run = AiClassificationRun(total: selectedCount);
+    final previous = _classification;
+    setState(() => _classification = run);
+    previous?.dispose();
+    run.addListener(() {
+      if (mounted) setState(() {});
     });
-    final session = JarvisSession.of(client);
-    try {
-      await session.loadGatewaySettings();
-      if (!mounted || _cancelClassification) return;
-      await session.configureGateway();
-      if (!mounted || _cancelClassification) return;
-      final gateway = session.d.ai.copy();
-      try {
-        if (!gateway.enabled || (gateway.provider == 'auto' && gateway.proxy == null)) {
-          messenger.showSnackBar(SnackBar(
-            content: const Text('请先配置 AI 接口或连接支持推理的主机'),
-            action: SnackBarAction(
-              label: '打开设置',
-              onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => SettingsScreen(client: client, openAi: true),
-              )),
-            ),
-          ));
-          return;
-        }
-        final count = await classifyHomeThreads(
-          client: client,
-          gateway: gateway,
-          threads: pending,
-          isCancelled: () => !mounted || _cancelClassification,
-          onProgress: (count) => setState(() => _classifiedCount = count),
-        );
-        if (mounted) messenger.showSnackBar(SnackBar(
-          content: Text(_cancelClassification ? '已停止，处理 $count 个对话' : '已处理 $count 个对话'),
-        ));
-      } finally {
-        gateway.dispose();
-      }
-    } catch (_) {
-      if (mounted) messenger.showSnackBar(SnackBar(
-        content: Text('分类中断，已处理 $_classifiedCount 个对话。可以重试剩余对话。'),
-      ));
-    } finally {
-      if (mounted) setState(() => _classifying = false);
-    }
+    _showClassificationDetails(run, threads);
+    await run.start(
+      client: client,
+      threads: pending.take(selectedCount).toList(),
+      openGateway: () async {
+        final session = JarvisSession.of(client);
+        await session.loadGatewaySettings();
+        await session.configureGateway();
+        return session.d.ai.copy();
+      },
+    );
   }
 
-  Widget _buildDimensionBar(HomeThreadSection? selected, List<CodexThread> threads) {
+  Widget _buildDimensionBar(List<HomeThreadSection> sections, List<CodexThread> threads) {
     final extraSelected = !HomeDimension.primary.contains(_dimension);
-    final horizontal = _horizontalGroups ?? false;
+    final horizontal = _horizontalGroups ?? true;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14),
       child: SizedBox(
@@ -1844,44 +1957,60 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: Text(dimension.label),
                       ),
                     ),
-                  PopupMenuButton<HomeDimension>(
-                    tooltip: '更多分类维度',
-                    onSelected: _selectDimension,
-                    initialValue: extraSelected ? _dimension : null,
-                    itemBuilder: (_) => [
-                      for (final dimension in HomeDimension.values)
-                        if (!HomeDimension.primary.contains(dimension))
-                          PopupMenuItem(
-                            value: dimension,
-                            child: Text(dimension.label),
-                          ),
-                    ],
-                    child: _pillSurface(
-                      selected: extraSelected,
-                      accentColor: const Color(0xFF818CF8),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(extraSelected ? _dimension.label : '更多'),
-                          const Icon(Icons.expand_more_rounded,
-                              size: 14, color: Color(0xFFA1A1AA)),
-                        ],
-                      ),
-                    ),
-                  ),
                 ],
               ),
             ),
-            if (_dimension == HomeDimension.ai || _classifying)
+            const SizedBox(width: 4),
+            PopupMenuButton<HomeDimension>(
+              tooltip: '更多分类维度',
+              onSelected: _selectDimension,
+              initialValue: extraSelected ? _dimension : null,
+              itemBuilder: (_) => [
+                for (final dimension in HomeDimension.values)
+                  if (!HomeDimension.primary.contains(dimension))
+                    PopupMenuItem(value: dimension, child: Text(dimension.label)),
+              ],
+              child: _pillSurface(
+                selected: extraSelected,
+                accentColor: const Color(0xFF818CF8),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(extraSelected ? _dimension.label : '更多'),
+                    const Icon(Icons.expand_more_rounded,
+                        size: 14, color: Color(0xFFA1A1AA)),
+                  ],
+                ),
+              ),
+            ),
+            if (_dimension == HomeDimension.ai || _classification?.busy == true)
               _groupIconButton(
-                _classifying ? '停止分类（已处理 $_classifiedCount）' : '智能分类',
-                _classifying ? Icons.stop_circle_outlined : Icons.auto_awesome_outlined,
-                () => _classifyThreads(threads),
+                _classification == null ? '智能分类' : 'AI 分类详情',
+                _classification?.busy == true ? Icons.timelapse_rounded : Icons.auto_awesome_outlined,
+                () {
+                  final run = _classification;
+                  if (run == null) {
+                    _startClassification(threads);
+                  } else {
+                    _showClassificationDetails(run, threads);
+                  }
+                },
+              ),
+            if (!horizontal && sections.isNotEmpty)
+              _groupIconButton(
+                sections.every(_isSectionCollapsed)
+                    ? '全部展开' : '全部折叠',
+                sections.every(_isSectionCollapsed)
+                    ? Icons.unfold_more_rounded : Icons.unfold_less_rounded,
+                () => _toggleAllGroups(
+                  sections,
+                  sections.every(_isSectionCollapsed),
+                ),
               ),
             _groupIconButton(
               horizontal ? '切换为竖排分组' : '切换为横排分组',
               horizontal ? Icons.view_agenda_outlined : Icons.view_week_outlined,
-              () => _toggleGroupLayout(selected),
+              _toggleGroupLayout,
             ),
           ],
         ),
@@ -1931,6 +2060,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       onTap: () {
                         if (section.key == selected.key) return;
                         setState(() => _selectedGroups[_dimension] = section.key);
+                        _saveGroupView();
                         _resetThreadScroll();
                       },
                       child: Row(
@@ -2354,12 +2484,17 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     // The same lazy list renders both layouts without eagerly building every conversation.
-    final rows = <(HomeThreadSection, CodexThread?)>[
+    final rows = <(HomeThreadSection, HomeThreadBucket?, CodexThread?)>[
       for (final section in sections) ...[
         if (!horizontal || (section.subtitle?.isNotEmpty ?? false))
-          (section, null),
-        if (horizontal || !_collapsedSections.contains(section.key))
-          for (final thread in section.threads) (section, thread),
+          (section, null, null),
+        if (horizontal || !_isSectionCollapsed(section))
+          for (final bucket in HomeThreadBucket.values)
+            if (section.buckets[bucket] case final threads?) ...[
+              (section, bucket, null),
+              if (_isBucketVisible(section, bucket))
+                for (final thread in threads) (section, bucket, thread),
+            ],
       ],
     ];
     final listScale = widget.client.listScale.clamp(0.5, 1.5);
@@ -2383,13 +2518,14 @@ class _HomeScreenState extends State<HomeScreen> {
               padding: EdgeInsets.fromLTRB(16, 8 * listScale, 16, bottomPadding),
               itemCount: rows.length,
               itemBuilder: (context, index) {
-                final (section, thread) = rows[index];
+                final (section, bucket, thread) = rows[index];
                 if (thread != null) {
                   return KeyedSubtree(
                     key: ValueKey((section.key, thread.hostId, thread.id)),
                     child: _buildThreadRow(thread),
                   );
                 }
+                if (bucket != null) return _buildBucketHeader(section, bucket);
                 if (horizontal) {
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 4),
@@ -2455,8 +2591,50 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _buildBucketHeader(HomeThreadSection section, HomeThreadBucket bucket) {
+    final expanded = _isBucketVisible(section, bucket);
+    final key = _bucketKey(section, bucket);
+    final color = bucket == HomeThreadBucket.running
+        ? const Color(0xFFFBBF24)
+        : const Color(0xFFA1A1AA);
+    return Semantics(
+      expanded: expanded,
+      child: InkWell(
+        key: ValueKey(key),
+        borderRadius: BorderRadius.circular(8),
+        onTap: () {
+          HapticFeedback.selectionClick();
+          setState(() => _bucketVisibility[key] = !expanded);
+          _saveGroupView();
+        },
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 34),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+            child: Row(
+              children: [
+                Icon(
+                  expanded ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
+                  size: 15,
+                  color: color,
+                ),
+                const SizedBox(width: 5),
+                Expanded(
+                  child: Text(
+                    '${bucket.label} · ${section.buckets[bucket]!.length}',
+                    style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildVerticalGroupHeader(HomeThreadSection section, double listScale) {
-    final collapsed = _collapsedSections.contains(section.key);
+    final collapsed = _isSectionCollapsed(section);
     final totalInSection = section.threads.length;
     final unreadInSection = section.unreadCount;
     final activeInSection = section.activeCount;
@@ -2469,30 +2647,30 @@ class _HomeScreenState extends State<HomeScreen> {
           onTap: () {
             HapticFeedback.selectionClick();
             setState(() {
+              _selectedGroups[_dimension] = section.key;
               if (collapsed) {
-                _selectedGroups[_dimension] = section.key;
                 _collapsedSections.remove(section.key);
               } else {
                 _collapsedSections.add(section.key);
               }
             });
-            _saveCollapsedSections();
+            _saveGroupView();
           },
           onLongPress: section.projectRef != null
               ? () => _openProjectActions(section.projectRef!)
               : null,
           child: Padding(
             padding: EdgeInsets.fromLTRB(
-              2,
-              7 * listScale,
-              2,
-              6 * listScale,
+              6,
+              10 * listScale,
+              6,
+              9 * listScale,
             ),
             child: Row(
               children: [
                 Expanded(
                   child: Wrap(
-                    spacing: 6,
+                    spacing: 8,
                     runSpacing: 4,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
@@ -2502,7 +2680,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: Colors.white,
-                          fontSize: 15,
+                          fontSize: 16,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -2513,7 +2691,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       Container(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 6, vertical: 1.5),
+                            horizontal: 8, vertical: 2),
                         decoration: BoxDecoration(
                           color: const Color(0xFF232329),
                           borderRadius: BorderRadius.circular(99),
@@ -2522,7 +2700,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           '$totalInSection',
                           style: const TextStyle(
                             color: Color(0xFFA1A1AA),
-                            fontSize: 10.5,
+                            fontSize: 11.5,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
@@ -2530,7 +2708,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       if (unreadInSection > 0)
                         Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 1.5),
+                              horizontal: 8, vertical: 2),
                           decoration: BoxDecoration(
                             color: const Color(0xFF312E81),
                             borderRadius: BorderRadius.circular(99),
@@ -2539,7 +2717,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             '未读 $unreadInSection',
                             style: const TextStyle(
                               color: Color(0xFFC7D2FE),
-                              fontSize: 10,
+                              fontSize: 11,
                               fontWeight: FontWeight.w600,
                             ),
                           ),

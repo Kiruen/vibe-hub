@@ -10,7 +10,7 @@ enum HomeDimension {
   tag('标签'),
   ai('AI 分类'),
   host('主机'),
-  assistant('助手'),
+  assistant('harness'),
   status('运行状态'),
   read('阅读状态'),
   favorite('收藏'),
@@ -20,20 +20,18 @@ enum HomeDimension {
   origin('会话来源'),
   created('创建时间');
 
-  const HomeDimension(
-    this.label, {
-    this.sharedGroups = const [HomeSharedGroup.pinned],
-  });
+  const HomeDimension(this.label);
 
   static const primary = [time, project, tag, ai];
   final String label;
-  final List<HomeSharedGroup> sharedGroups;
 }
 
-enum HomeSharedGroup {
-  pinned('置顶');
+enum HomeThreadBucket {
+  running('正在运行'),
+  pinned('置顶'),
+  conversations('会话');
 
-  const HomeSharedGroup(this.label);
+  const HomeThreadBucket(this.label);
   final String label;
 }
 
@@ -61,8 +59,10 @@ class HomeThreadSection {
   final _Group _group;
   final String key;
   final List<CodexThread> threads = [];
+  final Map<HomeThreadBucket, List<CodexThread>> buckets = {};
   int unreadCount = 0;
   int activeCount = 0;
+  int? _latestUpdate;
 
   String get title => _group.title;
   String? get hostId => _group.hostId;
@@ -72,6 +72,13 @@ class HomeThreadSection {
 
 int _millis(int timestamp) =>
     timestamp > 1000000000000 ? timestamp : timestamp * 1000;
+
+int compareHomeThreadRecency(CodexThread a, CodexThread b) {
+  final recent = _millis(b.updatedAt).compareTo(_millis(a.updatedAt));
+  if (recent != 0) return recent;
+  final host = a.hostId.compareTo(b.hostId);
+  return host == 0 ? a.id.compareTo(b.id) : host;
+}
 
 bool isHomeThreadRunning(CodexClient client, CodexThread thread) =>
     thread.isActive &&
@@ -121,23 +128,40 @@ List<HomeThreadSection> buildHomeThreadSections(
   }
 
   final byKey = <String, HomeThreadSection>{};
-  final ordered = threads.toList()
-    ..sort((a, b) {
-      final recent = _millis(b.updatedAt).compareTo(_millis(a.updatedAt));
-      if (recent != 0) return recent;
-      final host = a.hostId.compareTo(b.hostId);
-      return host == 0 ? a.id.compareTo(b.id) : host;
-    });
+  final ordered =
+      threads.map((thread) {
+        final meta = client.getThreadMeta(thread.hostId, thread.id);
+        final running = isHomeThreadRunning(client, thread);
+        final pinned = meta.pinned ?? thread.pinned;
+        final bucket = running
+            ? HomeThreadBucket.running
+            : pinned
+            ? HomeThreadBucket.pinned
+            : HomeThreadBucket.conversations;
+        return (
+          thread: thread,
+          meta: meta,
+          running: running,
+          bucket: bucket,
+          updated: _millis(thread.updatedAt),
+        );
+      }).toList()..sort((a, b) {
+        final byBucket = a.bucket.index.compareTo(b.bucket.index);
+        if (byBucket != 0) return byBucket;
+        return compareHomeThreadRecency(a.thread, b.thread);
+      });
 
   // Extension contract for maintainers and AI agents:
   // Dimension rules return memberships. They never sort threads or handle layout.
-  // A thread can belong to several groups (tags, pinned, future smart groups).
-  // Shared groups are additive and ordered by the dimension's sharedGroups list.
+  // A thread can belong to several groups, such as tags. Add future smart
+  // groups through membership rules with explicit order, independently of buckets.
+  // Buckets are exclusive within each group. Persist their enum names, not indices.
   // Keep ids stable across renames. Time and project retain old collapse keys.
-  for (final thread in ordered) {
-    final meta = client.getThreadMeta(thread.hostId, thread.id);
+  for (final row in ordered) {
+    final thread = row.thread;
+    final meta = row.meta;
     final unread = client.isThreadUnread(thread);
-    final running = isHomeThreadRunning(client, thread);
+    final running = row.running;
     final localKey = '${thread.hostId}_${thread.id}';
 
     void add(String key, _Group group) {
@@ -146,26 +170,13 @@ List<HomeThreadSection> buildHomeThreadSections(
         () => HomeThreadSection._(group, key),
       );
       section.threads.add(thread);
+      section.buckets.putIfAbsent(row.bucket, () => []).add(thread);
+      if (section._latestUpdate == null ||
+          row.updated > section._latestUpdate!) {
+        section._latestUpdate = row.updated;
+      }
       if (unread) section.unreadCount++;
       if (running) section.activeCount++;
-    }
-
-    for (final (index, shared) in dimension.sharedGroups.indexed) {
-      final matches = switch (shared) {
-        HomeSharedGroup.pinned => meta.pinned ?? thread.pinned,
-      };
-      if (matches) {
-        add(
-          dimension == HomeDimension.time && shared == HomeSharedGroup.pinned
-              ? 'pinned'
-              : '${dimension.name}:shared:${shared.name}',
-          _Group(
-            shared.name,
-            shared.label,
-            order: index - dimension.sharedGroups.length,
-          ),
-        );
-      }
     }
 
     final groups = switch (dimension) {
@@ -247,9 +258,7 @@ List<HomeThreadSection> buildHomeThreadSections(
   return byKey.values.toList()..sort((a, b) {
     final order = a._group.order.compareTo(b._group.order);
     if (order != 0) return order;
-    final recent = _millis(
-      b.threads.first.updatedAt,
-    ).compareTo(_millis(a.threads.first.updatedAt));
+    final recent = b._latestUpdate!.compareTo(a._latestUpdate!);
     return recent == 0 ? a.key.compareTo(b.key) : recent;
   });
 }
