@@ -73,6 +73,9 @@ class _HomeScreenState extends State<HomeScreen> {
   static const _groupViewPrefsKey = 'home_group_view_v2';
   final Set<String> _collapsedSections = {};
   final Map<String, bool> _bucketVisibility = {};
+  final Map<HomeDimension, GlobalKey> _dimensionTabKeys = {
+    for (final dimension in HomeDimension.values) dimension: GlobalKey(),
+  };
 
   String? _newThreadHostId;
   String? _newThreadProjectPath;
@@ -165,6 +168,7 @@ class _HomeScreenState extends State<HomeScreen> {
           }
         }
       });
+      _scrollDimensionIntoView(_dimension);
     } catch (_) {}
   }
 
@@ -220,11 +224,31 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_homeScrollCtrl.hasClients) _homeScrollCtrl.jumpTo(0);
   }
 
+  void _scrollDimensionIntoView(HomeDimension dimension) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _dimensionTabKeys[dimension]?.currentContext;
+      if (ctx == null) return;
+      unawaited(Scrollable.ensureVisible(
+        ctx,
+        alignment: 0.3,
+        duration: EinkTheme.animDurationFor(
+          context,
+          const Duration(milliseconds: 180),
+        ),
+      ));
+    });
+  }
+
   void _selectDimension(HomeDimension dimension) {
-    if (_dimension == dimension) return;
+    if (_dimension == dimension) {
+      _scrollDimensionIntoView(dimension);
+      return;
+    }
     setState(() => _dimension = dimension);
     _saveGroupView();
     _resetThreadScroll();
+    _scrollDimensionIntoView(dimension);
   }
 
   Future<void> _loadAppVersion() async {
@@ -1913,8 +1937,9 @@ class _HomeScreenState extends State<HomeScreen> {
             Text('全部 ${threads.length} 个会话 · 待分类 ${pending.length} 个'),
             const SizedBox(height: 8),
             const Text(
-              '包含各主机已同步的隐藏和归档会话。'
-              '待分类会话的标题和预览摘要将发送给已配置的 AI。已有分类会保留。',
+              '优先按项目、子项目和分支继承等元数据自动归类，'
+              '再由 AI 辅助判断同项目下的子项目关联及待定会话（不跨项目合并）。'
+              '待分类会话的元数据与摘要将发送给已配置的 AI。已有分类会保留。',
             ),
           ],
         ),
@@ -1964,7 +1989,6 @@ class _HomeScreenState extends State<HomeScreen> {
   );
 
   Widget _buildDimensionBar(List<HomeThreadSection> sections) {
-    final extraSelected = !HomeDimension.primary.contains(_dimension);
     final horizontal = _horizontalGroups ?? true;
     final showAiAction =
         _dimension == HomeDimension.ai || _classification?.busy == true;
@@ -1979,30 +2003,33 @@ class _HomeScreenState extends State<HomeScreen> {
               child: ClipRect(
                 child: ScrollConfiguration(
                   behavior: _tabScrollBehavior,
-                  child: ListView(
+                  child: SingleChildScrollView(
                     key: const ValueKey('dimension-tabs-scroll'),
                     scrollDirection: Axis.horizontal,
                     physics: EinkTheme.scrollPhysicsFor(
                       context,
                       alwaysScrollable: true,
                     ),
-                    children: [
-                      for (final dimension in HomeDimension.primary)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 4),
-                          child: _pill(
-                            selected: dimension == _dimension,
-                            accentColor: const Color(0xFF818CF8),
-                            minWidth: 0,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
+                    child: Row(
+                      children: [
+                        for (final dimension in HomeDimension.values)
+                          Padding(
+                            key: _dimensionTabKeys[dimension],
+                            padding: const EdgeInsets.only(right: 4),
+                            child: _pill(
+                              selected: dimension == _dimension,
+                              accentColor: const Color(0xFF818CF8),
+                              minWidth: 0,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              onTap: () => _selectDimension(dimension),
+                              child: Text(dimension.label),
                             ),
-                            onTap: () => _selectDimension(dimension),
-                            child: Text(dimension.label),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -2011,22 +2038,34 @@ class _HomeScreenState extends State<HomeScreen> {
             PopupMenuButton<HomeDimension>(
               tooltip: '更多分类维度',
               onSelected: _selectDimension,
-              initialValue: extraSelected ? _dimension : null,
+              initialValue: _dimension,
               itemBuilder: (_) => [
                 for (final dimension in HomeDimension.values)
-                  if (!HomeDimension.primary.contains(dimension))
-                    PopupMenuItem(value: dimension, child: Text(dimension.label)),
+                  PopupMenuItem(
+                    value: dimension,
+                    child: Row(
+                      children: [
+                        Expanded(child: Text(dimension.label)),
+                        if (dimension == _dimension)
+                          const Icon(
+                            Icons.check_rounded,
+                            size: 16,
+                            color: Color(0xFF818CF8),
+                          ),
+                      ],
+                    ),
+                  ),
               ],
               child: _pillSurface(
-                selected: extraSelected,
+                selected: false,
                 accentColor: const Color(0xFF818CF8),
                 minWidth: 0,
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                child: Row(
+                child: const Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(extraSelected ? _dimension.label : '更多'),
-                    const Icon(Icons.expand_more_rounded,
+                    Text('更多'),
+                    Icon(Icons.expand_more_rounded,
                         size: 13, color: Color(0xFFA1A1AA)),
                   ],
                 ),

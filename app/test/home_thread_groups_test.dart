@@ -392,7 +392,12 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('更多分类维度'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('harness'));
+    await tester.tap(
+      find.descendant(
+        of: find.byType(PopupMenuItem<HomeDimension>),
+        matching: find.text('harness'),
+      ),
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('切换为竖排分组'));
     await tester.pumpAndSettle();
@@ -865,13 +870,13 @@ void main() {
     expect(foldBtn.width, lessThanOrEqualTo(28));
     expect(layoutBtn.width, lessThanOrEqualTo(28));
 
-    // The left tab list uses always-scrollable physics and supports drag gestures.
-    final listView = tester.widget<ListView>(
-      find.byKey(const ValueKey('dimension-tabs-scroll')),
-    );
-    expect(listView.scrollDirection, Axis.horizontal);
+    // The left tab strip holds all 14 dimensions, uses always-scrollable
+    // physics, and scrolls smoothly to reveal later tabs.
+    final scrollFinder = find.byKey(const ValueKey('dimension-tabs-scroll'));
+    final scrollView = tester.widget<SingleChildScrollView>(scrollFinder);
+    expect(scrollView.scrollDirection, Axis.horizontal);
     expect(
-      listView.physics?.shouldAcceptUserOffset(
+      scrollView.physics?.shouldAcceptUserOffset(
         FixedScrollMetrics(
           minScrollExtent: 0,
           maxScrollExtent: 0,
@@ -883,5 +888,211 @@ void main() {
       ),
       isTrue,
     );
+    for (final dimension in HomeDimension.values) {
+      expect(find.text(dimension.label), findsOneWidget);
+    }
+    await tester.drag(scrollFinder, const Offset(-600, 0));
+    await tester.pumpAndSettle();
+    final createdRect = tester.getRect(find.text('创建时间'));
+    expect(createdRect.right, lessThanOrEqualTo(scrollRect.right + 1));
+    await tester.tap(find.text('创建时间'));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 550));
+  });
+
+  test('metadata scope isolates projects and subprojects accurately', () {
+    final client = _Client();
+    addTearDown(client.dispose);
+    client.hosts['host'] = CodexHost(
+      id: 'host',
+      name: '主机 1',
+      online: true,
+      projects: const [
+        CodexProject(id: 'capable', name: 'Capable', path: r'C:\Projects\Capable'),
+        CodexProject(id: 'vibe', name: 'vibe-hub', path: r'C:\Projects\Capable\vibe-hub'),
+      ],
+      threads: const {},
+    );
+
+    final capclip = thread('capclip', now).copyWith(
+      projectId: 'capable',
+      cwd: r'C:\Projects\Capable\Capclip\src',
+    );
+    final capclipScope = resolveThreadProjectScope(client, capclip);
+    expect(capclipScope.parentLabel, 'Capable');
+    expect(capclipScope.subprojectLabel, 'Capclip');
+
+    final vibeSub = thread('vibe-sub', now).copyWith(
+      projectId: 'vibe',
+      cwd: r'C:\Projects\Capable\vibe-hub\app',
+    );
+    final vibeScope = resolveThreadProjectScope(client, vibeSub);
+    expect(vibeScope.parentLabel, 'vibe-hub');
+    expect(vibeScope.subprojectLabel, isNull);
+
+    final rootThread = thread('root', now).copyWith(
+      projectId: 'capable',
+      cwd: r'C:\Projects\Capable',
+    );
+    final rootScope = resolveThreadProjectScope(client, rootThread);
+    expect(rootScope.parentLabel, 'Capable');
+    expect(rootScope.subprojectLabel, isNull);
+
+    final noProjContainer = thread('radar', now).copyWith(
+      cwd: r'C:\Projects\Capable\tg-signal-radar',
+    );
+    final radarScope = resolveThreadProjectScope(client, noProjContainer);
+    expect(radarScope.parentLabel, 'Capable');
+    expect(radarScope.subprojectLabel, 'tg-signal-radar');
+
+    final homeDir = thread('home', now).copyWith(cwd: r'C:\Users\39237');
+    expect(resolveThreadProjectScope(client, homeDir).isScoped, isFalse);
+  });
+
+  test(
+    'AI clusters related siblings within one parent and keeps unrelated apart',
+    () async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      client.hosts['host'] = CodexHost(
+        id: 'host',
+        name: '主机 1',
+        online: true,
+        projects: const [
+          CodexProject(id: 'capable', name: 'Capable', path: r'C:\Projects\Capable'),
+          CodexProject(id: 'other', name: 'OtherProj', path: r'D:\OtherProj'),
+        ],
+        threads: {},
+      );
+      final capclip = thread('剪贴板同步', now).copyWith(
+        projectId: 'capable',
+        cwd: r'C:\Projects\Capable\Capclip',
+      );
+      final capableApp = thread('Cap-able 桌面端', now).copyWith(
+        projectId: 'capable',
+        cwd: r'C:\Projects\Capable\Cap-able',
+      );
+      final radar = thread('TG 信号抓取', now).copyWith(
+        projectId: 'capable',
+        cwd: r'C:\Projects\Capable\tg-signal-radar',
+      );
+      final capableWeb = thread('Capable 网页', now).copyWith(
+        projectId: 'capable',
+        cwd: r'C:\Projects\Capable\portal',
+      );
+      final otherWeb = thread('OtherProj 网页', now).copyWith(
+        projectId: 'other',
+        cwd: r'D:\OtherProj\portal',
+      );
+      final ambiguousRoot = thread('修复 tg-signal-radar 抓取', now).copyWith(
+        projectId: 'capable',
+        cwd: r'C:\Projects\Capable',
+        preview: '处理 tg-signal-radar 超时',
+        provider: 'codex',
+      );
+      final wrapped = thread('t3:radar', now).copyWith(
+        nativeThreadIds: [radar.id],
+      );
+      client.hosts['host']!.threads.addAll({
+        for (final t in [
+          capclip,
+          capableApp,
+          radar,
+          capableWeb,
+          otherWeb,
+          ambiguousRoot,
+          wrapped,
+        ])
+          t.id: t,
+      });
+      client.setThreadAiCategory(radar, 'tg-signal-radar', manual: true);
+
+      final calls = <Map>[];
+      final gateway = Gateway()
+        ..base = 'https://gateway.test/v1'
+        ..proxyBase = 'https://gateway.test/v1'
+        ..model = 'test'
+        ..proxy = (_, body) async {
+          calls.add(body);
+          final input =
+              jsonDecode((body['messages'] as List).last['content'] as String)
+                  as Map;
+          if (input.containsKey('subprojects')) {
+            return _aiReply(jsonEncode({
+              'clusters': [
+                {
+                  'name': 'Capclip生态',
+                  'members': ['Capclip', 'Cap-able'],
+                },
+              ],
+            }));
+          }
+          expect(input['0'], contains('命中子项目:tg-signal-radar'));
+          final schema =
+              (body['response_format'] as Map)['json_schema']['schema'] as Map;
+          final enumValues = schema['properties']['0']['enum'] as List;
+          expect(enumValues, contains('tg-signal-radar'));
+          expect(enumValues, contains('Capclip生态'));
+          expect(enumValues, isNot(contains('OtherProj/portal')));
+          return _aiReply('{"0":"tg-signal-radar"}');
+        };
+
+      final done = await classifyHomeThreads(
+        client: client,
+        gateway: gateway,
+        threads: [capclip, capableApp, capableWeb, otherWeb, ambiguousRoot, wrapped],
+        isCancelled: () => false,
+        onProgress: (_) {},
+      );
+      expect(done, 6);
+      expect(calls, hasLength(2));
+      expect(client.getThreadMeta('host', capclip.id).aiCategory, 'Capclip生态');
+      expect(client.getThreadMeta('host', capableApp.id).aiCategory, 'Capclip生态');
+      expect(client.getThreadMeta('host', radar.id).aiCategory, 'tg-signal-radar');
+      expect(client.getThreadMeta('host', wrapped.id).aiCategory, 'tg-signal-radar');
+      expect(client.getThreadMeta('host', ambiguousRoot.id).aiCategory, 'tg-signal-radar');
+      expect(client.getThreadMeta('host', capableWeb.id).aiCategory, 'Capable/portal');
+      expect(client.getThreadMeta('host', otherWeb.id).aiCategory, 'OtherProj/portal');
+    },
+  );
+
+  test('degenerate mega-cluster from AI is rejected', () async {
+    final client = _Client();
+    addTearDown(client.dispose);
+    client.hosts['host'] = CodexHost(
+      id: 'host',
+      name: '主机 1',
+      online: true,
+      projects: const [
+        CodexProject(id: 'capable', name: 'Capable', path: r'C:\Projects\Capable'),
+      ],
+      threads: const {},
+    );
+    final a = thread('a', now).copyWith(projectId: 'capable', cwd: r'C:\Projects\Capable\Capclip');
+    final b = thread('b', now).copyWith(projectId: 'capable', cwd: r'C:\Projects\Capable\Cap-able');
+    final c = thread('c', now).copyWith(projectId: 'capable', cwd: r'C:\Projects\Capable\tg-signal-radar');
+    final gateway = Gateway()
+      ..base = 'https://gateway.test/v1'
+      ..proxyBase = 'https://gateway.test/v1'
+      ..model = 'test'
+      ..proxy = (_, __) async => _aiReply(jsonEncode({
+        'clusters': [
+          {
+            'name': 'Capable全部',
+            'members': ['Capclip', 'Cap-able', 'tg-signal-radar'],
+          },
+        ],
+      }));
+    await classifyHomeThreads(
+      client: client,
+      gateway: gateway,
+      threads: [a, b, c],
+      isCancelled: () => false,
+      onProgress: (_) {},
+    );
+    expect(client.getThreadMeta('host', a.id).aiCategory, 'Capclip');
+    expect(client.getThreadMeta('host', b.id).aiCategory, 'Cap-able');
+    expect(client.getThreadMeta('host', c.id).aiCategory, 'tg-signal-radar');
   });
 }
