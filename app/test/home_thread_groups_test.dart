@@ -1,0 +1,233 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vibe_hub/jarvis/gateway.dart';
+import 'package:vibe_hub/jarvis/session.dart';
+import 'package:vibe_hub/models/codex_models.dart';
+import 'package:vibe_hub/models/meta_models.dart';
+import 'package:vibe_hub/screens/home_screen.dart';
+import 'package:vibe_hub/screens/home_thread_groups.dart';
+import 'package:vibe_hub/screens/settings_screen.dart';
+import 'package:vibe_hub/services/codex_client.dart';
+import 'package:vibe_hub/services/thread_ai_categories.dart';
+import 'package:vibe_hub/services/thread_notes.dart';
+
+class _Client extends CodexClient {
+  @override
+  bool get initialized => true;
+}
+
+CodexThread thread(String title, DateTime updated, {bool pinned = false}) =>
+    CodexThread(
+      id: title,
+      hostId: 'host',
+      title: title,
+      preview: 'A note about $title',
+      cwd: '',
+      projectId: null,
+      pinned: pinned,
+      status: 'idle',
+      updatedAt: updated.millisecondsSinceEpoch ~/ 1000,
+      createdAt: 0,
+    );
+
+void main() {
+  final now = DateTime(2026, 12, 31, 12);
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test(
+    'shared groups, overlapping tags, date cutoffs and mixed timestamp units',
+    () {
+      final older = thread('older', now.subtract(const Duration(days: 7)));
+      final pinned = thread('pinned', now, pinned: true);
+      final recent = thread(
+        'recent',
+        now.subtract(const Duration(hours: 1)),
+      ).copyWith(updatedAt: now.millisecondsSinceEpoch - 3600000);
+      final client = _Client();
+      addTearDown(client.dispose);
+      client.threadMeta['host::pinned'] = const ThreadMeta(
+        tags: ['a', 'b', 'a'],
+      );
+      client.threadMeta['host::recent'] = const ThreadMeta(tags: ['a']);
+
+      List<HomeThreadSection> groups(HomeDimension dimension) =>
+          buildHomeThreadSections(
+            [older, recent, pinned],
+            dimension: dimension,
+            client: client,
+            now: now,
+          );
+
+      final time = groups(HomeDimension.time);
+      expect(time.map((group) => group.title), ['置顶', '今天', '过去 7 天']);
+      expect(time[1].threads.map((item) => item.id), ['pinned', 'recent']);
+      final tags = groups(HomeDimension.tag);
+      expect(tags.map((group) => group.title), ['置顶', '#a', '#b', '无标签']);
+      expect(tags[1].threads.map((item) => item.id), ['pinned', 'recent']);
+      expect(tags[2].threads.single.id, 'pinned');
+      expect(tags.first.key, isNot(time.first.key));
+      expect(groups(HomeDimension.project).first.threads.single.id, 'pinned');
+    },
+  );
+
+  test(
+    'classification shares names and leaves a concurrent manual move intact',
+    () async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      final first = thread('first', now);
+      final second = thread('second', now);
+      final response = Completer<Map>();
+      final gateway = Gateway()
+        ..base = 'https://gateway.test/v1'
+        ..proxyBase = 'https://gateway.test/v1'
+        ..model = 'test'
+        ..proxy = (path, body) {
+          expect(path, 'chat/completions');
+          final messages = body['messages'] as List;
+          expect(messages.last['content'], contains('A note about first'));
+          return response.future;
+        };
+      final result = classifyHomeThreads(
+        client: client,
+        gateway: gateway,
+        threads: [first, second],
+        isCancelled: () => false,
+        onProgress: (_) {},
+      );
+      client.setThreadAiCategory(first, '自定义', manual: true);
+      response.complete({
+        'choices': [
+          {
+            'message': {'content': '["开发", "开发"]'},
+          },
+        ],
+      });
+      expect(await result, 2);
+      expect(client.getThreadMeta('host', first.id).aiCategory, '自定义');
+      expect(client.getThreadMeta('host', second.id).aiCategory, '开发');
+      expect(threadAiCategoryNames(client), ['开发', '自定义']);
+    },
+  );
+
+  test(
+    'cross-host branch metadata and notes are copied independently',
+    () async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      const source = ThreadMeta(
+        alias: '别名',
+        note: '备注',
+        tags: ['测试'],
+        pinned: true,
+        hidden: true,
+        forceUnread: true,
+        lastReadAt: 12,
+        hideNonTextItems: false,
+        aiCategory: '开发',
+        aiCategoryManual: true,
+      );
+      client.updateThreadMeta('host', 'source', source);
+      final notes = ThreadNotesStore.shared;
+      final original = await notes.add(
+        ThreadNotesStore.storageKey('host', 'source'),
+        '锚点笔记',
+        sourceExcerpt: '原文',
+        sourceOrdinal: 3,
+      );
+      final targetNotes = ThreadNotesStore.storageKey('other', 'branch');
+      await client.inheritThreadMetadata('host', 'source', 'other', 'branch');
+      expect(client.getThreadMeta('other', 'branch').toJson(), source.toJson());
+      final copy = (await notes.list(targetNotes)).single;
+      expect(copy.id, isNot(original!.id));
+      expect(copy.createdAt, original.createdAt);
+      expect(copy.sourceExcerpt, '原文');
+      expect(copy.sourceOrdinal, 3);
+      client.setThreadAiCategory(
+        thread('branch', now).copyWith(hostId: 'other'),
+        '独立分类',
+        manual: true,
+      );
+      await client.inheritThreadMetadata('host', 'source', 'other', 'branch');
+      expect(client.getThreadMeta('host', 'source').aiCategory, '开发');
+      expect(client.getThreadMeta('other', 'branch').aiCategory, '独立分类');
+      expect(await notes.list(targetNotes), hasLength(1));
+    },
+  );
+
+  testWidgets('narrow home toggles group layouts and moves an AI category', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 740);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final client = _Client();
+    addTearDown(client.dispose);
+    final today = thread('当前对话', DateTime.now());
+    final earlier = thread(
+      '旧会话',
+      DateTime.now().subtract(const Duration(days: 2)),
+    );
+    client.hosts['host'] = CodexHost(
+      id: 'host',
+      name: '主机 1',
+      online: true,
+      projects: [],
+      threads: {today.id: today, earlier.id: earlier},
+    );
+    await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
+    await tester.pumpAndSettle();
+    expect(find.text('当前对话'), findsOneWidget);
+    expect(find.text('旧会话'), findsOneWidget);
+    await tester.tap(find.byTooltip('切换为横排分组'));
+    await tester.pumpAndSettle();
+    expect(find.text('旧会话'), findsNothing);
+    await tester.tap(find.text('过去 7 天'));
+    await tester.pumpAndSettle();
+    expect(find.text('旧会话'), findsOneWidget);
+    expect(find.text('当前对话'), findsNothing);
+    await tester.tap(find.text('AI 分类'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('智能分类'), findsOneWidget);
+    await tester.longPress(find.text('当前对话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('AI 分类 · 待分类'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, '搜索或新建分类'), '产品');
+    await tester.pump();
+    await tester.tap(find.text('移动'));
+    await tester.pumpAndSettle();
+    expect(client.getThreadMeta('host', today.id).aiCategory, '产品');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 550));
+  });
+
+  testWidgets('AI settings opens directly and saves the shared Jarvis config', (
+    tester,
+  ) async {
+    final client = _Client();
+    addTearDown(client.dispose);
+    await tester.pumpWidget(
+      MaterialApp(home: SettingsScreen(client: client, openAi: true)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Jarvis 与智能分类共用此接口'), findsOneWidget);
+    await tester.enterText(
+      find.byType(TextField).first,
+      'https://gateway.test/v1',
+    );
+    await tester.enterText(find.byType(TextField).at(1), 'shared-model');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(
+      (await SharedPreferences.getInstance()).getString('j.model'),
+      'shared-model',
+    );
+    expect(JarvisSession.of(client).d.ai.model, 'shared-model');
+  });
+}

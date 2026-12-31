@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../jarvis/screen.dart';
 import '../jarvis/controls.dart';
@@ -14,6 +15,7 @@ import '../services/eink_mode.dart';
 import 'eink_desk_dashboard.dart';
 import '../services/floating_ball_service.dart';
 import '../services/thread_notes.dart';
+import '../services/thread_ai_categories.dart';
 import '../widgets/notebook_menu.dart';
 import '../widgets/automation_rules_sheet.dart';
 import '../widgets/codex_spinner.dart';
@@ -22,6 +24,7 @@ import '../widgets/meta_sheets.dart';
 import '../widgets/rich_markdown.dart';
 import '../widgets/update_dialog.dart';
 import 'chat_screen.dart';
+import 'home_thread_groups.dart';
 import 'settings_screen.dart';
 import 'stats_screen.dart';
 
@@ -51,13 +54,19 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _onlyUnread = false;
   bool _onlyActive = false;
   bool _showHidden = false;
-  bool _groupByProject = false;
+  HomeDimension _dimension = HomeDimension.time;
+  bool? _horizontalGroups;
+  final Map<HomeDimension, String> _selectedGroups = {};
+  bool _classifying = false;
+  bool _cancelClassification = false;
+  int _classifiedCount = 0;
   bool _onlyChatGpt = false;
   bool _onlyGemini = false;
   List<Map<String, dynamic>> _cloudChatGptList = [];
   bool _loadingChatGpt = false;
   String? _cloudChatGptError;
   static const _collapsedSectionsPrefsKey = 'home_collapsed_sections_v1';
+  static const _horizontalGroupsPrefsKey = 'home_horizontal_groups_v1';
   final Set<String> _collapsedSections = {};
 
   String? _newThreadHostId;
@@ -121,11 +130,10 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final prefs = _draftPrefs ?? await SharedPreferences.getInstance();
       final saved = prefs.getStringList(_collapsedSectionsPrefsKey);
-      if (saved == null || saved.isEmpty || !mounted) return;
+      if (!mounted) return;
       setState(() {
-        _collapsedSections
-          ..clear()
-          ..addAll(saved);
+        _horizontalGroups ??= prefs.getBool(_horizontalGroupsPrefsKey) ?? false;
+        if (saved != null) _collapsedSections.addAll(saved);
       });
     } catch (_) {}
   }
@@ -138,6 +146,31 @@ class _HomeScreenState extends State<HomeScreen> {
         await prefs.setStringList(_collapsedSectionsPrefsKey, snapshot);
       } catch (_) {}
     }());
+  }
+
+  Future<void> _toggleGroupLayout(HomeThreadSection? selected) async {
+    final horizontal = !(_horizontalGroups ?? false);
+    if (!horizontal && selected != null) {
+      _collapsedSections.remove(selected.key);
+      _saveCollapsedSections();
+    }
+    HapticFeedback.selectionClick();
+    setState(() => _horizontalGroups = horizontal);
+    _resetThreadScroll();
+    try {
+      final prefs = _draftPrefs ?? await SharedPreferences.getInstance();
+      await prefs.setBool(_horizontalGroupsPrefsKey, horizontal);
+    } catch (_) {}
+  }
+
+  void _resetThreadScroll() {
+    if (_homeScrollCtrl.hasClients) _homeScrollCtrl.jumpTo(0);
+  }
+
+  void _selectDimension(HomeDimension dimension) {
+    if (_dimension == dimension) return;
+    setState(() => _dimension = dimension);
+    _resetThreadScroll();
   }
 
   Future<void> _loadAppVersion() async {
@@ -339,8 +372,9 @@ class _HomeScreenState extends State<HomeScreen> {
         return '已展开侧栏。';
       case PanelAction.group:
       case PanelAction.ungroup:
-        setState(() => _groupByProject = cmd.action == PanelAction.group);
-        return _groupByProject ? '已按项目分组。' : '已取消分组。';
+        final byProject = cmd.action == PanelAction.group;
+        _selectDimension(byProject ? HomeDimension.project : HomeDimension.time);
+        return byProject ? '已按项目分组。' : '已按时间分组。';
       case PanelAction.search:
       case PanelAction.clearFilters:
       case PanelAction.unread:
@@ -756,109 +790,6 @@ class _HomeScreenState extends State<HomeScreen> {
     return list;
   }
 
-  List<_ThreadSection> _buildSections(List<CodexThread> threads) {
-    final c = widget.client;
-    final sections = <_ThreadSection>[];
-
-    bool isPinned(CodexThread t) =>
-        c.getThreadMeta(t.hostId, t.id).pinned ?? t.pinned;
-
-    final pinned = threads.where(isPinned).toList();
-    final rest = threads.where((t) => !isPinned(t)).toList();
-
-    if (pinned.isNotEmpty && !_groupByProject) {
-      sections.add(_ThreadSection(
-        key: 'pinned',
-        title: '置顶',
-        threads: pinned,
-      ));
-    }
-
-    if (_groupByProject) {
-      // Group by (hostId::projectId) so same-name projects on 126 & 168 stay cleanly separated!
-      final allToGroup = [...pinned, ...rest];
-      final byKey = <String, List<CodexThread>>{};
-      for (final t in allToGroup) {
-        final k = t.projectId != null
-            ? '${t.hostId}::${t.projectId}'
-            : '${t.hostId}::__none__';
-        byKey.putIfAbsent(k, () => []).add(t);
-      }
-      for (final ref in c.allHostProjects) {
-        final items = byKey.remove(ref.key);
-        if (items != null && items.isNotEmpty) {
-          final pMeta = c.getProjectMeta(ref.hostId, ref.project.id);
-          sections.add(_ThreadSection(
-            key: 'proj:${ref.key}',
-            title: pMeta.alias ?? ref.project.name,
-            subtitle: pMeta.note,
-            hostId: ref.hostId,
-            projectRef: ref,
-            threads: items,
-          ));
-        }
-      }
-      for (final entry in byKey.entries) {
-        if (entry.value.isEmpty) continue;
-        final hid = entry.key.split('::').first;
-        sections.add(_ThreadSection(
-          key: 'proj:${entry.key}',
-          title: '其他会话',
-          hostId: hid,
-          threads: entry.value,
-        ));
-      }
-      return sections;
-    }
-
-    final now = DateTime.now();
-    final todayStart = DateTime(now.year, now.month, now.day);
-    final yesterdayStart = todayStart.subtract(const Duration(days: 1));
-    final weekStart = todayStart.subtract(const Duration(days: 7));
-    final monthStart = todayStart.subtract(const Duration(days: 30));
-
-    final today = <CodexThread>[];
-    final yesterday = <CodexThread>[];
-    final week = <CodexThread>[];
-    final month = <CodexThread>[];
-    final earlier = <CodexThread>[];
-
-    for (final t in threads) {
-      final dt = t.updatedDateTime;
-      if (!dt.isBefore(todayStart)) {
-        today.add(t);
-      } else if (!dt.isBefore(yesterdayStart)) {
-        yesterday.add(t);
-      } else if (!dt.isBefore(weekStart)) {
-        week.add(t);
-      } else if (!dt.isBefore(monthStart)) {
-        month.add(t);
-      } else {
-        earlier.add(t);
-      }
-    }
-
-    if (today.isNotEmpty) {
-      sections.add(_ThreadSection(key: 'today', title: '今天', threads: today));
-    }
-    if (yesterday.isNotEmpty) {
-      sections.add(
-          _ThreadSection(key: 'yesterday', title: '昨天', threads: yesterday));
-    }
-    if (week.isNotEmpty) {
-      sections.add(_ThreadSection(key: 'week', title: '过去 7 天', threads: week));
-    }
-    if (month.isNotEmpty) {
-      sections
-          .add(_ThreadSection(key: 'month', title: '过去 30 天', threads: month));
-    }
-    if (earlier.isNotEmpty) {
-      sections
-          .add(_ThreadSection(key: 'earlier', title: '更早', threads: earlier));
-    }
-    return sections;
-  }
-
   String _formatTime(int unixTs) {
     if (unixTs <= 0) return '';
     final ms = unixTs > 1000000000000 ? unixTs : unixTs * 1000;
@@ -895,7 +826,23 @@ class _HomeScreenState extends State<HomeScreen> {
       animation: widget.client,
       builder: (context, _) {
         final threads = _filteredThreads();
-        final sections = _buildSections(threads);
+        final grouped = !_onlyChatGpt && !_onlyGemini;
+        final sections = grouped
+            ? buildHomeThreadSections(
+                threads,
+                dimension: _dimension,
+                client: widget.client,
+                now: DateTime.now(),
+                favoriteKeys: _favThreadKeys,
+                draftKeys: _draftThreadKeys,
+                noteKeys: _noteThreadKeys,
+              )
+            : const <HomeThreadSection>[];
+        final horizontal = _horizontalGroups ?? false;
+        final selected = sections
+                .where((section) => section.key == _selectedGroups[_dimension])
+                .firstOrNull ??
+            sections.firstOrNull;
         final activeThreads = widget.client.allThreads
             .where((t) =>
                 t.isActive &&
@@ -916,6 +863,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 if (activeThreads.isNotEmpty && !_onlyActive && !_searchMode)
                   _buildLiveActiveBanner(activeThreads),
                 if (_showHidden) _buildHiddenBanner(),
+                if (grouped) ...[
+                  _buildDimensionBar(selected, threads),
+                  if (horizontal && selected != null)
+                    _buildGroupTabs(sections, selected),
+                ],
                 Expanded(
                   child: RefreshIndicator(
                     color: const Color(0xFFA5B4FC),
@@ -924,7 +876,9 @@ class _HomeScreenState extends State<HomeScreen> {
                         ? _loadCloudChatGpt(force: true)
                         : widget.client.reconnectNow(),
                     child: _buildThreadList(
-                      sections,
+                      horizontal && selected != null ? [selected] : sections,
+                      threads: threads,
+                      horizontal: horizontal,
                       bottomPadding: isDesktop ? 16 : 98,
                     ),
                   ),
@@ -1513,10 +1467,10 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     return SizedBox(
-      height: 42,
+      height: _compactStripHeight,
       child: ListView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
+        padding: const EdgeInsets.symmetric(horizontal: 14),
         children: [
           _pill(
             selected: isAllSelected,
@@ -1532,7 +1486,7 @@ class _HomeScreenState extends State<HomeScreen> {
             }),
             child: const Text('全部'),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 4),
           if (activeProjRef != null) ...[
             _pill(
               selected: true,
@@ -1558,7 +1512,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 4),
           ],
           // Multi-select Host Pills (tap to toggle each machine in/out!)
           ...hosts.map((h) {
@@ -1573,7 +1527,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? (rtt != null ? '中转 ${rtt}ms' : '中转')
                     : '离线';
             return Padding(
-              padding: const EdgeInsets.only(right: 6),
+              padding: const EdgeInsets.only(right: 4),
               child: GestureDetector(
                 onLongPress: _openConnectionSheet,
                 child: _pill(
@@ -1627,12 +1581,12 @@ class _HomeScreenState extends State<HomeScreen> {
                       shape: BoxShape.circle,
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
                   Text('未读 $unreadCount'),
                 ],
               ),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 4),
           ],
           _pill(
             selected: _onlyActive,
@@ -1641,13 +1595,13 @@ class _HomeScreenState extends State<HomeScreen> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (activeCount > 0)
-                  _microHostBadge('进行中 $activeCount', const Color(0xFFFBBF24), fontSize: 12)
+                  _microHostBadge('进行中 $activeCount', const Color(0xFFFBBF24), fontSize: 10)
                 else
                   const Text('进行中'),
               ],
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 4),
           _pill(
             selected: _onlyChatGpt,
             onTap: () {
@@ -1673,7 +1627,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 4),
           _pill(
             selected: _onlyGemini,
             onTap: () {
@@ -1698,27 +1652,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
-          const SizedBox(width: 6),
-          _pill(
-            selected: _groupByProject,
-            onTap: () => setState(() => _groupByProject = !_groupByProject),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  _groupByProject
-                      ? Icons.folder_rounded
-                      : Icons.folder_outlined,
-                  size: 14,
-                  color: _groupByProject
-                      ? Colors.white
-                      : const Color(0xFFA1A1AA),
-                ),
-                const SizedBox(width: 5),
-                const Text('按项目'),
-              ],
-            ),
-          ),
+          const SizedBox(width: 4),
           ...userTags.map((tag) {
             final sel = _selectedTag == tag;
             final icon = reviewTagIcon(tag);
@@ -1726,7 +1660,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ? reviewTagColor(tag)
                 : const Color(0xFFA5B4FC);
             return Padding(
-              padding: const EdgeInsets.only(left: 6),
+              padding: const EdgeInsets.only(left: 4),
               child: _pill(
                 selected: sel,
                 accentColor: accent,
@@ -1756,20 +1690,39 @@ class _HomeScreenState extends State<HomeScreen> {
     required VoidCallback onTap,
     required Widget child,
   }) {
-    return GestureDetector(
-      onTap: () {
-        HapticFeedback.selectionClick();
-        onTap();
-      },
-      child: AnimatedContainer(
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          HapticFeedback.selectionClick();
+          onTap();
+        },
+        child: _pillSurface(selected: selected, accentColor: accentColor, child: child),
+      ),
+    );
+  }
+
+  double get _compactStripHeight =>
+      math.max(36, MediaQuery.textScalerOf(context).scale(12) + 17);
+
+  Widget _pillSurface({
+    required bool selected,
+    Color? accentColor,
+    required Widget child,
+  }) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: 44),
+      child: Center(child: AnimatedContainer(
         duration: EinkTheme.animDurationFor(
           context,
           const Duration(milliseconds: 140),
         ),
-        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
         decoration: BoxDecoration(
           color: selected ? const Color(0xFF28282D) : const Color(0xFF141417),
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(10),
           border: Border.all(
             color: selected
                 ? (accentColor ?? const Color(0xFF52525B)).withValues(alpha: 0.7)
@@ -1777,21 +1730,254 @@ class _HomeScreenState extends State<HomeScreen> {
             width: 0.9,
           ),
         ),
-        alignment: Alignment.center,
         child: DefaultTextStyle(
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             color: selected ? Colors.white : const Color(0xFFD4D4D8),
-            fontSize: 13.5,
+            fontSize: 11.5,
             fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
           ),
           child: child,
+        ),
+      )),
+    );
+  }
+
+  Future<void> _classifyThreads(List<CodexThread> threads) async {
+    if (_classifying) {
+      _cancelClassification = true;
+      return;
+    }
+    final client = widget.client;
+    final pending = threads.where((thread) {
+      final meta = client.getThreadMeta(thread.hostId, thread.id);
+      return meta.aiCategory == null && !meta.aiCategoryManual;
+    }).toList();
+    final messenger = ScaffoldMessenger.of(context);
+    if (pending.isEmpty) {
+      messenger.showSnackBar(const SnackBar(content: Text('当前筛选下没有待分类的对话')));
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('智能分类'),
+        content: Text('将向已配置的 AI 接口分批发送 ${pending.length} 个对话的标题和预览摘要。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('开始分类'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || _classifying) return;
+    setState(() {
+      _classifying = true;
+      _cancelClassification = false;
+      _classifiedCount = 0;
+    });
+    final session = JarvisSession.of(client);
+    try {
+      await session.loadGatewaySettings();
+      if (!mounted || _cancelClassification) return;
+      await session.configureGateway();
+      if (!mounted || _cancelClassification) return;
+      final gateway = session.d.ai.copy();
+      try {
+        if (!gateway.enabled || (gateway.provider == 'auto' && gateway.proxy == null)) {
+          messenger.showSnackBar(SnackBar(
+            content: const Text('请先配置 AI 接口或连接支持推理的主机'),
+            action: SnackBarAction(
+              label: '打开设置',
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => SettingsScreen(client: client, openAi: true),
+              )),
+            ),
+          ));
+          return;
+        }
+        final count = await classifyHomeThreads(
+          client: client,
+          gateway: gateway,
+          threads: pending,
+          isCancelled: () => !mounted || _cancelClassification,
+          onProgress: (count) => setState(() => _classifiedCount = count),
+        );
+        if (mounted) messenger.showSnackBar(SnackBar(
+          content: Text(_cancelClassification ? '已停止，处理 $count 个对话' : '已处理 $count 个对话'),
+        ));
+      } finally {
+        gateway.dispose();
+      }
+    } catch (_) {
+      if (mounted) messenger.showSnackBar(SnackBar(
+        content: Text('分类中断，已处理 $_classifiedCount 个对话。可以重试剩余对话。'),
+      ));
+    } finally {
+      if (mounted) setState(() => _classifying = false);
+    }
+  }
+
+  Widget _buildDimensionBar(HomeThreadSection? selected, List<CodexThread> threads) {
+    final extraSelected = !HomeDimension.primary.contains(_dimension);
+    final horizontal = _horizontalGroups ?? false;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: SizedBox(
+        height: _compactStripHeight,
+        child: Row(
+          children: [
+            Expanded(
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: [
+                  for (final dimension in HomeDimension.primary)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: _pill(
+                        selected: dimension == _dimension,
+                        accentColor: const Color(0xFF818CF8),
+                        onTap: () => _selectDimension(dimension),
+                        child: Text(dimension.label),
+                      ),
+                    ),
+                  PopupMenuButton<HomeDimension>(
+                    tooltip: '更多分类维度',
+                    onSelected: _selectDimension,
+                    initialValue: extraSelected ? _dimension : null,
+                    itemBuilder: (_) => [
+                      for (final dimension in HomeDimension.values)
+                        if (!HomeDimension.primary.contains(dimension))
+                          PopupMenuItem(
+                            value: dimension,
+                            child: Text(dimension.label),
+                          ),
+                    ],
+                    child: _pillSurface(
+                      selected: extraSelected,
+                      accentColor: const Color(0xFF818CF8),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(extraSelected ? _dimension.label : '更多'),
+                          const Icon(Icons.expand_more_rounded,
+                              size: 14, color: Color(0xFFA1A1AA)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (_dimension == HomeDimension.ai || _classifying)
+              _groupIconButton(
+                _classifying ? '停止分类（已处理 $_classifiedCount）' : '智能分类',
+                _classifying ? Icons.stop_circle_outlined : Icons.auto_awesome_outlined,
+                () => _classifyThreads(threads),
+              ),
+            _groupIconButton(
+              horizontal ? '切换为竖排分组' : '切换为横排分组',
+              horizontal ? Icons.view_agenda_outlined : Icons.view_week_outlined,
+              () => _toggleGroupLayout(selected),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _groupIconButton(String label, IconData icon, VoidCallback onTap) {
+    return Tooltip(
+      message: label,
+      child: IconButton(
+        constraints: BoxConstraints.tightFor(width: 40, height: _compactStripHeight),
+        padding: EdgeInsets.zero,
+        icon: Icon(icon, size: 17, color: const Color(0xFFA5B4FC)),
+        onPressed: onTap,
+      ),
+    );
+  }
+
+  Widget _buildGroupTabs(
+    List<HomeThreadSection> sections,
+    HomeThreadSection selected,
+  ) {
+    final project = selected.projectRef;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: SizedBox(
+        height: _compactStripHeight,
+        child: Row(
+          children: [
+            Expanded(
+              child: ListView.separated(
+                key: PageStorageKey('home-group-tabs-${_dimension.name}'),
+                scrollDirection: Axis.horizontal,
+                itemCount: sections.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 4),
+                itemBuilder: (context, index) {
+                  final section = sections[index];
+                  final hostId = section.hostId;
+                  return GestureDetector(
+                    onLongPress: section.projectRef == null
+                        ? null
+                        : () => _openProjectActions(section.projectRef!),
+                    child: _pill(
+                      selected: section.key == selected.key,
+                      accentColor: const Color(0xFF818CF8),
+                      onTap: () {
+                        if (section.key == selected.key) return;
+                        setState(() => _selectedGroups[_dimension] = section.key);
+                        _resetThreadScroll();
+                      },
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 160),
+                            child: Text(section.title),
+                          ),
+                          if (hostId != null) ...[
+                            const SizedBox(width: 4),
+                            _microHostBadge(
+                              widget.client.hostShortLabel(hostId),
+                              widget.client.hostColor(hostId),
+                              fontSize: 9,
+                            ),
+                          ],
+                          const SizedBox(width: 5),
+                          Text(
+                            '${section.threads.length}',
+                            style: TextStyle(
+                              color: section.unreadCount > 0
+                                  ? const Color(0xFFC7D2FE)
+                                  : const Color(0xFFA1A1AA),
+                              fontSize: 10,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            if (project != null)
+              _groupIconButton('在此项目新建对话', Icons.add_rounded,
+                  () => _openNewThreadForProject(project)),
+          ],
         ),
       ),
     );
   }
 
   Widget _buildThreadList(
-    List<_ThreadSection> sections, {
+    List<HomeThreadSection> sections, {
+    required List<CodexThread> threads,
+    required bool horizontal,
     required double bottomPadding,
   }) {
     if (!widget.client.initialized) {
@@ -1801,7 +1987,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_onlyGemini) {
       final onlineHost =
           widget.client.hostList.where((h) => h.online).firstOrNull;
-      final items = sections.expand((s) => s.threads).toList();
+      final items = threads;
       final isDesktop = MediaQuery.of(context).size.width >= 860;
       return ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
@@ -2009,7 +2195,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ],
           ),
-          ...sections.expand((s) => s.threads).map(_buildThreadRow),
+          ...threads.map(_buildThreadRow),
           if (_cloudChatGptError != null)
             Container(
               margin: const EdgeInsets.only(top: 10),
@@ -2122,7 +2308,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               );
             }),
-          ] else if (sections.isEmpty)
+          ] else if (threads.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 60),
               child: Center(
@@ -2167,6 +2353,15 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
+    // The same lazy list renders both layouts without eagerly building every conversation.
+    final rows = <(HomeThreadSection, CodexThread?)>[
+      for (final section in sections) ...[
+        if (!horizontal || (section.subtitle?.isNotEmpty ?? false))
+          (section, null),
+        if (horizontal || !_collapsedSections.contains(section.key))
+          for (final thread in section.threads) (section, thread),
+      ],
+    ];
     final listScale = widget.client.listScale.clamp(0.5, 1.5);
     final sysScale = MediaQuery.textScalerOf(context).scale(1);
     return MediaQuery(
@@ -2186,154 +2381,29 @@ class _HomeScreenState extends State<HomeScreen> {
                   : const BouncingScrollPhysics(
                       parent: AlwaysScrollableScrollPhysics()),
               padding: EdgeInsets.fromLTRB(16, 8 * listScale, 16, bottomPadding),
-      itemCount: sections.length,
-      itemBuilder: (context, idx) {
-        final section = sections[idx];
-        final collapsed = _collapsedSections.contains(section.key);
-        final totalInSection = section.threads.length;
-        final unreadInSection = section.threads
-            .where((t) => widget.client.isThreadUnread(t))
-            .length;
-        final activeInSection =
-            section.threads.where((t) => t.isActive &&
-              widget.client.transportForHost(t.hostId) != ActiveTransport.disconnected).length;
-
-        return Column(
-          key: ValueKey(section.key),
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                HapticFeedback.selectionClick();
-                setState(() {
-                  if (collapsed) {
-                    _collapsedSections.remove(section.key);
-                  } else {
-                    _collapsedSections.add(section.key);
-                  }
-                });
-                _saveCollapsedSections();
-              },
-              onLongPress: section.projectRef != null
-                  ? () => _openProjectActions(section.projectRef!)
-                  : null,
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  2,
-                  (idx == 0 ? 10 : 18) * listScale,
-                  2,
-                  6 * listScale,
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            section.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          if (section.hostId != null)
-                            _microHostBadge(
-                              widget.client.hostShortLabel(section.hostId!),
-                              widget.client.hostColor(section.hostId!),
-                            ),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 6, vertical: 1.5),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF232329),
-                              borderRadius: BorderRadius.circular(99),
-                            ),
-                            child: Text(
-                              '$totalInSection',
-                              style: const TextStyle(
-                                color: Color(0xFFA1A1AA),
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                          if (unreadInSection > 0)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 1.5),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF312E81),
-                                borderRadius: BorderRadius.circular(99),
-                              ),
-                              child: Text(
-                                '未读 $unreadInSection',
-                                style: const TextStyle(
-                                  color: Color(0xFFC7D2FE),
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          if (activeInSection > 0)
-                            _microHostBadge('运行中 $activeInSection', const Color(0xFFFBBF24)),
-                          AnimatedRotation(
-                            turns: collapsed ? -0.25 : 0,
-                            duration: const Duration(milliseconds: 160),
-                            child: const Icon(
-                              Icons.keyboard_arrow_down_rounded,
-                              color: Color(0xFFA1A1AA),
-                              size: 18,
-                            ),
-                          ),
-                        ],
-                      ),
+              itemCount: rows.length,
+              itemBuilder: (context, index) {
+                final (section, thread) = rows[index];
+                if (thread != null) {
+                  return KeyedSubtree(
+                    key: ValueKey((section.key, thread.hostId, thread.id)),
+                    child: _buildThreadRow(thread),
+                  );
+                }
+                if (horizontal) {
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      section.subtitle!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 11.5),
                     ),
-                    if (section.projectRef != null) ...[
-                      const SizedBox(width: 8),
-                      GestureDetector(
-                        onTap: () =>
-                            _openNewThreadForProject(section.projectRef!),
-                        child: Container(
-                          width: 28,
-                          height: 28,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF1C1C20),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: const Icon(Icons.add_rounded,
-                              color: Color(0xFFD4D4D8), size: 17),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
+                  );
+                }
+                return _buildVerticalGroupHeader(section, listScale);
+              },
             ),
-            if (section.subtitle != null &&
-                section.subtitle!.isNotEmpty &&
-                !collapsed)
-              Padding(
-                padding: const EdgeInsets.only(left: 2, bottom: 4),
-                child: Text(
-                  section.subtitle!,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      color: Color(0xFF71717A), fontSize: 11.5),
-                ),
-              ),
-            if (!collapsed) ...section.threads.map((t) => _buildThreadRow(t)),
-          ],
-        );
-      },
-    ),
           ),
           if (widget.client.einkMode)
             Positioned(
@@ -2382,6 +2452,147 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
         ],
       ),
+    );
+  }
+
+  Widget _buildVerticalGroupHeader(HomeThreadSection section, double listScale) {
+    final collapsed = _collapsedSections.contains(section.key);
+    final totalInSection = section.threads.length;
+    final unreadInSection = section.unreadCount;
+    final activeInSection = section.activeCount;
+    return Column(
+      key: ValueKey(section.key),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() {
+              if (collapsed) {
+                _selectedGroups[_dimension] = section.key;
+                _collapsedSections.remove(section.key);
+              } else {
+                _collapsedSections.add(section.key);
+              }
+            });
+            _saveCollapsedSections();
+          },
+          onLongPress: section.projectRef != null
+              ? () => _openProjectActions(section.projectRef!)
+              : null,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              2,
+              7 * listScale,
+              2,
+              6 * listScale,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        section.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (section.hostId != null)
+                        _microHostBadge(
+                          widget.client.hostShortLabel(section.hostId!),
+                          widget.client.hostColor(section.hostId!),
+                        ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF232329),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          '$totalInSection',
+                          style: const TextStyle(
+                            color: Color(0xFFA1A1AA),
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      if (unreadInSection > 0)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF312E81),
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                          child: Text(
+                            '未读 $unreadInSection',
+                            style: const TextStyle(
+                              color: Color(0xFFC7D2FE),
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      if (activeInSection > 0)
+                        _microHostBadge('运行中 $activeInSection', const Color(0xFFFBBF24)),
+                      AnimatedRotation(
+                        turns: collapsed ? -0.25 : 0,
+                        duration: const Duration(milliseconds: 160),
+                        child: const Icon(
+                          Icons.keyboard_arrow_down_rounded,
+                          color: Color(0xFFA1A1AA),
+                          size: 18,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (section.projectRef != null) ...[
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    onTap: () =>
+                        _openNewThreadForProject(section.projectRef!),
+                    child: Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1C1C20),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Icon(Icons.add_rounded,
+                          color: Color(0xFFD4D4D8), size: 17),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (section.subtitle != null &&
+            section.subtitle!.isNotEmpty &&
+            !collapsed)
+          Padding(
+            padding: const EdgeInsets.only(left: 2, bottom: 4),
+            child: Text(
+              section.subtitle!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: Color(0xFF71717A), fontSize: 11.5),
+            ),
+          ),
+      ],
     );
   }
 
@@ -3208,24 +3419,6 @@ Widget _microHostBadge(String label, Color color, {double fontSize = 10}) {
       ),
     ),
   );
-}
-
-class _ThreadSection {
-  final String key;
-  final String title;
-  final String? subtitle;
-  final String? hostId;
-  final HostProjectRef? projectRef;
-  final List<CodexThread> threads;
-
-  _ThreadSection({
-    required this.key,
-    required this.title,
-    this.subtitle,
-    this.hostId,
-    this.projectRef,
-    required this.threads,
-  });
 }
 
 class _CloudChatGptReaderSheet extends StatefulWidget {

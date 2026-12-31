@@ -9,6 +9,7 @@ import '../models/harness_spec.dart';
 import '../models/meta_models.dart';
 import '../models/rule_models.dart';
 import 'notes_sync.dart';
+import 'thread_notes.dart';
 
 const String kDefaultDirectUrl = String.fromEnvironment(
   'CODEX_DIRECT_URL',
@@ -966,6 +967,8 @@ class CodexClient extends ChangeNotifier {
       'lastReadAt': next.lastReadAt,
       'forceUnread': next.forceUnread,
       'hideNonTextItems': next.hideNonTextItems,
+      'aiCategory': next.aiCategory,
+      'aiCategoryManual': next.aiCategoryManual,
     });
     notifyListeners();
   }
@@ -978,6 +981,26 @@ class CodexClient extends ChangeNotifier {
     threadMeta[key] = cur.copyWith(hideNonTextItems: hidden);
     _persistMeta();
     _sendMetaPatch('threads', key, {'hideNonTextItems': hidden});
+    notifyListeners();
+  }
+
+  void setThreadAiCategory(CodexThread thread, String? category, {
+    required bool manual,
+  }) {
+    final key = threadMetaKey(thread.hostId, thread.id);
+    final current = getThreadMeta(thread.hostId, thread.id);
+    if (!manual && (current.aiCategory != null || current.aiCategoryManual)) return;
+    final manuallyAssigned = manual && category != null;
+    threadMeta[key] = current.copyWith(
+      aiCategory: category,
+      clearAiCategory: category == null,
+      aiCategoryManual: manuallyAssigned,
+    );
+    _persistMeta();
+    _sendMetaPatch('threads', key, {
+      'aiCategory': category,
+      'aiCategoryManual': manuallyAssigned,
+    });
     notifyListeners();
   }
 
@@ -2008,7 +2031,11 @@ class CodexClient extends ChangeNotifier {
         (alternate != null && timeout > cap) ? cap : timeout;
 
     try {
-      return await _requestOnLink(first, hostId, method, params, firstTimeout);
+      final result = await _requestOnLink(first, hostId, method, params, firstTimeout);
+      if (!readOnly) {
+        await _inheritForCreatedThread(hostId, method, params, result);
+      }
+      return result;
     } on _RpcException {
       rethrow;
     } catch (_) {
@@ -2017,6 +2044,65 @@ class CodexClient extends ChangeNotifier {
       if (fallback == null || !fallback.connected) rethrow;
       return await _requestOnLink(fallback, hostId, method, params, timeout);
     }
+  }
+
+  Future<void> _inheritForCreatedThread(
+    String hostId,
+    String method,
+    Map<String, dynamic> params,
+    Map<String, dynamic> result,
+  ) async {
+    final destination = result['threadId'];
+    if (destination is! String || destination.isEmpty) return;
+    final source = switch (method) {
+      'thread.fork' || 'thread.forkToProject' => params['threadId'],
+      'thread.importBranch' => params['sourceThreadId'],
+      'thread.takeoverT3' when result['alreadyTakenOver'] != true =>
+        params['threadId'],
+      'thread.send' => result['redirectedFrom'],
+      _ => null,
+    };
+    if (source is! String || source.isEmpty) return;
+    final sourceHost = switch (params['sourceHostId']) {
+      final String id when id.isNotEmpty => id,
+      _ => hostId,
+    };
+    if (source == destination && sourceHost == hostId) return;
+    try {
+      await inheritThreadMetadata(sourceHost, source, hostId, destination);
+    } catch (_) {
+      // The destination already exists. Surface partial metadata failure
+      // without retrying the conversation-creation request.
+      result['metadataCopyIncomplete'] = true;
+    }
+  }
+
+  Future<void> inheritThreadMetadata(
+    String sourceHost,
+    String sourceId,
+    String targetHost,
+    String targetId,
+  ) async {
+    if (sourceHost == targetHost && sourceId == targetId) return;
+    final source = getThreadMeta(sourceHost, sourceId);
+    final nativePinned = hosts[sourceHost]?.threads[sourceId]?.pinned;
+    if (!threadMeta.containsKey(threadMetaKey(targetHost, targetId))) {
+      updateThreadMeta(
+        targetHost,
+        targetId,
+        source.copyWith(
+          tags: List.of(source.tags),
+          pinned: source.pinned ?? nativePinned,
+        ),
+      );
+    }
+    await Future.wait([
+      for (final kind in NoteKind.values)
+        ThreadNotesStore.forKind(kind).copyThreadNotes(
+          ThreadNotesStore.storageKey(sourceHost, sourceId, kind: kind),
+          ThreadNotesStore.storageKey(targetHost, targetId, kind: kind),
+        ),
+    ]);
   }
 
   Future<Map<String, dynamic>> _requestOnLink(
@@ -2902,6 +2988,8 @@ class CodexClient extends ChangeNotifier {
     return request(hostId, 'thread.importBranch', {
       'projectId': project.id,
       'title': title,
+      'sourceThreadId': threadId,
+      'sourceHostId': sourceId,
       'messages': pages.reversed.expand((p) => p).toList(),
     }, timeout: const Duration(seconds: 45));
   }

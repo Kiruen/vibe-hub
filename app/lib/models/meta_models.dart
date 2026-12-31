@@ -9,6 +9,8 @@ class ThreadMeta {
   final int? lastReadAt;
   final bool forceUnread;
   final bool? hideNonTextItems;
+  final String? aiCategory;
+  final bool aiCategoryManual;
 
   const ThreadMeta({
     this.alias,
@@ -19,6 +21,8 @@ class ThreadMeta {
     this.lastReadAt,
     this.forceUnread = false,
     this.hideNonTextItems,
+    this.aiCategory,
+    this.aiCategoryManual = false,
   });
 
   ThreadMeta copyWith({
@@ -30,6 +34,9 @@ class ThreadMeta {
     int? lastReadAt,
     bool? forceUnread,
     bool? hideNonTextItems,
+    String? aiCategory,
+    bool? aiCategoryManual,
+    bool clearAiCategory = false,
     bool clearAlias = false,
     bool clearNote = false,
     bool clearPinned = false,
@@ -47,6 +54,8 @@ class ThreadMeta {
       hideNonTextItems: clearHideNonTextItems
           ? null
           : (hideNonTextItems ?? this.hideNonTextItems),
+      aiCategory: clearAiCategory ? null : aiCategory ?? this.aiCategory,
+      aiCategoryManual: aiCategoryManual ?? this.aiCategoryManual,
     );
   }
 
@@ -68,19 +77,27 @@ class ThreadMeta {
       hideNonTextItems: json['hideNonTextItems'] is bool
           ? json['hideNonTextItems'] as bool
           : null,
+      aiCategory:
+          json['aiCategory'] is String &&
+              (json['aiCategory'] as String).trim().isNotEmpty
+          ? (json['aiCategory'] as String).trim()
+          : null,
+      aiCategoryManual: json['aiCategoryManual'] == true,
     );
   }
 
   Map<String, dynamic> toJson() => {
-        if (alias != null && alias!.isNotEmpty) 'alias': alias,
-        if (note != null && note!.isNotEmpty) 'note': note,
-        if (tags.isNotEmpty) 'tags': tags,
-        if (pinned != null) 'pinned': pinned,
-        if (hidden) 'hidden': true,
-        if (lastReadAt != null) 'lastReadAt': lastReadAt,
-        if (forceUnread) 'forceUnread': true,
-        if (hideNonTextItems != null) 'hideNonTextItems': hideNonTextItems,
-      };
+    if (alias != null && alias!.isNotEmpty) 'alias': alias,
+    if (note != null && note!.isNotEmpty) 'note': note,
+    if (tags.isNotEmpty) 'tags': tags,
+    if (pinned != null) 'pinned': pinned,
+    if (hidden) 'hidden': true,
+    if (lastReadAt != null) 'lastReadAt': lastReadAt,
+    if (forceUnread) 'forceUnread': true,
+    if (hideNonTextItems != null) 'hideNonTextItems': hideNonTextItems,
+    if (aiCategory != null) 'aiCategory': aiCategory,
+    if (aiCategoryManual) 'aiCategoryManual': true,
+  };
 }
 
 class ProjectMeta {
@@ -89,12 +106,7 @@ class ProjectMeta {
   final List<String> tags;
   final bool? pinned;
 
-  const ProjectMeta({
-    this.alias,
-    this.note,
-    this.tags = const [],
-    this.pinned,
-  });
+  const ProjectMeta({this.alias, this.note, this.tags = const [], this.pinned});
 
   ProjectMeta copyWith({
     String? alias,
@@ -126,11 +138,11 @@ class ProjectMeta {
   }
 
   Map<String, dynamic> toJson() => {
-        if (alias != null && alias!.isNotEmpty) 'alias': alias,
-        if (note != null && note!.isNotEmpty) 'note': note,
-        if (tags.isNotEmpty) 'tags': tags,
-        if (pinned != null) 'pinned': pinned,
-      };
+    if (alias != null && alias!.isNotEmpty) 'alias': alias,
+    if (note != null && note!.isNotEmpty) 'note': note,
+    if (tags.isNotEmpty) 'tags': tags,
+    if (pinned != null) 'pinned': pinned,
+  };
 }
 
 class HostMeta {
@@ -147,9 +159,9 @@ class HostMeta {
   }
 
   Map<String, dynamic> toJson() => {
-        if (alias != null && alias!.isNotEmpty) 'alias': alias,
-        if (colorHex != null && colorHex!.isNotEmpty) 'color': colorHex,
-      };
+    if (alias != null && alias!.isNotEmpty) 'alias': alias,
+    if (colorHex != null && colorHex!.isNotEmpty) 'color': colorHex,
+  };
 }
 
 const List<Color> kHostPalette = [
@@ -178,5 +190,7 @@ String defaultHostShortName(String hostId, String hostName) {
   if (lower.contains('siubtc')) return '126';
   if (lower.contains('kiruen')) return '168';
   final runes = hostName.runes;
-  return runes.length > 10 ? '${String.fromCharCodes(runes.take(9))}…' : hostName;
+  return runes.length > 10
+      ? '${String.fromCharCodes(runes.take(9))}…'
+      : hostName;
 }

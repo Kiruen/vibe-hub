@@ -7,12 +7,17 @@ import 'session.dart';
 
 class JarvisModelSettings extends StatefulWidget {
   final JarvisSession session;
-  const JarvisModelSettings(this.session, {super.key});
+  final bool embedded;
+  const JarvisModelSettings(this.session, {super.key, this.embedded = false});
   @override
   State<JarvisModelSettings> createState() => _JarvisModelSettingsState();
 }
 
-class _JarvisModelSettingsState extends State<JarvisModelSettings> {
+class _JarvisModelSettingsState extends State<JarvisModelSettings>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => widget.embedded;
+
   Gateway get current => widget.session.d.ai;
   late final base = TextEditingController(text: current.base);
   late final model = TextEditingController(text: current.model);
@@ -37,9 +42,13 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
     final draft = Gateway();
     applyTo(draft);
     _drafts[provider] = draft;
-    final next = _drafts[value] ??
+    final next =
+        _drafts[value] ??
         (value == 'custom' && provider == 'auto'
-            ? (Gateway()..base=draft.base..model=draft.model..embedding=draft.embedding)
+            ? (Gateway()
+                ..base = draft.base
+                ..model = draft.model
+                ..embedding = draft.embedding)
             : null);
     setState(() {
       provider = value;
@@ -243,8 +252,17 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
         current.base = current.model = current.embedding = '';
         await widget.session.configureGateway();
       }
-      await widget.session.save();
-      if (mounted) Navigator.pop(context);
+      await widget.session.saveGatewaySettings();
+      if (mounted) {
+        if (widget.embedded) {
+          setState(() => saving = false);
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('AI 接口配置已保存')));
+        } else {
+          Navigator.pop(context);
+        }
+      }
     } catch (_) {
       current
         ..proxy = previous.proxy
@@ -407,154 +425,181 @@ class _JarvisModelSettingsState extends State<JarvisModelSettings> {
   );
 
   @override
-  Widget build(BuildContext context) => PopScope(
-    canPop: !saving,
-    child: Scaffold(
-      appBar: AppBar(
-        title: const Text('LLM 配置'),
-        actions: [
-          TextButton(
-            onPressed: testing || saving ? null : save,
-            child: Text(saving ? '保存中' : '保存'),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: Form(
-          key: _form,
-          child: SingleChildScrollView(
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-            child: AbsorbPointer(
-              absorbing: saving,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  DropdownButtonFormField<String>(
-                    isExpanded: true,
-                    value: provider,
-                    decoration: const InputDecoration(labelText: '接口类型'),
-                    items: const [
-                      DropdownMenuItem(
-                        value: 'auto',
-                        child: Text('自动 · Bridge / LiteLLM'),
-                      ),
-                      DropdownMenuItem(value: 'ollama', child: Text('Ollama')),
-                      DropdownMenuItem(
-                        value: 'deepseek',
-                        child: Text('DeepSeek'),
-                      ),
-                      DropdownMenuItem(
-                        value: 'custom',
-                        child: Text('OpenAI 兼容接口'),
-                      ),
-                    ],
-                    onChanged: testing ? null : (v) => preset(v!),
-                  ),
-                  field('API 地址', base),
-                  Row(
-                    children: [
-                      Expanded(child: field('模型 ID', model)),
-                      if (provider != 'auto')
-                        IconButton(
-                          tooltip: '获取模型列表',
-                          onPressed: testing ? null : () => test(list: true),
-                          icon: const Icon(Icons.list_alt),
-                        ),
-                    ],
-                  ),
-                  if (feedback.isNotEmpty && listing) Text(feedback),
-                  if (provider != 'auto') ...[
-                    field('API Key', key, secret: true),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('记住 API Key'),
-                      value: remember,
-                      onChanged: (v) => setState(() => remember = v),
+  Widget build(BuildContext context) {
+    super.build(context);
+    final saveButton = TextButton(
+      onPressed: testing || saving ? null : save,
+      child: Text(saving ? '保存中' : '保存'),
+    );
+    final form = SafeArea(
+      child: Form(
+        key: _form,
+        child: SingleChildScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          child: AbsorbPointer(
+            absorbing: saving,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                DropdownButtonFormField<String>(
+                  isExpanded: true,
+                  value: provider,
+                  decoration: const InputDecoration(labelText: '接口类型'),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'auto',
+                      child: Text('自动 · Bridge / LiteLLM'),
+                    ),
+                    DropdownMenuItem(value: 'ollama', child: Text('Ollama')),
+                    DropdownMenuItem(
+                      value: 'deepseek',
+                      child: Text('DeepSeek'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'custom',
+                      child: Text('OpenAI 兼容接口'),
                     ),
                   ],
-                  const Divider(),
-                  const Text('Embedding', style: TextStyle(fontSize: 17)),
-                  field('Embedding 模型（可选）', embedding),
-                  if (provider != 'auto') ...[
-                    field('独立 Embedding API 地址（可选）', embeddingBase),
-                    field('Embedding API Key（仅本次会话）', embeddingKey, secret: true),
+                  onChanged: testing ? null : (v) => preset(v!),
+                ),
+                field('API 地址', base),
+                Row(
+                  children: [
+                    Expanded(child: field('模型 ID', model)),
+                    if (provider != 'auto')
+                      IconButton(
+                        tooltip: '获取模型列表',
+                        onPressed: testing ? null : () => test(list: true),
+                        icon: const Icon(Icons.list_alt),
+                      ),
                   ],
-                  const Divider(),
-                  const Text('推理参数', style: TextStyle(fontSize: 17)),
-                  slider('温度', temperature, 0, 1, 20, (v) => temperature = v),
-                  slider('Top P', topP, .05, 1, 19, (v) => topP = v),
-                  Row(
-                    children: [
-                      const Expanded(child: Text('最大回复 Token')),
-                      DropdownButton<int>(
-                        value: tokens,
-                        items: [
-                          for (final n in ({
-                            64,
-                            128,
-                            256,
-                            512,
-                            1024,
-                            2048,
-                            tokens,
-                          }.toList()..sort()))
-                            DropdownMenuItem(value: n, child: Text('$n')),
-                        ],
-                        onChanged: (v) => setState(() => tokens = v!),
-                      ),
-                    ],
+                ),
+                if (feedback.isNotEmpty && listing) Text(feedback),
+                if (provider != 'auto') ...[
+                  field('API Key', key, secret: true),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('记住 API Key'),
+                    value: remember,
+                    onChanged: (v) => setState(() => remember = v),
                   ),
-                  Row(
-                    children: [
-                      const Expanded(child: Text('上下文上限')),
-                      DropdownButton<int>(
-                        value: contextWindow,
-                        items: [
-                          for (final n in ({
-                            4096,
-                            8192,
-                            16384,
-                            32768,
-                            65536,
-                            contextWindow,
-                          }.toList()..sort()))
-                            DropdownMenuItem(value: n, child: Text('$n')),
-                        ],
-                        onChanged: (v) => setState(() => contextWindow = v!),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    children: [
-                      const Expanded(child: Text('请求超时')),
-                      DropdownButton<int>(
-                        value: timeout,
-                        items: [
-                          for (final n in ({5, 10, 15, 25, 40, 60, 90, timeout}.toList()..sort()))
-                            DropdownMenuItem(value: n, child: Text('${n}s')),
-                        ],
-                        onChanged: (v) => setState(() => timeout = v!),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  FilledButton.icon(
-                    onPressed: testing ? null : () => test(),
-                    icon: const Icon(Icons.bolt),
-                    label: const Text('测试连接'),
-                  ),
-                  if (feedback.isNotEmpty && !listing)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(feedback),
-                    ),
                 ],
-              ),
+                const Divider(),
+                const Text('Embedding', style: TextStyle(fontSize: 17)),
+                field('Embedding 模型（可选）', embedding),
+                if (provider != 'auto') ...[
+                  field('独立 Embedding API 地址（可选）', embeddingBase),
+                  field('Embedding API Key（仅本次会话）', embeddingKey, secret: true),
+                ],
+                const Divider(),
+                const Text('推理参数', style: TextStyle(fontSize: 17)),
+                slider('温度', temperature, 0, 1, 20, (v) => temperature = v),
+                slider('Top P', topP, .05, 1, 19, (v) => topP = v),
+                Row(
+                  children: [
+                    const Expanded(child: Text('最大回复 Token')),
+                    DropdownButton<int>(
+                      value: tokens,
+                      items: [
+                        for (final n in ({
+                          64,
+                          128,
+                          256,
+                          512,
+                          1024,
+                          2048,
+                          tokens,
+                        }.toList()..sort()))
+                          DropdownMenuItem(value: n, child: Text('$n')),
+                      ],
+                      onChanged: (v) => setState(() => tokens = v!),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    const Expanded(child: Text('上下文上限')),
+                    DropdownButton<int>(
+                      value: contextWindow,
+                      items: [
+                        for (final n in ({
+                          4096,
+                          8192,
+                          16384,
+                          32768,
+                          65536,
+                          contextWindow,
+                        }.toList()..sort()))
+                          DropdownMenuItem(value: n, child: Text('$n')),
+                      ],
+                      onChanged: (v) => setState(() => contextWindow = v!),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    const Expanded(child: Text('请求超时')),
+                    DropdownButton<int>(
+                      value: timeout,
+                      items: [
+                        for (final n in ({
+                          5,
+                          10,
+                          15,
+                          25,
+                          40,
+                          60,
+                          90,
+                          timeout,
+                        }.toList()..sort()))
+                          DropdownMenuItem(value: n, child: Text('${n}s')),
+                      ],
+                      onChanged: (v) => setState(() => timeout = v!),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                FilledButton.icon(
+                  onPressed: testing ? null : () => test(),
+                  icon: const Icon(Icons.bolt),
+                  label: const Text('测试连接'),
+                ),
+                if (feedback.isNotEmpty && !listing)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(feedback),
+                  ),
+              ],
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
+    return PopScope(
+      canPop: !saving,
+      child: widget.embedded
+          ? Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 2, 8, 0),
+                  child: Row(
+                    children: [
+                      const Expanded(child: Text('Jarvis 与智能分类共用此接口')),
+                      saveButton,
+                    ],
+                  ),
+                ),
+                Expanded(child: form),
+              ],
+            )
+          : Scaffold(
+              appBar: AppBar(
+                title: const Text('LLM 配置'),
+                actions: [saveButton],
+              ),
+              body: form,
+            ),
+    );
+  }
 }

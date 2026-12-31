@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import '../jarvis/model_settings.dart';
+import '../jarvis/session.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../services/app_updater.dart';
@@ -15,8 +17,9 @@ import 'stats_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final CodexClient client;
+  final bool openAi;
 
-  const SettingsScreen({super.key, required this.client});
+  const SettingsScreen({super.key, required this.client, this.openAi = false});
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -311,7 +314,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         final c = widget.client;
         final onlineHosts = c.hostList.where((h) => h.online).length;
         return DefaultTabController(
-          length: 6,
+          length: 7,
+          initialIndex: widget.openAi ? 5 : 0,
           child: Scaffold(
             backgroundColor: Colors.black,
             appBar: AppBar(
@@ -341,6 +345,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Tab(text: '备份'),
                   Tab(text: '文件'),
                   Tab(text: '联动'),
+                  Tab(text: 'AI'),
                   Tab(text: '关于'),
                 ],
               ),
@@ -1397,6 +1402,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ),
                 ]),
+                _AiSettingsTab(client: c),
                 _settingsTab('about', [
                   _sectionTitle('关于 VibeHub'),
                   _card(
@@ -1804,6 +1810,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ],
     );
   }
+}
+
+class _AiSettingsTab extends StatefulWidget {
+  const _AiSettingsTab({required this.client});
+
+  final CodexClient client;
+
+  @override
+  State<_AiSettingsTab> createState() => _AiSettingsTabState();
+}
+
+class _AiSettingsTabState extends State<_AiSettingsTab> {
+  late final _session = JarvisSession.of(widget.client);
+  late final _ready = _session.loadGatewaySettings();
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<void>(
+        future: _ready,
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return const Center(child: Text('读取 AI 接口配置失败'));
+          }
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          return JarvisModelSettings(_session, embedded: true);
+        },
+      );
 }
 
 class _CheckIntervalDialog extends StatefulWidget {

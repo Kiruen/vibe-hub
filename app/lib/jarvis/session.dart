@@ -100,6 +100,7 @@ class JarvisSession extends ChangeNotifier {
   String _pttBuffer = '';
   bool get pushToTalkActive => _pttMode || _pttFinalizing;
   Future<void>? _initializing;
+  Future<void>? _loadingGatewaySettings;
   VoidCallback? openScreen;
 
   bool _disposed = false;
@@ -174,6 +175,21 @@ class JarvisSession extends ChangeNotifier {
       await p.setInt('j.length', d.length);
       await p.setBool('j.conciseDefaultMigrated', true);
     }
+    await loadGatewaySettings();
+    try {
+      engines = await voice.invokeMapMethod('engines') ?? {};
+      overlayAllowed = await voice.invokeMethod('overlayAllowed') == true;
+    } catch (_) {}
+    ready = true;
+    status = '已暂停';
+    changed();
+  }
+
+  Future<void> loadGatewaySettings() =>
+      _loadingGatewaySettings ??= _loadGatewaySettings();
+
+  Future<void> _loadGatewaySettings() async {
+    final p = await SharedPreferences.getInstance();
     d.ai.base = p.getString('j.base') ?? '';
     d.ai.model = p.getString('j.model') ?? '';
     d.ai.embedding = p.getString('j.embedding') ?? '';
@@ -190,13 +206,6 @@ class JarvisSession extends ChangeNotifier {
         d.ai.key = await voice.invokeMethod<String>('readModelKey') ?? '';
       } catch (_) {}
     }
-    try {
-      engines = await voice.invokeMapMethod('engines') ?? {};
-      overlayAllowed = await voice.invokeMethod('overlayAllowed') == true;
-    } catch (_) {}
-    ready = true;
-    status = '已暂停';
-    changed();
   }
 
   Future<void> save() async {
@@ -204,11 +213,6 @@ class JarvisSession extends ChangeNotifier {
     for (final e in {
       'asr': asr,
       'tts': tts,
-      'base': d.ai.base,
-      'model': d.ai.model,
-      'embedding': d.ai.embedding,
-      'provider': d.ai.provider,
-      'embeddingBase': d.ai.embeddingBase,
       'wake': attention.words,
     }.entries) {
       await p.setString('j.${e.key}', e.value);
@@ -223,6 +227,23 @@ class JarvisSession extends ChangeNotifier {
     await p.setDouble('j.min', attention.min);
     await p.setDouble('j.confirmMin', attention.confirmMin);
     await p.setDouble('j.rate', rate);
+    await p.setInt('j.length', d.length);
+    await p.setInt('j.count', d.count);
+    await saveRange();
+    changed();
+  }
+
+  Future<void> saveGatewaySettings() async {
+    final p = await SharedPreferences.getInstance();
+    for (final entry in {
+      'base': d.ai.base,
+      'model': d.ai.model,
+      'embedding': d.ai.embedding,
+      'provider': d.ai.provider,
+      'embeddingBase': d.ai.embeddingBase,
+    }.entries) {
+      await p.setString('j.${entry.key}', entry.value);
+    }
     await p.setDouble('j.temperature', d.ai.temperature);
     await p.setDouble('j.topP', d.ai.topP);
     await p.setInt('j.outputTokens', d.ai.outputTokens);
@@ -240,9 +261,6 @@ class JarvisSession extends ChangeNotifier {
     } catch (_) {
       feedback = '密钥加密保存失败';
     }
-    await p.setInt('j.length', d.length);
-    await p.setInt('j.count', d.count);
-    await saveRange();
     changed();
   }
 

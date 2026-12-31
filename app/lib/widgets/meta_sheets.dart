@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
+import '../services/thread_ai_categories.dart';
 
 String _prettyDisplayPath(String raw) {
   if (raw.startsWith(r'\\?\UNC\')) {
@@ -182,6 +183,21 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
     Navigator.pop(context);
   }
 
+  Future<void> _moveAiCategory() async {
+    final client = widget.client;
+    final thread = widget.thread;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => _AiCategoryPicker(
+        category: client.getThreadMeta(thread.hostId, thread.id).aiCategory,
+        categories: threadAiCategoryNames(client),
+      ),
+    );
+    if (!mounted || name == null) return;
+    client.setThreadAiCategory(thread, normalizeAiCategory(name), manual: true);
+    setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.client;
@@ -340,6 +356,14 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
             const SizedBox(height: 10),
             _field('备注 / 备忘（可被搜索检索）', _noteCtrl, '记录进展、待办或关键词…',
                 maxLines: 2),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              leading: const Icon(Icons.folder_outlined, size: 19),
+              title: Text('AI 分类 · ${c.getThreadMeta(t.hostId, t.id).aiCategory ?? "待分类"}'),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: _moveAiCategory,
+            ),
             const SizedBox(height: 12),
             const Text(
               '标签索引',
@@ -678,6 +702,79 @@ class _ThreadActionSheetState extends State<ThreadActionSheet> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _AiCategoryPicker extends StatefulWidget {
+  const _AiCategoryPicker({required this.category, required this.categories});
+
+  final String? category;
+  final List<String> categories;
+
+  @override
+  State<_AiCategoryPicker> createState() => _AiCategoryPickerState();
+}
+
+class _AiCategoryPickerState extends State<_AiCategoryPicker> {
+  late final _controller = TextEditingController(text: widget.category);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _move() {
+    final normalized = normalizeAiCategory(_controller.text);
+    if (normalized == null) return;
+    final existing = widget.categories
+        .where((name) => name.toLowerCase() == normalized.toLowerCase())
+        .firstOrNull;
+    Navigator.pop(context, existing ?? normalized);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final query = _controller.text.trim().toLowerCase();
+    final unchanged = query == widget.category?.toLowerCase();
+    return AlertDialog(
+      title: const Text('移动到分类'),
+      scrollable: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _controller,
+            decoration: const InputDecoration(labelText: '搜索或新建分类'),
+            maxLength: aiCategoryNameLimit,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _move(),
+          ),
+          for (final name in widget.categories
+              .where((name) => unchanged || name.toLowerCase().contains(query))
+              .take(25))
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: Text(name),
+              selected: name == widget.category,
+              onTap: () => Navigator.pop(context, name),
+            ),
+        ],
+      ),
+      actions: [
+        if (widget.category != null)
+          TextButton(
+            onPressed: () => Navigator.pop(context, ''),
+            child: const Text('移回待分类'),
+          ),
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(
+          onPressed: normalizeAiCategory(_controller.text) == null ? null : _move,
+          child: const Text('移动'),
+        ),
+      ],
     );
   }
 }

@@ -1,0 +1,285 @@
+import '../models/codex_models.dart';
+import '../models/harness_spec.dart';
+import '../services/codex_client.dart';
+import '../services/thread_ai_categories.dart';
+import '../widgets/meta_sheets.dart' show formatTagLabel;
+
+enum HomeDimension {
+  time('时间'),
+  project('项目'),
+  tag('标签'),
+  ai('AI 分类'),
+  host('主机'),
+  assistant('助手'),
+  status('运行状态'),
+  read('阅读状态'),
+  favorite('收藏'),
+  draft('草稿'),
+  note('笔记'),
+  directory('工作目录'),
+  origin('会话来源'),
+  created('创建时间');
+
+  const HomeDimension(
+    this.label, {
+    this.sharedGroups = const [HomeSharedGroup.pinned],
+  });
+
+  static const primary = [time, project, tag, ai];
+  final String label;
+  final List<HomeSharedGroup> sharedGroups;
+}
+
+enum HomeSharedGroup {
+  pinned('置顶');
+
+  const HomeSharedGroup(this.label);
+  final String label;
+}
+
+class _Group {
+  final String id;
+  final String title;
+  final int order;
+  final String? hostId;
+  final String? subtitle;
+  final HostProjectRef? project;
+
+  const _Group(
+    this.id,
+    this.title, {
+    this.order = 0,
+    this.hostId,
+    this.subtitle,
+    this.project,
+  });
+}
+
+class HomeThreadSection {
+  HomeThreadSection._(this._group, this.key);
+
+  final _Group _group;
+  final String key;
+  final List<CodexThread> threads = [];
+  int unreadCount = 0;
+  int activeCount = 0;
+
+  String get title => _group.title;
+  String? get hostId => _group.hostId;
+  String? get subtitle => _group.subtitle;
+  HostProjectRef? get projectRef => _group.project;
+}
+
+int _millis(int timestamp) =>
+    timestamp > 1000000000000 ? timestamp : timestamp * 1000;
+
+bool isHomeThreadRunning(CodexClient client, CodexThread thread) =>
+    thread.isActive &&
+    client.transportForHost(thread.hostId) != ActiveTransport.disconnected;
+
+List<HomeThreadSection> buildHomeThreadSections(
+  Iterable<CodexThread> threads, {
+  required HomeDimension dimension,
+  required CodexClient client,
+  required DateTime now,
+  Set<String> favoriteKeys = const {},
+  Set<String> draftKeys = const {},
+  Set<String> noteKeys = const {},
+}) {
+  DateTime midnight(int daysAgo) =>
+      DateTime(now.year, now.month, now.day - daysAgo);
+  final today = midnight(0);
+  final yesterday = midnight(1);
+  final week = midnight(7);
+  final month = midnight(30);
+  _Group timeGroup(int timestamp) {
+    final date = DateTime.fromMillisecondsSinceEpoch(_millis(timestamp));
+    if (!date.isBefore(today)) return const _Group('today', '今天');
+    if (!date.isBefore(yesterday)) {
+      return const _Group('yesterday', '昨天', order: 1);
+    }
+    if (!date.isBefore(week)) return const _Group('week', '过去 7 天', order: 2);
+    if (!date.isBefore(month)) {
+      return const _Group('month', '过去 30 天', order: 3);
+    }
+    return const _Group('earlier', '更早', order: 4);
+  }
+
+  final projects = <String, _Group>{};
+  if (dimension == HomeDimension.project) {
+    for (final (order, ref) in client.allHostProjects.indexed) {
+      final meta = client.getProjectMeta(ref.hostId, ref.project.id);
+      projects[ref.key] = _Group(
+        ref.key,
+        meta.alias ?? ref.project.name,
+        order: order,
+        hostId: ref.hostId,
+        subtitle: meta.note,
+        project: ref,
+      );
+    }
+  }
+
+  final byKey = <String, HomeThreadSection>{};
+  final ordered = threads.toList()
+    ..sort((a, b) {
+      final recent = _millis(b.updatedAt).compareTo(_millis(a.updatedAt));
+      if (recent != 0) return recent;
+      final host = a.hostId.compareTo(b.hostId);
+      return host == 0 ? a.id.compareTo(b.id) : host;
+    });
+
+  // Extension contract for maintainers and AI agents:
+  // Dimension rules return memberships. They never sort threads or handle layout.
+  // A thread can belong to several groups (tags, pinned, future smart groups).
+  // Shared groups are additive and ordered by the dimension's sharedGroups list.
+  // Keep ids stable across renames. Time and project retain old collapse keys.
+  for (final thread in ordered) {
+    final meta = client.getThreadMeta(thread.hostId, thread.id);
+    final unread = client.isThreadUnread(thread);
+    final running = isHomeThreadRunning(client, thread);
+    final localKey = '${thread.hostId}_${thread.id}';
+
+    void add(String key, _Group group) {
+      final section = byKey.putIfAbsent(
+        key,
+        () => HomeThreadSection._(group, key),
+      );
+      section.threads.add(thread);
+      if (unread) section.unreadCount++;
+      if (running) section.activeCount++;
+    }
+
+    for (final (index, shared) in dimension.sharedGroups.indexed) {
+      final matches = switch (shared) {
+        HomeSharedGroup.pinned => meta.pinned ?? thread.pinned,
+      };
+      if (matches) {
+        add(
+          dimension == HomeDimension.time && shared == HomeSharedGroup.pinned
+              ? 'pinned'
+              : '${dimension.name}:shared:${shared.name}',
+          _Group(
+            shared.name,
+            shared.label,
+            order: index - dimension.sharedGroups.length,
+          ),
+        );
+      }
+    }
+
+    final groups = switch (dimension) {
+      HomeDimension.time => [timeGroup(thread.updatedAt)],
+      HomeDimension.project => [
+        projects['${thread.hostId}::${thread.projectId ?? '__none__'}'] ??
+            _Group(
+              '${thread.hostId}::${thread.projectId ?? '__none__'}',
+              '其他会话',
+              order: projects.length,
+              hostId: thread.hostId,
+            ),
+      ],
+      HomeDimension.tag =>
+        meta.tags.isEmpty
+            ? [const _Group('none', '无标签', order: 1)]
+            : [
+                for (final tag in meta.tags.toSet())
+                  _Group('tag:$tag', formatTagLabel(tag)),
+              ],
+      HomeDimension.ai => [
+        if (normalizeAiCategory(meta.aiCategory) case final category?)
+          _Group('category:${category.toLowerCase()}', category)
+        else
+          const _Group('none', '待分类'),
+      ],
+      HomeDimension.host => [
+        _Group(thread.hostId, client.hostShortLabel(thread.hostId)),
+      ],
+      HomeDimension.assistant => [_assistantGroup(thread)],
+      HomeDimension.status => [
+        if (running)
+          const _Group('running', '运行中')
+        else if (thread.isActive)
+          const _Group('offline', '状态待同步', order: 4)
+        else if (thread.status == 'paused')
+          const _Group('paused', '已暂停', order: 2)
+        else if (thread.status == 'stopped')
+          const _Group('stopped', '已终止', order: 3)
+        else
+          const _Group('idle', '空闲', order: 1),
+      ],
+      HomeDimension.read => [_twoGroups(unread, '未读', '已读')],
+      HomeDimension.favorite => [
+        _twoGroups(favoriteKeys.contains(localKey), '已收藏', '未收藏'),
+      ],
+      HomeDimension.draft => [
+        _twoGroups(draftKeys.contains(localKey), '有草稿', '无草稿'),
+      ],
+      HomeDimension.note => [
+        _twoGroups(
+          noteKeys.contains(localKey) ||
+              (meta.note?.trim().isNotEmpty ?? false),
+          '有笔记',
+          '无笔记',
+        ),
+      ],
+      HomeDimension.directory => [_directoryGroup(thread)],
+      HomeDimension.origin => [
+        _twoGroups(thread.forkedFrom != null, '分支会话', '原始会话'),
+      ],
+      HomeDimension.created => [
+        thread.createdAt > 0
+            ? timeGroup(thread.createdAt)
+            : const _Group('unknown', '时间未知', order: 5),
+      ],
+    };
+
+    for (final group in groups) {
+      final key = switch (dimension) {
+        HomeDimension.time => group.id,
+        HomeDimension.project => 'proj:${group.id}',
+        _ => '${dimension.name}:group:${group.id}',
+      };
+      add(key, group);
+    }
+  }
+
+  return byKey.values.toList()..sort((a, b) {
+    final order = a._group.order.compareTo(b._group.order);
+    if (order != 0) return order;
+    final recent = _millis(
+      b.threads.first.updatedAt,
+    ).compareTo(_millis(a.threads.first.updatedAt));
+    return recent == 0 ? a.key.compareTo(b.key) : recent;
+  });
+}
+
+_Group _twoGroups(bool matches, String yes, String no) =>
+    matches ? _Group('yes', yes) : _Group('no', no, order: 1);
+
+_Group _assistantGroup(CodexThread thread) {
+  final spec = HarnessRegistry.classifyThread(
+    threadId: thread.id,
+    provider: thread.provider,
+    cwd: thread.cwd,
+  );
+  return _Group(spec.id, spec.label);
+}
+
+_Group _directoryGroup(CodexThread thread) {
+  final cwd = thread.cwd.trim().replaceAll('\\', '/');
+  if (cwd.isEmpty) return const _Group('none', '无工作目录', order: 1);
+  final name = cwd
+      .split('/')
+      .lastWhere((part) => part.isNotEmpty, orElse: () => cwd);
+  final normalized = cwd.replaceFirst(RegExp(r'/+$'), '');
+  final key = RegExp(r'^([A-Za-z]:|//)').hasMatch(normalized)
+      ? normalized.toLowerCase()
+      : normalized;
+  return _Group(
+    'dir:${thread.hostId}:$key',
+    name,
+    hostId: thread.hostId,
+    subtitle: thread.cwd,
+  );
+}

@@ -2501,7 +2501,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 content: Text(
-                  wasActive
+                  receipt['metadataCopyIncomplete'] == true
+                      ? '已切到解锁副本并发送，部分笔记或附件未能复制'
+                      : wasActive
                       ? '原对话仍在运行，已自动分叉到解锁副本并发送'
                       : '原对话被其他客户端占用，已自动切到解锁副本并发送',
                 ),
@@ -4952,10 +4954,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
-          const SnackBar(
-            content: Text('已创建对话分支，正在进入新分支…', style: TextStyle(color: Colors.white)),
-            backgroundColor: Color(0xFF1E293B),
-            duration: Duration(seconds: 2),
+          SnackBar(
+            content: Text(
+              res['metadataCopyIncomplete'] == true
+                  ? '已创建分支，部分笔记或附件未能复制'
+                  : '已创建对话分支，正在进入新分支…',
+              style: const TextStyle(color: Colors.white),
+            ),
+            backgroundColor: const Color(0xFF1E293B),
+            duration: const Duration(seconds: 2),
           ),
         );
       Navigator.of(context).push(
@@ -5092,7 +5099,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final forked = res['forked'] == true;
       final wasActive = res['wasActive'] == true;
       final releasedLock = res['releasedLock'] == true;
-      final takeoverMsg = already
+      final takeoverMsg = res['metadataCopyIncomplete'] == true
+          ? 'T3 已接管，部分笔记或附件未能复制'
+          : already
           ? (releasedLock ? '已自动释放写入锁并切到 T3 会话' : '此会话已在 T3 中，已为你切换过去')
           : forked
               ? (wasActive ? '原对话运行中，已基于最近完成回合自动分叉到 T3' : '原对话被桌面端占用，已自动创建解锁副本并由 T3 接管')

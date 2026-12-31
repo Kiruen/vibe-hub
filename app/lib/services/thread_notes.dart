@@ -642,6 +642,45 @@ class ThreadNotesStore {
     }
   }
 
+  Future<void> copyThreadNotes(String source, String destination) async {
+    if (source == destination) return;
+    final copies = await list(source);
+    if (copies.isEmpty) return;
+    final created = await _change(destination, (prefs, rows) async {
+      final records = <(ThreadNote, List<PendingAttachment>)>[];
+      if (rows.isNotEmpty) return records;
+      try {
+        for (final note in copies) {
+          final files = await attachments(note);
+          if (files.length < note.attachmentCount) {
+            throw StateError('部分笔记附件尚未同步');
+          }
+          final mediaKey = await _saveMedia(files);
+          final data = note.toJson()
+            ..['id'] = _newId()
+            ..['mediaKey'] = mediaKey;
+          records.add((ThreadNote.fromJson(data), files));
+        }
+        await _save(
+          prefs,
+          destination,
+          [for (final (note, _) in records) jsonEncode(note.toJson())],
+        );
+      } catch (_) {
+        for (final (note, _) in records) {
+          await _removeMedia(note.mediaKey);
+        }
+        rethrow;
+      }
+      return records;
+    });
+    if (created.isEmpty) return;
+    _notify();
+    for (final (note, attachments) in created) {
+      onLocalMutation?.call(recordFromNote(destination, note), attachments);
+    }
+  }
+
   Future<ThreadNote?> add(
     String key,
     String text, {

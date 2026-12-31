@@ -3,11 +3,11 @@ import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../services/codex_client.dart';
 import '../screens/chat_screen.dart';
+import '../screens/settings_screen.dart';
 import 'dispatcher.dart';
 import 'attention.dart';
 import 'session.dart';
 import 'recording_screen.dart';
-import 'model_settings.dart';
 import 'scope.dart';
 
 class JarvisScreen extends StatefulWidget {
@@ -73,7 +73,9 @@ class _JarvisState extends State<JarvisScreen> {
     if (resume) stop();
     await Navigator.of(
       context,
-    ).push(MaterialPageRoute(builder: (_) => JarvisModelSettings(session)));
+    ).push(MaterialPageRoute(
+      builder: (_) => SettingsScreen(client: widget.client, openAi: true),
+    ));
     if (mounted && resume) await start();
   }
 
@@ -456,13 +458,13 @@ class _JarvisState extends State<JarvisScreen> {
                 ),
                 const Divider(),
                 ListTile(
-                  title: const Text('LLM 配置'),
+                  title: const Text('AI 接口设置'),
                   subtitle: Text(d.ai.model.isEmpty ? '自动发现' : d.ai.model),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {
                     await Navigator.of(ctx).push(
                       MaterialPageRoute(
-                        builder: (_) => JarvisModelSettings(session),
+                        builder: (_) => SettingsScreen(client: widget.client, openAi: true),
                       ),
                     );
                     if (ctx.mounted) update(() {});
@@ -494,7 +496,7 @@ class _JarvisState extends State<JarvisScreen> {
             IconButton(tooltip:'原声记录',icon:const Icon(Icons.graphic_eq),
               onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder:(_)=>RecordingScreen(session)))),
           IconButton(
-            tooltip: 'LLM 配置',
+            tooltip: 'AI 接口设置',
             onPressed: busy || !ready ? null : modelSettings,
             icon: const Icon(Icons.memory),
           ),
