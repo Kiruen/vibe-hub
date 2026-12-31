@@ -8,6 +8,7 @@ import '../screens/quick_commands_screen.dart';
 import '../services/chat_history_store.dart';
 import '../services/codex_client.dart';
 import '../services/eink_mode.dart';
+import '../services/notes_sync.dart';
 import '../services/thread_notes.dart';
 import 'attachment_widgets.dart';
 import 'rich_markdown.dart';
@@ -798,11 +799,21 @@ class _NotebookSheetState extends State<_NotebookSheet> {
   @override
   void initState() {
     super.initState();
+    store.changes.addListener(_onStoreChanged);
     _load();
+    if (!menu.client.demoMode) {
+      menu.client.notesSync.attach();
+      menu.client.notesSync.scheduleSync(delay: const Duration(milliseconds: 100));
+    }
+  }
+
+  void _onStoreChanged() {
+    if (mounted) _load(changed: true);
   }
 
   @override
   void dispose() {
+    store.changes.removeListener(_onStoreChanged);
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -1154,6 +1165,63 @@ class _NotebookSheetState extends State<_NotebookSheet> {
               title: Text(scope.isGlobal
                   ? (isFav ? '全部收藏' : '全部笔记本')
                   : '对话$noun (${allItems.length})'),
+              subtitle: ValueListenableBuilder<NotesSyncStatus>(
+                valueListenable: menu.client.notesSync.status,
+                builder: (context, syncStatus, _) {
+                  final sync = menu.client.notesSync;
+                  final eink = EinkScope.isEnabled(context);
+                  final (IconData icon, String label, Color color) = switch (syncStatus) {
+                    NotesSyncStatus.syncing => (
+                        Icons.sync_rounded,
+                        '正在与电脑端同步…',
+                        eink ? Colors.black87 : const Color(0xFF60A5FA),
+                      ),
+                    NotesSyncStatus.synced => (
+                        Icons.cloud_done_outlined,
+                        sync.lastHostLabel != null
+                            ? '已多端同步 · ${sync.lastHostLabel}'
+                            : '已多端同步 · 电脑端统一',
+                        eink ? Colors.black87 : const Color(0xFF34D399),
+                      ),
+                    NotesSyncStatus.error => (
+                        Icons.sync_problem_outlined,
+                        '同步失败 · 点此重试',
+                        eink ? Colors.black : const Color(0xFFF87171),
+                      ),
+                    NotesSyncStatus.offline => (
+                        Icons.cloud_off_outlined,
+                        '离线本地 · 连上电脑后自动同步',
+                        eink ? Colors.black54 : Colors.white54,
+                      ),
+                    NotesSyncStatus.idle => (
+                        Icons.cloud_queue_outlined,
+                        '电脑端统一 · 点此同步',
+                        eink ? Colors.black54 : Colors.white54,
+                      ),
+                  };
+                  return GestureDetector(
+                    onTap: () => menu.client.notesSync.syncNow(forceFull: true),
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(icon, size: 12.5, color: color),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11, color: color),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
               trailing: TextButton.icon(
                 onPressed: () => _editNote(scope, null),
                 icon: const Icon(Icons.add),

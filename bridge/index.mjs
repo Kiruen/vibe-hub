@@ -23,6 +23,7 @@ import { activityDay, estimateContextUsage, readRolloutContext, readRolloutUsage
 import { createEventBus } from './event_bus.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createJarvisJournal } from './jarvis_journal.mjs';
+import { createNotesStore } from './notes_store.mjs';
 import { interruptDesktopTurn, readDesktopOwner, startDesktopQueue, steerDesktop } from './desktop_owner.mjs';
 import { cleanWindowsPath, ensureT3Project, isCodexThreadLocked, resolveCodexTakeover } from './codex_takeover.mjs';
 import { desktopDraftStore, desktopDraftText, readDesktopDraftFromDatabase } from './desktop_drafts.mjs';
@@ -54,6 +55,7 @@ import { classifyUserMessage, cleanAssistantMessage, parseCodexUserItemJson } fr
 const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
 const diagnostics = createDiagnostics(codexHome);
 const jarvisJournal = createJarvisJournal(codexHome);
+const notesStore = createNotesStore(codexHome);
 const chatgpt = createChatGptModule(codexHome);
 const geminiBrowser = createGeminiBrowser({
   home: codexHome, port: Number(process.env.DIRECT_PORT || 17880), isLoopback: isLoopbackReq,
@@ -314,6 +316,13 @@ let rulesEngine = null;
 
 function broadcastRulesChanged(info) {
   const packet = { type: 'rules.updated', hostId, hostName, ...info };
+  for (const ws of directClients) {
+    try { sendWs(ws, packet); } catch {}
+  }
+}
+
+function broadcastNotesUpdated(info) {
+  const packet = { type: 'notes.updated', hostId, hostName, ...info };
   for (const ws of directClients) {
     try { sendWs(ws, packet); } catch {}
   }
@@ -2641,6 +2650,60 @@ async function handleRequest(method, params, source, clientWs) {
   let { threadId } = params || {};
   if (method === 'jarvis.journal.append') return jarvisJournal.append(params?.events);
   if (method === 'jarvis.journal.read') return jarvisJournal.read(params);
+  if (method === 'notes.summary') return { hostId, hostName, ...notesStore.summary() };
+  if (method === 'notes.list') {
+    return {
+      hostId,
+      hostName,
+      ...notesStore.list({
+        kind: params?.kind || null,
+        scopeKey: params?.scopeKey || null,
+        includeDeleted: Boolean(params?.includeDeleted),
+        sinceRev: Number(params?.sinceRev || 0),
+      }),
+    };
+  }
+  if (method === 'notes.sync') {
+    const res = notesStore.sync({
+      sinceRev: Number(params?.sinceRev || 0),
+      items: Array.isArray(params?.items) ? params.items : [],
+    });
+    if (res.applied > 0) {
+      broadcastNotesUpdated({ rev: res.rev, applied: res.applied });
+    }
+    return { hostId, hostName, ...res };
+  }
+  if (method === 'notes.upsert') {
+    const batch = Array.isArray(params?.items)
+      ? params.items
+      : (params?.item ? [params.item] : []);
+    const res = notesStore.applyBatch(batch);
+    if (res.applied > 0) {
+      broadcastNotesUpdated({ rev: res.rev, applied: res.applied });
+    }
+    return { hostId, hostName, ...res };
+  }
+  if (method === 'notes.delete') {
+    const res = notesStore.remove({
+      kind: params?.kind || 'note',
+      scopeKey: params?.scopeKey,
+      id: params?.id,
+      deletedAt: params?.deletedAt,
+    });
+    if (res.applied > 0) {
+      broadcastNotesUpdated({ rev: res.rev, applied: res.applied });
+    }
+    return { hostId, hostName, ...res };
+  }
+  if (method === 'notes.media.put') {
+    return notesStore.putMedia({
+      mediaKey: params?.mediaKey,
+      items: params?.items,
+    });
+  }
+  if (method === 'notes.media.get') {
+    return notesStore.getMedia(params?.mediaKey);
+  }
   if (method === 'jarvis.refresh') {
     publishCatalog();
     return { refreshedAt: Date.now() };
@@ -4703,6 +4766,52 @@ const httpServer = createServer((req, res) => {
     sendJson(res, 400, { error: 'Invalid URL' });
     return;
   }
+  if (url.pathname === '/api/notes' && req.method === 'GET') {
+    if (!isAuthorizedAdminOrToken(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+    try {
+      const result = notesStore.list({
+        kind: url.searchParams.get('kind') || null,
+        scopeKey: url.searchParams.get('scopeKey') || null,
+        includeDeleted: url.searchParams.get('includeDeleted') === '1',
+        sinceRev: Number(url.searchParams.get('sinceRev') || 0),
+      });
+      return sendJson(res, 200, { hostId, hostName, summary: notesStore.summary(), ...result });
+    } catch (err) {
+      return sendJson(res, 500, { error: err?.message || 'Notes unavailable' });
+    }
+  }
+  if (url.pathname === '/api/notes/sync' && req.method === 'POST') {
+    if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
+    readJsonBody(req).then(
+      (body) => {
+        const result = notesStore.sync({
+          sinceRev: Number(body?.sinceRev || 0),
+          items: Array.isArray(body?.items) ? body.items : [],
+        });
+        if (result.applied > 0) broadcastNotesUpdated({ rev: result.rev, applied: result.applied });
+        sendJson(res, 200, { hostId, hostName, ...result });
+      },
+      (err) => sendJson(res, 400, { error: err?.message || String(err) }),
+    ).catch((err) => sendJson(res, 400, { error: err?.message || String(err) }));
+    return;
+  }
+  if (url.pathname === '/api/notes/delete' && req.method === 'POST') {
+    if (!isAuthorizedAdminOrToken(req, { requireCsrfOnPost: true })) return sendJson(res, 401, { error: 'Unauthorized' });
+    readJsonBody(req).then(
+      (body) => {
+        const result = notesStore.remove({
+          kind: body?.kind || 'note',
+          scopeKey: body?.scopeKey,
+          id: body?.id,
+          deletedAt: body?.deletedAt,
+        });
+        if (result.applied > 0) broadcastNotesUpdated({ rev: result.rev, applied: result.applied });
+        sendJson(res, 200, { hostId, hostName, ...result });
+      },
+      (err) => sendJson(res, 400, { error: err?.message || String(err) }),
+    ).catch((err) => sendJson(res, 400, { error: err?.message || String(err) }));
+    return;
+  }
   if (url.pathname === '/api/jarvis/journal' && req.method === 'GET') {
     if (!safeEqual(extractToken(req), accessToken)) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -5620,6 +5729,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     try { state?.close?.(); } catch {}
     try { history?.close?.(); } catch {}
     try { t3Store?.close?.(); } catch {}
+    try { notesStore?.close?.(); } catch {}
     setTimeout(() => process.exit(0), 200).unref();
   });
 }

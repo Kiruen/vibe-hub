@@ -8,6 +8,7 @@ import '../models/codex_models.dart';
 import '../models/harness_spec.dart';
 import '../models/meta_models.dart';
 import '../models/rule_models.dart';
+import 'notes_sync.dart';
 
 const String kDefaultDirectUrl = String.fromEnvironment(
   'CODEX_DIRECT_URL',
@@ -179,6 +180,7 @@ class CodexClient extends ChangeNotifier {
   Timer? _persistMetaTimer;
   bool _cacheDirty = false;
   bool _metaDirty = false;
+  late final NotesSyncService notesSync = NotesSyncService(this);
   bool _appResumed = true;
   bool _screenInteractive = true;
 
@@ -224,6 +226,7 @@ class CodexClient extends ChangeNotifier {
         unawaited(reconnectNow());
       } else {
         _refreshExpiredQuotaIfNeeded();
+        notesSync.scheduleSync(delay: const Duration(milliseconds: 600));
       }
     }
   }
@@ -1158,6 +1161,9 @@ class CodexClient extends ChangeNotifier {
         await prefs.setString(_kToken, token);
       }
     }
+    if (!demoMode) {
+      notesSync.attach();
+    }
     mode = ConnectionMode.fromString(prefs.getString(_kMode));
     exactTime = prefs.getBool(_kExactTime) ?? false;
     einkMode = prefs.getBool(_kEinkMode) ?? false;
@@ -1750,6 +1756,9 @@ class CodexClient extends ChangeNotifier {
       _syncActiveThreadPings();
       _persistCache();
       notifyListeners();
+      if (!demoMode && hosts.values.any((h) => h.online)) {
+        notesSync.scheduleSync(delay: const Duration(milliseconds: 700));
+      }
 
       final subHost = _activeSubHostId;
       final subThread = _activeSubThreadId;
@@ -1898,6 +1907,13 @@ class CodexClient extends ChangeNotifier {
               res is Map ? Map<String, dynamic>.from(res) : <String, dynamic>{});
         }
       }
+      return;
+    }
+
+    if (type == 'notes.updated') {
+      final hostId = (msg['hostId'] ?? link.hostId ?? '').toString();
+      final rev = msg['rev'] is num ? (msg['rev'] as num).toInt() : 0;
+      notesSync.onRemoteUpdated(hostId, rev);
       return;
     }
 
@@ -3676,6 +3692,7 @@ class CodexClient extends ChangeNotifier {
     _persistMetaTimer = null;
     _quotaAutoRefreshTimer?.cancel();
     _quotaAutoRefreshTimer = null;
+    notesSync.dispose();
     _closeAll();
     super.dispose();
   }

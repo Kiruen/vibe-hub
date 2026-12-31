@@ -26,6 +26,9 @@ enum NoteKind {
 
   String get mediaPrefix => isFavorite ? 'fav_' : 'note_';
 
+  String get tombstonesKey =>
+      isFavorite ? 'vibe_favs_tombstones_v1' : 'vibe_notes_tombstones_v1';
+
   String get noun => isFavorite ? '收藏' : '笔记';
 
   String get bookName => isFavorite ? '收藏夹' : '笔记本';
@@ -249,6 +252,11 @@ class ThreadNotesStore {
   /// Incremented after every successful add / update / remove mutation.
   final ValueNotifier<int> changes = ValueNotifier<int>(0);
 
+  /// Optional sync hooks wired by [NotesSyncService] at app runtime.
+  void Function(Map<String, dynamic> record, List<PendingAttachment>? attachments)?
+      onLocalMutation;
+  Future<List<PendingAttachment>> Function(String mediaKey)? remoteMediaLoader;
+
   static const _prefix = 'vibe_notes_';
   static const favPrefix = 'vibe_favs_';
   static const globalKey = '${_prefix}_global';
@@ -259,6 +267,268 @@ class ThreadNotesStore {
     String threadId, {
     NoteKind kind = NoteKind.note,
   }) => '${kind.prefix}${hostId}_$threadId';
+
+  static String tombstoneField(String scopeKey, String id) => '$scopeKey\u0000$id';
+
+  Map<String, dynamic> recordFromNote(
+    String scopeKey,
+    ThreadNote note, {
+    int? deletedAt,
+  }) => {
+    'kind': kind.name,
+    'scopeKey': scopeKey,
+    'id': note.id,
+    'text': deletedAt != null ? '' : note.text,
+    'createdAt': note.createdAt,
+    'updatedAt': deletedAt != null
+        ? (note.updatedAt > deletedAt ? note.updatedAt : deletedAt)
+        : note.updatedAt,
+    if (deletedAt != null) 'deletedAt': deletedAt,
+    if (deletedAt == null && note.mediaKey != null) 'mediaKey': note.mediaKey,
+    if (deletedAt == null && note.attachmentCount > 0)
+      'attachmentCount': note.attachmentCount,
+    if (deletedAt == null && note.sourceItemId != null)
+      'sourceItemId': note.sourceItemId,
+    if (deletedAt == null && note.sourceExcerpt != null)
+      'sourceExcerpt': note.sourceExcerpt,
+    if (deletedAt == null && note.sourceOrdinal != null)
+      'sourceOrdinal': note.sourceOrdinal,
+    if (deletedAt == null && note.sourceCreatedAt != null)
+      'sourceCreatedAt': note.sourceCreatedAt,
+    if (deletedAt == null && note.sourceRole != null)
+      'sourceRole': note.sourceRole,
+  };
+
+  Map<String, int> _readTombstones(SharedPreferences prefs) {
+    final raw = prefs.getString(kind.tombstonesKey);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      final out = <String, int>{};
+      for (final e in decoded.entries) {
+        final v = e.value;
+        if (e.key is String && v is num && v.isFinite && v > 0) {
+          out[e.key as String] = v.toInt();
+        }
+      }
+      return out;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> _saveTombstones(
+    SharedPreferences prefs,
+    Map<String, int> map,
+  ) async {
+    if (map.isEmpty) {
+      await prefs.remove(kind.tombstonesKey);
+      return;
+    }
+    // Cap stored tombstones to prevent unbounded preference growth.
+    if (map.length > 5000) {
+      final entries = map.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      map = Map.fromEntries(entries.take(5000));
+    }
+    await prefs.setString(kind.tombstonesKey, jsonEncode(map));
+  }
+
+  /// Export all live items plus tombstones for full/initial desktop sync.
+  Future<List<Map<String, dynamic>>> exportAllRecords() async {
+    await Future.wait(_pending.values.toList());
+    final prefs = await SharedPreferences.getInstance();
+    final out = <Map<String, dynamic>>[];
+    for (final key in prefs.getKeys()) {
+      if (!key.startsWith(kind.prefix) || key == kind.tombstonesKey) continue;
+      for (final note in _read(prefs, key)) {
+        out.add(recordFromNote(key, note));
+      }
+    }
+    final tombs = _readTombstones(prefs);
+    for (final entry in tombs.entries) {
+      final sep = entry.key.indexOf('\u0000');
+      if (sep <= 0 || sep >= entry.key.length - 1) continue;
+      out.add({
+        'kind': kind.name,
+        'scopeKey': entry.key.substring(0, sep),
+        'id': entry.key.substring(sep + 1),
+        'text': '',
+        'createdAt': entry.value,
+        'updatedAt': entry.value,
+        'deletedAt': entry.value,
+      });
+    }
+    return out;
+  }
+
+  /// Merge remote records from desktop Bridge using LWW + tombstone rules.
+  /// Returns the number of local records added, updated, or deleted.
+  Future<int> applyRemoteRecords(List<Map<String, dynamic>> records) async {
+    final relevant = records
+        .where((r) => (r['kind']?.toString() ?? 'note') == kind.name)
+        .toList();
+    if (relevant.isEmpty) return 0;
+
+    final byScope = <String, List<Map<String, dynamic>>>{};
+    for (final r in relevant) {
+      final scopeKey = (r['scopeKey'] ?? '').toString().trim();
+      final id = (r['id'] ?? '').toString().trim();
+      if (scopeKey.isEmpty || id.isEmpty) continue;
+      if (!scopeKey.startsWith(kind.prefix) || scopeKey == kind.tombstonesKey) {
+        continue;
+      }
+      (byScope[scopeKey] ??= []).add(r);
+    }
+    if (byScope.isEmpty) return 0;
+
+    var totalChanged = 0;
+    final tombUpdates = <String, int?>{};
+
+    for (final entry in byScope.entries) {
+      final scopeKey = entry.key;
+      final incomingList = entry.value;
+      final changedInScope = await _change(scopeKey, (prefs, rows) async {
+        final tombs = _readTombstones(prefs);
+        var dirty = false;
+        var count = 0;
+
+        for (final inc in incomingList) {
+          final id = (inc['id'] ?? '').toString().trim();
+          if (id.isEmpty) continue;
+          final field = tombstoneField(scopeKey, id);
+          final delRaw = inc['deletedAt'];
+          final incDeletedAt =
+              delRaw is num && delRaw.isFinite && delRaw > 0
+                  ? delRaw.toInt()
+                  : null;
+          final incUpdatedAt = ThreadNote._timestamp(inc['updatedAt']);
+          final incTs = incDeletedAt != null
+              ? max(incUpdatedAt, incDeletedAt)
+              : incUpdatedAt;
+
+          var existingIndex = -1;
+          Map<String, dynamic>? existingRow;
+          for (var i = 0; i < rows.length; i++) {
+            final decoded = _decode(rows[i]);
+            if (decoded?['id']?.toString() == id) {
+              existingIndex = i;
+              existingRow = decoded;
+              break;
+            }
+          }
+
+          final localTomb = tombs[field];
+          final existingTs = existingRow != null
+              ? ThreadNote._timestamp(existingRow['updatedAt'])
+              : 0;
+          final currentIsDeleted =
+              existingRow == null && localTomb != null;
+          final currentTs = max(existingTs, localTomb ?? 0);
+
+          final wins = (existingRow == null && localTomb == null)
+              ? true
+              : (incTs > currentTs)
+                  ? true
+                  : (incTs == currentTs && incDeletedAt != null && !currentIsDeleted);
+          if (!wins) continue;
+
+          if (incDeletedAt != null) {
+            if (existingIndex >= 0 && existingRow != null) {
+              final oldNote = ThreadNote.fromJson(existingRow);
+              rows.removeAt(existingIndex);
+              await _removeMedia(oldNote.mediaKey);
+              dirty = true;
+              count++;
+            }
+            if (localTomb == null || incDeletedAt > localTomb) {
+              tombUpdates[field] = incDeletedAt;
+            }
+            continue;
+          }
+
+          final nextNote = ThreadNote.fromJson(inc);
+          if (nextNote.id.isEmpty ||
+              (nextNote.text.trim().isEmpty &&
+                  nextNote.attachmentCount == 0 &&
+                  nextNote.mediaKey == null)) {
+            continue;
+          }
+
+          // Skip redundant writes for identical live content.
+          if (existingRow != null) {
+            final cur = ThreadNote.fromJson(existingRow);
+            if (cur.text == nextNote.text &&
+                cur.updatedAt == nextNote.updatedAt &&
+                cur.mediaKey == nextNote.mediaKey &&
+                cur.attachmentCount == nextNote.attachmentCount &&
+                cur.sourceItemId == nextNote.sourceItemId &&
+                cur.sourceExcerpt == nextNote.sourceExcerpt) {
+              continue;
+            }
+            if (cur.mediaKey != null && cur.mediaKey != nextNote.mediaKey) {
+              await _removeMedia(cur.mediaKey);
+            }
+            final merged = ThreadNote(
+              id: nextNote.id,
+              text: nextNote.text,
+              createdAt: min(
+                cur.createdAt > 0 ? cur.createdAt : nextNote.createdAt,
+                nextNote.createdAt > 0 ? nextNote.createdAt : cur.createdAt,
+              ),
+              updatedAt: nextNote.updatedAt,
+              mediaKey: nextNote.mediaKey,
+              attachmentCount: nextNote.attachmentCount,
+              sourceItemId: nextNote.sourceItemId,
+              sourceExcerpt: nextNote.sourceExcerpt,
+              sourceOrdinal: nextNote.sourceOrdinal,
+              sourceCreatedAt: nextNote.sourceCreatedAt,
+              sourceRole: nextNote.sourceRole,
+            );
+            rows[existingIndex] = jsonEncode(merged.toJson());
+          } else {
+            rows.add(jsonEncode(nextNote.toJson()));
+          }
+          if (localTomb != null) tombUpdates[field] = null;
+          dirty = true;
+          count++;
+        }
+
+        if (dirty) {
+          // Sort newest createdAt first to match local insert ordering.
+          rows.sort((a, b) {
+            final da = _decode(a);
+            final db = _decode(b);
+            final ca = da == null ? 0 : ThreadNote._timestamp(da['createdAt']);
+            final cb = db == null ? 0 : ThreadNote._timestamp(db['createdAt']);
+            return cb.compareTo(ca);
+          });
+          await _save(prefs, scopeKey, rows);
+        }
+        return count;
+      });
+      totalChanged += changedInScope;
+    }
+
+    if (tombUpdates.isNotEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      final tombs = _readTombstones(prefs);
+      var changedTombs = false;
+      for (final e in tombUpdates.entries) {
+        if (e.value == null) {
+          if (tombs.remove(e.key) != null) changedTombs = true;
+        } else if (tombs[e.key] != e.value) {
+          tombs[e.key] = e.value!;
+          changedTombs = true;
+        }
+      }
+      if (changedTombs) await _saveTombstones(prefs, tombs);
+    }
+
+    if (totalChanged > 0) _notify();
+    return totalChanged;
+  }
 
   // Both entry points can modify the same preference before the first write returns.
   static final _pending = <String, Future<void>>{};
@@ -296,7 +566,7 @@ class ThreadNotesStore {
     final prefs = await SharedPreferences.getInstance();
     final out = <String, List<ThreadNote>>{};
     for (final key in prefs.getKeys()) {
-      if (!key.startsWith(kind.prefix)) continue;
+      if (!key.startsWith(kind.prefix) || key == kind.tombstonesKey) continue;
       final items = _read(prefs, key);
       if (items.isNotEmpty) {
         out[key] = items;
@@ -338,8 +608,22 @@ class ThreadNotesStore {
 
   String _newId() => '${DateTime.now().millisecondsSinceEpoch}-${Random.secure().nextInt(1 << 30)}';
 
-  Future<List<PendingAttachment>> attachments(ThreadNote note) async =>
-      note.mediaKey == null ? [] : media.load(note.mediaKey!);
+  Future<List<PendingAttachment>> attachments(ThreadNote note) async {
+    final mediaKey = note.mediaKey;
+    if (mediaKey == null) return [];
+    final local = await media.load(mediaKey);
+    if (local.isNotEmpty || remoteMediaLoader == null) return local;
+    try {
+      final remote = await remoteMediaLoader!(mediaKey);
+      if (remote.isNotEmpty) {
+        await media.save(mediaKey, remote);
+        return remote;
+      }
+    } catch (e) {
+      debugPrint('ThreadNotesStore.remoteMediaLoader($mediaKey) failed: $e');
+    }
+    return local;
+  }
 
   Future<String?> _saveMedia(List<PendingAttachment> files) async {
     if (files.isEmpty) return null;
@@ -394,20 +678,28 @@ class ThreadNotesStore {
       return note;
     });
     _notify();
+    onLocalMutation?.call(recordFromNote(key, created), attachments);
     return created;
   }
 
   Future<void> update(String key, String id, String text, {List<PendingAttachment>? attachments}) async {
     final trimmed = text.trim();
+    Map<String, dynamic>? mutatedRecord;
+    List<PendingAttachment>? mutatedAttachments;
     await _change(key, (prefs, rows) async {
       for (var i = 0; i < rows.length; i++) {
         final row = _decode(rows[i]);
         if (row == null || row['id']?.toString() != id) continue;
         final current = ThreadNote.fromJson(row);
         if (trimmed.isEmpty && (attachments?.length ?? current.attachmentCount) == 0) {
+          final now = DateTime.now().millisecondsSinceEpoch;
           rows.removeAt(i);
           await _save(prefs, key, rows);
+          final tombs = _readTombstones(prefs);
+          tombs[tombstoneField(key, id)] = now;
+          await _saveTombstones(prefs, tombs);
           await _removeMedia(current.mediaKey);
+          mutatedRecord = recordFromNote(key, current, deletedAt: now);
           return;
         }
         final replacement = attachments == null ? null : await _saveMedia(attachments);
@@ -421,14 +713,20 @@ class ThreadNotesStore {
         try { await _save(prefs, key, rows); }
         catch (_) { await _removeMedia(replacement); rethrow; }
         if (attachments != null) await _removeMedia(current.mediaKey);
+        mutatedRecord = recordFromNote(key, ThreadNote.fromJson(row));
+        mutatedAttachments = attachments;
         return;
       }
       throw StateError('${kind.noun}已不存在');
     });
     _notify();
+    if (mutatedRecord != null) {
+      onLocalMutation?.call(mutatedRecord!, mutatedAttachments);
+    }
   }
 
   Future<void> remove(String key, String id) async {
+    Map<String, dynamic>? deletedRecord;
     await _change(key, (prefs, rows) async {
       Map<String, dynamic>? targetRow;
       var index = -1;
@@ -442,11 +740,19 @@ class ThreadNotesStore {
       }
       if (index < 0 || targetRow == null) return;
       final note = ThreadNote.fromJson(targetRow);
+      final now = DateTime.now().millisecondsSinceEpoch;
       rows.removeAt(index);
       await _save(prefs, key, rows);
+      final tombs = _readTombstones(prefs);
+      tombs[tombstoneField(key, id)] = now;
+      await _saveTombstones(prefs, tombs);
       await _removeMedia(note.mediaKey);
+      deletedRecord = recordFromNote(key, note, deletedAt: now);
     });
     _notify();
+    if (deletedRecord != null) {
+      onLocalMutation?.call(deletedRecord!, null);
+    }
   }
 
   Future<void> _save(
