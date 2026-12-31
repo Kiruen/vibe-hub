@@ -121,6 +121,7 @@ void main() {
       final first = thread('first', now);
       final second = thread('second', now);
       final response = Completer<Map>();
+      final batchRequested = Completer<void>();
       final gateway = Gateway()
         ..base = 'https://gateway.test/v1'
         ..proxyBase = 'https://gateway.test/v1'
@@ -132,6 +133,7 @@ void main() {
             return _aiReply('["开发"]');
           }
           expect(messages.last['content'], contains('A note about first'));
+          batchRequested.complete();
           return response.future;
         };
       final result = classifyHomeThreads(
@@ -141,12 +143,72 @@ void main() {
         isCancelled: () => false,
         onProgress: (_) {},
       );
+      await batchRequested.future;
       client.setThreadAiCategory(first, '自定义', manual: true);
       response.complete(_aiReply('[1, 1]'));
       expect(await result, 2);
       expect(client.getThreadMeta('host', first.id).aiCategory, '自定义');
       expect(client.getThreadMeta('host', second.id).aiCategory, '开发');
       expect(threadAiCategoryNames(client), ['开发', '自定义']);
+    },
+  );
+
+  test(
+    'unusable batches retry, split and keep their catalogue on restart',
+    () async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      final samples = List.generate(2, (i) => thread('retry $i', now));
+      final sizes = <int>[];
+      var planningCalls = 0;
+      final gateway = Gateway()
+        ..base = 'https://gateway.test/v1'
+        ..proxyBase = 'https://gateway.test/v1'
+        ..model = 'test'
+        ..outputTokens = 64
+        ..proxy = (_, body) async {
+          final input =
+              jsonDecode((body['messages'] as List).last['content'] as String)
+                  as Map;
+          if (input.containsKey('sampleTitles')) {
+            planningCalls++;
+            return _aiReply('建议类目\n```json\n["开发"]\n```');
+          }
+          expect(input['categories'], ['其他', '开发']);
+          final size = (input['conversations'] as List).length;
+          sizes.add(size);
+          return _aiReply(size == 2 ? '[1]' : '{"indices":[1]}');
+        };
+      final recovery = <String>[];
+      expect(
+        await classifyHomeThreads(
+          client: client,
+          gateway: gateway,
+          threads: samples,
+          isCancelled: () => false,
+          onProgress: (_) {},
+          onRecovery: recovery.add,
+        ),
+        2,
+      );
+      expect(sizes, [2, 2, 1, 1]);
+      expect(recovery, hasLength(2));
+      expect(threadAiCategoryNames(client), ['开发']);
+
+      final reopened = _Client();
+      addTearDown(reopened.dispose);
+      expect(
+        await classifyHomeThreads(
+          client: reopened,
+          gateway: gateway,
+          threads: [thread('after restart', now)],
+          isCancelled: () => false,
+          onProgress: (_) {},
+        ),
+        1,
+      );
+      expect(planningCalls, 1);
+      expect(threadAiCategoryNames(reopened), ['开发']);
     },
   );
 
