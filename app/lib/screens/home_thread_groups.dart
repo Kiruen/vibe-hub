@@ -35,6 +35,8 @@ enum HomeThreadBucket {
   final String label;
 }
 
+enum HomeGroupShortcut { overview, pinned }
+
 class _Group {
   final String id;
   final String title;
@@ -89,6 +91,7 @@ List<HomeThreadSection> buildHomeThreadSections(
   required HomeDimension dimension,
   required CodexClient client,
   required DateTime now,
+  HomeGroupShortcut? shortcut,
   Set<String> favoriteKeys = const {},
   Set<String> draftKeys = const {},
   Set<String> noteKeys = const {},
@@ -128,6 +131,14 @@ List<HomeThreadSection> buildHomeThreadSections(
   }
 
   final byKey = <String, HomeThreadSection>{};
+  final shortcutKey = switch (shortcut) {
+    HomeGroupShortcut.overview => '${dimension.name}:overview',
+    HomeGroupShortcut.pinned =>
+      dimension == HomeDimension.time
+          ? 'pinned'
+          : '${dimension.name}:shared:pinned',
+    null => null,
+  };
   final ordered =
       threads.map((thread) {
         final meta = client.getThreadMeta(thread.hostId, thread.id);
@@ -141,6 +152,7 @@ List<HomeThreadSection> buildHomeThreadSections(
         return (
           thread: thread,
           meta: meta,
+          pinned: pinned,
           running: running,
           bucket: bucket,
           updated: _millis(thread.updatedAt),
@@ -155,6 +167,7 @@ List<HomeThreadSection> buildHomeThreadSections(
   // Dimension rules return memberships. They never sort threads or handle layout.
   // A thread can belong to several groups, such as tags. Add future smart
   // groups through membership rules with explicit order, independently of buckets.
+  // Apply shortcuts before expanding memberships so the overview counts each thread once.
   // Buckets are exclusive within each group. Persist their enum names, not indices.
   // Keep ids stable across renames. Time and project retain old collapse keys.
   for (final row in ordered) {
@@ -177,6 +190,12 @@ List<HomeThreadSection> buildHomeThreadSections(
       }
       if (unread) section.unreadCount++;
       if (running) section.activeCount++;
+    }
+
+    if (shortcut == HomeGroupShortcut.overview) {
+      add(shortcutKey!, const _Group('overview', '全部', order: -1));
+    } else if (shortcut == HomeGroupShortcut.pinned && row.pinned) {
+      add(shortcutKey!, const _Group('pinned', '置顶', order: -1));
     }
 
     final groups = switch (dimension) {

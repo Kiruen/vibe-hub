@@ -880,18 +880,19 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (context, _) {
         final threads = _filteredThreads();
         final grouped = !_onlyChatGpt && !_onlyGemini;
+        final horizontal = _horizontalGroups ?? true;
         final sections = grouped
             ? buildHomeThreadSections(
                 threads,
                 dimension: _dimension,
                 client: widget.client,
                 now: DateTime.now(),
+                shortcut: horizontal ? HomeGroupShortcut.overview : HomeGroupShortcut.pinned,
                 favoriteKeys: _favThreadKeys,
                 draftKeys: _draftThreadKeys,
                 noteKeys: _noteThreadKeys,
               )
             : const <HomeThreadSection>[];
-        final horizontal = _horizontalGroups ?? true;
         final selected = sections
                 .where((section) => section.key == _selectedGroups[_dimension])
                 .firstOrNull ??
@@ -2041,63 +2042,69 @@ class _HomeScreenState extends State<HomeScreen> {
         height: _compactStripHeight,
         child: Row(
           children: [
+            KeyedSubtree(
+              key: const ValueKey('all-subgroup-tab'),
+              child: _buildGroupTab(sections.first, selected),
+            ),
+            const SizedBox(width: 4),
             Expanded(
               child: ListView.separated(
                 key: PageStorageKey('home-group-tabs-${_dimension.name}'),
                 scrollDirection: Axis.horizontal,
-                itemCount: sections.length,
+                itemCount: sections.length - 1,
                 separatorBuilder: (_, __) => const SizedBox(width: 4),
-                itemBuilder: (context, index) {
-                  final section = sections[index];
-                  final hostId = section.hostId;
-                  return GestureDetector(
-                    onLongPress: section.projectRef == null
-                        ? null
-                        : () => _openProjectActions(section.projectRef!),
-                    child: _pill(
-                      selected: section.key == selected.key,
-                      accentColor: const Color(0xFF818CF8),
-                      onTap: () {
-                        if (section.key == selected.key) return;
-                        setState(() => _selectedGroups[_dimension] = section.key);
-                        _saveGroupView();
-                        _resetThreadScroll();
-                      },
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 160),
-                            child: Text(section.title),
-                          ),
-                          if (hostId != null) ...[
-                            const SizedBox(width: 4),
-                            _microHostBadge(
-                              widget.client.hostShortLabel(hostId),
-                              widget.client.hostColor(hostId),
-                              fontSize: 9,
-                            ),
-                          ],
-                          const SizedBox(width: 5),
-                          Text(
-                            '${section.threads.length}',
-                            style: TextStyle(
-                              color: section.unreadCount > 0
-                                  ? const Color(0xFFC7D2FE)
-                                  : const Color(0xFFA1A1AA),
-                              fontSize: 10,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
+                itemBuilder: (_, index) => _buildGroupTab(sections[index + 1], selected),
               ),
             ),
             if (project != null)
               _groupIconButton('在此项目新建对话', Icons.add_rounded,
                   () => _openNewThreadForProject(project)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGroupTab(HomeThreadSection section, HomeThreadSection selected) {
+    final hostId = section.hostId;
+    return GestureDetector(
+      onLongPress: section.projectRef == null
+          ? null
+          : () => _openProjectActions(section.projectRef!),
+      child: _pill(
+        selected: section.key == selected.key,
+        accentColor: const Color(0xFF818CF8),
+        onTap: () {
+          if (section.key == selected.key) return;
+          setState(() => _selectedGroups[_dimension] = section.key);
+          _saveGroupView();
+          _resetThreadScroll();
+        },
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 160),
+              child: Text(section.title),
+            ),
+            if (hostId != null) ...[
+              const SizedBox(width: 4),
+              _microHostBadge(
+                widget.client.hostShortLabel(hostId),
+                widget.client.hostColor(hostId),
+                fontSize: 9,
+              ),
+            ],
+            const SizedBox(width: 5),
+            Text(
+              '${section.threads.length}',
+              style: TextStyle(
+                color: section.unreadCount > 0
+                    ? const Color(0xFFC7D2FE)
+                    : const Color(0xFFA1A1AA),
+                fontSize: 10,
+              ),
+            ),
           ],
         ),
       ),
@@ -2488,13 +2495,15 @@ class _HomeScreenState extends State<HomeScreen> {
       for (final section in sections) ...[
         if (!horizontal || (section.subtitle?.isNotEmpty ?? false))
           (section, null, null),
-        if (horizontal || !_isSectionCollapsed(section))
+        if (horizontal)
           for (final bucket in HomeThreadBucket.values)
             if (section.buckets[bucket] case final threads?) ...[
               (section, bucket, null),
               if (_isBucketVisible(section, bucket))
                 for (final thread in threads) (section, bucket, thread),
             ],
+        if (!horizontal && !_isSectionCollapsed(section))
+          for (final thread in section.threads) (section, null, thread),
       ],
     ];
     final listScale = widget.client.listScale.clamp(0.5, 1.5);

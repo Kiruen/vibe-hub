@@ -60,13 +60,16 @@ void main() {
       );
       client.threadMeta['host::recent'] = const ThreadMeta(tags: ['a']);
 
-      List<HomeThreadSection> groups(HomeDimension dimension) =>
-          buildHomeThreadSections(
-            [older, recent, pinned],
-            dimension: dimension,
-            client: client,
-            now: now,
-          );
+      List<HomeThreadSection> groups(
+        HomeDimension dimension, {
+        HomeGroupShortcut? shortcut,
+      }) => buildHomeThreadSections(
+        [older, recent, pinned],
+        dimension: dimension,
+        client: client,
+        now: now,
+        shortcut: shortcut,
+      );
 
       final time = groups(HomeDimension.time);
       expect(time.map((group) => group.title), ['今天', '过去 7 天']);
@@ -76,6 +79,22 @@ void main() {
       expect(tags[0].threads.map((item) => item.id), ['pinned', 'recent']);
       expect(tags[1].threads.single.id, 'pinned');
       expect(tags.first.key, isNot(time.first.key));
+      final overview = groups(
+        HomeDimension.tag,
+        shortcut: HomeGroupShortcut.overview,
+      );
+      expect(overview.map((group) => group.title), ['全部', '#a', '#b', '无标签']);
+      expect(overview.first.threads.map((item) => item.id), [
+        'pinned',
+        'recent',
+        'older',
+      ]);
+      final vertical = groups(
+        HomeDimension.tag,
+        shortcut: HomeGroupShortcut.pinned,
+      );
+      expect(vertical.first.title, '置顶');
+      expect(vertical.first.threads.single.id, 'pinned');
       expect(
         groups(
           HomeDimension.project,
@@ -194,10 +213,13 @@ void main() {
     await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
     await tester.pumpAndSettle();
     expect(find.text('当前对话'), findsOneWidget);
-    expect(find.text('旧会话'), findsNothing);
+    expect(find.text('旧会话'), findsOneWidget);
+    expect(find.byKey(const ValueKey('all-subgroup-tab')), findsOneWidget);
     await tester.tap(find.byTooltip('切换为竖排分组'));
     await tester.pumpAndSettle();
     expect(find.text('旧会话'), findsOneWidget);
+    expect(find.byKey(const ValueKey('all-subgroup-tab')), findsNothing);
+    expect(find.textContaining('会话 · '), findsNothing);
     await tester.tap(find.byTooltip('全部折叠'));
     await tester.pumpAndSettle();
     expect(find.text('当前对话'), findsNothing);
@@ -217,6 +239,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('旧会话'), findsOneWidget);
     expect(find.text('当前对话'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('all-subgroup-tab')));
+    await tester.pumpAndSettle();
+    expect(find.text('当前对话'), findsOneWidget);
     await tester.tap(find.text('AI 分类'));
     await tester.pumpAndSettle();
     expect(find.byTooltip('智能分类'), findsOneWidget);
