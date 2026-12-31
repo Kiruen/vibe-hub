@@ -1038,6 +1038,8 @@ class _ResourceImageBuilder extends MarkdownElementBuilder {
 }
 
 class RichMarkdownView extends StatefulWidget {
+  final ThreadResource? sourceResource;
+  final Widget Function(String label, String source)? sourceImageBuilder;
   final String data;
   final double fontSize;
   final bool selectable;
@@ -1055,6 +1057,8 @@ class RichMarkdownView extends StatefulWidget {
 
   const RichMarkdownView({
     super.key,
+    this.sourceResource,
+    this.sourceImageBuilder,
     required this.data,
     this.fontSize = 15.0,
     this.selectable = true,
@@ -1951,8 +1955,6 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
   final void Function(String code)? onAddQuickCommand;
   final List<ChatInlineAnnotation> annotations;
   final void Function(ChatInlineAnnotation annotation)? onTapAnnotation;
-  final ThreadResource? sourceResource;
-  final Widget Function(String label, String source)? sourceImageBuilder;
 
   _CopyableCodeBlockBuilder({
     required this.fontSize,
@@ -1964,8 +1966,6 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
     this.onAddQuickCommand,
     this.annotations = const [],
     this.onTapAnnotation,
-    this.sourceResource,
-    this.sourceImageBuilder,
   });
 
   @override
