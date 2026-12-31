@@ -23,6 +23,8 @@ class ThreadResource {
     this.before,
     this.attachment,
     this.timestamp,
+    this.sourceTarget,
+    this.sourceLabel,
   );
   String name;
   final String target;
@@ -36,6 +38,30 @@ class ThreadResource {
   final String itemId;
   final int? before;
   final ChatAttachment? attachment;
+  final String sourceTarget;
+  final String sourceLabel;
+  bool get isVideo =>
+      attachment?.mime?.startsWith('video/') == true ||
+      _video.hasMatch(
+        Uri.tryParse(target)?.path.toLowerCase() ?? target.toLowerCase(),
+      ) ||
+      (target.isEmpty && _video.hasMatch(name.toLowerCase()));
+  bool isSourceLink(String raw) {
+    final path = previewPath(raw);
+    return path == target ||
+        (RegExp(r'^[a-z]:/', caseSensitive: false).hasMatch(path) &&
+            path.toLowerCase() == target.toLowerCase());
+  }
+
+  bool isSourceAttachment(ChatAttachment candidate) {
+    final source = attachment;
+    return source != null &&
+        (identical(source, candidate) ||
+            (source.name == candidate.name &&
+                source.path == candidate.path &&
+                source.url == candidate.url));
+  }
+
   final aliases = <String>{};
   bool matches(String q) =>
       q.isEmpty ||
@@ -62,6 +88,7 @@ final _image = RegExp(r'\.(png|jpe?g|gif|webp|bmp|svg|avif|heic)$');
 final _media = RegExp(
   r'\.(mp4|m4v|mov|webm|mkv|ogv|mp3|wav|ogg|m4a|flac|aac)$',
 );
+final _video = RegExp(r'\.(mp4|m4v|mov|webm|mkv|ogv)$');
 
 // PowerShell casts and array calls also use [label](expression).
 // Validate inferred Markdown only; explicit attachments and diffs are trusted sources.
@@ -167,6 +194,8 @@ class ResourceIndex {
       before,
       attachment,
       timestamp,
+      raw,
+      name,
     );
     if (raw != target) resource.aliases.add(raw);
     if (old != null) {

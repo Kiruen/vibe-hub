@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/codex_models.dart';
 import '../models/chat_timeline.dart';
 import '../models/harness_spec.dart';
+import '../models/thread_resources.dart';
 import '../services/codex_client.dart';
 import '../services/eink_mode.dart';
 import '../jarvis/controls.dart';
@@ -17,6 +18,7 @@ import '../services/floating_ball_service.dart';
 import '../services/attachment_drafts.dart';
 import '../services/chat_history_store.dart';
 import '../services/draft_clipboard.dart';
+import '../services/quick_commands.dart';
 import '../services/thread_notes.dart';
 import '../widgets/notebook_menu.dart';
 import '../screens/quick_commands_screen.dart';
@@ -33,7 +35,9 @@ import '../widgets/mention_picker.dart';
 import '../widgets/meta_sheets.dart';
 import '../widgets/model_picker_quota.dart';
 import '../widgets/rich_markdown.dart';
+import '../widgets/resource_source_flash.dart';
 import '../widgets/thread_detail_sheet.dart';
+import '../widgets/thread_resource_thumbnail.dart';
 
 /// Extracts an embedded reasoning-effort suffix such as `-xhigh` from model slugs
 /// like `gemini-helium-xhigh` or `claude-opus-5-5-high`.
@@ -259,6 +263,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _initialAnchorHandled = false;
   bool _referenceMode = false;
   String? _highlightedItemId;
+  ThreadResource? _sourceResource;
+  int _sourceFlashId = 0;
   String? _highlightedExcerpt;
   String _loadedAnnotationKey = '';
   Map<String, List<ChatInlineAnnotation>> _annotationsByItem = const {};
@@ -1429,6 +1435,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       setState(() {
         _referenceMode = false;
         _highlightedItemId = null;
+        _sourceResource = null;
         _highlightedExcerpt = null;
         _reading = null;
         _paged = false;
@@ -1562,6 +1569,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     int? anchorOrdinal,
     int? pageCursor,
     String? anchorExcerpt,
+    ThreadResource? resource,
   }) async {
     final id = (anchorId ?? widget.initialAnchorId ?? '').trim();
     final ordinal = anchorOrdinal ?? widget.initialAnchorOrdinal;
@@ -1632,6 +1640,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     setState(() {
       _referenceMode = true;
       _highlightedItemId = matchedItem.id;
+      _sourceResource = resource;
+      _sourceFlashId++;
+      if (resource != null) _expandedTools.add(matchedItem.id);
       _highlightedExcerpt = excerpt.isEmpty ? null : excerpt;
       _reading = page.take(index + 1).toList();
       _hasMore = more;
@@ -2191,8 +2202,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _notifyReadOnly();
       return;
     }
-    const prompt =
-        '请帮我生成一份精简的 Handoff 上下文交接摘要（当前目标、已完成改动、关键文件路径、未完成事项与下一步建议），方便我在新对话无缝继续。';
+    const prompt = QuickCommandsStore.defaultHandoffProContent;
     final cur = _inputCtrl.text.trim();
     final next = cur.isEmpty ? prompt : '$cur\n\n$prompt';
     _inputCtrl.value = TextEditingValue(
@@ -2206,7 +2216,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           const SnackBar(
-            content: Text('已填入 Handoff 指令'),
+            content: Text('已填入 Handoff Pro 指令'),
             duration: Duration(seconds: 1),
           ),
         );
@@ -3697,6 +3707,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         }
         final item = row.item!;
         final rowChild = _buildItem(item);
+        if (item.id == _highlightedItemId && _sourceResource != null) {
+          return KeyedSubtree(
+            key: ValueKey(row.key),
+            child: ResourceSourceFlash(
+              key: ValueKey(_sourceFlashId),
+              resource: _sourceResource!,
+              child: rowChild,
+            ),
+          );
+        }
         return KeyedSubtree(key: ValueKey(row.key), child: item.id==_highlightedItemId
             ? Container(
                 margin:const EdgeInsets.symmetric(vertical:4),
@@ -3972,15 +3992,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   spacing: 8,
                   runSpacing: 8,
                   children: item.attachments.map((att) {
+                    Widget attachment;
                     if (att.isImage) {
-                      return RemoteImageThumb(
+                      attachment = RemoteImageThumb(
                         key: ValueKey(att.path ?? att.url ?? att),
                         client: widget.client,
                         hostId: _activeHostId,
                         attachment: att,
                       );
+                    } else {
+                      attachment = FileAttachmentChip(attachment: att);
                     }
-                    return FileAttachmentChip(attachment: att);
+                    return item.id == _highlightedItemId &&
+                            _sourceResource?.isSourceAttachment(att) == true
+                        ? ResourceSourceMarker(child: attachment)
+                        : attachment;
                   }).toList(),
                 ),
               ),
@@ -4201,6 +4227,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
     if (item.kind == 'tool' || item.kind == 'reasoning') {
       final expanded = _expandedTools.contains(item.id);
+      final isResourceSource = item.id == _highlightedItemId && _sourceResource != null;
       final isReasoning = item.kind == 'reasoning';
       final hasBody = (isReasoning && item.text.trim().isNotEmpty) ||
           (item.detail?.isNotEmpty ?? false) || item.changes.isNotEmpty;
@@ -4371,10 +4398,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       ),
                     );
                   }),
-                ] else if (expanded && hasBody) ...[
+                ],
+                if (expanded && (item.changes.isEmpty || isResourceSource) &&
+                    (hasBody || isResourceSource)) ...[
                   const SizedBox(height: 8),
                   SelectableText(
-                    isReasoning ? item.text : (item.detail ?? ''),
+                    isReasoning ? item.text : (item.detail?.isNotEmpty == true ? item.detail! : item.text),
                     style: const TextStyle(
                       color: Color(0xFF8E8E93),
                       fontSize: 12.5,
@@ -4398,6 +4427,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           children: [
             RichMarkdownView(
               data: item.text.isEmpty ? '…' : item.text,
+              sourceResource: item.id == _highlightedItemId ? _sourceResource : null,
+              sourceImageBuilder: item.id == _highlightedItemId && _sourceResource != null
+                  ? (label, source) => GestureDetector(
+                        onTap: () => _handleMarkdownLink(label, source),
+                        child: ThreadResourceThumbnail(
+                          client: widget.client,
+                          hostId: _activeHostId,
+                          resource: _sourceResource!,
+                        ),
+                      )
+                  : null,
               fontSize: 15.5,
               selectable: true,
               onTapLink: (text, href, title) => _handleMarkdownLink(text, href),
@@ -8022,7 +8062,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           const SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              '上下文 ${_formatShortTokens(ctx.used)}/${_formatShortTokens(ctx.limit)} (${ctx.percent}%) · 建议 Handoff',
+                              '上下文 ${_formatShortTokens(ctx.used)}/${_formatShortTokens(ctx.limit)} (${ctx.percent}%) · Handoff Pro',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -8609,7 +8649,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       },
       open: _handleMarkdownLink,
       locate: (r) => _openAnchor(_items.any((i) => i.id == r.itemId) ? _items : (_reading ?? _items),
-          anchorId: r.itemId, anchorExcerpt: '', pageCursor: r.before),
+          anchorId: r.itemId, anchorExcerpt: '', pageCursor: r.before, resource: r),
       fallbackContextUsage: _contextUsage,
       onOpenContextSheet: _contextUsage == null ? null : () => _openContextUsageSheet(_contextUsage!),
       onOpenThread: _openThreadById,
@@ -8724,10 +8764,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       ),
                       onPressed: () {
                         Navigator.pop(sheetCtx);
-                        _openModelEffortSheet();
+                        _insertHandoffPrompt();
                       },
-                      icon: const Icon(Icons.swap_horiz_rounded, size: 16),
-                      label: const Text('切换模型 / Handoff', style: TextStyle(fontSize: 12.5)),
+                      icon: const Icon(Icons.description_outlined, size: 16),
+                      label: const Text('Handoff Pro', style: TextStyle(fontSize: 12.5)),
                     ),
                   ),
                   const SizedBox(width: 8),

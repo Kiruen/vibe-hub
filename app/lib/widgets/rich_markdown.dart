@@ -7,8 +7,10 @@ import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:markdown/markdown.dart' as md;
 
+import '../models/thread_resources.dart';
 import '../services/eink_mode.dart';
 import '../services/thread_notes.dart';
+import 'resource_source_flash.dart';
 
 /// Preprocesses AI Markdown + LaTeX math + ChatGPT internal PUA tokens (`\uE200..\uE202`)
 /// so formulas, links, citations, chart widgets, and CJK bold render cleanly.
@@ -971,6 +973,70 @@ class AnnotationFallbackPills extends StatelessWidget {
 // RichMarkdownView — Unified Drop-In Widget
 // ============================================================
 
+class _ResourceLinkSyntax extends md.LinkSyntax {
+  _ResourceLinkSyntax(this.resource);
+
+  final ThreadResource resource;
+
+  @override
+  md.Node createNode(String destination, String? title, {
+    required List<md.Node> Function() getChildren,
+  }) {
+    final link = super.createNode(destination, title, getChildren: getChildren) as md.Element;
+    if (!resource.isSourceLink(link.attributes['href']!)) return link;
+    return md.Element.empty('vhresource')
+      ..attributes.addAll(link.attributes)
+      ..attributes['label'] = link.textContent;
+  }
+}
+
+class _ResourceLinkBuilder extends MarkdownElementBuilder {
+  _ResourceLinkBuilder(this.onTap);
+
+  final MarkdownTapLinkCallback? onTap;
+
+  @override
+  Widget visitElementAfterWithContext(
+    BuildContext context, md.Element element, TextStyle? preferredStyle, TextStyle? parentStyle,
+  ) {
+    final label = element.attributes['label']!;
+    return ResourceSourceMarker(
+      child: GestureDetector(
+        onTap: onTap == null ? null : () => onTap!(label, element.attributes['href'], element.attributes['title'] ?? ''),
+        child: Text(label, style: parentStyle?.copyWith(color: const Color(0xff60a5fa))),
+      ),
+    );
+  }
+}
+
+class _ResourceImageSyntax extends md.ImageSyntax {
+  _ResourceImageSyntax(this.resource);
+
+  final ThreadResource resource;
+
+  @override
+  md.Element createNode(String destination, String? title, {
+    required List<md.Node> Function() getChildren,
+  }) {
+    final image = super.createNode(destination, title, getChildren: getChildren);
+    if (!resource.isSourceLink(image.attributes['src']!)) return image;
+    return md.Element.empty('vhresourceimage')..attributes.addAll(image.attributes);
+  }
+}
+
+class _ResourceImageBuilder extends MarkdownElementBuilder {
+  _ResourceImageBuilder(this.buildImage);
+
+  final Widget Function(String label, String source) buildImage;
+
+  @override
+  Widget visitElementAfterWithContext(
+    BuildContext context, md.Element element, TextStyle? preferredStyle, TextStyle? parentStyle,
+  ) => ResourceSourceMarker(
+    child: buildImage(element.attributes['alt'] ?? '', element.attributes['src']!),
+  );
+}
+
 class RichMarkdownView extends StatefulWidget {
   final String data;
   final double fontSize;
@@ -1036,8 +1102,15 @@ class _RichMarkdownViewState extends State<RichMarkdownView> {
       data: data,
       selectable: false,
       styleSheet: codexMarkdownStyleSheet(fontSize: widget.fontSize),
-      inlineSyntaxes: hasInlineAnnotations ? [_AnnotationInlineSyntax()] : null,
+      inlineSyntaxes: [
+        if (hasInlineAnnotations) _AnnotationInlineSyntax(),
+        if (widget.sourceResource case final resource?) _ResourceLinkSyntax(resource),
+        if (widget.sourceResource case final resource? when widget.sourceImageBuilder != null)
+          _ResourceImageSyntax(resource),
+      ],
       builders: {
+        if (widget.sourceResource != null) 'vhresource': _ResourceLinkBuilder(widget.onTapLink),
+        if (widget.sourceImageBuilder case final builder?) 'vhresourceimage': _ResourceImageBuilder(builder),
         'pre': _CopyableCodeBlockBuilder(
           fontSize: widget.fontSize,
           onInsert: widget.onInsertCodeToInput,
@@ -1878,6 +1951,8 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
   final void Function(String code)? onAddQuickCommand;
   final List<ChatInlineAnnotation> annotations;
   final void Function(ChatInlineAnnotation annotation)? onTapAnnotation;
+  final ThreadResource? sourceResource;
+  final Widget Function(String label, String source)? sourceImageBuilder;
 
   _CopyableCodeBlockBuilder({
     required this.fontSize,
@@ -1889,6 +1964,8 @@ class _CopyableCodeBlockBuilder extends MarkdownElementBuilder {
     this.onAddQuickCommand,
     this.annotations = const [],
     this.onTapAnnotation,
+    this.sourceResource,
+    this.sourceImageBuilder,
   });
 
   @override

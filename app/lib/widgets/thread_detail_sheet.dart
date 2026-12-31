@@ -996,6 +996,7 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                 ],
               ),
               if (_visited) ThreadResourceTab(
+                client: widget.client, hostId: widget.hostId,
                 current: widget.current ?? () => (items: <ChatItem>[], more: false, before: null),
                 older: (before) => widget.client.loadOlder(widget.hostId, widget.threadId, before),
                 open: _openResource, locate: _locate, revision: _revision,

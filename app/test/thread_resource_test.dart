@@ -3,7 +3,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/thread_resources.dart';
 import 'package:vibe_hub/models/preview_path.dart';
+import 'package:vibe_hub/services/codex_client.dart';
+import 'package:vibe_hub/widgets/resource_source_flash.dart';
+import 'package:vibe_hub/widgets/rich_markdown.dart';
 import 'package:vibe_hub/widgets/thread_resource_tab.dart';
+import 'package:vibe_hub/widgets/thread_resource_thumbnail.dart';
 
 void main() {
   test('Windows aliases merge with exact latest time and source', () {
@@ -94,10 +98,14 @@ void main() {
   ) async {
     var calls = 0;
     ThreadResource? chosen;
+    final client = CodexClient();
+    addTearDown(client.dispose);
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
           body: ThreadResourceTab(
+            client: client,
+            hostId: 'offline-test',
             current: () => (items: [item], more: true, before: 12),
             older: (before) async {
               calls++;
@@ -131,13 +139,81 @@ void main() {
     await tester.tap(find.text('图片 1'));
     await tester.pumpAndSettle();
     expect(find.text('图.png'), findsOneWidget);
+    expect(find.byType(ThreadResourceThumbnail), findsOneWidget);
     await tester.enterText(find.byType(TextField), 'GUIDE');
     await tester.pumpAndSettle();
     await tester.tap(find.text('参考'));
     expect(chosen?.target, 'https://example.org/guide');
-    await tester.tap(find.byTooltip('定位原消息'));
+    await tester.tap(find.byTooltip('定位原文'));
     expect(chosen?.before, 12);
     expect(chosen?.itemId, 'old');
     expect(calls, 2);
   });
+
+  testWidgets(
+    'resource jump reveals only the matching link and clears each flash',
+    (tester) async {
+      const text =
+          '[下载](/tmp/other.txt)\n\n'
+          '[下载](/tmp/selected.txt)\n\n';
+      final index = ResourceIndex()
+        ..scan(const [
+          ChatItem(
+            id: 'long',
+            kind: 'assistant',
+            status: 'completed',
+            text: text,
+          ),
+        ]);
+      final resource = index.entries['/tmp/selected.txt']!;
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      String? opened;
+      Future<void> jump(int visit) => tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListView(
+              controller: controller,
+              reverse: true,
+              children: [
+                ResourceSourceFlash(
+                  key: ValueKey(visit),
+                  resource: resource,
+                  child: RichMarkdownView(
+                    data: '$text${List.filled(45, '正文段落').join('\n\n')}',
+                    sourceResource: resource,
+                    onTapLink: (_, href, _) => opened = href,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      for (final visit in [1, 2]) {
+        controller.positions.isNotEmpty ? controller.jumpTo(0) : null;
+        await jump(visit);
+        await tester.pump(const Duration(milliseconds: 200));
+        final marker = find.byType(ResourceSourceMarker);
+        expect(marker, findsOneWidget);
+        expect(tester.getCenter(marker).dy, inInclusiveRange(0, 600));
+        expect(controller.offset, greaterThan(0));
+        final flash = find.descendant(
+          of: find.byType(ResourceSourceFlash),
+          matching: find.byWidgetPredicate(
+            (w) =>
+                w is CustomPaint &&
+                w.painter.runtimeType.toString() == '_FlashPainter',
+          ),
+        );
+        expect(flash, findsOneWidget);
+        await tester.tap(marker);
+        expect(opened, '/tmp/selected.txt');
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pump();
+        expect(flash, findsNothing);
+      }
+    },
+  );
 }

@@ -14,8 +14,10 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
 import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
 import android.speech.RecognizerIntent
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -42,6 +44,7 @@ class MainActivity : FlutterActivity() {
     private var permissionResult: MethodChannel.Result? = null
     private var captureResult: MethodChannel.Result? = null
     private val mediaWorker = Executors.newSingleThreadExecutor()
+    private val thumbnailWorker = Executors.newSingleThreadExecutor()
     private val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     private val permissions get() = when {
         Build.VERSION.SDK_INT >= 34 -> arrayOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
@@ -52,13 +55,13 @@ class MainActivity : FlutterActivity() {
     private fun allowed() = Build.VERSION.SDK_INT < 23 ||
         permissions.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
-    private fun background(result: MethodChannel.Result, work: () -> Any?) {
-        if (mediaWorker.isShutdown || isDestroyed || isFinishing) {
+    private fun background(result: MethodChannel.Result, worker: ExecutorService = mediaWorker, work: () -> Any?) {
+        if (worker.isShutdown || isDestroyed || isFinishing) {
             runCatching { result.error("CANCELLED", "Activity unavailable", null) }
             return
         }
         try {
-            mediaWorker.execute {
+            worker.execute {
                 try {
                     val value = work()
                     runOnUiThread {
@@ -72,6 +75,38 @@ class MainActivity : FlutterActivity() {
             }
         } catch (_: Exception) {
             runCatching { result.error("CANCELLED", "Worker unavailable", null) }
+        }
+    }
+
+    private fun videoThumbnail(url: String?, path: String?): ByteArray? {
+        if (Build.VERSION.SDK_INT < 27) return null
+        val retriever = MediaMetadataRetriever()
+        try {
+            if (url != null && Uri.parse(url).scheme in listOf("http", "https")) {
+                retriever.setDataSource(url, emptyMap())
+            } else if (path != null) {
+                val clip = File(path).canonicalFile
+                if (clip.parentFile?.parentFile != cacheDir.canonicalFile ||
+                    clip.parentFile?.name?.startsWith("vibe_video_thumb_") != true ||
+                    clip.name != "clip") return null
+                clip.inputStream().use { retriever.setDataSource(it.fd) }
+            } else return null
+
+            val frame = retriever.getScaledFrameAtTime(
+                0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 200, 140
+            ) ?: return null
+            return try {
+                ByteArrayOutputStream().use { output ->
+                    frame.compress(Bitmap.CompressFormat.JPEG, 78, output)
+                    output.toByteArray()
+                }
+            } finally {
+                frame.recycle()
+            }
+        } catch (_: Exception) {
+            return null
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
@@ -131,6 +166,7 @@ class MainActivity : FlutterActivity() {
         einkChannel = null
         voice?.close()
         mediaWorker.shutdown()
+        thumbnailWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -456,6 +492,10 @@ class MainActivity : FlutterActivity() {
                     }
                 } else if (call.method == "recent") {
                     background(result) { recent(call.arguments == true) }
+                } else if (call.method == "videoThumb") {
+                    background(result, thumbnailWorker) {
+                        videoThumbnail(call.argument<String>("url"), call.argument<String>("path"))
+                    }
                 } else if (call.method == "thumb" || call.method == "imageBytes") {
                     val id = (call.arguments as Number).toLong()
                     background(result) {

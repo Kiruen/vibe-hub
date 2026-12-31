@@ -2,12 +2,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../models/thread_resources.dart';
+import '../services/codex_client.dart';
+import 'thread_resource_thumbnail.dart';
 
 typedef ResourcePage = ({List<ChatItem> items, bool more, int? before});
 
 class ThreadResourceTab extends StatefulWidget {
   const ThreadResourceTab({
     super.key,
+    required this.client,
+    required this.hostId,
     required this.current,
     required this.older,
     required this.open,
@@ -15,6 +19,8 @@ class ThreadResourceTab extends StatefulWidget {
     required this.related,
     required this.revision,
   });
+  final CodexClient client;
+  final String hostId;
   final ResourcePage Function() current;
   final Future<Map<String, dynamic>> Function(int) older;
   final ValueChanged<ThreadResource> open, locate;
@@ -243,21 +249,28 @@ class _ResourceState extends State<ThreadResourceTab> {
                 }
                 final r = filtered[i - 1];
                 return ListTile(
+                  key: ValueKey(r.target.isEmpty ? r.attachment : r.target),
                   contentPadding: const EdgeInsets.only(left: 16, right: 4),
                   dense: true,
-                  leading: Icon(
-                    switch (r.type) {
-                      ResourceType.web => Icons.language,
-                      ResourceType.image => Icons.image_outlined,
-                      ResourceType.media => Icons.play_circle_outline,
-                      ResourceType.file => Icons.description_outlined,
-                      ResourceType.thread => Icons.forum_outlined,
-                      ResourceType.html => Icons.dashboard_outlined,
-                      ResourceType.email => Icons.mail_outline,
-                    },
-                    color: const Color(0xff93c5fd),
-                    size: 20,
-                  ),
+                  leading: r.type == ResourceType.image || r.isVideo
+                      ? ThreadResourceThumbnail(
+                          client: widget.client,
+                          hostId: widget.hostId,
+                          resource: r,
+                        )
+                      : Icon(
+                          switch (r.type) {
+                            ResourceType.web => Icons.language,
+                            ResourceType.image => Icons.image_outlined,
+                            ResourceType.media => Icons.play_circle_outline,
+                            ResourceType.file => Icons.description_outlined,
+                            ResourceType.thread => Icons.forum_outlined,
+                            ResourceType.html => Icons.dashboard_outlined,
+                            ResourceType.email => Icons.mail_outline,
+                          },
+                          color: const Color(0xff93c5fd),
+                          size: 20,
+                        ),
                   title: Text(
                     r.name,
                     maxLines: 2,
@@ -293,7 +306,7 @@ class _ResourceState extends State<ThreadResourceTab> {
                     children: [
                       if (r.itemId.isNotEmpty)
                         IconButton(
-                          tooltip: '定位原消息',
+                          tooltip: '定位原文',
                           onPressed: () => widget.locate(r),
                           icon: const Icon(
                             Icons.my_location_outlined,
