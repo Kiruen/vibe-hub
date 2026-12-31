@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +40,14 @@ CodexThread thread(String title, DateTime updated, {bool pinned = false}) =>
       updatedAt: updated.millisecondsSinceEpoch ~/ 1000,
       createdAt: 0,
     );
+
+Map<String, Object> _aiReply(String content) => {
+  'choices': [
+    {
+      'message': {'content': content},
+    },
+  ],
+};
 
 void main() {
   final now = DateTime(2026, 12, 31, 12);
@@ -116,9 +125,12 @@ void main() {
         ..base = 'https://gateway.test/v1'
         ..proxyBase = 'https://gateway.test/v1'
         ..model = 'test'
-        ..proxy = (path, body) {
+        ..proxy = (path, body) async {
           expect(path, 'chat/completions');
           final messages = body['messages'] as List;
+          if ((messages.last['content'] as String).contains('sampleTitles')) {
+            return _aiReply('["开发"]');
+          }
           expect(messages.last['content'], contains('A note about first'));
           return response.future;
         };
@@ -130,17 +142,58 @@ void main() {
         onProgress: (_) {},
       );
       client.setThreadAiCategory(first, '自定义', manual: true);
-      response.complete({
-        'choices': [
-          {
-            'message': {'content': '["开发", "开发"]'},
-          },
-        ],
-      });
+      response.complete(_aiReply('[1, 1]'));
       expect(await result, 2);
       expect(client.getThreadMeta('host', first.id).aiCategory, '自定义');
       expect(client.getThreadMeta('host', second.id).aiCategory, '开发');
       expect(threadAiCategoryNames(client), ['开发', '自定义']);
+    },
+  );
+
+  test(
+    'the category catalogue is bounded and frozen for all batches',
+    () async {
+      final client = _Client();
+      addTearDown(client.dispose);
+      final existing = thread('existing', now);
+      client.setThreadAiCategory(existing, '开发', manual: true);
+      final samples = List.generate(3, (i) => thread('sample $i', now));
+      final seenCatalogues = <List<dynamic>>[];
+      final gateway = Gateway()
+        ..base = 'https://gateway.test/v1'
+        ..proxyBase = 'https://gateway.test/v1'
+        ..model = 'test'
+        ..outputTokens = 32
+        ..proxy = (_, body) async {
+          final input =
+              jsonDecode((body['messages'] as List).last['content'] as String)
+                  as Map;
+          if (input.containsKey('sampleTitles')) {
+            expect(input['existingCategories'], ['其他', '开发']);
+            return _aiReply(
+              jsonEncode(['开 发', ...List.generate(30, (i) => '主题 $i')]),
+            );
+          }
+          seenCatalogues.add(input['categories'] as List);
+          return _aiReply(seenCatalogues.length == 1 ? '[2]' : '["新建近义类目"]');
+        };
+      expect(
+        await classifyHomeThreads(
+          client: client,
+          gateway: gateway,
+          threads: samples,
+          isCancelled: () => false,
+          onProgress: (_) {},
+        ),
+        3,
+      );
+      expect(seenCatalogues, hasLength(3));
+      for (final catalogue in seenCatalogues) {
+        expect(catalogue, seenCatalogues.first);
+        expect(catalogue, hasLength(12));
+        expect(catalogue, isNot(contains('开 发')));
+      }
+      expect(threadAiCategoryNames(client), ['主题 0', '其他', '开发']);
     },
   );
 
@@ -349,6 +402,12 @@ void main() {
       await openHome();
       expect(find.text('置顶'), findsNothing);
       expect(find.text('置顶 · 18'), findsOneWidget);
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('time:overview::pinned')))
+            .height,
+        24,
+      );
       expect(find.text('固定 0'), findsNothing);
       expect(find.text('最新会话'), findsOneWidget);
       await tester.tap(find.text('正在运行 · 1'));
@@ -428,8 +487,23 @@ void main() {
         ..base = 'https://gateway.test/v1'
         ..proxyBase = 'https://gateway.test/v1'
         ..model = 'test'
-        ..proxy = (_, __) => response.future;
+        ..proxy = (_, body) async {
+          final input =
+              jsonDecode((body['messages'] as List).last['content'] as String)
+                  as Map;
+          if (input.containsKey('sampleTitles')) return _aiReply('["开发"]');
+          expect(input['conversations'], hasLength(2));
+          return response.future;
+        };
       final current = thread('待分类会话', DateTime.now());
+      final elsewhere = thread(
+        '另一主机待分类会话',
+        DateTime.now(),
+      ).copyWith(hostId: 'other');
+      final classified = thread(
+        '已有分类',
+        DateTime.now(),
+      ).copyWith(hostId: 'other');
       client.hosts['host'] = CodexHost(
         id: 'host',
         name: '主机 1',
@@ -437,15 +511,28 @@ void main() {
         projects: [],
         threads: {current.id: current},
       );
+      client.hosts['other'] = CodexHost(
+        id: 'other',
+        name: '其他主机',
+        online: true,
+        projects: [],
+        threads: {elsewhere.id: elsewhere, classified.id: classified},
+      );
+      client.setThreadAiCategory(classified, '开发', manual: true);
+      final currentHost = client.hostShortLabel('host');
       await tester.pumpWidget(MaterialApp(home: HomeScreen(client: client)));
       await tester.pumpAndSettle();
+      await tester.tap(find.text(currentHost).first);
+      await tester.pumpAndSettle();
+      expect(find.text('另一主机待分类会话'), findsNothing);
       await tester.tap(find.text('AI 分类'));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('智能分类'));
       await tester.pumpAndSettle();
+      expect(find.text('全部 3 个会话 · 待分类 2 个'), findsOneWidget);
       await tester.tap(find.text('开始分类'));
       await tester.pumpAndSettle();
-      expect(find.text('分类中 · 0 / 1 个对话'), findsOneWidget);
+      expect(find.text('分类中 · 1 / 3 个对话'), findsOneWidget);
       expect(find.textContaining('第 1 批'), findsOneWidget);
       await tester.tap(find.text('收起'));
       await tester.pumpAndSettle();
@@ -453,16 +540,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('停止分类'));
       await tester.pumpAndSettle();
-      expect(find.text('正在停止 · 0 / 1 个对话'), findsOneWidget);
-      response.complete({
-        'choices': [
-          {
-            'message': {'content': '["开发"]'},
-          },
-        ],
-      });
+      expect(find.text('正在停止 · 1 / 3 个对话'), findsOneWidget);
+      response.complete(_aiReply('[1, 1]'));
       await tester.pumpAndSettle();
-      expect(find.text('已停止 · 0 / 1 个对话'), findsOneWidget);
+      expect(find.text('已停止 · 1 / 3 个对话'), findsOneWidget);
       expect(client.getThreadMeta('host', current.id).aiCategory, isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -483,15 +564,11 @@ void main() {
         ..proxyBase = 'https://gateway.test/v1'
         ..model = 'test'
         ..outputTokens = 32
-        ..proxy = (_, __) async => {
-          'choices': [
-            {
-              'message': {
-                'content': ++calls == 1 ? '["开发"]' : 'untrusted output',
-              },
-            },
-          ],
-        };
+        ..proxy = (_, __) async => _aiReply(switch (++calls) {
+          1 => '["开发"]',
+          2 => '[1]',
+          _ => 'untrusted output',
+        });
       await run.start(
         client: client,
         threads: [first, second],

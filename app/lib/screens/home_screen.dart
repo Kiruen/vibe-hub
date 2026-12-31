@@ -918,7 +918,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   _buildLiveActiveBanner(activeThreads),
                 if (_showHidden) _buildHiddenBanner(),
                 if (grouped) ...[
-                  _buildDimensionBar(sections, threads),
+                  _buildDimensionBar(sections),
                   if (horizontal && selected != null)
                     _buildGroupTabs(sections, selected),
                 ],
@@ -1187,14 +1187,14 @@ class _HomeScreenState extends State<HomeScreen> {
     final hostLabel = widget.client.hostShortLabel(first.hostId);
     final hostColor = widget.client.hostColor(first.hostId);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
+      padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
       child: GestureDetector(
         onTap: () => _openRunningThreads(activeThreads),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
           decoration: BoxDecoration(
             color: const Color(0xFF13131A),
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(10),
             border: Border.all(
                 color: const Color(0xFF312E81).withValues(alpha: 0.7),
                 width: 0.8),
@@ -1205,9 +1205,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 activeThreads.length == 1 ? '运行中' : '运行中 ${activeThreads.length}',
                 const Color(0xFFFBBF24),
               ),
-              const SizedBox(width: 9),
+              const SizedBox(width: 6),
               _microHostBadge(hostLabel, hostColor),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Expanded(
                 child: Text(
                   title,
@@ -1221,7 +1221,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               const Icon(Icons.chevron_right_rounded,
-                  size: 16, color: Color(0xFF818CF8)),
+                  size: 14, color: Color(0xFF818CF8)),
             ],
           ),
         ),
@@ -1812,7 +1812,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   double get _compactStripHeight =>
-      math.max(36, MediaQuery.textScalerOf(context).scale(12) + 17);
+      math.max(29, MediaQuery.textScalerOf(context).scale(13) * 1.2 + 10);
 
   Widget _pillSurface({
     required bool selected,
@@ -1820,13 +1820,13 @@ class _HomeScreenState extends State<HomeScreen> {
     required Widget child,
   }) {
     return ConstrainedBox(
-      constraints: const BoxConstraints(minWidth: 44),
+      constraints: const BoxConstraints(minWidth: 40),
       child: Center(child: AnimatedContainer(
         duration: EinkTheme.animDurationFor(
           context,
           const Duration(milliseconds: 140),
         ),
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
         decoration: BoxDecoration(
           color: selected ? const Color(0xFF28282D) : const Color(0xFF141417),
           borderRadius: BorderRadius.circular(10),
@@ -1851,12 +1851,12 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _showClassificationDetails(AiClassificationRun run, List<CodexThread> threads) {
+  void _showClassificationDetails(AiClassificationRun run) {
     unawaited(showDialog<void>(
       context: context,
       builder: (_) => AiClassificationDialog(
         run: run,
-        restart: () => _startClassification(threads),
+        restart: _startClassification,
         openSettings: () => Navigator.of(context).push(MaterialPageRoute<void>(
           builder: (_) => SettingsScreen(client: widget.client, openAi: true),
         )),
@@ -1864,68 +1864,64 @@ class _HomeScreenState extends State<HomeScreen> {
     ));
   }
 
-  Future<void> _startClassification(List<CodexThread> threads) async {
+  Future<void> _startClassification() async {
     if (_classification?.busy == true) return;
     final client = widget.client;
+    final threads = client.allThreads..sort(compareHomeThreadRecency);
     final pending = threads.where((thread) {
       final meta = client.getThreadMeta(thread.hostId, thread.id);
       return meta.aiCategory == null && !meta.aiCategoryManual;
     }).toList();
     if (pending.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('当前筛选下没有待分类的对话')),
+        const SnackBar(content: Text('全部已同步会话均已处理')),
       );
       return;
     }
-    var count = pending.length;
-    final selectedCount = await showDialog<int>(
+    final alreadyClassified = threads.length - pending.length;
+    final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: const Text('智能分类'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('将向已配置的 AI 接口发送选定对话的标题和预览摘要。'),
-              if (pending.length > 1)
-                DropdownButton<int>(
-                  value: count,
-                  isExpanded: true,
-                  items: [
-                    DropdownMenuItem(value: pending.length, child: Text('全部待分类 · ${pending.length} 个')),
-                    const DropdownMenuItem(value: 1, child: Text('先试 1 个')),
-                    if (pending.length > 8)
-                      const DropdownMenuItem(value: 8, child: Text('先试 8 个')),
-                  ],
-                  onChanged: (value) {
-                    if (value != null) update(() => count = value);
-                  },
-                ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, count),
-              child: const Text('开始分类'),
+      builder: (context) => AlertDialog(
+        title: const Text('智能分类'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('全部 ${threads.length} 个会话 · 待分类 ${pending.length} 个'),
+            const SizedBox(height: 8),
+            const Text(
+              '包含各主机已同步的隐藏和归档会话。'
+              '待分类会话的标题和预览摘要将发送给已配置的 AI。已有分类会保留。',
             ),
           ],
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('开始分类'),
+          ),
+        ],
       ),
     );
-    if (!mounted || selectedCount == null || _classification?.busy == true) return;
-    final run = AiClassificationRun(total: selectedCount);
+    if (!mounted || confirmed != true || _classification?.busy == true) return;
+    final run = AiClassificationRun(
+      total: threads.length,
+      alreadyClassified: alreadyClassified,
+    );
     final previous = _classification;
     setState(() => _classification = run);
     previous?.dispose();
     run.addListener(() {
       if (mounted) setState(() {});
     });
-    _showClassificationDetails(run, threads);
+    _showClassificationDetails(run);
     await run.start(
       client: client,
-      threads: pending.take(selectedCount).toList(),
+      threads: pending,
       openGateway: () async {
         final session = JarvisSession.of(client);
         await session.loadGatewaySettings();
@@ -1935,7 +1931,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildDimensionBar(List<HomeThreadSection> sections, List<CodexThread> threads) {
+  Widget _buildDimensionBar(List<HomeThreadSection> sections) {
     final extraSelected = !HomeDimension.primary.contains(_dimension);
     final horizontal = _horizontalGroups ?? true;
     return Padding(
@@ -1991,9 +1987,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 () {
                   final run = _classification;
                   if (run == null) {
-                    _startClassification(threads);
+                    _startClassification();
                   } else {
-                    _showClassificationDetails(run, threads);
+                    _showClassificationDetails(run);
                   }
                 },
               ),
@@ -2023,7 +2019,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return Tooltip(
       message: label,
       child: IconButton(
-        constraints: BoxConstraints.tightFor(width: 40, height: _compactStripHeight),
+        constraints: BoxConstraints.tightFor(width: 36, height: _compactStripHeight),
         padding: EdgeInsets.zero,
         icon: Icon(icon, size: 17, color: const Color(0xFFA5B4FC)),
         onPressed: onTap,
@@ -2524,7 +2520,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       parent: AlwaysScrollableScrollPhysics())
                   : const BouncingScrollPhysics(
                       parent: AlwaysScrollableScrollPhysics()),
-              padding: EdgeInsets.fromLTRB(16, 8 * listScale, 16, bottomPadding),
+              padding: EdgeInsets.fromLTRB(16, (horizontal ? 4 : 8) * listScale, 16, bottomPadding),
               itemCount: rows.length,
               itemBuilder: (context, index) {
                 final (section, bucket, thread) = rows[index];
@@ -2617,17 +2613,17 @@ class _HomeScreenState extends State<HomeScreen> {
           _saveGroupView();
         },
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 34),
+          constraints: const BoxConstraints(minHeight: 24),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             child: Row(
               children: [
                 Icon(
                   expanded ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
-                  size: 15,
+                  size: 13,
                   color: color,
                 ),
-                const SizedBox(width: 5),
+                const SizedBox(width: 4),
                 Expanded(
                   child: Text(
                     '${bucket.label} · ${section.buckets[bucket]!.length}',
