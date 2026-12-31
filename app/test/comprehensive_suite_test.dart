@@ -626,6 +626,8 @@ void main() {
       expect(find.text('560'), findsOneWidget);
       expect(find.text('2948'), findsOneWidget);
       expect(find.text('565'), findsOneWidget);
+      await tester.tap(find.text('工作区'));
+      await pumpSheet(tester);
       expect(find.textContaining('vibe-hub'), findsWidgets);
       expect(tester.takeException(), isNull);
     });
@@ -650,6 +652,8 @@ void main() {
       final client = _FakeClient(detailResponse: _fullDetailPayload(repoCount: 2, subagentCount: 2));
       await tester.pumpWidget(buildSheet(client, onOpenThread: (id, _) => openedId = id));
       await pumpSheet(tester);
+      await tester.tap(find.text('工作区'));
+      await pumpSheet(tester);
       final listView = find.byType(ListView);
       await tester.drag(listView, const Offset(0, -600));
       await pumpSheet(tester);
@@ -669,8 +673,28 @@ void main() {
       final client = _FakeClient(detailResponse: _fullDetailPayload(repoCount: 1, subagentCount: 1));
       await tester.pumpWidget(buildSheet(client));
       await pumpSheet(tester);
+      await tester.tap(find.text('工作区'));
+      await pumpSheet(tester);
       expect(find.textContaining('Fix models.list filter'), findsWidgets);
       expect(find.textContaining('Test campaign issue'), findsWidgets);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('resource tab keeps search across tabs and includes linked issues', (tester) async {
+      final client = _FakeClient(detailResponse: _fullDetailPayload(repoCount: 1, subagentCount: 1));
+      await tester.pumpWidget(buildSheet(client, width: 320));
+      await pumpSheet(tester);
+      await tester.tap(find.text('资源'));
+      await pumpSheet(tester);
+      await tester.enterText(find.byType(TextField), 'campaign');
+      await pumpSheet(tester);
+      expect(find.text('Test campaign issue'), findsOneWidget);
+      expect(find.text('Fix models.list filter'), findsNothing);
+      await tester.tap(find.text('概览'));
+      await pumpSheet(tester);
+      await tester.tap(find.text('资源'));
+      await pumpSheet(tester);
+      expect(find.text('campaign'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

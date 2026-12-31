@@ -6,6 +6,9 @@ import '../models/codex_models.dart';
 import '../models/harness_spec.dart';
 import '../services/codex_client.dart';
 import 'codex_spinner.dart';
+import 'attachment_widgets.dart';
+import 'thread_resource_tab.dart';
+import '../models/thread_resources.dart';
 import 'model_picker_quota.dart';
 
 /// Opens a T3-inspired thread overview dashboard sheet showing Git repos,
@@ -18,6 +21,9 @@ Future<void> showThreadDetailSheet(
   required String threadId,
   required String title,
   required String provider,
+  required ResourcePage Function() current,
+  required ValueChanged<ThreadResource> locate,
+  required void Function(String,String) open,
   String? model,
   String? reasoningEffort,
   String? cwd,
@@ -36,6 +42,7 @@ Future<void> showThreadDetailSheet(
       threadId: threadId,
       title: title,
       provider: provider,
+      current: current, locate: locate, open: open,
       model: model,
       reasoningEffort: reasoningEffort,
       cwd: cwd,
@@ -54,6 +61,7 @@ class ThreadDetailSheet extends StatefulWidget {
     required this.threadId,
     required this.title,
     required this.provider,
+    this.current, this.locate, this.open,
     this.model,
     this.reasoningEffort,
     this.cwd,
@@ -67,6 +75,9 @@ class ThreadDetailSheet extends StatefulWidget {
   final String threadId;
   final String title;
   final String provider;
+  final ResourcePage Function()? current;
+  final ValueChanged<ThreadResource>? locate;
+  final void Function(String,String)? open;
   final String? model;
   final String? reasoningEffort;
   final String? cwd;
@@ -80,6 +91,35 @@ class ThreadDetailSheet extends StatefulWidget {
 
 class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
   Map<String, dynamic>? _data;
+  int _tab = 0;
+  int _revision = 0;
+  bool _visited = false;
+
+  void _locate(ThreadResource r) {
+    Navigator.pop(context);
+    widget.locate?.call(r);
+  }
+
+  void _openResource(ThreadResource r) {
+    if (r.target.isEmpty) {
+      if (r.attachment?.isImage == true) {
+        showDialog<void>(context: context, builder: (_) => Dialog(
+          child: RemoteImageThumb(client: widget.client, hostId: widget.hostId, attachment: r.attachment!),
+        ));
+      } else {
+        _locate(r);
+      }
+      return;
+    }
+    if (r.type == ResourceType.thread) Navigator.pop(context);
+    if (r.target.startsWith('chatgpt://')) {
+      final id = r.target.substring('chatgpt://'.length).split('?').first;
+      widget.open?.call(r.name, Uri.https('chatgpt.com', '/c/$id').toString());
+      return;
+    }
+    widget.open?.call(r.name, r.target);
+  }
+
   bool _loading = true;
   String? _error;
   bool _showAllSubagents = false;
@@ -95,6 +135,7 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
   Future<void> _load({bool force = false}) async {
     if (!mounted) return;
     setState(() {
+      if (force) _revision++;
       _loading = true;
       _error = null;
     });
@@ -655,7 +696,11 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
         : widget.fallbackContextUsage;
     final visibleSubagents = _showAllSubagents ? subagents : subagents.take(6).toList();
 
-    return Container(
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final compact = keyboard > 0 && MediaQuery.sizeOf(context).height - keyboard < 360;
+    return DefaultTabController(length: 3, child: Padding(
+      padding: EdgeInsets.only(bottom: keyboard),
+      child: Container(
       constraints: BoxConstraints(maxHeight: maxH),
       decoration: const BoxDecoration(
         color: Color(0xFF111114),
@@ -675,7 +720,7 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
-            Padding(
+            if (!compact) Padding(
               padding: const EdgeInsets.fromLTRB(16, 10, 8, 6),
               child: Row(
                 children: [
@@ -742,8 +787,21 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
               ),
             ),
             const Divider(height: 1, color: Color(0xFF23232B)),
-            Flexible(
-              child: ListView(
+            if (!compact) TabBar(
+              onTap: (i) {
+                FocusScope.of(context).unfocus();
+                setState(() { _tab = i; _visited = _visited || i == 2; });
+              },
+              labelColor: const Color(0xff93c5fd),
+              unselectedLabelColor: const Color(0xffa1a1aa),
+              indicatorColor: const Color(0xff60a5fa),
+              dividerColor: const Color(0xff27272a),
+              labelPadding: EdgeInsets.zero,
+              tabs: const [Tab(text: '概览'), Tab(text: '工作区'), Tab(text: '资源')],
+            ),
+            Expanded(
+              child: IndexedStack(index: _tab, children: [
+              ListView(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 18),
                 children: [
                   if (_error != null)
@@ -801,16 +859,6 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                       style: const TextStyle(color: Color(0xFF71717A), fontSize: 10.5),
                     ),
                   ],
-                  _sectionLabel(
-                    '工作区仓库',
-                    trailing: const Text(
-                      '磁盘未提交改动 · 非仅本会话',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: Color(0xFF71717A), fontSize: 10.5),
-                    ),
-                  ),
-                  _buildRepos(repos, cwd, worktreePath),
                   _sectionLabel('额度'),
                   _card(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -824,6 +872,21 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                     _sectionLabel('上下文'),
                     _buildContextBar(ctxUsage),
                   ],
+                ],
+              ),
+              ListView(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 18),
+                children: [
+                  _sectionLabel(
+                    '工作区仓库',
+                    trailing: const Text(
+                      '磁盘未提交改动 · 非仅本会话',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: Color(0xFF71717A), fontSize: 10.5),
+                    ),
+                  ),
+                  _buildRepos(repos, cwd, worktreePath),
                   if (prs.isNotEmpty) ...[
                     _sectionLabel('关联 PR (${prs.length})'),
                     _buildLinkList(prs, 'PR', Icons.merge_type_rounded),
@@ -932,10 +995,17 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                   ],
                 ],
               ),
+              if (_visited) ThreadResourceTab(
+                current: widget.current ?? () => (items: <ChatItem>[], more: false, before: null),
+                older: (before) => widget.client.loadOlder(widget.hostId, widget.threadId, before),
+                open: _openResource, locate: _locate, revision: _revision,
+                related: [...prs, ...issues],
+              ),
+              ]),
             ),
           ],
         ),
       ),
-    );
+    )));
   }
 }

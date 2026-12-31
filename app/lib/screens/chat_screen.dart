@@ -1560,6 +1560,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     List<ChatItem> items, {
     String? anchorId,
     int? anchorOrdinal,
+    int? pageCursor,
     String? anchorExcerpt,
   }) async {
     final id = (anchorId ?? widget.initialAnchorId ?? '').trim();
@@ -1584,10 +1585,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
 
     var index = findIndex(page);
-    if (index < 0 && ordinal != null) {
+    if (index < 0 && (pageCursor != null || ordinal != null)) {
       try {
         final result = await widget.client
-            .loadOlder(_activeHostId, _threadId, ordinal + 1);
+            .loadOlder(_activeHostId, _threadId, pageCursor ?? (ordinal! + 1));
         page = ((result['items'] as List?) ?? [])
             .whereType<Map>()
             .map((e) => ChatItem.fromJson(Map<String, dynamic>.from(e)))
@@ -8595,6 +8596,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       model: _selectedModel,
       reasoningEffort: _selectedEffort,
       cwd: _codexThread.cwd,
+      current: () {
+        // Reference mode has its own pagination cursor. Start at the live tail.
+        final tail = _referenceMode
+            ? widget.client.getCachedSnapshot(_activeHostId, _threadId)
+            : null;
+        return (
+          items: [...?_reading, ..._items],
+          more: tail?.more ?? _hasMore,
+          before: tail == null ? _beforeOrdinal : tail.before,
+        );
+      },
+      open: _handleMarkdownLink,
+      locate: (r) => _openAnchor(_items.any((i) => i.id == r.itemId) ? _items : (_reading ?? _items),
+          anchorId: r.itemId, anchorExcerpt: '', pageCursor: r.before),
       fallbackContextUsage: _contextUsage,
       onOpenContextSheet: _contextUsage == null ? null : () => _openContextUsageSheet(_contextUsage!),
       onOpenThread: _openThreadById,
