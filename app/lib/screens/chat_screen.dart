@@ -957,8 +957,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         return;
       }
       _queuePollTicks++;
-      // Poll queue every 2s when active or items are queued; throttle to 12s when idle to save battery.
-      if (_status == 'active' || _queuedItems.isNotEmpty || _queuePollTicks % 6 == 0) {
+      // Poll queue every 2s when active or items are queued; throttle to 12s (30s in E-ink mode) when idle.
+      final idlePollMod = widget.client.einkMode ? 15 : 6;
+      if (_status == 'active' ||
+          _queuedItems.isNotEmpty ||
+          _queuePollTicks % idlePollMod == 0) {
         unawaited(_refreshQueue());
       }
       if (_status == 'active') {
@@ -3668,7 +3671,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             children: [
                               SizedBox.square(
                                 dimension: 12,
-                                child: CircularProgressIndicator(
+                                child: EinkCircularIndicator(
                                   strokeWidth: 1.5,
                                   valueColor: AlwaysStoppedAnimation<Color>(
                                     Color(0xFFA1A1AA),
@@ -8470,7 +8473,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               child: _interrupting || (_isPaused && (_sending || _startingQueuedItem))
                                   ? const Padding(
                                       padding: EdgeInsets.all(9),
-                                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                                      child: EinkCircularIndicator(strokeWidth: 2, color: Colors.black),
                                     )
                                   : Icon(
                                       _isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
@@ -8527,7 +8530,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           child: _sending
                               ? const Padding(
                                   padding: EdgeInsets.all(8),
-                                  child: CircularProgressIndicator(
+                                  child: EinkCircularIndicator(
                                     strokeWidth: 2,
                                     color: Colors.black,
                                   ),

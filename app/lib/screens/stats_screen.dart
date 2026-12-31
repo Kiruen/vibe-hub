@@ -759,7 +759,7 @@ class _StatsScreenState extends State<StatsScreen> {
         body: Column(
           children: [
             if (_loading)
-              const LinearProgressIndicator(
+              const EinkLinearIndicator(
                 minHeight: 2,
                 color: Color(0xFF2DD4BF),
                 backgroundColor: Color(0xFF1E293B),
@@ -2026,7 +2026,7 @@ class _InteractiveBarChartState extends State<_InteractiveBarChart> {
                         child: SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(
+                          child: EinkCircularIndicator(
                             strokeWidth: 2,
                             color: Color(0xFF2DD4BF),
                           ),

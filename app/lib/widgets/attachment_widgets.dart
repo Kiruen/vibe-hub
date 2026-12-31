@@ -151,7 +151,7 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
           child: SizedBox(
             width: 20,
             height: 20,
-            child: CircularProgressIndicator(
+            child: EinkCircularIndicator(
               strokeWidth: 2,
               color: Color(0xFFA5B4FC),
             ),

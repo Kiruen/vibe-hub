@@ -443,4 +443,148 @@ void main() {
       client.dispose();
     });
   });
+
+  group('E-ink static indicators, flash pulse, and idle heartbeat', () {
+    testWidgets(
+        'EinkCircularIndicator and EinkLinearIndicator animate only outside E-ink mode',
+        (tester) async {
+      final client = CodexClient();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: EinkShell(
+              client: client,
+              child: const Column(
+                children: [
+                  EinkCircularIndicator(strokeWidth: 2),
+                  EinkLinearIndicator(minHeight: 2),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final cOff = tester.widget<CircularProgressIndicator>(
+        find.byType(CircularProgressIndicator),
+      );
+      final lOff = tester.widget<LinearProgressIndicator>(
+        find.byType(LinearProgressIndicator),
+      );
+      expect(cOff.value, isNull);
+      expect(lOff.value, isNull);
+
+      await client.setEinkMode(true);
+      await tester.pump();
+
+      final cOn = tester.widget<CircularProgressIndicator>(
+        find.byType(CircularProgressIndicator),
+      );
+      final lOn = tester.widget<LinearProgressIndicator>(
+        find.byType(LinearProgressIndicator),
+      );
+      expect(cOn.value, isNotNull);
+      expect(lOn.value, isNotNull);
+      client.dispose();
+    });
+
+    testWidgets('EinkFlashOverlay pulses black->white only in E-ink mode',
+        (tester) async {
+      final client = CodexClient();
+      BuildContext? innerCtx;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) =>
+              EinkShell(client: client, child: child!),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) {
+                innerCtx = ctx;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+
+      // No-op when E-ink mode is disabled.
+      EinkFlashOverlay.flash(innerCtx!);
+      await tester.pump();
+      expect(find.byType(ColoredBox), findsNothing);
+
+      // Pulses Colors.white (rendered black) -> Colors.black (rendered white).
+      await client.setEinkMode(true);
+      await tester.pump();
+      EinkFlashOverlay.flash(innerCtx!);
+      await tester.pump();
+      final phase1 = tester.widget<ColoredBox>(find.byType(ColoredBox).last);
+      expect(phase1.color, Colors.white);
+
+      await tester.pump(const Duration(milliseconds: 95));
+      final phase2 = tester.widget<ColoredBox>(find.byType(ColoredBox).last);
+      expect(phase2.color, Colors.black);
+
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(find.byType(ColoredBox), findsNothing);
+      client.dispose();
+    });
+
+    testWidgets('EinkPageButtons triggers clear-ghosting callback',
+        (tester) async {
+      final client = CodexClient();
+      await client.setEinkMode(true);
+      final ctrl = ScrollController();
+      var cleared = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: EinkShell(
+              client: client,
+              child: EinkPageButtons(
+                controller: ctrl,
+                onClearGhosting: () => cleared++,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byIcon(Icons.layers_clear_outlined));
+      await tester.pump();
+      expect(cleared, 1);
+
+      ctrl.dispose();
+      client.dispose();
+    });
+
+    test('CodexClient relaxes idle foreground heartbeat only in E-ink mode',
+        () async {
+      final client = CodexClient();
+      expect(
+        client.heartbeatIntervalForTest(isDirect: true),
+        const Duration(seconds: 20),
+      );
+      expect(
+        client.heartbeatIntervalForTest(isDirect: false),
+        const Duration(seconds: 30),
+      );
+
+      await client.setEinkMode(true);
+      expect(
+        client.heartbeatIntervalForTest(isDirect: true),
+        const Duration(seconds: 45),
+      );
+      expect(
+        client.heartbeatIntervalForTest(isDirect: false),
+        const Duration(seconds: 60),
+      );
+
+      client.setPowerState(screenInteractive: false);
+      expect(client.heartbeatIntervalForTest(isDirect: true), isNull);
+
+      client.dispose();
+    });
+  });
 }

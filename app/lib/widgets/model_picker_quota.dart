@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 
 class ModelPickerQuota extends StatefulWidget {
   const ModelPickerQuota({
@@ -165,7 +166,7 @@ class _ModelPickerQuotaState extends State<ModelPickerQuota> {
                   icon: _loading
                       ? const SizedBox.square(
                           dimension: 12,
-                          child: CircularProgressIndicator(
+                          child: EinkCircularIndicator(
                             strokeWidth: 1.5,
                             valueColor: AlwaysStoppedAnimation<Color>(
                               Color(0xFFA1A1AA),

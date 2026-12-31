@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../models/thread_resources.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 import 'thread_resource_thumbnail.dart';
 
 typedef ResourcePage = ({List<ChatItem> items, bool more, int? before});
@@ -197,7 +198,7 @@ class _ResourceState extends State<ThreadResourceTab> {
               ),
             ),
           if (loading)
-            const LinearProgressIndicator(
+            const EinkLinearIndicator(
               minHeight: 2,
               semanticsLabel: '正在检索历史消息',
             ),

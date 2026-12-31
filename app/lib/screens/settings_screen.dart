@@ -1574,7 +1574,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ? const SizedBox(
                                 width: 18,
                                 height: 18,
-                                child: CircularProgressIndicator(
+                                child: EinkCircularIndicator(
                                   strokeWidth: 2,
                                   color: Color(0xFF2DD4BF),
                                 ),
@@ -1833,7 +1833,7 @@ class _AiSettingsTabState extends State<_AiSettingsTab> {
             return const Center(child: Text('读取 AI 接口配置失败'));
           }
           if (snapshot.connectionState != ConnectionState.done) {
-            return const Center(child: CircularProgressIndicator());
+            return const Center(child: EinkCircularIndicator());
           }
           return JarvisModelSettings(_session, embedded: true);
         },
@@ -2304,7 +2304,7 @@ class _BundleManagerSheetState extends State<_BundleManagerSheet> {
                   ? const Padding(
                       padding: EdgeInsets.all(36),
                       child: Center(
-                        child: CircularProgressIndicator(
+                        child: EinkCircularIndicator(
                           strokeWidth: 2,
                           color: Color(0xFF60A5FA),
                         ),

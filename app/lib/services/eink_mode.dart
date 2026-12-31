@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -471,12 +473,14 @@ class EinkPageButtons extends StatelessWidget {
   final ScrollController controller;
   final bool reverse;
   final VoidCallback? onOpenDashboard;
+  final VoidCallback? onClearGhosting;
 
   const EinkPageButtons({
     super.key,
     required this.controller,
     this.reverse = false,
     this.onOpenDashboard,
+    this.onClearGhosting,
   });
 
   @override
@@ -491,6 +495,14 @@ class EinkPageButtons extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (onClearGhosting != null) ...[
+            _PageTapBtn(
+              tooltip: '清残影',
+              icon: Icons.layers_clear_outlined,
+              onTap: onClearGhosting!,
+            ),
+            Container(width: 1, height: 16, color: Colors.white),
+          ],
           if (onOpenDashboard != null) ...[
             _PageTapBtn(
               tooltip: '桌边常驻看板',
@@ -521,6 +533,113 @@ class EinkPageButtons extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// Drop-in replacement for indeterminate [CircularProgressIndicator].
+/// Renders the exact unmodified spinning indicator outside E-ink mode;
+/// in E-ink mode, renders a static high-contrast arc (same stroke/color/size)
+/// so Flutter never fires 60fps repeat ticks that cause ghosting and drain.
+class EinkCircularIndicator extends StatelessWidget {
+  final double strokeWidth;
+  final Color? color;
+  final Animation<Color?>? valueColor;
+  final Color? backgroundColor;
+  final String? semanticsLabel;
+
+  const EinkCircularIndicator({
+    super.key,
+    this.strokeWidth = 4.0,
+    this.color,
+    this.valueColor,
+    this.backgroundColor,
+    this.semanticsLabel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final eink = EinkScope.isEnabled(context);
+    return CircularProgressIndicator(
+      value: eink ? 0.72 : null,
+      strokeWidth: strokeWidth,
+      color: color,
+      valueColor: valueColor,
+      backgroundColor: backgroundColor,
+      semanticsLabel: semanticsLabel ?? (eink ? '加载中' : null),
+    );
+  }
+}
+
+/// Drop-in replacement for indeterminate [LinearProgressIndicator].
+/// Renders the exact unmodified animated bar outside E-ink mode;
+/// in E-ink mode, renders a crisp static bar with zero ticker overhead.
+class EinkLinearIndicator extends StatelessWidget {
+  final double? minHeight;
+  final Color? color;
+  final Animation<Color?>? valueColor;
+  final Color? backgroundColor;
+  final String? semanticsLabel;
+
+  const EinkLinearIndicator({
+    super.key,
+    this.minHeight,
+    this.color,
+    this.valueColor,
+    this.backgroundColor,
+    this.semanticsLabel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final eink = EinkScope.isEnabled(context);
+    return LinearProgressIndicator(
+      value: eink ? 0.65 : null,
+      minHeight: minHeight,
+      color: color,
+      valueColor: valueColor,
+      backgroundColor: backgroundColor,
+      semanticsLabel: semanticsLabel ?? (eink ? '加载中' : null),
+    );
+  }
+}
+
+/// One-shot full-screen waveform pulse (90ms black -> 130ms white) to wash
+/// away residual E-ink ghosting with zero background timer or state cost.
+/// Strictly a no-op outside E-ink mode.
+class EinkFlashOverlay {
+  EinkFlashOverlay._();
+  static bool _flashing = false;
+
+  static void flash(BuildContext context) {
+    if (_flashing || !EinkScope.isEnabled(context)) return;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
+    _flashing = true;
+    // Under EinkTheme.outerFilter, Colors.white renders pure black (#000000)
+    // and Colors.black renders pure white (#FFFFFF).
+    var phaseColor = Colors.white;
+    late final OverlayEntry entry;
+    entry = OverlayEntry(
+      builder: (_) => IgnorePointer(
+        child: ColoredBox(
+          color: phaseColor,
+          child: const SizedBox.expand(),
+        ),
+      ),
+    );
+    overlay.insert(entry);
+    Timer(const Duration(milliseconds: 90), () {
+      if (!entry.mounted) {
+        _flashing = false;
+        return;
+      }
+      phaseColor = Colors.black;
+      entry.markNeedsBuild();
+      Timer(const Duration(milliseconds: 130), () {
+        if (entry.mounted) entry.remove();
+        _flashing = false;
+      });
+    });
   }
 }
 

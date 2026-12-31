@@ -486,6 +486,28 @@ class _EinkDeskDashboardScreenState extends State<EinkDeskDashboardScreen>
                         ),
                       ),
                     const SizedBox(width: 10),
+                    Semantics(
+                      button: true,
+                      label: '清残影',
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => EinkFlashOverlay.flash(context),
+                        child: Container(
+                          width: 32,
+                          height: 32,
+                          decoration: BoxDecoration(
+                            border: Border.all(color: Colors.white, width: 1.0),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Icon(
+                            Icons.layers_clear_outlined,
+                            color: Colors.white,
+                            size: 18,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onTap: () => Navigator.of(context).maybePop(),

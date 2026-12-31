@@ -193,11 +193,18 @@ class CodexClient extends ChangeNotifier {
 
   /// Returns adaptive heartbeat interval based on foreground/screen state,
   /// or null to pause pings completely when idle with the screen off.
+  @visibleForTesting
+  Duration? heartbeatIntervalForTest({required bool isDirect}) =>
+      _heartbeatInterval(isDirect: isDirect);
+
   Duration? _heartbeatInterval({required bool isDirect}) {
     if (!_screenInteractive) {
       return _hasActiveThread ? const Duration(seconds: 120) : null;
     }
     if (_appResumed) {
+      if (einkMode && !_hasActiveThread) {
+        return Duration(seconds: isDirect ? 45 : 60);
+      }
       return Duration(seconds: isDirect ? 20 : 30);
     }
     return Duration(seconds: isDirect ? 45 : 60);
@@ -251,7 +258,7 @@ class CodexClient extends ChangeNotifier {
     final nextActive = _hasActiveThread;
     if (nextActive != _lastHasActiveThread) {
       _lastHasActiveThread = nextActive;
-      if (!_screenInteractive) {
+      if (!_screenInteractive || einkMode) {
         _rescheduleAllPings();
       }
     }
@@ -398,6 +405,7 @@ class CodexClient extends ChangeNotifier {
   Future<void> setEinkMode(bool enabled) async {
     if (einkMode == enabled) return;
     einkMode = enabled;
+    _rescheduleAllPings();
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kEinkMode, enabled);

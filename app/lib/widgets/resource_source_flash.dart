@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 
@@ -84,6 +86,7 @@ class _ResourceSourceFlashState extends State<ResourceSourceFlash>
   );
   final _content = GlobalKey();
   List<Rect> _rects = const [];
+  Timer? _reduceMotionTimer;
 
   @override
   void initState() {
@@ -199,16 +202,26 @@ class _ResourceSourceFlashState extends State<ResourceSourceFlash>
       ancestor = ancestor.parent;
     }
     final transform = match.box.getTransformTo(root);
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     setState(() {
       _rects = match.rects
           .map((r) => MatrixUtils.transformRect(transform, r))
           .toList();
     });
-    _animation.forward();
+    if (reduceMotion) {
+      // Hold static highlight without spinning a 60fps AnimationController.
+      _reduceMotionTimer?.cancel();
+      _reduceMotionTimer = Timer(const Duration(milliseconds: 2800), () {
+        if (mounted) setState(() => _rects = const []);
+      });
+    } else {
+      _animation.forward();
+    }
   }
 
   @override
   void dispose() {
+    _reduceMotionTimer?.cancel();
     _animation.dispose();
     super.dispose();
   }
@@ -245,7 +258,7 @@ class _FlashPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (animation.isCompleted) return;
+    if (!reduceMotion && animation.isCompleted) return;
     final phase = (animation.value * 3) % 1;
     final opacity = reduceMotion ? 1.0 : (1 - phase * 2).abs();
     final fill = Paint()

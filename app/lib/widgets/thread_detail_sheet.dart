@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/codex_models.dart';
 import '../models/harness_spec.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 import 'codex_spinner.dart';
 import 'attachment_widgets.dart';
 import 'thread_resource_tab.dart';
@@ -771,7 +772,7 @@ class _ThreadDetailSheetState extends State<ThreadDetailSheet> {
                     icon: _loading
                         ? const SizedBox.square(
                             dimension: 15,
-                            child: CircularProgressIndicator(
+                            child: EinkCircularIndicator(
                               strokeWidth: 1.6,
                               valueColor: AlwaysStoppedAnimation<Color>(Color(0xFFA1A1AA)),
                             ),

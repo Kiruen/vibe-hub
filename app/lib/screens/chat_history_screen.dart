@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../models/codex_models.dart';
 import '../services/chat_history_store.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 
 String _fmtBytes(int bytes) {
   if (bytes < 1024) return '${bytes}B';
@@ -334,7 +335,7 @@ class _ChatHistoryScreenState extends State<ChatHistoryScreen> {
           ),
           Expanded(
             child: _loading
-                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                ? const Center(child: EinkCircularIndicator(strokeWidth: 2))
                 : _isSearchMode
                     ? _buildSearchResults()
                     : _buildThreadList(),
@@ -730,7 +731,7 @@ class _ChatHistoryDetailScreenState extends State<ChatHistoryDetailScreen> {
           ),
           Expanded(
             child: _loading
-                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                ? const Center(child: EinkCircularIndicator(strokeWidth: 2))
                 : filtered.isEmpty
                     ? const Center(
                         child: Text(

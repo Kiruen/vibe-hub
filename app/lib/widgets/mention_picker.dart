@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/codex_client.dart';
+import '../services/eink_mode.dart';
 import 'meta_sheets.dart';
 
 class MentionItem {
@@ -625,7 +626,7 @@ class _MentionPickerSheetState extends State<MentionPickerSheet> {
                       ? const SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(
+                          child: EinkCircularIndicator(
                             strokeWidth: 1.8,
                             color: Color(0xFFA5B4FC),
                           ),

@@ -2776,6 +2776,7 @@ class _HomeScreenState extends State<HomeScreen> {
               bottom: bottomPadding + 6,
               child: EinkPageButtons(
                 controller: _homeScrollCtrl,
+                onClearGhosting: () => EinkFlashOverlay.flash(context),
                 onOpenDashboard: () {
                   Navigator.of(context).push(
                     MaterialPageRoute<void>(
