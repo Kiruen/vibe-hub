@@ -394,3 +394,89 @@ test('t3_store parses reasoningEffort, reasoning_effort, and thought_level from 
     cleanup();
   }
 });
+
+test('t3_store orders runs and timeline by run ordinal across backward clock jumps', () => {
+  const { dir, db, cleanup } = makeTempT3Db();
+  db.exec(`
+    ALTER TABLE orchestration_v2_projection_runs ADD COLUMN ordinal INTEGER;
+    ALTER TABLE orchestration_v2_projection_runs ADD COLUMN provider TEXT;
+    ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT;
+    ALTER TABLE orchestration_v2_projection_messages ADD COLUMN run_id TEXT;
+    ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN run_id TEXT;
+  `);
+  const store = createT3Store(dir);
+  try {
+    // Clock jumped backward 8h between run 2 (10:18Z) and run 3 (07:52Z).
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-jump', 'p1', 'Clock Jump Thread', 'codex', ?, ?, NULL, NULL, '{}')`).run(
+      '2027-01-01T10:01:03.000Z',
+      '2027-01-01T09:08:51.000Z',
+    );
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('r2', 't-jump', 'completed', '2027-01-01T10:13:34.000Z', '2027-01-01T10:18:21.000Z', 2, 'codex', '{}')`).run();
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('r6', 't-jump', 'interrupted', '2027-01-01T08:40:16.000Z', '2027-01-01T09:08:51.000Z', 6, 'codex', '{}')`).run();
+
+    // Run 2 message + 125 tools (more than pageSize=120) with later wall-clock timestamps.
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m-r2', 't-jump', 'assistant', 0, '2027-01-01T10:18:05.000Z', ?, 'r2')`).run(
+      JSON.stringify({ text: 'Turn 2 reply' }),
+    );
+    const insTool = db.prepare(`INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 't-jump', 'command_execution', 'completed', ?, ?, '{}', ?)`);
+    for (let i = 0; i < 125; i++) {
+      insTool.run(`ti-r2-${i}`, 2000000 + i, '2027-01-01T10:17:00.000Z', 'r2');
+    }
+
+    // Run 6 message + tool with earlier wall-clock timestamps.
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m-r6-u', 't-jump', 'user', 0, '2027-01-01T08:40:16.000Z', ?, 'r6')`).run(
+      JSON.stringify({ text: 'Turn 6 question' }),
+    );
+    insTool.run('ti-r6-1', 6000001, '2027-01-01T08:50:00.000Z', 'r6');
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m-r6-a', 't-jump', 'assistant', 0, '2027-01-01T09:08:46.000Z', ?, 'r6')`).run(
+      JSON.stringify({ text: 'Turn 6 final reply' }),
+    );
+
+    // Imported Codex history (NULL run_id) on a separate takeover thread whose clock jumped backward before run 1.
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('import:codex:cj', 'p1', 'Takeover Jump', 'codex', '2027-01-01T10:00:00.000Z', '2027-01-01T08:05:00.000Z', NULL, NULL, '{}')`).run();
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m-imp-1', 'import:codex:cj', 'assistant', 0, '2027-01-01T10:00:00.000Z', ?, NULL)`).run(
+      JSON.stringify({ text: 'Imported history reply' }),
+    );
+    db.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES ('r-imp-1', 'import:codex:cj', 'completed', '2027-01-01T08:00:00.000Z', '2027-01-01T08:05:00.000Z', 1, 'codex', '{}')`).run();
+    db.prepare(`INSERT INTO orchestration_v2_projection_messages VALUES ('m-imp-r1', 'import:codex:cj', 'assistant', 0, '2027-01-01T08:04:00.000Z', ?, 'r-imp-1')`).run(
+      JSON.stringify({ text: 'Post-takeover reply' }),
+    );
+
+    const list = Object.fromEntries(store.listThreads().map((t) => [t.id, t]));
+    assert.equal(list['t3:t-jump'].status, 'paused');
+    assert.equal(list['t3:t-jump'].runId, 'r6');
+
+    const page1 = store.readThread('t3:t-jump');
+    assert.equal(page1.status, 'paused');
+    assert.equal(page1.runId, 'r6');
+    assert.equal(page1.items.length, 120);
+    assert.equal(page1.more, true);
+    assert.equal(page1.items.at(-1).text, 'Turn 6 final reply');
+    assert.equal(page1.items.at(-2).id, 'ti-r6-1');
+    assert.equal(page1.items.at(-3).text, 'Turn 6 question');
+    assert.equal(page1.items.at(-4).text, 'Turn 2 reply');
+
+    const page2 = store.readThread('t3:t-jump', page1.before);
+    assert.equal(page2.more, false);
+    assert.equal(page2.items.length, 9);
+    const allIds = [...page2.items, ...page1.items].map((it) => it.id);
+    assert.equal(new Set(allIds).size, 129);
+    assert.ok(allIds.includes('m-r2'));
+
+    // Running run 6 must stay active and latest.
+    db.exec("UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL WHERE run_id = 'r6'");
+    const activeDetail = store.readThread('t3:t-jump');
+    assert.equal(activeDetail.status, 'active');
+    assert.equal(activeDetail.runId, 'r6');
+
+    // Imported history (run_order = 0) stays strictly before post-takeover run 1.
+    const takeover = store.readThread('t3:import:codex:cj');
+    assert.deepEqual(
+      takeover.items.map((it) => it.text),
+      ['Imported history reply', 'Post-takeover reply'],
+    );
+  } finally {
+    store.close();
+    cleanup();
+  }
+});

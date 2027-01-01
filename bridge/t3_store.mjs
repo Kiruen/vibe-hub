@@ -164,14 +164,18 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       `);
       // Keep the partial-index predicate and exclude idle subagents from active work.
       const runColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_runs)').all().map((c) => c.name));
+      const msgColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_messages)').all().map((c) => c.name));
       const itemColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_turn_items)').all().map((c) => c.name));
+      const hasRunOrdinal = runColumns.has('ordinal');
+      const hasTimelineRunOrder = hasRunOrdinal && msgColumns.has('run_id') && itemColumns.has('run_id');
       lastExecutedRunStmt = db.prepare(`
         SELECT run_id, status, completed_at
         FROM orchestration_v2_projection_runs
         WHERE thread_id = ? AND status <> 'queued'
           ${runColumns.has('payload_json') ? "AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)" : ''}
-        ORDER BY (completed_at IS NULL) DESC, completed_at DESC,
-                 ${runColumns.has('ordinal') ? 'ordinal' : 'requested_at'} DESC, run_id DESC
+        ORDER BY (completed_at IS NULL) DESC,
+                 ${hasRunOrdinal ? 'ordinal DESC,' : 'completed_at DESC, requested_at DESC,'}
+                 run_id DESC
         LIMIT 1
       `);
       activeRunsStmt = db.prepare(`
@@ -216,14 +220,45 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         WHERE t.thread_id = ?
         LIMIT 1
       `);
-      timelineStmt = db.prepare(`
+      timelineStmt = db.prepare(
+        hasTimelineRunOrder
+          ? `
+        WITH timeline AS (
+          SELECT m.message_id, NULL AS turn_item_id, m.role, m.streaming, m.created_at,
+                 NULL AS type, NULL AS status, NULL AS updated_at, m.payload_json,
+                 COALESCE(r.ordinal, 0) AS run_order,
+                 m.created_at AS sort_key, 'm:' || m.message_id AS item_key
+          FROM orchestration_v2_projection_messages m
+          LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id
+          WHERE m.thread_id = ?
+          UNION ALL
+          SELECT NULL, ti.turn_item_id, NULL, NULL, NULL, ti.type, ti.status, ti.updated_at, ti.payload_json,
+                 COALESCE(r.ordinal, 0) AS run_order,
+                 CASE WHEN json_valid(ti.payload_json) THEN
+                   CASE WHEN ti.type = 'dynamic_tool' AND ti.payload_json LIKE '%htmlRender%' THEN
+                     COALESCE(json_extract(ti.payload_json, '$.completedAt'),
+                              json_extract(ti.payload_json, '$.startedAt'), ti.updated_at)
+                   ELSE COALESCE(json_extract(ti.payload_json, '$.createdAt'), ti.updated_at) END
+                 ELSE ti.updated_at END,
+                 't:' || ti.turn_item_id
+          FROM orchestration_v2_projection_turn_items ti
+          LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = ti.run_id
+          WHERE ti.thread_id = ?
+            AND ti.type IN ('reasoning', 'command_execution', 'dynamic_tool', 'file_change', 'web_search', 'file_search', 'subagent', 'error')
+        )
+        SELECT * FROM timeline WHERE (run_order, sort_key, item_key) < (?, ?, ?)
+        ORDER BY run_order DESC, sort_key DESC, item_key DESC LIMIT ?
+      `
+          : `
         WITH timeline AS (
           SELECT message_id, NULL AS turn_item_id, role, streaming, created_at,
                  NULL AS type, NULL AS status, NULL AS updated_at, payload_json,
+                 0 AS run_order,
                  created_at AS sort_key, 'm:' || message_id AS item_key
           FROM orchestration_v2_projection_messages WHERE thread_id = ?
           UNION ALL
           SELECT NULL, turn_item_id, NULL, NULL, NULL, type, status, updated_at, payload_json,
+                 0 AS run_order,
                  CASE WHEN json_valid(payload_json) THEN
                    CASE WHEN type = 'dynamic_tool' AND payload_json LIKE '%htmlRender%' THEN
                      COALESCE(json_extract(payload_json, '$.completedAt'),
@@ -235,9 +270,10 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           WHERE thread_id = ?
             AND type IN ('reasoning', 'command_execution', 'dynamic_tool', 'file_change', 'web_search', 'file_search', 'subagent', 'error')
         )
-        SELECT * FROM timeline WHERE (sort_key, item_key) < (?, ?)
-        ORDER BY sort_key DESC, item_key DESC LIMIT ?
-      `);
+        SELECT * FROM timeline WHERE (run_order, sort_key, item_key) < (?, ?, ?)
+        ORDER BY run_order DESC, sort_key DESC, item_key DESC LIMIT ?
+      `,
+      );
       return true;
     } catch {
       try { db?.close(); } catch {}
@@ -491,9 +527,11 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     try {
       const row = threadStmt.get(rawId);
       if (!row) return null;
-      const cursor = before === null ? { sortKey: '~', itemKey: '~' } : cursors.resolve(rawId, before);
+      const cursor = before === null
+        ? { runOrder: Number.MAX_SAFE_INTEGER, sortKey: '~', itemKey: '~' }
+        : cursors.resolve(rawId, before);
       if (!cursor) return null;
-      const rows = timelineStmt.all(rawId, rawId, cursor.sortKey, cursor.itemKey, pageSize + 1);
+      const rows = timelineStmt.all(rawId, rawId, cursor.runOrder ?? 0, cursor.sortKey, cursor.itemKey, pageSize + 1);
       const visible = rows.slice(0, pageSize);
       const oldest = visible.at(-1);
       const more = rows.length > pageSize;
@@ -783,7 +821,9 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         items,
         prompts: [],
         more,
-        before: more ? cursors.remember(rawId, { sortKey: oldest.sort_key, itemKey: oldest.item_key }) : null,
+        before: more
+          ? cursors.remember(rawId, { runOrder: oldest.run_order ?? 0, sortKey: oldest.sort_key, itemKey: oldest.item_key })
+          : null,
       };
       if (version && before === null) {
         cachedThreads.delete(rawId);
