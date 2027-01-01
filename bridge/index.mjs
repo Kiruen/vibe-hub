@@ -38,6 +38,7 @@ import {
 } from './providers/handoff.mjs';
 import {
   computeHistoryLag,
+  LATEST_TURN_TS_SQL,
   createCursorStore,
   createTtlLoader,
   isLiveLagging,
@@ -514,7 +515,7 @@ const lagMetaStmt = threadColumns.has('history_mode')
     )
   : null;
 const latestTurnTsStmt = history.prepare(
-  'SELECT max(coalesce(completed_at, started_at)) AS ts FROM thread_turns WHERE thread_id = ?',
+  LATEST_TURN_TS_SQL
 );
 const latestTurn = history.prepare(
   'SELECT turn_id, status, error_json, started_at, completed_at FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1',

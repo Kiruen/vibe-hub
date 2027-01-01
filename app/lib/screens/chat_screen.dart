@@ -1032,7 +1032,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     try {
       final before = _lastEventAt;
       final snap = await widget.client.subscribeThread(_activeHostId, _threadId);
-      if (!mounted || _lastEventAt != before || snap.threadId != _threadId) return;
+      if (!mounted || snap.threadId != _threadId) return;
+      if (_lastEventAt != before) {
+        // Live events arrived while the snapshot was in flight: preserve newer
+        // status/activeSince and streaming items, only backfill missed IDs.
+        final existingById = {for (final item in _items) item.id: item};
+        final hasMissing =
+            snap.items.any((item) => !existingById.containsKey(item.id));
+        if (!hasMissing) return;
+        final preserved = [
+          for (final item in snap.items) existingById[item.id] ?? item,
+        ];
+        setState(() {
+          mergeItems(_items, preserved);
+          _queuedItems = pendingQueueItems(_items, _queuedItems);
+          if (!_paged) {
+            _hasMore = snap.more;
+            _beforeOrdinal = snap.before;
+          }
+        });
+        _archiveHistory(_items);
+        return;
+      }
       _applyResyncSnapshot(snap);
     } catch (_) {
     } finally {
@@ -1842,6 +1863,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         projectId: t['projectId']?.toString() ?? _codexThread.projectId,
         title: (t['title'] ?? _title).toString(),
         status: (t['status'] ?? _status).toString(),
+        activeSince: (t['activeSince'] is num) ? (t['activeSince'] as num).toInt() : null,
         provider: t['provider']?.toString(),
         model: t['model']?.toString(),
         reasoningEffort: t['reasoningEffort']?.toString(),

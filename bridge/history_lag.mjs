@@ -7,6 +7,9 @@
 
 export const LAG_SECONDS = 90; // 最新轮次时间落后会话更新时间超过该值，视为库已落后
 export const LIVE_WINDOW_SECONDS = 30; // 落后线程在最近该秒数内仍有写入，视为正在运行
+// 按 rollout_ordinal 取最新轮次时间，避免主机时钟回拨后 max() 误选中更早的轮次。
+export const LATEST_TURN_TS_SQL =
+  'SELECT coalesce(completed_at, started_at) AS ts FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1';
 
 export function toSeconds(value) {
   const n = Number(value);

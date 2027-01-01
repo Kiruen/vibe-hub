@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import {
   LAG_SECONDS,
+  LATEST_TURN_TS_SQL,
   LIVE_WINDOW_SECONDS,
   computeHistoryLag,
   createCursorStore,
@@ -181,4 +183,34 @@ test('history_lag: ttlMs may depend on the key (active threads refresh faster)',
   await load('active');
   await load('idle');
   assert.equal(calls, 3, 'only the active key was refreshed');
+});
+
+test('history_lag: LATEST_TURN_TS_SQL picks latest rollout_ordinal even after backward clock jump', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE thread_turns (
+      thread_id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      rollout_ordinal INTEGER NOT NULL,
+      started_at INTEGER,
+      completed_at INTEGER
+    );
+  `);
+  const insert = db.prepare(
+    'INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, started_at, completed_at) VALUES (?, ?, ?, ?, ?)',
+  );
+  // Reproduce 126 / 01a2d0b2: turn 2 has a higher wall-clock timestamp than later turns after clock stepped back 8h.
+  insert.run('t1', 'turn-2', 290, 1798798423, 1798798701);
+  insert.run('t1', 'turn-5', 855, 1798791135, 1798792364);
+  insert.run('t1', 'turn-6', 1389, 1798792833, null);
+  const ts = db.prepare(LATEST_TURN_TS_SQL).get('t1')?.ts;
+  assert.equal(ts, 1798792833);
+  assert.equal(
+    computeHistoryLag({
+      historyMode: 'paginated',
+      latestTurnTs: ts,
+      updatedAt: 1798794420,
+    }).lagging,
+    true,
+  );
 });
