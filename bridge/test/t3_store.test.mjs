@@ -335,3 +335,62 @@ test('t3_store surfaces error turn items and ignores deleted/archived fallback i
     cleanup();
   }
 });
+
+test('t3_store parses reasoningEffort, reasoning_effort, and thought_level from modelSelection.options', () => {
+  const { dir, db, cleanup } = makeTempT3Db();
+  const store = createT3Store(dir);
+  try {
+    const ts = '2026-12-30T08:00:00.000Z';
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-codex-camel', 'p1', 'Codex Camel', 'codex', ?, ?, NULL, NULL, ?)`).run(
+      ts,
+      ts,
+      JSON.stringify({
+        modelSelection: {
+          instanceId: 'codex',
+          model: 'gpt-6.2-sol',
+          options: [
+            { id: 'reasoningEffort', value: 'high' },
+            { id: 'serviceTier', value: 'default' },
+          ],
+        },
+      }),
+    );
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-codex-snake', 'p1', 'Codex Snake', 'codex', ?, ?, NULL, NULL, ?)`).run(
+      ts,
+      ts,
+      JSON.stringify({
+        modelSelection: {
+          instanceId: 'codex',
+          model: 'gpt-6.2-sol',
+          options: [{ id: 'reasoning_effort', value: 'medium' }],
+        },
+      }),
+    );
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES ('t-agy', 'p1', 'AGY', 'antigravity', ?, ?, NULL, NULL, ?)`).run(
+      ts,
+      ts,
+      JSON.stringify({
+        modelSelection: {
+          instanceId: 'antigravity',
+          model: 'gemini-helium',
+          options: [{ id: 'thought_level', value: 'low' }],
+        },
+      }),
+    );
+
+    const camel = store.readThread('t3:t-codex-camel');
+    assert.equal(camel.model, 'gpt-6.2-sol');
+    assert.equal(camel.reasoningEffort, 'high');
+
+    const snake = store.readThread('t3:t-codex-snake');
+    assert.equal(snake.model, 'gpt-6.2-sol');
+    assert.equal(snake.reasoningEffort, 'medium');
+
+    const agy = store.readThread('t3:t-agy');
+    assert.equal(agy.model, 'gemini-helium');
+    assert.equal(agy.reasoningEffort, 'low');
+  } finally {
+    store.close();
+    cleanup();
+  }
+});

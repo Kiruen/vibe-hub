@@ -738,7 +738,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           model = String(ms.model || '').trim();
           const opts = Array.isArray(ms.options) ? ms.options : [];
           const efOpt = opts.find((o) =>
-            ['thought_level', 'reasoning_effort', 'effort'].includes(String(o?.id || '')),
+            ['thought_level', 'reasoning_effort', 'reasoningEffort', 'effort'].includes(String(o?.id || '')),
           );
           if (efOpt?.value) reasoningEffort = String(efOpt.value).trim();
         }
