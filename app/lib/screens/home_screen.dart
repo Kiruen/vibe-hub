@@ -2750,7 +2750,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 final (section, bucket, thread) = rows[index];
                 if (thread != null) {
                   return KeyedSubtree(
-                    key: ValueKey((section.key, thread.hostId, thread.id)),
+                    key: ValueKey((section.key, bucket?.name ?? '', thread.hostId, thread.id)),
                     child: _buildThreadRow(thread, running: activeRuns.isRunning(thread)),
                   );
                 }

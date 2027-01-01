@@ -452,8 +452,14 @@ void main() {
         offline,
       ]);
       expect(group.buckets[HomeThreadBucket.running], [running, pinnedActive]);
-      expect(group.buckets[HomeThreadBucket.pinned], [pinnedIdle]);
-      expect(group.buckets[HomeThreadBucket.conversations], [recent, offline]);
+      expect(group.buckets[HomeThreadBucket.pinned], [pinnedIdle, pinnedActive]);
+      expect(group.buckets[HomeThreadBucket.conversations], [
+        recent,
+        offline,
+        running,
+        pinnedIdle,
+        pinnedActive,
+      ]);
       expect(group.activeCount, 2);
     },
   );
@@ -466,7 +472,11 @@ void main() {
       final latest = DateTime.now();
       final pins = List.generate(
         18,
-        (index) => thread('固定 $index', latest, pinned: true),
+        (index) => thread(
+          '固定 $index',
+          latest.subtract(Duration(minutes: index + 1)),
+          pinned: true,
+        ),
       );
       final running = thread('最新运行', latest).copyWith(status: 'active');
       final recent = thread('最新会话', latest);
@@ -485,7 +495,13 @@ void main() {
       }
 
       await openHome();
-      expect(find.text('置顶'), findsNothing);
+      // No standalone pinned tab in the horizontal bar (only the 10px row badges).
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is Text && w.data == '置顶' && (w.style?.fontSize ?? 0) > 10,
+        ),
+        findsNothing,
+      );
       expect(find.text('置顶 · 18'), findsOneWidget);
       expect(
         tester
@@ -493,19 +509,37 @@ void main() {
             .height,
         24,
       );
-      expect(find.text('固定 0'), findsNothing);
       expect(find.text('最新会话'), findsOneWidget);
+      final runningRow = find.byKey(
+        ValueKey(('time:overview', 'running', 'host', running.id)),
+      );
+      final convoRunningRow = find.byKey(
+        ValueKey(('time:overview', 'conversations', 'host', running.id)),
+      );
+      expect(runningRow, findsOneWidget);
+      expect(convoRunningRow, findsOneWidget);
       await tester.tap(find.text('正在运行 · 1'));
       await tester.pumpAndSettle();
-      expect(find.text('最新运行'), findsOneWidget);
-      await tester.tap(find.text('会话 · 1'));
+      expect(runningRow, findsNothing);
+      expect(convoRunningRow, findsOneWidget);
+      await tester.tap(find.text('会话 · 20'));
       await tester.pumpWidget(const SizedBox.shrink());
       await openHome();
-      expect(find.text('最新运行'), findsOneWidget);
+      expect(runningRow, findsNothing);
+      expect(convoRunningRow, findsNothing);
+      expect(find.text('最新会话'), findsNothing);
+      expect(find.text('固定 0'), findsNothing);
+      await tester.tap(find.text('正在运行 · 1'));
+      await tester.pumpAndSettle();
+      expect(runningRow, findsOneWidget);
+      expect(convoRunningRow, findsNothing);
       expect(find.text('最新会话'), findsNothing);
       await tester.tap(find.text('置顶 · 18'));
       await tester.pumpAndSettle();
-      expect(find.text('固定 0'), findsOneWidget);
+      expect(
+        find.byKey(ValueKey(('time:overview', 'pinned', 'host', pins.first.id))),
+        findsOneWidget,
+      );
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 550));
     },
@@ -812,9 +846,11 @@ void main() {
     // Pill and banner count 2 distinct runs, not 3 rows.
     expect(find.text('运行中 2'), findsWidgets);
     expect(find.text('运行中 3'), findsNothing);
-    // Bucket header also counts 2 distinct runs, while all 3 rows carry the badge.
+    // Bucket header also counts 2 distinct runs; each running row appears in both
+    // Running and Conversations buckets with its badge (3 * 2 = 6).
     expect(find.text('正在运行 · 2'), findsOneWidget);
-    expect(find.text('运行中'), findsNWidgets(3));
+    expect(find.text('会话 · 3'), findsOneWidget);
+    expect(find.text('运行中'), findsNWidgets(6));
     await tester.tap(find.text('运行中 2').first);
     await tester.pumpAndSettle();
     expect(find.text('运行中的会话 · 2'), findsOneWidget);

@@ -105,7 +105,7 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
   }
 
   void _openThumbMenu() {
-    _showImageContextMenu(
+    showImageContextMenu(
       context: context,
       title: widget.attachment.name,
       bytes: _bytes,
@@ -213,9 +213,49 @@ class _RemoteImageThumbState extends State<RemoteImageThumb> {
   }
 }
 
+const MethodChannel _imageAppChannel = MethodChannel('com.capable.vibe_hub/app');
+
+String _formatImageMenuSize(int bytes) {
+  if (bytes <= 0) return '';
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+}
+
 Future<void> _saveImageToDownloads(
-    BuildContext context, String name, Uint8List bytes) async {
+  BuildContext context,
+  String name,
+  Uint8List bytes, {
+  String? mime,
+}) async {
   try {
+    if (Platform.isAndroid) {
+      try {
+        final saved = await _imageAppChannel.invokeMethod<String>(
+          'saveImage',
+          {'name': name, 'mime': mime, 'bytes': bytes},
+        );
+        if (saved != null && saved.isNotEmpty) {
+          if (context.mounted) {
+            ScaffoldMessenger.of(context)
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                SnackBar(
+                  content: Text('已保存到 $saved',
+                      style: const TextStyle(color: Colors.white)),
+                  duration: const Duration(seconds: 2),
+                  backgroundColor: const Color(0xFF27272E),
+                ),
+              );
+          }
+          return;
+        }
+      } on MissingPluginException {
+        // Fallback below for desktop/tests or older shells.
+      } on PlatformException {
+        // Fallback below for API < 29 or MediaStore failure.
+      }
+    }
     final safeName =
         name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
     final fileName =
@@ -236,36 +276,114 @@ Future<void> _saveImageToDownloads(
     final outPath = '${dir.path}${Platform.pathSeparator}CodexHub_$fileName';
     await File(outPath).writeAsBytes(bytes);
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('已保存到 $outPath', style: const TextStyle(color: Colors.white)),
-          duration: const Duration(seconds: 2),
-          backgroundColor: const Color(0xFF27272E),
-        ),
-      );
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('已保存到 $outPath', style: const TextStyle(color: Colors.white)),
+            duration: const Duration(seconds: 2),
+            backgroundColor: const Color(0xFF27272E),
+          ),
+        );
     }
   } catch (e) {
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('保存失败: $e', style: const TextStyle(color: Color(0xFFFEE2E2))),
-          backgroundColor: const Color(0xFF3B1A1F),
-        ),
-      );
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('保存失败: $e', style: const TextStyle(color: Color(0xFFFEE2E2))),
+            backgroundColor: const Color(0xFF3B1A1F),
+          ),
+        );
     }
   }
 }
 
-void _showImageContextMenu({
+Future<void> _shareImageBytes(
+  BuildContext context,
+  String name,
+  Uint8List bytes, {
+  String? mime,
+}) async {
+  try {
+    await _imageAppChannel.invokeMethod<bool>(
+      'shareImage',
+      {'name': name, 'mime': mime, 'bytes': bytes},
+    );
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('分享失败: $e', style: const TextStyle(color: Color(0xFFFEE2E2))),
+            backgroundColor: const Color(0xFF3B1A1F),
+          ),
+        );
+    }
+  }
+}
+
+void showImageContextMenu({
   required BuildContext context,
   required String title,
   Uint8List? bytes,
+  int? fileSizeBytes,
+  String? mime,
   String? remotePath,
+  Future<Uint8List?> Function()? loadBytes,
   VoidCallback? onViewFull,
+  VoidCallback? onOpenExternal,
 }) {
   FocusManager.instance.primaryFocus?.unfocus();
   HapticFeedback.mediumImpact();
-  final kb = bytes != null ? (bytes.length / 1024).toStringAsFixed(1) : null;
+  final sizeLabel = _formatImageMenuSize(bytes?.length ?? fileSizeBytes ?? 0);
+  final hasImageData = bytes != null || loadBytes != null;
+
+  Future<Uint8List?> resolveBytes() async {
+    if (bytes != null) return bytes;
+    if (loadBytes == null) return null;
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('正在获取图片…', style: TextStyle(color: Colors.white)),
+            duration: Duration(seconds: 2),
+            backgroundColor: Color(0xFF27272E),
+          ),
+        );
+    }
+    try {
+      final loaded = await loadBytes();
+      if (loaded == null && context.mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('获取图片失败', style: TextStyle(color: Color(0xFFFEE2E2))),
+              backgroundColor: Color(0xFF3B1A1F),
+            ),
+          );
+      }
+      return loaded;
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text('获取图片失败: $e',
+                  style: const TextStyle(color: Color(0xFFFEE2E2))),
+              backgroundColor: const Color(0xFF3B1A1F),
+            ),
+          );
+      }
+      return null;
+    }
+  }
+
   showModalBottomSheet(
     context: context,
     isScrollControlled: true,
@@ -305,9 +423,9 @@ void _showImageContextMenu({
                     ),
                   ),
                 ),
-                if (kb != null)
+                if (sizeLabel.isNotEmpty)
                   Text(
-                    '$kb KB',
+                    sizeLabel,
                     style: const TextStyle(
                         color: Color(0xFF8E8E93), fontSize: 12),
                   ),
@@ -325,15 +443,43 @@ void _showImageContextMenu({
                 onViewFull();
               },
             ),
-          if (bytes != null)
+          if (hasImageData)
             ListTile(
               leading: const Icon(Icons.download_rounded,
                   color: Color(0xFF34D399), size: 20),
-              title: const Text('保存到本地 (Download)',
+              title: Text(
+                Platform.isAndroid ? '保存到相册' : '保存到本地 (Download)',
+                style: const TextStyle(color: Colors.white, fontSize: 14.5),
+              ),
+              onTap: () async {
+                Navigator.pop(ctx);
+                final data = await resolveBytes();
+                if (data == null || !context.mounted) return;
+                await _saveImageToDownloads(context, title, data, mime: mime);
+              },
+            ),
+          if (hasImageData && Platform.isAndroid)
+            ListTile(
+              leading: const Icon(Icons.share_rounded,
+                  color: Color(0xFF93C5FD), size: 20),
+              title: const Text('分享图片',
+                  style: TextStyle(color: Colors.white, fontSize: 14.5)),
+              onTap: () async {
+                Navigator.pop(ctx);
+                final data = await resolveBytes();
+                if (data == null || !context.mounted) return;
+                await _shareImageBytes(context, title, data, mime: mime);
+              },
+            ),
+          if (onOpenExternal != null)
+            ListTile(
+              leading: const Icon(Icons.open_in_new_rounded,
+                  color: Color(0xFF93C5FD), size: 20),
+              title: const Text('外部打开 / 下载',
                   style: TextStyle(color: Colors.white, fontSize: 14.5)),
               onTap: () {
                 Navigator.pop(ctx);
-                _saveImageToDownloads(context, title, bytes);
+                onOpenExternal();
               },
             ),
           ListTile(
@@ -414,7 +560,7 @@ class _ImageLightbox extends StatelessWidget {
   });
 
   void _openMenu(BuildContext context) {
-    _showImageContextMenu(
+    showImageContextMenu(
       context: context,
       title: title,
       bytes: bytes,

@@ -180,7 +180,9 @@ List<HomeThreadSection> buildHomeThreadSections(
   // A thread can belong to several groups, such as tags. Add future smart
   // groups through membership rules with explicit order, independently of buckets.
   // Apply shortcuts before expanding memberships so the overview counts each thread once.
-  // Buckets are exclusive within each group. Persist their enum names, not indices.
+  // Buckets can overlap within each group (running, pinned, and conversations).
+  // `section.threads`, `unreadCount`, and `activeCount` still count each thread once.
+  // Persist bucket enum names, not indices.
   // Keep ids stable across renames. Time and project retain old collapse keys.
   // Precompute which AI tree nodes have descendant children at each prefix.
   final aiChildrenByParent = <String, Set<String>>{};
@@ -216,7 +218,13 @@ List<HomeThreadSection> buildHomeThreadSections(
         () => HomeThreadSection._(group, key),
       );
       section.threads.add(thread);
-      section.buckets.putIfAbsent(row.bucket, () => []).add(thread);
+      if (row.running) {
+        section.buckets.putIfAbsent(HomeThreadBucket.running, () => []).add(thread);
+      }
+      if (row.pinned) {
+        section.buckets.putIfAbsent(HomeThreadBucket.pinned, () => []).add(thread);
+      }
+      section.buckets.putIfAbsent(HomeThreadBucket.conversations, () => []).add(thread);
       if (section._latestUpdate == null ||
           row.updated > section._latestUpdate!) {
         section._latestUpdate = row.updated;
@@ -351,6 +359,9 @@ List<HomeThreadSection> buildHomeThreadSections(
 
   for (final section in byKey.values) {
     section.activeCount = runs.count(section.buckets[HomeThreadBucket.running] ?? const []);
+    for (final list in section.buckets.values) {
+      list.sort(compareHomeThreadRecency);
+    }
   }
   return byKey.values.toList()..sort((a, b) {
     final order = a._group.order.compareTo(b._group.order);

@@ -4,11 +4,14 @@ import android.app.Activity
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
 import android.provider.AlarmClock
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -108,6 +111,55 @@ class MainActivity : FlutterActivity() {
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    private fun sanitizeImageName(raw: String?): String {
+        val cleaned = (raw ?: "").replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+        return if (cleaned.isEmpty()) "image_${System.currentTimeMillis()}.png" else cleaned.take(120)
+    }
+
+    private fun resolveImageMime(rawMime: String?, fileName: String): String {
+        val m = rawMime?.trim()?.lowercase(Locale.ROOT)
+        if (!m.isNullOrEmpty() && m.startsWith("image/")) return m
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val guessed = if (ext.isNotEmpty()) MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) else null
+        return if (guessed != null && guessed.startsWith("image/")) guessed else "image/png"
+    }
+
+    private fun saveImageToGallery(name: String?, mime: String?, bytes: ByteArray): String {
+        if (Build.VERSION.SDK_INT < 29) error("API < 29 fallback")
+        val safeName = sanitizeImageName(name)
+        val resolvedMime = resolveImageMime(mime, safeName)
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+            put(MediaStore.Images.Media.MIME_TYPE, resolvedMime)
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/VibeHub")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(images, values) ?: error("无法创建相册条目")
+        try {
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("无法写入相册文件")
+            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            contentResolver.update(uri, done, null, null)
+            return "相册 Pictures/VibeHub/$safeName"
+        } catch (e: Exception) {
+            runCatching { contentResolver.delete(uri, null, null) }
+            throw e
+        }
+    }
+
+    private fun prepareSharedImage(name: String?, mime: String?, bytes: ByteArray): Pair<Uri, String> {
+        val safeName = sanitizeImageName(name)
+        val resolvedMime = resolveImageMime(mime, safeName)
+        val dir = File(cacheDir, "shared_images").apply { mkdirs() }
+        val now = System.currentTimeMillis()
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && now - f.lastModified() > 3600_000L) runCatching { f.delete() }
+        }
+        val outFile = File(dir, safeName)
+        outFile.writeBytes(bytes)
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", outFile)
+        return Pair(uri, resolvedMime)
     }
 
     private fun recent(onlyScreenshots: Boolean): List<Map<String, Any>> {
@@ -526,6 +578,49 @@ class MainActivity : FlutterActivity() {
                     } catch (e: Exception) {
                         captureResult = null
                         result.error("UNAVAILABLE", "未安装对应录制应用", null)
+                    }
+                } else if (call.method == "saveImage") {
+                    val bytes = call.argument<ByteArray>("bytes")
+                    if (bytes == null || bytes.isEmpty()) {
+                        result.error("INVALID", "图片内容为空", null)
+                    } else {
+                        val name = call.argument<String>("name")
+                        val mime = call.argument<String>("mime")
+                        background(result) { saveImageToGallery(name, mime, bytes) }
+                    }
+                } else if (call.method == "shareImage") {
+                    val bytes = call.argument<ByteArray>("bytes")
+                    if (bytes == null || bytes.isEmpty()) {
+                        result.error("INVALID", "图片内容为空", null)
+                    } else {
+                        val name = call.argument<String>("name")
+                        val mime = call.argument<String>("mime")
+                        mediaWorker.execute {
+                            try {
+                                val (uri, resolvedMime) = prepareSharedImage(name, mime, bytes)
+                                runOnUiThread {
+                                    if (isDestroyed || isFinishing) return@runOnUiThread
+                                    try {
+                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = resolvedMime
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        val chooser = Intent.createChooser(sendIntent, "分享图片")
+                                        startActivity(chooser)
+                                        runCatching { result.success(true) }
+                                    } catch (e: Exception) {
+                                        runCatching { result.error("SHARE", e.message, null) }
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    if (!isDestroyed && !isFinishing) {
+                                        runCatching { result.error("SHARE", e.message, null) }
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else if (call.method == "moveToBackground") {
                     moveTaskToBack(true)

@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -471,6 +473,7 @@ class _FilePreviewSheetState extends State<FilePreviewSheet> {
           path: _resolvedPath,
           fileName: _fileName,
           fileSize: _fileSize,
+          mime: _mime,
           streamUrl: _streamUrl(),
           onOpenExternal: () => _openExternal(),
         );
@@ -1932,6 +1935,7 @@ class _RemoteImagePreview extends StatefulWidget {
   final String path;
   final String fileName;
   final int fileSize;
+  final String mime;
   final String? streamUrl;
   final VoidCallback onOpenExternal;
 
@@ -1941,6 +1945,7 @@ class _RemoteImagePreview extends StatefulWidget {
     required this.path,
     required this.fileName,
     required this.fileSize,
+    required this.mime,
     required this.streamUrl,
     required this.onOpenExternal,
   });
@@ -1955,6 +1960,7 @@ class _RemoteImagePreviewState extends State<_RemoteImagePreview> {
   bool _tryNetwork = true;
   int _downloaded = 0;
   String? _error;
+  static const int _maxImageBytes = 25 * 1024 * 1024;
 
   @override
   void initState() {
@@ -1965,6 +1971,69 @@ class _RemoteImagePreviewState extends State<_RemoteImagePreview> {
     } else {
       _loading = false;
     }
+  }
+
+  Future<Uint8List?> _ensureBytes() async {
+    if (_bytes != null) return _bytes;
+    final url = widget.streamUrl;
+    if (url != null) {
+      final uri = Uri.tryParse(url);
+      if (uri != null) {
+        final http = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+        try {
+          final req = await http.getUrl(uri).timeout(const Duration(seconds: 15));
+          final res = await req.close().timeout(const Duration(seconds: 15));
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            final builder = BytesBuilder(copy: false);
+            await for (final chunk in res) {
+              if (builder.length + chunk.length > _maxImageBytes) {
+                throw Exception('图片超过 25MB 限制');
+              }
+              builder.add(chunk);
+            }
+            final bytes = builder.takeBytes();
+            if (mounted) _bytes = bytes;
+            return bytes;
+          }
+        } catch (_) {
+          // Fallback to RPC below.
+        } finally {
+          http.close(force: true);
+        }
+      }
+    }
+    final bytes = await widget.client.downloadFileBytes(
+      widget.hostId,
+      widget.path,
+      maxBytes: _maxImageBytes,
+    );
+    if (mounted) _bytes = bytes;
+    return bytes;
+  }
+
+  Future<void> _openFull() async {
+    final bytes = await _ensureBytes();
+    if (!mounted || bytes == null) return;
+    openImageLightbox(
+      context,
+      bytes: bytes,
+      title: widget.fileName,
+      remotePath: widget.path,
+    );
+  }
+
+  void _openMenu() {
+    showImageContextMenu(
+      context: context,
+      title: widget.fileName,
+      bytes: _bytes,
+      fileSizeBytes: widget.fileSize > 0 ? widget.fileSize : null,
+      mime: widget.mime.isNotEmpty ? widget.mime : null,
+      remotePath: widget.path,
+      loadBytes: _ensureBytes,
+      onViewFull: _openFull,
+      onOpenExternal: widget.streamUrl != null ? widget.onOpenExternal : null,
+    );
   }
 
   Future<void> _loadViaRpc() async {
@@ -2026,19 +2095,11 @@ class _RemoteImagePreviewState extends State<_RemoteImagePreview> {
 
     final Widget imageWidget;
     if (_bytes != null) {
-      imageWidget = GestureDetector(
-        onDoubleTap: () => openImageLightbox(
-          context,
-          bytes: _bytes!,
-          title: widget.fileName,
-          remotePath: widget.path,
-        ),
-        child: EinkPhotoGuard(
-          child: Image.memory(
-            _bytes!,
-            fit: BoxFit.contain,
-            gaplessPlayback: true,
-          ),
+      imageWidget = EinkPhotoGuard(
+        child: Image.memory(
+          _bytes!,
+          fit: BoxFit.contain,
+          gaplessPlayback: true,
         ),
       );
     } else if (_tryNetwork && widget.streamUrl != null) {
@@ -2046,23 +2107,23 @@ class _RemoteImagePreviewState extends State<_RemoteImagePreview> {
         child: Image.network(
           widget.streamUrl!,
           fit: BoxFit.contain,
-        loadingBuilder: (_, child, progress) {
-          if (progress == null) return child;
-          return const Center(
-            child: CodexArcSpinner(size: 26, strokeWidth: 2.3),
-          );
-        },
-        errorBuilder: (_, __, ___) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _tryNetwork) {
-              setState(() => _tryNetwork = false);
-              _loadViaRpc();
-            }
-          });
-          return const Center(
-            child: CodexArcSpinner(size: 24, strokeWidth: 2.2),
-          );
-        },
+          loadingBuilder: (_, child, progress) {
+            if (progress == null) return child;
+            return const Center(
+              child: CodexArcSpinner(size: 26, strokeWidth: 2.3),
+            );
+          },
+          errorBuilder: (_, __, ___) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _tryNetwork) {
+                setState(() => _tryNetwork = false);
+                _loadViaRpc();
+              }
+            });
+            return const Center(
+              child: CodexArcSpinner(size: 24, strokeWidth: 2.2),
+            );
+          },
         ),
       );
     } else {
@@ -2072,10 +2133,16 @@ class _RemoteImagePreviewState extends State<_RemoteImagePreview> {
     return Container(
       color: const Color(0xFF0A0A0C),
       width: double.infinity,
-      child: InteractiveViewer(
-        minScale: 0.6,
-        maxScale: 6.0,
-        child: Center(child: imageWidget),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onLongPress: _openMenu,
+        onSecondaryTap: _openMenu,
+        onDoubleTap: _openFull,
+        child: InteractiveViewer(
+          minScale: 0.6,
+          maxScale: 6.0,
+          child: Center(child: imageWidget),
+        ),
       ),
     );
   }
