@@ -6,9 +6,13 @@ import android.content.IntentFilter
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
@@ -33,6 +37,10 @@ class MainActivity : FlutterActivity() {
     private var voice: JarvisVoice? = null
     private var floatingBallChannel: MethodChannel? = null
     private var einkChannel: MethodChannel? = null
+    private var appChannelRef: MethodChannel? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var mediaObserver: ContentObserver? = null
+    private var mediaNotifyRunnable: Runnable? = null
     private var einkVolumePaging: Boolean = false
     private val VOICE_CHANNEL = "com.capable.vibe_hub/voice"
     private val APP_CHANNEL = "com.capable.vibe_hub/app"
@@ -43,6 +51,8 @@ class MainActivity : FlutterActivity() {
     private val REQ_JARVIS_PERM = 10914
     private val REQ_CAPTURE = 10915
     private val screenshotPattern = Regex("screen[ _-]?(shot|capture)|截图|截屏|螢幕截圖|屏幕快照", RegexOption.IGNORE_CASE)
+    private val savedImagePattern = Regex("weixin|wechat|mmexport|\\bqq\\b|qq_images|\\btim\\b|telegram|download|browser|chrome|edge|quark|weibo|bilibili|xiaohongshu|\\bxhs\\b|rednote|zhihu|douyin|tiktok|taobao|pinduoduo|xianyu|coolapk|vibehub|saved|pictures", RegexOption.IGNORE_CASE)
+    private val cameraPathPattern = Regex("^dcim/camera(/|$)", RegexOption.IGNORE_CASE)
     private var pendingVoiceResult: MethodChannel.Result? = null
     private var permissionResult: MethodChannel.Result? = null
     private var captureResult: MethodChannel.Result? = null
@@ -162,6 +172,129 @@ class MainActivity : FlutterActivity() {
         return Pair(uri, resolvedMime)
     }
 
+    private fun queryMediaMaxId(): Long {
+        val cols = arrayOf("_id")
+        val cursor = if (Build.VERSION.SDK_INT >= 30) {
+            runCatching {
+                val args = Bundle().apply {
+                    putString(android.content.ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "_id DESC")
+                    putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, 1)
+                }
+                contentResolver.query(images, cols, args, null)
+            }.getOrNull()
+        } else null
+        val c = cursor ?: contentResolver.query(images, cols, null, null, "_id DESC")
+        c?.use {
+            if (it.moveToNext()) return it.getLong(0)
+        }
+        return 0L
+    }
+
+    private fun recentSince(sinceSec: Long, afterId: Long, limit: Int): Map<String, Any> {
+        val rows = mutableListOf<Map<String, Any>>()
+        if (!allowed()) return mapOf("maxId" to afterId, "items" to rows)
+        val safeLimit = limit.coerceIn(1, 50)
+        val hasRel = Build.VERSION.SDK_INT >= 29
+        val columns = if (hasRel) {
+            arrayOf("_id", "_display_name", "date_added", "bucket_display_name", "mime_type", "relative_path")
+        } else {
+            arrayOf("_id", "_display_name", "date_added", "bucket_display_name", "mime_type")
+        }
+        val parts = mutableListOf("_size > 0")
+        if (Build.VERSION.SDK_INT >= 29) parts.add("is_pending = 0")
+        if (Build.VERSION.SDK_INT >= 30) parts.add("is_trashed = 0")
+        val selectionArgs = if (afterId > 0) {
+            parts.add("(date_added >= ? OR _id > ?)")
+            arrayOf(sinceSec.coerceAtLeast(0L).toString(), afterId.toString())
+        } else {
+            parts.add("date_added >= ?")
+            arrayOf(sinceSec.coerceAtLeast(0L).toString())
+        }
+        val selection = parts.joinToString(" AND ")
+        var maxId = afterId
+        val cursor = if (Build.VERSION.SDK_INT >= 30) {
+            runCatching {
+                val args = Bundle().apply {
+                    putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                    putString(android.content.ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "date_added DESC, _id DESC")
+                    putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, safeLimit)
+                }
+                contentResolver.query(images, columns, args, null)
+            }.getOrNull()
+        } else null
+        val c = cursor ?: contentResolver.query(images, columns, selection, selectionArgs, "date_added DESC, _id DESC")
+        c?.use { cur ->
+            var scanned = 0
+            while (cur.moveToNext() && rows.size < safeLimit && scanned < safeLimit * 3) {
+                scanned++
+                val id = cur.getLong(0)
+                if (id > maxId) maxId = id
+                val name = cur.getString(1) ?: continue
+                if (name.startsWith(".")) continue
+                val bucket = cur.getString(3).orEmpty()
+                val relPath = if (hasRel) cur.getString(5).orEmpty() else ""
+                val lowerRel = relPath.lowercase(Locale.ROOT).replace('\\', '/')
+                if (lowerRel.contains(".thumbnails") || lowerRel.contains(".trashed") ||
+                    bucket.startsWith(".")) continue
+                val combined = "$name $bucket $relPath"
+                val shot = screenshotPattern.containsMatchIn(combined)
+                val isCamera = cameraPathPattern.containsMatchIn(lowerRel)
+                val isSavedFolder = !shot && !isCamera && (
+                    savedImagePattern.containsMatchIn(combined) ||
+                        lowerRel.startsWith("pictures/") ||
+                        lowerRel.startsWith("download/") ||
+                        lowerRel.startsWith("downloads/") ||
+                        (lowerRel.startsWith("dcim/") && lowerRel.isNotEmpty())
+                    )
+                if (!shot && !isSavedFolder) continue
+                rows.add(
+                    mapOf(
+                        "id" to id,
+                        "name" to name,
+                        "time" to cur.getLong(2),
+                        "mime" to (cur.getString(4) ?: "image/jpeg"),
+                        "shot" to shot,
+                        "saved" to !shot,
+                        "source" to if (shot) "screenshot" else "saved",
+                        "bucket" to bucket,
+                    )
+                )
+            }
+        }
+        if (maxId <= 0L) maxId = queryMediaMaxId()
+        return mapOf("maxId" to maxId, "items" to rows)
+    }
+
+    private fun registerMediaObserver() {
+        if (mediaObserver != null || !allowed()) return
+        val observer = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                mediaNotifyRunnable?.let { mainHandler.removeCallbacks(it) }
+                val runnable = Runnable {
+                    if (!isDestroyed && !isFinishing) {
+                        appChannelRef?.invokeMethod("mediaChanged", null)
+                    }
+                }
+                mediaNotifyRunnable = runnable
+                mainHandler.postDelayed(runnable, 350L)
+            }
+        }
+        runCatching {
+            contentResolver.registerContentObserver(images, true, observer)
+            mediaObserver = observer
+        }
+    }
+
+    private fun unregisterMediaObserver() {
+        mediaNotifyRunnable?.let { mainHandler.removeCallbacks(it) }
+        mediaNotifyRunnable = null
+        mediaObserver?.let {
+            runCatching { contentResolver.unregisterContentObserver(it) }
+        }
+        mediaObserver = null
+    }
+
     private fun recent(onlyScreenshots: Boolean): List<Map<String, Any>> {
         val rows = mutableListOf<Map<String, Any>>()
         if (!allowed()) return rows
@@ -201,12 +334,15 @@ class MainActivity : FlutterActivity() {
         super.onRequestPermissionsResult(code, names, grants)
         if (code == REQ_JARVIS_PERM) voice?.permissionResult()
         if (code == REQ_PHOTO_PERM) {
-            permissionResult?.success(allowed())
+            val granted = allowed()
+            if (granted) registerMediaObserver()
+            permissionResult?.success(granted)
             permissionResult = null
         }
     }
 
     override fun onDestroy() {
+        unregisterMediaObserver()
         runCatching { permissionResult?.success(false) }
         permissionResult = null
         runCatching { pendingVoiceResult?.success("") }
@@ -216,6 +352,7 @@ class MainActivity : FlutterActivity() {
         FloatingBallService.onEvent = null
         floatingBallChannel = null
         einkChannel = null
+        appChannelRef = null
         voice?.close()
         mediaWorker.shutdown()
         thumbnailWorker.shutdownNow()
@@ -225,6 +362,7 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         voice?.foreground(true)
+        registerMediaObserver()
         val prefs = getSharedPreferences("vibe_floating_ball", MODE_PRIVATE)
         if (prefs.getBoolean("enabled", false) && Settings.canDrawOverlays(this) &&
             FloatingBallService.instance == null
@@ -242,6 +380,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onPause() {
+        unregisterMediaObserver()
         voice?.foreground(false)
         super.onPause()
     }
@@ -531,8 +670,9 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_CHANNEL)
-            .setMethodCallHandler { call, result ->
+        val appChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_CHANNEL)
+        appChannelRef = appChannel
+        appChannel.setMethodCallHandler { call, result ->
                 if (call.method == "draftDir") {
                     result.success(noBackupFilesDir.absolutePath)
                 } else if (call.method == "photoPermission") {
@@ -544,6 +684,11 @@ class MainActivity : FlutterActivity() {
                     }
                 } else if (call.method == "recent") {
                     background(result) { recent(call.arguments == true) }
+                } else if (call.method == "recentSince") {
+                    val since = (call.argument<Number>("since")?.toLong()) ?: (System.currentTimeMillis() / 1000 - 120)
+                    val afterId = (call.argument<Number>("afterId")?.toLong()) ?: 0L
+                    val limit = (call.argument<Number>("limit")?.toInt()) ?: 20
+                    background(result) { recentSince(since, afterId, limit) }
                 } else if (call.method == "videoThumb") {
                     background(result, thumbnailWorker) {
                         videoThumbnail(call.argument<String>("url"), call.argument<String>("path"))

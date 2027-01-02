@@ -236,4 +236,108 @@ void main() {
       client.dispose();
     },
   );
+
+  for (final kind in [NoteKind.note, NoteKind.favorite]) {
+    testWidgets(
+      'annotation detail sheet exposes quote and insert for ${kind.name}',
+      (tester) async {
+        final scope = NoteScope.thread('h1', 't1', kind: kind);
+        final saved = (await ThreadNotesStore.forKind(kind).add(
+          scope.key,
+          '清理一下磁盘空间，SLC 缓存会回升。',
+          sourceItemId: 'm1',
+          sourceExcerpt: '清理一下磁盘空间',
+        ))!;
+        String? quoted;
+        String? inserted;
+
+        Future<void> openSheet() async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: Builder(
+                  builder: (ctx) => TextButton(
+                    onPressed: () => showAnnotationDetailSheet(
+                      ctx,
+                      kind: kind,
+                      scope: scope,
+                      note: saved,
+                      onJumpToSource: () {},
+                      onQuote: (t) => quoted = t,
+                      onInsert: (t) => inserted = t,
+                    ),
+                    child: const Text('open'),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('open'));
+          await tester.pumpAndSettle();
+        }
+
+        await openSheet();
+        expect(find.text('加入引用'), findsOneWidget);
+        expect(find.text('插入对话框'), findsOneWidget);
+        await tester.tap(find.text('加入引用'));
+        await tester.pumpAndSettle();
+        expect(quoted, '清理一下磁盘空间，SLC 缓存会回升。');
+
+        await openSheet();
+        await tester.tap(find.text('插入对话框'));
+        await tester.pumpAndSettle();
+        expect(inserted, '清理一下磁盘空间，SLC 缓存会回升。');
+      },
+    );
+
+    testWidgets(
+      'notebook sheet action menu exposes quote and insert for ${kind.name}',
+      (tester) async {
+        final scope = NoteScope.thread('h1', 't1', kind: kind);
+        await ThreadNotesStore.forKind(kind).add(scope.key, '关键结论内容');
+        String? quoted;
+        String? inserted;
+        final client = _HomeClient();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: NotebookMenu(
+                client: client,
+                scope: scope,
+                readDraft: () => '',
+                onQuote: (t, _) async => quoted = t,
+                onRestore: (t, _) async => inserted = t,
+              ),
+            ),
+          ),
+        );
+
+        Future<void> openActions() async {
+          await tester.tap(find.byIcon(
+            kind.isFavorite ? Icons.star_outline_rounded : Icons.menu_book_rounded,
+          ));
+          await tester.pumpAndSettle();
+          await tap(tester, kind.isFavorite ? '对话收藏列表' : '对话笔记列表');
+          await tester.tap(find.byIcon(Icons.more_horiz_rounded));
+          await tester.pumpAndSettle();
+        }
+
+        await openActions();
+        expect(find.text('加入引用'), findsOneWidget);
+        expect(find.text('插入对话框'), findsOneWidget);
+        await tester.tap(find.text('加入引用'));
+        await tester.pumpAndSettle();
+        expect(quoted, '关键结论内容');
+
+        await openActions();
+        await tester.tap(find.text('插入对话框'));
+        await tester.pumpAndSettle();
+        expect(inserted, '关键结论内容');
+
+        await tester.pumpWidget(const SizedBox());
+        client.dispose();
+      },
+    );
+  }
 }

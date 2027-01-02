@@ -364,6 +364,67 @@ class _HomeScreenState extends State<HomeScreen> {
     return _draftPrefs?.getString(key) ?? '';
   }
 
+  Future<void> _restoreNotebookQuote(
+    String text,
+    CodexThread? thread,
+    NoteKind kind,
+  ) async {
+    final project = _draftTarget;
+    if (thread == null && project == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('请先等待主机连接并选择项目后再加入引用'),
+            backgroundColor: Color(0xFF27272E),
+          ),
+        );
+      }
+      return;
+    }
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    final key = ChatScreen.draftKey(
+      thread?.hostId ?? project!.hostId,
+      thread?.id ?? '',
+      thread?.cwd ?? project!.project.path,
+    );
+    final author = kind.isFavorite ? '收藏' : '笔记';
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final quoteKey = 'quotes:$key';
+      final list = List<String>.from(prefs.getStringList(quoteKey) ?? const []);
+      var exists = false;
+      for (var i = 0; i + 1 < list.length; i += 2) {
+        if (list[i] == author && list[i + 1] == clean) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        list
+          ..add(author)
+          ..add(clean);
+        if (!await prefs.setStringList(quoteKey, list)) {
+          throw StateError('写入引用失败');
+        }
+      }
+      if (!mounted) return;
+      await _refreshDraftKeys();
+      if (!mounted) return;
+      if (thread != null) {
+        _openThread(thread);
+      } else {
+        _openNewThreadForProject(project!);
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('加入引用失败，请重试')),
+        );
+      }
+    }
+  }
+
   Future<void> _restoreNotebookDraft(String text, CodexThread? thread) async {
     final project = _draftTarget;
     if (thread == null && project == null) {
@@ -3453,6 +3514,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           scope: const NoteScope.global(),
                           readDraft: _notebookDraft,
                           onRestore: _restoreNotebookDraft,
+                          onQuote: (text, thread) =>
+                              _restoreNotebookQuote(text, thread, NoteKind.note),
                           onJump: _openThread,
                           onJumpToAnchor: _openThreadAtAnchor,
                           onChanged: _refreshDraftKeys,
@@ -3467,6 +3530,11 @@ class _HomeScreenState extends State<HomeScreen> {
                               const NoteScope.global(kind: NoteKind.favorite),
                           readDraft: _notebookDraft,
                           onRestore: _restoreNotebookDraft,
+                          onQuote: (text, thread) => _restoreNotebookQuote(
+                            text,
+                            thread,
+                            NoteKind.favorite,
+                          ),
                           onJump: _openThread,
                           onJumpToAnchor: _openThreadAtAnchor,
                           onChanged: _refreshDraftKeys,

@@ -433,6 +433,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   void _openAnnotationDetail(ChatInlineAnnotation ann) {
     final scope = ann.kind.isFavorite ? _favScope : _noteScope;
+    final author = ann.kind.isFavorite ? '收藏' : '笔记';
     showAnnotationDetailSheet(
       context,
       kind: ann.kind,
@@ -441,6 +442,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       onJumpToSource: ann.itemId.isNotEmpty
           ? () => _jumpToNoteAnchor(ann.note)
           : null,
+      onQuote: (text) => _addQuote(text, author),
+      onInsert: (text) {
+        if (_isReadOnlyDuplicate) {
+          _notifyReadOnly();
+          return;
+        }
+        _restoreNoteToInput(text);
+      },
       onChanged: _loadThreadAnnotations,
     );
   }
@@ -2968,7 +2977,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     child: _buildTimeline(),
                   ),
                   if (Platform.isAndroid && !_sending)
-                    Positioned(left: 0, bottom: 0, child: ScreenshotSuggestion(onSelect: _recent)),
+                    Positioned(
+                      left: 0,
+                      bottom: 0,
+                      child: ScreenshotSuggestion(
+                        onSelect: _recent,
+                        remainingSlots: (10 - _pendingAttachments.length).clamp(0, 10),
+                      ),
+                    ),
                   if (widget.client.einkMode)
                     Positioned(
                       right: _showScrollDown ? 62 : 12,
@@ -8298,6 +8314,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           }
                           _restoreNoteToInput(text);
                         },
+                        onQuote: (text, thread) async {
+                          _addQuote(text, '笔记');
+                        },
                         canClip: () => !_currentClip().isEmpty,
                         onClip: _clipboardAction,
                         readDesktopDraft: _threadId.isNotEmpty &&
@@ -8354,6 +8373,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             return;
                           }
                           _restoreNoteToInput(text);
+                        },
+                        onQuote: (text, thread) async {
+                          _addQuote(text, '收藏');
                         },
                       ),
                     ),

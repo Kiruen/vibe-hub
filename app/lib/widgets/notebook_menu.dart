@@ -69,6 +69,8 @@ Future<void> showAnnotationDetailSheet(
   required NoteScope scope,
   required ThreadNote note,
   VoidCallback? onJumpToSource,
+  ValueChanged<String>? onQuote,
+  ValueChanged<String>? onInsert,
   VoidCallback? onChanged,
 }) async {
   final store = ThreadNotesStore.forKind(kind);
@@ -79,6 +81,7 @@ Future<void> showAnnotationDetailSheet(
       : (isFav ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA));
   final excerpt = (note.sourceExcerpt ?? '').trim();
   final cleanBody = note.text.replaceAll(_noteAttachmentMarker, '').trim();
+  final actionText = cleanBody.isNotEmpty ? cleanBody : excerpt;
   final showExcerpt = excerpt.isNotEmpty && excerpt != cleanBody;
   String formatTime(int ts) {
     if (ts <= 0) return '';
@@ -171,6 +174,18 @@ Future<void> showAnnotationDetailSheet(
                       icon: const Icon(Icons.my_location_rounded, size: 16),
                       label: const Text('定位到原位置'),
                     ),
+                  if (onQuote != null && actionText.isNotEmpty)
+                    OutlinedButton.icon(
+                      onPressed: () => Navigator.pop(ctx, 'quote'),
+                      icon: const Icon(Icons.format_quote_rounded, size: 16),
+                      label: const Text('加入引用'),
+                    ),
+                  if (onInsert != null && actionText.isNotEmpty)
+                    OutlinedButton.icon(
+                      onPressed: () => Navigator.pop(ctx, 'insert'),
+                      icon: const Icon(Icons.input_rounded, size: 16),
+                      label: const Text('插入对话框'),
+                    ),
                   OutlinedButton.icon(
                     onPressed: () => Navigator.pop(ctx, 'edit'),
                     icon: const Icon(Icons.edit_outlined, size: 16),
@@ -201,6 +216,10 @@ Future<void> showAnnotationDetailSheet(
   switch (action) {
     case 'jump':
       onJumpToSource?.call();
+    case 'quote':
+      onQuote?.call(actionText);
+    case 'insert':
+      onInsert?.call(actionText);
     case 'edit':
       if (await _edit(context, scope, note: note) && context.mounted) {
         onChanged?.call();
@@ -246,12 +265,14 @@ class _SheetSelection {
     this.text = '',
     this.thread,
     this.jump = false,
+    this.quote = false,
     this.anchorNote,
   });
 
   final String text;
   final CodexThread? thread;
   final bool jump;
+  final bool quote;
   final ThreadNote? anchorNote;
 }
 
@@ -262,6 +283,7 @@ class NotebookMenu extends StatelessWidget {
     required this.scope,
     required this.readDraft,
     required this.onRestore,
+    this.onQuote,
     this.enabled = true,
     this.onChanged,
     this.canClip,
@@ -276,6 +298,7 @@ class NotebookMenu extends StatelessWidget {
   final NoteScope scope;
   final String Function() readDraft;
   final Future<void> Function(String text, CodexThread? thread) onRestore;
+  final Future<void> Function(String text, CodexThread? thread)? onQuote;
   final bool enabled;
   final VoidCallback? onChanged;
   final bool Function()? canClip;
@@ -307,6 +330,8 @@ class NotebookMenu extends StatelessWidget {
           } else if (thread != null) {
             onJump?.call(thread);
           }
+        } else if (selection.quote && onQuote != null) {
+          await onQuote!(selection.text, selection.thread);
         } else {
           await onRestore(selection.text, selection.thread);
         }
@@ -896,6 +921,10 @@ class _NotebookSheetState extends State<_NotebookSheet> {
   Future<void> _actions(NoteScope group, ThreadNote note) async {
     final thread = _threadFor(group);
     final canJumpAnchor = _canJumpToAnchor(group, note);
+    final cleanText = note.text.replaceAll(_noteAttachmentMarker, '').trim();
+    final actionText = cleanText.isNotEmpty
+        ? cleanText
+        : (note.sourceExcerpt ?? '').trim();
     final action = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: const Color(0xff1c1c1f),
@@ -913,10 +942,18 @@ class _NotebookSheetState extends State<_NotebookSheet> {
                 title: const Text('跳到对应位置'),
                 onTap: () => Navigator.pop(ctx, 'jump_anchor'),
               ),
-            if (scope == group || thread != null)
+            if (menu.onQuote != null &&
+                actionText.isNotEmpty &&
+                (scope == group || thread != null))
               ListTile(
-                leading: const Icon(Icons.restore_rounded),
-                title: Text(thread != null ? '恢复到该对话输入框' : '恢复到输入框'),
+                leading: const Icon(Icons.format_quote_rounded),
+                title: const Text('加入引用'),
+                onTap: () => Navigator.pop(ctx, 'quote'),
+              ),
+            if (actionText.isNotEmpty && (scope == group || thread != null))
+              ListTile(
+                leading: const Icon(Icons.input_rounded),
+                title: Text(thread != null ? '插入到该对话输入框' : '插入对话框'),
                 onTap: () => Navigator.pop(ctx, 'restore'),
               ),
             if (thread != null && menu.onJump != null)
@@ -956,13 +993,15 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     switch (action) {
       case 'jump_anchor':
         _jumpToAnchor(group, note);
+      case 'quote':
+        Navigator.pop(
+          context,
+          _SheetSelection(text: actionText, thread: thread, quote: true),
+        );
       case 'restore':
         Navigator.pop(
           context,
-          _SheetSelection(
-            text: note.text.replaceAll(_noteAttachmentMarker, '').trim(),
-            thread: thread,
-          ),
+          _SheetSelection(text: actionText, thread: thread),
         );
       case 'jump':
         Navigator.pop(context, _SheetSelection(thread: thread, jump: true));
