@@ -1053,6 +1053,7 @@ class RtsCommandApi {
         RtsBuildingKind.barracks || RtsBuildingKind.helipad => -20,
         RtsBuildingKind.samSite => -18,
         RtsBuildingKind.turret => -15,
+        RtsBuildingKind.monument => 0,
       };
 
   static double _buildingHp(RtsBuildingKind k) => switch (k) {

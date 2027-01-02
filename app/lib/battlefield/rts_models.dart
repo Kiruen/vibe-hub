@@ -58,7 +58,8 @@ enum RtsBuildingKind {
   navalYard('海军船坞', Color(0xFF0EA5E9)),
   turret('哨戒炮', Color(0xFFF87171)),
   samSite('防空阵地', Color(0xFFEF4444)),
-  helipad('空军停机坪', Color(0xFF2DD4BF));
+  helipad('空军停机坪', Color(0xFF2DD4BF)),
+  monument('交付纪念碑', Color(0xFFFDE047));
 
   const RtsBuildingKind(this.label, this.accent);
   final String label;

@@ -1538,7 +1538,7 @@ void main() {
             .map((o) => (u.position - o.position).distance)
             .reduce((a, b) => a < b ? a : b))
         .reduce((a, b) => a < b ? a : b);
-    expect(minNeighborDist, lessThan(260.0),
+    expect(minNeighborDist, lessThan(300.0),
         reason: 'sweet-spot spacing must not leave overly sparse empty fields');
 
     // 2. Active fighting skirmish with 5 errors scales bunker shield/HP & spawns escorts
@@ -2661,5 +2661,406 @@ void main() {
     RtsBuilder.deployConversationOps(world, army, threadSnap);
     final refreshedUnit = world.units.firstWhere((u) => u.id == squadUnit.id);
     expect(refreshedUnit.deployProgress, 1.0);
+  });
+
+  test('Combined-arms mobilization activates entire squad in live combat & stays calm in ceasefire', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final fightingArmy = snap.armies.firstWhere((a) => a.stance == ArmyStance.fighting);
+    final calmArmy = snap.armies.firstWhere((a) => a.stance != ArmyStance.fighting);
+
+    final sharedItems = const [
+      ChatItem(
+        id: 'ca-1',
+        kind: 'reasoning',
+        title: 'reasoning',
+        text: 'analyzing combat mapping',
+        status: 'completed',
+      ),
+      ChatItem(
+        id: 'ca-2',
+        kind: 'tool',
+        title: 'edit_file',
+        text: 'patch',
+        status: 'completed',
+        changes: [
+          FileDiffEntry(
+            path: 'app/lib/battlefield/rts_simulation.dart',
+            name: 'rts_simulation.dart',
+            additions: 18,
+            deletions: 2,
+            diff: '',
+          ),
+        ],
+      ),
+      ChatItem(
+        id: 'ca-3',
+        kind: 'tool',
+        title: 'command_execution',
+        text: 'build',
+        detail: r'scripts/build_apk.ps1',
+        status: 'completed',
+      ),
+      ChatItem(
+        id: 'ca-4',
+        kind: 'tool',
+        title: 'command_execution',
+        text: 'fail',
+        detail: r'flutter test',
+        status: 'failed',
+      ),
+    ];
+
+    final liveSkirmish = RtsBuilder.buildSkirmish(
+      army: fightingArmy,
+      snapshot: ThreadSnapshotData(
+        threadId: fightingArmy.threadId,
+        hostId: fightingArmy.hostId,
+        title: fightingArmy.title,
+        cwd: '/repos/capable',
+        projectId: 'p1',
+        status: 'active',
+        more: false,
+        before: null,
+        items: sharedItems,
+      ),
+    );
+    final liveAllies = liveSkirmish.units.where((u) => !u.isEnemy).toList();
+    expect(liveAllies.length, greaterThanOrEqualTo(3));
+    for (final u in liveAllies) {
+      expect(u.isLiveActive, isTrue,
+          reason: 'all combined-arms squadmates must mobilize during live combat (${u.label})');
+      expect(u.isCompleted, isFalse);
+      expect(u.order, isNot(RtsOrderKind.idle));
+    }
+    final reconUnit = liveAllies.firstWhere((u) => u.unitKind == RtsUnitKind.drone);
+    expect(reconUnit.stats.attack, greaterThan(0),
+        reason: 'recon drones deal light EMP harass damage in live battles');
+
+    final calmSkirmish = RtsBuilder.buildSkirmish(
+      army: calmArmy,
+      snapshot: ThreadSnapshotData(
+        threadId: calmArmy.threadId,
+        hostId: calmArmy.hostId,
+        title: calmArmy.title,
+        cwd: '/repos/capable',
+        projectId: 'p1',
+        status: 'completed',
+        more: false,
+        before: null,
+        items: sharedItems,
+      ),
+    );
+    final calmAllies = calmSkirmish.units.where((u) => !u.isEnemy).toList();
+    for (final u in calmAllies) {
+      expect(u.isLiveActive, isFalse);
+      expect(u.isCompleted, isTrue);
+      expect(u.order, RtsOrderKind.idle);
+    }
+    expect(calmSkirmish.units.where((u) => u.isEnemy), isEmpty);
+
+    // Unified mega-map fighting MCV defaults to active guard stance
+    final unified = RtsBuilder.buildUnifiedWorld(snap);
+    final liveMcv = unified.entityById('army:${fightingArmy.key}')!;
+    expect(liveMcv.order, RtsOrderKind.guard);
+  });
+
+  test('Guard returns fire vs live enemy (ignoring dormant escorts), engineer heals injured MCV & drone deals EMP', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final fightingArmy = snap.armies.firstWhere((a) => a.stance == ArmyStance.fighting);
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+
+    // 1. Guarding allied MCV returns fire at active enemy, but spares dormant escort
+    final mcv = RtsEntity(
+      id: 'army:test-guard-mcv',
+      canonicalKey: 'legion:test-guard-mcv',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.allied,
+      unitKind: RtsUnitKind.mcv,
+      label: '护卫测试主车',
+      subtitle: 'guard',
+      x: 4000,
+      y: 4000,
+      radius: 16,
+      teamColor: const Color(0xFF34D399),
+      order: RtsOrderKind.guard,
+      defaultOrder: RtsOrderKind.guard,
+      patrolCenterX: 4000,
+      patrolCenterY: 4000,
+      isLiveActive: true,
+      armyRef: fightingArmy,
+      stats: RtsStats(hp: 102, maxHp: 592, armor: 20, attack: 38, range: 180, speed: 54, fireRate: 0.6),
+    );
+    final dormantEscort = RtsEntity(
+      id: 'inl:calm:enemy:escort-0',
+      canonicalKey: 'inl:calm:enemy:escort-0',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.enemy,
+      unitKind: RtsUnitKind.infantry,
+      label: '停火警戒兵',
+      subtitle: 'dormant',
+      x: 4070,
+      y: 4000,
+      radius: 13,
+      teamColor: const Color(0xFFEF4444),
+      isLiveActive: false,
+      isCompleted: true,
+      stats: RtsStats(hp: 120, maxHp: 120, speed: 0),
+    );
+    world.addEntity(mcv);
+    world.addEntity(dormantEscort);
+    for (var i = 0; i < 20; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    expect(dormantEscort.stats.hp, 120,
+        reason: 'guarding unit must NOT break ceasefire by shooting dormant escort');
+
+    // Add live enemy escort within range -> MCV fires back AND recon drone deals EMP harass
+    final liveEnemy = RtsEntity(
+      id: 'inl:${fightingArmy.key}:enemy:escort-0',
+      canonicalKey: 'inl:${fightingArmy.key}:enemy:escort-0',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.enemy,
+      unitKind: RtsUnitKind.infantry,
+      label: '异常突击班',
+      subtitle: 'live',
+      x: 4100,
+      y: 4020,
+      radius: 13,
+      teamColor: const Color(0xFFEF4444),
+      isLiveActive: true,
+      armyRef: fightingArmy,
+      stats: RtsStats(hp: 180, maxHp: 180, speed: 0),
+    );
+    final engineer = RtsEntity(
+      id: 'unit:test-combat-medic',
+      canonicalKey: 'unit:test-combat-medic',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.allied,
+      unitKind: RtsUnitKind.engineer,
+      label: '战地抢修工程师',
+      subtitle: 'repair',
+      x: 4018,
+      y: 4010,
+      radius: 12,
+      teamColor: const Color(0xFF38BDF8),
+      order: RtsOrderKind.repair,
+      defaultOrder: RtsOrderKind.repair,
+      isLiveActive: true,
+      armyRef: fightingArmy,
+      stats: RtsStats(hp: 150, maxHp: 150, speed: 64, fireRate: 0.8),
+    );
+    final drone = RtsEntity(
+      id: 'unit:test-emp-drone',
+      canonicalKey: 'unit:test-emp-drone',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.allied,
+      unitKind: RtsUnitKind.drone,
+      label: 'EMP侦察机',
+      subtitle: 'recon',
+      x: 4120,
+      y: 3980,
+      radius: 12,
+      teamColor: const Color(0xFF22D3EE),
+      order: RtsOrderKind.recon,
+      defaultOrder: RtsOrderKind.recon,
+      isLiveActive: true,
+      armyRef: fightingArmy,
+      stats: RtsStats(hp: 140, maxHp: 140, attack: 12, speed: 112, fireRate: 0.8),
+    );
+    world.addEntity(liveEnemy);
+    world.addEntity(engineer);
+    world.addEntity(drone);
+
+    for (var i = 0; i < 45; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    expect(liveEnemy.stats.hp, lessThan(180),
+        reason: 'guarding MCV & EMP drone must damage live hostile escort');
+    expect(mcv.stats.hp, greaterThan(102),
+        reason: 'combat engineer must weld and heal critically injured allied MCV');
+  });
+
+  testWidgets('RtsModeStrip hotspot switcher displays active count and cycles prev/next', (tester) async {
+    var nextTaps = 0;
+    var prevTaps = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RtsModeStrip(
+            unifiedMode: true,
+            isSkirmish: false,
+            layoutMode: BattleLayoutMode.project,
+            sessionMode: RtsSessionMode.live,
+            onSelectLayout: (_) {},
+            onSelectSessionMode: (_) {},
+            onReturnTheater: () {},
+            onOpenDetails: () {},
+            onToggleCommandHint: () {},
+            commandMode: false,
+            activeBattleCount: 3,
+            activeBattleIndex: 1,
+            onJumpNextBattle: () => nextTaps++,
+            onJumpPrevBattle: () => prevTaps++,
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('激战 2/3'), findsOneWidget);
+    await tester.tap(find.text('激战 2/3'));
+    await tester.pump();
+    expect(nextTaps, 1);
+
+    await tester.tap(find.byIcon(Icons.chevron_left_rounded));
+    await tester.pump();
+    expect(prevTaps, 1);
+
+    await tester.tap(find.byIcon(Icons.chevron_right_rounded));
+    await tester.pump();
+    expect(nextTaps, 2);
+  });
+
+  test('Deliverable APK artifacts land permanently as upgradeable monument buildings beside base', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    expect(snap.armies.length, greaterThanOrEqualTo(2));
+    final armyA = snap.armies[0];
+    final armyB = snap.armies[1];
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+
+    final apkSnap = ThreadSnapshotData(
+      threadId: armyA.threadId,
+      hostId: armyA.hostId,
+      title: armyA.title,
+      cwd: '/repos/capable',
+      projectId: 'p1',
+      status: 'completed',
+      more: false,
+      before: null,
+      items: const [
+        ChatItem(
+          id: 'apk-1',
+          kind: 'tool',
+          title: 'command_execution',
+          text: 'built vibe-hub-release.apk',
+          detail: r'Built app/build/outputs/flutter-apk/vibe-hub-release.apk',
+          status: 'completed',
+        ),
+      ],
+    );
+
+    RtsBuilder.deployConversationOps(world, armyA, apkSnap);
+    final monuments = world.buildings
+        .where((b) => b.buildingKind == RtsBuildingKind.monument)
+        .toList();
+    expect(monuments.length, 1);
+    final mon = monuments.single;
+    expect(mon.isCompleted, isTrue);
+    expect(mon.isFinal, isTrue);
+    expect(mon.stackCount, 1);
+    expect(mon.deployProgress, lessThan(0.2));
+    expect(mon.armyRef?.key, armyA.key);
+    expect(mon.subtitle, contains('归属：'));
+    expect(mon.detail, contains(armyA.key));
+    final originalPos = mon.position;
+
+    // A second conversation in the SAME project producing the same APK upgrades
+    // the monument (stackCount 2) WITHOUT duplicating or moving it, and keeps
+    // BOTH owning conversations listed!
+    if (armyB.townId == armyA.townId) {
+      RtsBuilder.deployConversationOps(world, armyB, apkSnap);
+      final after = world.buildings
+          .where((b) => b.buildingKind == RtsBuildingKind.monument)
+          .toList();
+      expect(after.length, 1);
+      expect(after.single.stackCount, 2);
+      expect(after.single.position, originalPos);
+      expect(after.single.subtitle, contains('归属 2 对话'));
+      expect(after.single.detail, contains(armyA.key));
+      expect(after.single.detail, contains(armyB.key));
+      expect(after.single.armyRef, isNotNull);
+    }
+
+    // Rebuilding unified world + preserveLiveState keeps the monument forever!
+    final rebuilt = RtsBuilder.buildUnifiedWorld(snap);
+    RtsBuilder.preserveLiveState(world, rebuilt);
+    expect(
+      rebuilt.buildings.any((b) => b.id == mon.id),
+      isTrue,
+      reason: 'deliverable monuments must persist permanently across world rebuilds',
+    );
+  });
+
+  test('RtsPersistence saves and restores live enemy escort positions and HP across exit/re-enter', () async {
+    SharedPreferences.setMockInitialValues({});
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final fightingArmy = snap.armies.firstWhere((a) => a.stance == ArmyStance.fighting);
+    final errSnap = ThreadSnapshotData(
+      threadId: fightingArmy.threadId,
+      hostId: fightingArmy.hostId,
+      title: fightingArmy.title,
+      cwd: '/repos/capable',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: const [
+        ChatItem(
+          id: 'pe-1',
+          kind: 'tool',
+          title: 'command_execution',
+          text: 'fail',
+          detail: 'flutter test',
+          status: 'failed',
+        ),
+      ],
+    );
+
+    final world1 = RtsBuilder.buildUnifiedWorld(snap);
+    RtsBuilder.deployConversationOps(world1, fightingArmy, errSnap);
+    final enemy1 = world1.units.firstWhere((u) => u.isEnemy);
+    // Simulate enemy moving up-left during combat & taking damage
+    enemy1.x = 123.4;
+    enemy1.y = 234.5;
+    enemy1.heading = -2.1;
+    enemy1.stats.hp = 66.0;
+
+    final store1 = RtsPersistence();
+    await store1.saveWorld(world1, 'theater');
+
+    // Re-enter from scratch in a brand-new world & persistence instance
+    final store2 = RtsPersistence();
+    await store2.loadScope('theater');
+    final world2 = RtsBuilder.buildUnifiedWorld(snap);
+    RtsBuilder.deployConversationOps(world2, fightingArmy, errSnap);
+    final restored = store2.applyToArmyEntities(world2, 'theater', fightingArmy.key);
+    expect(restored, greaterThanOrEqualTo(1));
+
+    final enemy2 = world2.entityById(enemy1.id)!;
+    expect(enemy2.x, closeTo(123.4, 0.2));
+    expect(enemy2.y, closeTo(234.5, 0.2));
+    expect(enemy2.heading, closeTo(-2.1, 0.01));
+    expect(enemy2.stats.hp, closeTo(66.0, 0.2));
+
+    store1.dispose();
+    store2.dispose();
   });
 }

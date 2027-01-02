@@ -1350,20 +1350,27 @@ class RtsBuilder {
       final overflowCount = op.count - expandCount;
       if (overflowCount > 0) mergedDuplicateCount += overflowCount;
 
+      final isFightingNow =
+          liveState == RtsLiveState.fighting || isConversationLiveFighting;
+      final squadActive = op.anyRunning || isFightingNow;
+
       final activeOrder = switch (kind) {
         RtsUnitKind.harvester => RtsOrderKind.harvest,
         RtsUnitKind.engineer => RtsOrderKind.repair,
         RtsUnitKind.drone => RtsOrderKind.recon,
-        RtsUnitKind.chopper => RtsOrderKind.patrol,
-        RtsUnitKind.infantry => RtsOrderKind.guard,
+        RtsUnitKind.chopper =>
+          hostileTargetId != null ? RtsOrderKind.attack : RtsOrderKind.patrol,
+        RtsUnitKind.infantry =>
+          hostileTargetId != null ? RtsOrderKind.attack : RtsOrderKind.guard,
         RtsUnitKind.mcv => RtsOrderKind.guard,
         _ => isReasoningOp
             ? RtsOrderKind.recon
-            : (isEditOp
+            : (isEditOp && !isFightingNow
                 ? RtsOrderKind.repair
-                : (targetEnt?.resourceKind == RtsResourceKind.hostileTarget
+                : (targetEnt?.resourceKind == RtsResourceKind.hostileTarget ||
+                        (isFightingNow && hostileTargetId != null)
                     ? RtsOrderKind.attack
-                    : RtsOrderKind.guard)),
+                    : (isEditOp ? RtsOrderKind.repair : RtsOrderKind.guard))),
       };
 
       final baseHp = switch (op.sem.unitKind) {
@@ -1380,21 +1387,74 @@ class RtsBuilder {
                   ? 1
                   : 0;
 
-      // Base anchor for this op's platoon (crisp staging lane or active combat arc)
+      // Combined-arms Red Alert tactical arcs (replaces static left-side columns!)
       final Offset basePos;
       if (op.anyRunning && targetEnt != null) {
         final ang = (i * 1.15) % (math.pi * 2);
         basePos = Offset(
-          (targetEnt.x + math.cos(ang) * 90).clamp(660, 1650),
-          (targetEnt.y + math.sin(ang) * 72).clamp(180, 1020),
+          (targetEnt.x + math.cos(ang) * 95).clamp(660, 1650),
+          (targetEnt.y + math.sin(ang) * 76).clamp(180, 1020),
         );
       } else {
-        final col = i % 5;
-        final row = i ~/ 5;
-        basePos = Offset(
-          685.0 + col * 124.0 + (row.isOdd ? 28 : 0),
-          435.0 + row * 126.0,
-        );
+        final ringJitter = (i % 3) * 26.0;
+        switch (kind) {
+          case RtsUnitKind.engineer:
+            // Combat medics hug MCV in inner repair ring
+            final ang = -math.pi * 0.78 + (i * 0.85) % (math.pi * 1.56);
+            basePos = Offset(
+              (865.0 + math.cos(ang) * (68.0 + ringJitter * 0.5)).clamp(650.0, 1280.0),
+              (585.0 + math.sin(ang) * (64.0 + ringJitter * 0.45)).clamp(240.0, 940.0),
+            );
+          case RtsUnitKind.artillery:
+            // Rear fire-support battery shelling east across frontline
+            final lane = (i % 4) - 1.5;
+            basePos = Offset(
+              745.0 + (i % 2) * 38.0,
+              (585.0 + lane * 96.0).clamp(260.0, 900.0),
+            );
+          case RtsUnitKind.tank:
+          case RtsUnitKind.apocalypse:
+            // Mid armored spearhead arc facing eastern threat
+            final ang = -0.85 + ((i % 5) / 4.0) * 1.70;
+            basePos = Offset(
+              (960.0 + math.cos(ang) * (88.0 + ringJitter)).clamp(760.0, 1340.0),
+              (575.0 + math.sin(ang) * (150.0 + ringJitter * 0.6)).clamp(240.0, 920.0),
+            );
+          case RtsUnitKind.infantry:
+            // Frontline assault screen shielding artillery & MCV
+            final ang = -1.0 + ((i % 6) / 5.0) * 2.0;
+            basePos = Offset(
+              (1035.0 + math.cos(ang) * (96.0 + ringJitter)).clamp(840.0, 1460.0),
+              (575.0 + math.sin(ang) * (168.0 + ringJitter * 0.5)).clamp(220.0, 940.0),
+            );
+          case RtsUnitKind.samVehicle:
+            // Upper & lower anti-air flank batteries
+            final isTop = i.isEven;
+            basePos = Offset(
+              950.0 + (i % 3) * 44.0,
+              isTop ? 360.0 : 805.0,
+            );
+          case RtsUnitKind.harvester:
+            // Southern ore logistics lane
+            basePos = Offset(
+              835.0 + (i % 3) * 72.0,
+              745.0 + (i % 2) * 42.0,
+            );
+          case RtsUnitKind.drone:
+          case RtsUnitKind.chopper:
+            // Wide airborne flanking & EMP recon orbit
+            final ang = (i * 1.27) % (math.pi * 2);
+            basePos = Offset(
+              (1070.0 + math.cos(ang) * (175.0 + ringJitter)).clamp(670.0, 1660.0),
+              (565.0 + math.sin(ang) * (152.0 + ringJitter * 0.7)).clamp(175.0, 985.0),
+            );
+          default:
+            final ang = (i * 1.08) % (math.pi * 2);
+            basePos = Offset(
+              (915.0 + math.cos(ang) * (96.0 + ringJitter)).clamp(660.0, 1480.0),
+              (585.0 + math.sin(ang) * (88.0 + ringJitter)).clamp(220.0, 940.0),
+            );
+        }
       }
 
       for (var k = 0; k < expandCount; k++) {
@@ -1404,7 +1464,7 @@ class RtsBuilder {
         final fanAngle = ((i * 0.7) + (k - (expandCount - 1) * 0.5) * 0.92);
         final fanDist = isLead
             ? 0.0
-            : (op.sem.unitKind.isAir ? 36.0 + (k ~/ 3) * 20.0 : 32.0 + (k ~/ 3) * 20.0);
+            : (op.sem.unitKind.isAir ? 42.0 + (k ~/ 3) * 24.0 : 36.0 + (k ~/ 3) * 22.0);
         final pos = Offset(
           (basePos.dx + math.cos(fanAngle) * fanDist).clamp(640.0, 1710.0),
           (basePos.dy + math.sin(fanAngle) * fanDist * 0.85).clamp(140.0, 1080.0),
@@ -1419,6 +1479,22 @@ class RtsBuilder {
         final displayLabel = isLead && overflowCount > 0
             ? '${op.sem.label} +$overflowCount'
             : op.sem.label;
+        final statusSuffix = op.anyRunning
+            ? ' · 正在执行'
+            : (squadActive ? ' · 协同作战' : ' · 已驻防');
+        final effectiveAttack = (op.sem.unitKind == RtsUnitKind.harvester ||
+                op.sem.unitKind == RtsUnitKind.engineer ||
+                op.sem.unitKind == RtsUnitKind.mcv)
+            ? 0
+            : (isReasoningOp ? 8 + rank * 4 : 28 + rank * 14);
+        final effectiveRange = switch (op.sem.unitKind) {
+          RtsUnitKind.artillery => 300.0,
+          RtsUnitKind.samVehicle => 250.0,
+          _ => op.sem.unitKind.isAir ? 195.0 : 175.0,
+        };
+        final effectiveFireRate = op.sem.unitKind == RtsUnitKind.artillery
+            ? 2.1
+            : (isReasoningOp ? 1.85 : 1.25);
 
         units.add(RtsEntity(
           id: isLead ? op.id : '${op.id}#$k',
@@ -1427,7 +1503,7 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           unitKind: op.sem.unitKind,
           label: displayLabel,
-          subtitle: '${op.sem.roleDesc}$squadTag${op.anyRunning ? ' · 执行中' : ' · 已驻防'}',
+          subtitle: '${op.sem.roleDesc}$squadTag$statusSuffix',
           detail: '最新指令：${op.rawCommand}\n累计执行：${op.count} 次（已展开 $expandCount 个实装单位${overflowCount > 0 ? '，领队折叠 +$overflowCount 次' : ''}）${op.failCount > 0 ? '（失败 ${op.failCount} 次）' : ''}\n${op.detail.length > 180 ? '${op.detail.substring(0, 180)}…' : op.detail}',
           x: pos.dx,
           y: pos.dy,
@@ -1439,13 +1515,13 @@ class RtsBuilder {
               ? 'bld:helipad'
               : (op.sem.unitKind == RtsUnitKind.harvester ? 'bld:refinery' : 'bld:factory'),
           targetEntityId: targetId,
-          order: op.anyRunning ? activeOrder : RtsOrderKind.idle,
+          order: squadActive ? activeOrder : RtsOrderKind.idle,
           defaultOrder: activeOrder,
           patrolCenterX: pos.dx,
           patrolCenterY: pos.dy,
           patrolRadius: 68,
-          isLiveActive: op.anyRunning,
-          isCompleted: !op.anyRunning,
+          isLiveActive: squadActive,
+          isCompleted: !squadActive,
           isFailed: op.lastFailed,
           stackCount: isLead ? (overflowCount > 0 ? overflowCount + 1 : 1) : 1,
           spawnOrder: op.firstOrder,
@@ -1456,13 +1532,8 @@ class RtsBuilder {
             hp: hp,
             maxHp: maxHp,
             armor: 14 + rank * 8,
-            attack: (op.sem.unitKind == RtsUnitKind.harvester ||
-                    op.sem.unitKind == RtsUnitKind.engineer ||
-                    op.sem.unitKind == RtsUnitKind.mcv ||
-                    isReasoningOp)
-                ? 0
-                : 28 + rank * 14,
-            range: op.sem.unitKind == RtsUnitKind.artillery ? 280 : (op.sem.unitKind.isAir ? 165 : 145),
+            attack: effectiveAttack,
+            range: effectiveRange,
             speed: op.sem.unitKind.isAir ? 112 : 64,
             ammo: 40 + op.count * 4,
             maxAmmo: 40 + op.count * 4,
@@ -1472,7 +1543,7 @@ class RtsBuilder {
             kills: isLead ? op.count : 1,
             additions: isLead ? op.additions : 0,
             deletions: isLead ? op.deletions : 0,
-            fireRate: op.sem.unitKind == RtsUnitKind.artillery ? 2.4 : 1.35,
+            fireRate: effectiveFireRate,
           ),
         ));
       }
@@ -1835,10 +1906,10 @@ class RtsBuilder {
     }
 
     const hostGap = 1220.0;
-    const sectorGapX = 340.0;
-    const sectorGapY = 310.0;
-    const unitStepX = 248.0;
-    const unitStepY = 196.0;
+    const sectorGapX = 370.0;
+    const sectorGapY = 340.0;
+    const unitStepX = 276.0;
+    const unitStepY = 224.0;
 
     var hostCursorX = 260.0;
     var maxWorldY = 1400.0;
@@ -2300,9 +2371,9 @@ class RtsBuilder {
             teamColor: army.hostColor,
             homeEntityId: hqId,
             order: isLive
-                ? RtsOrderKind.patrol
+                ? RtsOrderKind.guard
                 : (isWait ? RtsOrderKind.guard : RtsOrderKind.idle),
-            defaultOrder: isLive ? RtsOrderKind.patrol : RtsOrderKind.idle,
+            defaultOrder: isLive ? RtsOrderKind.guard : RtsOrderKind.idle,
             patrolCenterX: ux,
             patrolCenterY: uy,
             patrolRadius: isLive ? 48 : 24,
@@ -2647,7 +2718,8 @@ class RtsBuilder {
           oldE.isRetreating ||
           oldE.order == RtsOrderKind.move ||
           oldE.id.startsWith('inl:') ||
-          oldE.id.startsWith('gfile:')) {
+          oldE.id.startsWith('gfile:') ||
+          oldE.id.startsWith('mon:')) {
         if (next.bounds.contains(Offset(oldE.x, oldE.y))) {
           newE.x = oldE.x;
           newE.y = oldE.y;
@@ -2690,7 +2762,8 @@ class RtsBuilder {
           oldE.id.startsWith('res:api:') ||
           oldE.id.startsWith('enemy:') ||
           oldE.id.startsWith('inl:') ||
-          oldE.id.startsWith('gfile:')) {
+          oldE.id.startsWith('gfile:') ||
+          oldE.id.startsWith('mon:')) {
         if (oldE.isDying) continue;
         next.addEntity(oldE, rebuild: false);
         if (oldE.isBuilding && !oldE.isEnemy) {
@@ -2811,7 +2884,7 @@ class RtsBuilder {
     final spreadAngle = ((army.seed % 360) * math.pi) / 180.0;
     final anchorX = baseX + math.cos(spreadAngle) * (effectiveCompact ? 12.0 : 20.0);
     final anchorY = baseY + math.sin(spreadAngle) * (effectiveCompact ? 10.0 : 16.0);
-    final localScale = effectiveCompact ? 0.41 : 0.64;
+    final localScale = effectiveCompact ? 0.44 : 0.68;
 
     // Center skirmish around its own tactical midpoint so deployed squads stay
     // neatly inside each conversation's dedicated cell without spilling onto neighbors.
@@ -3105,6 +3178,16 @@ class RtsBuilder {
 
     world.phaseByArmyKey[army.key] = inferConversationPhase(army, snapshot);
 
+    // Permanently drop deliverable monuments (APKs, installers, zips, HTML/PDF
+    // releases) onto the project's base courtyard so they endure forever like
+    // trophy obelisks beside real buildings!
+    _dropPermanentMonuments(
+      world: world,
+      army: army,
+      skirmish: skirmish,
+      hq: hq,
+    );
+
     if (updateFocus) {
       world.replayTimeline = [
         for (final ev in skirmish.replayTimeline)
@@ -3130,5 +3213,212 @@ class RtsBuilder {
       anchorX.clamp(world.bounds.left + 80, world.bounds.right - 80),
       anchorY.clamp(world.bounds.top + 80, world.bounds.bottom - 80),
     );
+  }
+
+  static final RegExp _monumentArtifactRx = RegExp(
+    r'(\.(apk|aab|exe|msi|dmg|ipa|zip|tar\.gz|pdf|html)\b|/release/|\\release\\|/dist/|\\dist\\)',
+    caseSensitive: false,
+  );
+
+  /// Identifies final deliverable outputs worth erecting as a permanent
+  /// trophy monument beside the project's base buildings.
+  static bool isMonumentArtifactLabel(String text) {
+    final clean = text.trim();
+    if (clean.isEmpty) return false;
+    return _monumentArtifactRx.hasMatch(clean);
+  }
+
+  static String _monumentSlug(String raw) {
+    final base = BattlefieldArtifacts.shortLabel(raw, 40)
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fa5._-]+'), '_');
+    return base.isEmpty ? 'artifact' : base;
+  }
+
+  /// Drops or upgrades permanent deliverable monument buildings anchored next
+  /// to the project's base structures (e.g. APKs beside War Factory/Helipad,
+  /// docs/reports beside Battle Lab, other releases beside Construction Yard).
+  static void _dropPermanentMonuments({
+    required RtsWorld world,
+    required BattleArmy army,
+    required RtsWorld skirmish,
+    required RtsEntity? hq,
+  }) {
+    final specs = <({String slug, String label, String subtitle, String detail, String anchorKind, Color color})>[];
+    final seenSlugs = <String>{};
+
+    for (final r in skirmish.resources) {
+      if (r.isFailed) continue;
+      final firstDetailLine = r.detail.split('\n').first;
+      final combined = '${r.label}\n$firstDetailLine';
+      final isBinaryDeliverable = RegExp(
+        r'\.(apk|aab|exe|msi|dmg|ipa)\b',
+        caseSensitive: false,
+      ).hasMatch(combined);
+      if (r.resourceKind != RtsResourceKind.gemFinal && !isBinaryDeliverable) {
+        continue;
+      }
+      if (!isMonumentArtifactLabel(combined)) {
+        continue;
+      }
+      final displayName = isBinaryDeliverable
+          ? (RegExp(r'[^\\/:\s]+\.(apk|aab|exe|msi|dmg|ipa)\b', caseSensitive: false)
+                  .firstMatch(firstDetailLine)
+                  ?.group(0) ??
+              r.label)
+          : r.label;
+      final slug = _monumentSlug(displayName);
+      if (!seenSlugs.add(slug)) continue;
+      final lower = displayName.toLowerCase();
+      final isApk = lower.contains('.apk') || lower.contains('.aab');
+      final isDoc = lower.contains('.pdf') || lower.contains('.html') || lower.contains('.md');
+      specs.add((
+        slug: slug,
+        label: displayName,
+        subtitle: isApk ? 'APK 交付纪念碑' : (isDoc ? '报告交付纪念碑' : '构建交付纪念碑'),
+        detail: '【永久交付纪念碑】\n产物：$displayName\n项目基地：${army.projectLabel}\n生成对话：${army.title}\n${r.detail}',
+        anchorKind: isApk ? 'warFactory' : (isDoc ? 'battleLab' : 'hqYard'),
+        color: isApk
+            ? const Color(0xFF34D399)
+            : (isDoc ? const Color(0xFFFBBF24) : const Color(0xFF38BDF8)),
+      ));
+    }
+
+    // Also capture completed `build_apk` assembly commands even when stdout
+    // didn't repeat the literal `.apk` filename.
+    for (final u in skirmish.units) {
+      if (u.canonicalKey == 'cmd:build_apk' && !u.isFailed && u.isCompleted) {
+        const slug = 'apk_release_build';
+        if (seenSlugs.any((s) => s.contains('.apk'))) continue;
+        if (!seenSlugs.add(slug)) continue;
+        specs.add((
+          slug: slug,
+          label: '${army.projectLabel} APK 纪念碑',
+          subtitle: '总装打包纪念碑',
+          detail: '【永久交付纪念碑】\n来源于完成的总装 APK 打包任务。\n项目基地：${army.projectLabel}\n生成对话：${army.title}\n${u.detail}',
+          anchorKind: 'warFactory',
+          color: const Color(0xFF34D399),
+        ));
+      }
+    }
+
+    if (specs.isEmpty) return;
+
+    final existingMonuments = world.buildings
+        .where((b) =>
+            b.buildingKind == RtsBuildingKind.monument &&
+            b.id.startsWith('mon:${army.townId}:'))
+        .toList();
+    var slotIdx = existingMonuments.length;
+
+    for (final spec in specs) {
+      final monId = 'mon:${army.townId}:${spec.slug}';
+      final existing = world.entityById(monId);
+      if (existing != null) {
+        // Deduplicate & upgrade existing monument without moving its saved spot,
+        // keeping a full list of EVERY attached owning conversation!
+        if (!existing.detail.contains(army.key)) {
+          final nextCount = existing.stackCount + 1;
+          final nextRank = nextCount >= 6
+              ? 3
+              : nextCount >= 3
+                  ? 2
+                  : nextCount >= 2
+                      ? 1
+                      : 0;
+          final ownerLine = '• 所属对话 #$nextCount：${army.title} [${army.key}]';
+          final shortOwner = BattlefieldArtifacts.shortLabel(army.title, 14);
+          final upgradedSubtitle =
+              '${spec.subtitle} · 归属 $nextCount 对话（含 $shortOwner）';
+          final upgraded = RtsEntity(
+            id: existing.id,
+            canonicalKey: existing.canonicalKey,
+            category: existing.category,
+            faction: existing.faction,
+            buildingKind: RtsBuildingKind.monument,
+            label: existing.label,
+            subtitle: upgradedSubtitle,
+            detail: '${existing.detail}\n$ownerLine',
+            x: existing.x,
+            y: existing.y,
+            radius: existing.radius,
+            teamColor: existing.teamColor,
+            isCompleted: true,
+            isFinal: true,
+            isLiveActive: false,
+            stackCount: nextCount,
+            showLabel: true,
+            labelPriority: existing.labelPriority,
+            deployProgress: existing.deployProgress,
+            armyRef: existing.armyRef ?? army,
+            seed: existing.seed,
+            stats: RtsStats(
+              hp: 900.0 + nextCount * 100.0,
+              maxHp: 900.0 + nextCount * 100.0,
+              armor: 60,
+              rank: nextRank,
+              buildProgress: 1.0,
+            ),
+          );
+          world.removeEntity(existing.id, rebuild: false);
+          world.addEntity(upgraded, rebuild: false);
+        }
+        continue;
+      }
+
+      // Anchor monument neatly around the corresponding project building courtyard
+      final anchorBld = world.buildings.where((b) {
+        if (!b.id.contains(army.townId)) return false;
+        return switch (spec.anchorKind) {
+          'warFactory' => b.buildingKind == RtsBuildingKind.warFactory,
+          'battleLab' => b.buildingKind == RtsBuildingKind.battleLab,
+          _ => b.buildingKind == RtsBuildingKind.hqYard,
+        };
+      }).firstOrNull ?? hq;
+
+      final anchorX = anchorBld?.x ?? world.bounds.center.dx;
+      final anchorY = anchorBld?.y ?? world.bounds.center.dy;
+      final col = slotIdx % 4;
+      final row = slotIdx ~/ 4;
+      final mx = (anchorX - 78.0 + col * 52.0)
+          .clamp(world.bounds.left + 44, world.bounds.right - 44);
+      final my = (anchorY - 64.0 - row * 48.0)
+          .clamp(world.bounds.top + 44, world.bounds.bottom - 44);
+      slotIdx++;
+
+      final shortOwner = BattlefieldArtifacts.shortLabel(army.title, 14);
+      world.addEntity(
+        RtsEntity(
+          id: monId,
+          canonicalKey: monId,
+          category: RtsEntityCategory.building,
+          faction: RtsFaction.allied,
+          buildingKind: RtsBuildingKind.monument,
+          label: spec.label,
+          subtitle: '${spec.subtitle} · 归属：$shortOwner',
+          detail: '${spec.detail}\n\n【归属对话清单】\n• 所属对话 #1：${army.title} [${army.key}]',
+          x: mx,
+          y: my,
+          radius: 17,
+          teamColor: spec.color,
+          isCompleted: true,
+          isFinal: true,
+          isLiveActive: false,
+          stackCount: 1,
+          showLabel: true,
+          labelPriority: 78,
+          deployProgress: 0.08,
+          armyRef: army,
+          seed: stableHash32(monId),
+          stats: RtsStats(
+            hp: 1000,
+            maxHp: 1000,
+            armor: 60,
+            buildProgress: 1.0,
+          ),
+        ),
+        rebuild: false,
+      );
+    }
   }
 }

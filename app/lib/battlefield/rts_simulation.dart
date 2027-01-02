@@ -132,8 +132,13 @@ class RtsSimulation {
     if (isEscortEnemy(e)) return e.isLiveActive;
     if (e.isEnemy || e.isRetreating) return true;
     if (e.isPlayerOrdered) return true;
-    // LIVE mode: strictly mirror real backend running state!
-    return e.isLiveActive;
+    // LIVE mode: mirror real backend running state, PLUS immediate self-defense
+    // alert when an allied unit itself is actively under fire!
+    if (e.isLiveActive) return true;
+    if (!e.isEnemy && !e.isCompleted && worldTime - e.lastHitTime < 4.5) {
+      return true;
+    }
+    return false;
   }
 
   void enterLiveMode() {
@@ -1245,9 +1250,55 @@ class RtsSimulation {
 
     switch (effectiveOrder) {
       case RtsOrderKind.idle:
-      case RtsOrderKind.guard:
         u.vx *= 0.85;
         u.vy *= 0.85;
+        return;
+
+      case RtsOrderKind.guard:
+        // Active Red Alert Guard stance: engage & return fire against nearby hostiles
+        // instead of standing frozen while taking damage!
+        if (u.stats.attack > 0 && world.enemyCount > 0) {
+          final threat = world.nearestMatching(
+            u.x,
+            u.y,
+            (e) =>
+                isEntityVisible(e) &&
+                !e.isDying &&
+                e.stats.hp > 0 &&
+                (u.isEnemy
+                    ? (!e.isEnemy && !e.isResource && !e.isCompleted)
+                    : ((e.isEnemy && (!isEscortEnemy(e) || e.isLiveActive)) ||
+                        e.resourceKind == RtsResourceKind.hostileTarget)),
+            maxDist: math.max(260.0, u.stats.range * 1.65),
+          );
+          if (threat != null) {
+            final aim = math.atan2(threat.y - u.y, threat.x - u.x);
+            u.turretAngle = _lerpAngle(u.turretAngle, aim, (dt * 7.5).clamp(0, 1));
+            final dist = (threat.position - u.position).distance;
+            if (dist > math.max(60.0, u.stats.range * 0.9)) {
+              _steerToward(u, threat.x, threat.y, spd * 0.9, dt, arriveRadius: u.stats.range * 0.8);
+            } else {
+              u.vx *= 0.8;
+              u.vy *= 0.8;
+            }
+            if (u.cooldown <= 0 && dist <= u.stats.range + 30) {
+              _fireWeapon(u, threat, settings);
+            }
+            return;
+          }
+        }
+        // Calmly drift back to assigned guard post once threats are cleared.
+        final gx = u.patrolCenterX;
+        final gy = u.patrolCenterY;
+        if (gx != null && gy != null) {
+          final dHome = (Offset(gx, gy) - u.position).distance;
+          if (dHome > 24) {
+            _steerToward(u, gx, gy, spd * 0.65, dt, arriveRadius: 14);
+            return;
+          }
+        }
+        u.vx *= 0.82;
+        u.vy *= 0.82;
         return;
 
       case RtsOrderKind.move:
@@ -1329,10 +1380,32 @@ class RtsSimulation {
         return;
 
       case RtsOrderKind.repair:
-        final site = world.entityById(u.targetEntityId);
+        // Combat Field Medic: prioritize welding critically damaged allied MCV /
+        // squad units inside the same conversation first before construction sites!
+        RtsEntity? site;
+        if (!u.isEnemy) {
+          final injuredAlly = world.nearestMatching(
+            u.x,
+            u.y,
+            (e) =>
+                e.id != u.id &&
+                !e.isEnemy &&
+                !e.isResource &&
+                !e.isDying &&
+                e.stats.hp > 0 &&
+                e.stats.hpRatio < 0.86 &&
+                (u.armyRef == null || e.armyRef?.key == u.armyRef?.key) &&
+                isEntityVisible(e),
+            maxDist: 380,
+          );
+          if (injuredAlly != null) {
+            site = injuredAlly;
+          }
+        }
+        site ??= world.entityById(u.targetEntityId);
         if (site == null) return;
         final d = _steerToward(u, site.x, site.y, spd, dt, arriveRadius: site.radius + u.radius + 14);
-        if (d <= site.radius + u.radius + 20) {
+        if (d <= site.radius + u.radius + 22) {
           u.vx = 0;
           u.vy = 0;
           u.heading = math.atan2(site.y - u.y, site.x - u.x);
@@ -1348,12 +1421,12 @@ class RtsSimulation {
               tx: site.x + _rng.range(-8, 8),
               ty: site.y + _rng.range(-6, 6),
               speed: 4.5,
-              color: const Color(0xFFFBBF24),
+              color: site.isUnit ? const Color(0xFF4ADE80) : const Color(0xFFFBBF24),
               damage: 0,
               sourceId: u.id,
               targetId: site.id,
             ));
-            // Advance real buildProgress & HP durability!
+            // Advance real buildProgress & HP durability (or heal injured ally)!
             if (site.stats.buildProgress < 1.0) {
               final wasBuilding = site.stats.buildProgress < 0.99;
               site.stats.buildProgress = math.min(1.0, site.stats.buildProgress + 0.12);
@@ -1370,25 +1443,45 @@ class RtsSimulation {
                 }
               }
             } else if (site.stats.hp < site.stats.maxHp) {
-              site.stats.hp = math.min(
-                site.stats.maxHp,
-                site.stats.hp + math.max(12.0, site.stats.maxHp * 0.1),
-              );
+              final heal = math.max(12.0, site.stats.maxHp * 0.08);
+              site.stats.hp = math.min(site.stats.maxHp, site.stats.hp + heal);
+              if (site.isUnit && settings.showFloatingText) {
+                _spawnFloat(site.x, site.y - 20, '+${heal.round()}抢修', const Color(0xFF4ADE80));
+              }
             }
           }
         }
         return;
 
       case RtsOrderKind.recon:
-        final beacon = world.entityById(u.targetEntityId);
+        // Recon Drones orbit enemy/intel frontline pulsing target-lock beams
+        // AND light EMP harass pings against real threats!
+        RtsEntity? enemyFocus;
+        if (!u.isEnemy && world.enemyCount > 0) {
+          enemyFocus = world.nearestMatching(
+            u.x,
+            u.y,
+            (e) =>
+                e.isEnemy &&
+                (!isEscortEnemy(e) || e.isLiveActive) &&
+                !e.isDying &&
+                e.stats.hp > 0 &&
+                (u.armyRef == null || e.armyRef == null || e.armyRef?.key == u.armyRef?.key) &&
+                isEntityVisible(e),
+            maxDist: 420,
+          );
+        }
+        final beacon = enemyFocus ?? world.entityById(u.targetEntityId);
         final cx = beacon?.x ?? u.patrolCenterX ?? u.x;
         final cy = beacon?.y ?? u.patrolCenterY ?? u.y;
-        u.orbitAngle += dt * 1.05;
+        u.orbitAngle += dt * (enemyFocus != null ? 1.45 : 1.05);
         final tx = cx + math.cos(u.orbitAngle + u.seed) * 76;
         final ty = cy + math.sin(u.orbitAngle + u.seed) * 52;
         _steerToward(u, tx, ty, spd, dt, arriveRadius: 6);
         if (beacon != null && u.cooldown <= 0) {
-          u.cooldown = 1.65;
+          final isHostileTarget = beacon.isEnemy ||
+              beacon.resourceKind == RtsResourceKind.hostileTarget;
+          u.cooldown = isHostileTarget ? math.max(1.1, u.stats.fireRate) : 1.65;
           onSfx?.call(BattleSfxKind.radarPing);
           projectiles.add(RtsProjectile(
             kind: RtsProjectileKind.reconPing,
@@ -1398,9 +1491,9 @@ class RtsSimulation {
             startY: u.y,
             tx: beacon.x,
             ty: beacon.y,
-            speed: 3.2,
-            color: const Color(0xFF38BDF8),
-            damage: 0,
+            speed: 3.4,
+            color: isHostileTarget ? const Color(0xFF22D3EE) : const Color(0xFF38BDF8),
+            damage: isHostileTarget ? math.max(4.0, u.stats.attack.toDouble()) : 0,
             sourceId: u.id,
             targetId: beacon.id,
           ));
@@ -1503,6 +1596,32 @@ class RtsSimulation {
       case RtsOrderKind.patrol:
       case RtsOrderKind.build:
       case RtsOrderKind.extract:
+        // Patrolling armed units (MCVs, destroyers, choppers) engage enemies in range!
+        if (u.stats.attack > 0 && world.enemyCount > 0) {
+          final threat = world.nearestMatching(
+            u.x,
+            u.y,
+            (e) =>
+                isEntityVisible(e) &&
+                !e.isDying &&
+                e.stats.hp > 0 &&
+                (u.isEnemy
+                    ? (!e.isEnemy && !e.isResource && !e.isCompleted)
+                    : (e.isEnemy && (!isEscortEnemy(e) || e.isLiveActive))),
+            maxDist: math.max(240.0, u.stats.range * 1.45),
+          );
+          if (threat != null) {
+            final aim = math.atan2(threat.y - u.y, threat.x - u.x);
+            u.turretAngle = _lerpAngle(u.turretAngle, aim, (dt * 7.0).clamp(0, 1));
+            final dist = (threat.position - u.position).distance;
+            if (dist <= u.stats.range + 28 && u.cooldown <= 0) {
+              _fireWeapon(u, threat, settings);
+            } else if (dist > u.stats.range * 0.85) {
+              _steerToward(u, threat.x, threat.y, spd, dt, arriveRadius: u.stats.range * 0.75);
+              return;
+            }
+          }
+        }
         final cx = u.patrolCenterX ?? u.x;
         final cy = u.patrolCenterY ?? u.y;
         u.orbitAngle += dt * (u.isAir ? 0.8 : 0.42);

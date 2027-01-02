@@ -693,6 +693,81 @@ class RtsPainter extends CustomPainter {
         canvas.drawCircle(Offset.zero, 8, Paint()..color = team);
         canvas.restore();
         break;
+
+      case RtsBuildingKind.monument:
+        // Permanent Deliverable Monument / Trophy Obelisk (e.g. .apk, .exe, .pdf, release builds)
+        final lower = b.label.toLowerCase();
+        final isApk = lower.contains('apk') || lower.contains('aab') || lower.contains('总装');
+        final isDoc = lower.contains('.pdf') || lower.contains('.html') || lower.contains('.md') || lower.contains('报告');
+        final gemColor = isApk
+            ? const Color(0xFF34D399)
+            : (isDoc ? const Color(0xFFFBBF24) : const Color(0xFF38BDF8));
+        final tierBonus = (b.stackCount - 1).clamp(0, 6) * 2.4;
+        final spireH = r * 1.48 + tierBonus;
+
+        // Golden stone plinth & chamfered base terrace
+        canvas.drawRect(
+          Rect.fromCenter(center: Offset(0, r * 0.34), width: r * 1.72, height: r * 0.88),
+          Paint()..color = const Color(0xFF3F3A2D),
+        );
+        canvas.drawRect(
+          Rect.fromCenter(center: Offset(0, r * 0.30), width: r * 1.50, height: r * 0.68),
+          Paint()..color = const Color(0xFF78716C),
+        );
+        canvas.drawRect(
+          Rect.fromCenter(center: Offset(0, r * 0.24), width: r * 1.24, height: r * 0.42),
+          Paint()..color = const Color(0xFFFDE047).withValues(alpha: 0.72),
+        );
+
+        // Stepped monolith obelisk rising skyward
+        final spirePath = Path()
+          ..moveTo(-r * 0.42, r * 0.22)
+          ..lineTo(-r * 0.24, -spireH * 0.78)
+          ..lineTo(0, -spireH)
+          ..lineTo(r * 0.24, -spireH * 0.78)
+          ..lineTo(r * 0.42, r * 0.22)
+          ..close();
+        canvas.drawPath(spirePath, Paint()..color = const Color(0xFF1F2937));
+        // Illuminated right bevel for pixel-3D depth
+        final bevelPath = Path()
+          ..moveTo(0, r * 0.22)
+          ..lineTo(0, -spireH)
+          ..lineTo(r * 0.24, -spireH * 0.78)
+          ..lineTo(r * 0.42, r * 0.22)
+          ..close();
+        canvas.drawPath(bevelPath, Paint()..color = const Color(0xFF334155));
+        // Glowing golden edge trim
+        canvas.drawPath(
+          spirePath,
+          Paint()
+            ..color = const Color(0xFFFDE047).withValues(alpha: 0.65)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.2,
+        );
+
+        // Floating artifact emblem diamond at apex
+        final pulse = 0.72 + 0.28 * math.sin(sim.worldTime * 3.0 + b.seed);
+        final apexY = -spireH - 4.0 + math.sin(sim.worldTime * 2.2 + b.seed) * 1.5;
+        canvas.drawCircle(
+          Offset(0, apexY),
+          9.5 + (b.stats.rank * 1.5),
+          Paint()..color = gemColor.withValues(alpha: 0.22 * pulse),
+        );
+        final diamond = Path()
+          ..moveTo(0, apexY - 6.5)
+          ..lineTo(5.5, apexY)
+          ..lineTo(0, apexY + 6.5)
+          ..lineTo(-5.5, apexY)
+          ..close();
+        canvas.drawPath(diamond, Paint()..color = gemColor);
+        canvas.drawPath(
+          diamond,
+          Paint()
+            ..color = Colors.white.withValues(alpha: 0.85)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.9,
+        );
+        break;
     }
 
     // Pending prompt alert beacon
@@ -1494,9 +1569,13 @@ class RtsPainter extends CustomPainter {
       final showPhasePrefix = phaseInfo != null &&
           (isSel || e.isLiveActive || e.hasPendingPrompt || phaseInfo.phase == RtsTaskPhase.debugging);
       final rawText = e.label.length > 16 ? '${e.label.substring(0, 15)}…' : e.label;
+      final isMonument = e.isBuilding && e.buildingKind == RtsBuildingKind.monument;
+      final monOwnerTag = isMonument && e.armyRef != null && (isSel || camera.zoom >= 0.45)
+          ? ' · ${e.stackCount > 1 ? '${e.stackCount}对话' : (e.armyRef!.title.length > 6 ? '${e.armyRef!.title.substring(0, 6)}…' : e.armyRef!.title)}'
+          : '';
       final displayText = showPhasePrefix
           ? '[${phaseInfo.phase.shortLabel}] $rawText'
-          : rawText;
+          : '$rawText$monOwnerTag';
       final alphaBucket = isSel ? 5 : (baseLabelAlpha * 5).ceil().clamp(1, 5);
       final qa = alphaBucket / 5.0;
       final key = Object.hash(

@@ -12,6 +12,8 @@ class SavedRtsEntityState {
     required this.x,
     required this.y,
     this.heading = 0,
+    this.hp,
+    this.shield,
     this.xp = 0,
     this.rank = 0,
     this.kills = 0,
@@ -21,6 +23,8 @@ class SavedRtsEntityState {
   final double x;
   final double y;
   final double heading;
+  final double? hp;
+  final double? shield;
   final int xp;
   final int rank;
   final int kills;
@@ -30,6 +34,9 @@ class SavedRtsEntityState {
         'x': double.parse(x.toStringAsFixed(1)),
         'y': double.parse(y.toStringAsFixed(1)),
         'h': double.parse(heading.toStringAsFixed(3)),
+        if (hp != null) 'hp': double.parse(hp!.toStringAsFixed(1)),
+        if (shield != null && shield! > 0)
+          'sh': double.parse(shield!.toStringAsFixed(1)),
         if (xp > 0) 'xp': xp,
         if (rank > 0) 'rk': rank,
         if (kills > 0) 'kl': kills,
@@ -45,6 +52,8 @@ class SavedRtsEntityState {
       x: x,
       y: y,
       heading: (raw['h'] as num?)?.toDouble() ?? 0,
+      hp: (raw['hp'] as num?)?.toDouble(),
+      shield: (raw['sh'] as num?)?.toDouble(),
       xp: (raw['xp'] as num?)?.toInt() ?? 0,
       rank: (raw['rk'] as num?)?.toInt() ?? 0,
       kills: (raw['kl'] as num?)?.toInt() ?? 0,
@@ -70,6 +79,11 @@ enum RtsFormationPreset {
 /// survive live data refreshes and app restarts without duplicating entities.
 class RtsPersistence {
   static const String _keyPrefix = 'vibe_hub_rts_layout_v1::';
+
+  /// Process-wide singleton so exiting & immediately re-entering
+  /// `BattlefieldScreen` shares a **single authoritative battle state** in 0ms
+  /// while still flushing through to `SharedPreferences` across restarts.
+  static final RtsPersistence shared = RtsPersistence();
 
   final Map<String, Map<String, SavedRtsEntityState>> _cache = {};
   final Map<String, Timer> _pendingTimers = {};
@@ -118,24 +132,60 @@ class RtsPersistence {
     if (saved == null || saved.isEmpty) return 0;
     var restored = 0;
     for (final e in world.allEntities) {
-      if (e.isDying) continue;
-      final st = saved[e.canonicalKey];
-      if (st == null) continue;
-      e.x = st.x.clamp(world.bounds.left + 24, world.bounds.right - 24);
-      e.y = st.y.clamp(world.bounds.top + 24, world.bounds.bottom - 24);
-      e.patrolCenterX = e.x;
-      e.patrolCenterY = e.y;
-      e.heading = st.heading;
-      if (st.xp > e.stats.xp) e.stats.xp = st.xp;
-      if (st.rank > e.stats.rank) e.stats.rank = st.rank;
-      if (st.kills > e.stats.kills) e.stats.kills = st.kills;
-      e.hasSavedPose = true;
-      restored++;
+      if (_applyOne(world, e, saved[e.canonicalKey])) {
+        restored++;
+      }
     }
     if (restored > 0) {
       world.rebuildSpatial();
     }
     return restored;
+  }
+
+  /// Apply saved positions/combat stats to newly deployed entities of one
+  /// conversation (`inl:<armyKey>:*`, including enemy escorts!) without
+  /// overwriting entities that are already moving live on screen.
+  int applyToArmyEntities(
+    RtsWorld world,
+    String scopeKey,
+    String armyKey, {
+    Set<String>? skipIds,
+  }) {
+    final saved = _cache[scopeKey];
+    if (saved == null || saved.isEmpty) return 0;
+    final prefix = 'inl:$armyKey:';
+    var restored = 0;
+    for (final e in world.allEntities) {
+      if (!e.id.startsWith(prefix)) continue;
+      if (skipIds != null && skipIds.contains(e.id)) continue;
+      if (_applyOne(world, e, saved[e.canonicalKey])) {
+        restored++;
+      }
+    }
+    if (restored > 0) {
+      world.rebuildSpatial();
+    }
+    return restored;
+  }
+
+  bool _applyOne(RtsWorld world, RtsEntity e, SavedRtsEntityState? st) {
+    if (e.isDying || st == null) return false;
+    e.x = st.x.clamp(world.bounds.left + 24, world.bounds.right - 24);
+    e.y = st.y.clamp(world.bounds.top + 24, world.bounds.bottom - 24);
+    e.patrolCenterX = e.x;
+    e.patrolCenterY = e.y;
+    e.heading = st.heading;
+    if (st.hp != null && st.hp! > 0) {
+      e.stats.hp = st.hp!.clamp(1.0, e.stats.maxHp);
+    }
+    if (st.shield != null && e.stats.maxShield > 0) {
+      e.stats.shield = st.shield!.clamp(0.0, e.stats.maxShield);
+    }
+    if (st.xp > e.stats.xp) e.stats.xp = st.xp;
+    if (st.rank > e.stats.rank) e.stats.rank = st.rank;
+    if (st.kills > e.stats.kills) e.stats.kills = st.kills;
+    e.hasSavedPose = true;
+    return true;
   }
 
   /// Record a single entity's new position & attributes and schedule flush.
@@ -150,6 +200,8 @@ class RtsPersistence {
       x: entity.x,
       y: entity.y,
       heading: entity.heading,
+      hp: entity.stats.hp,
+      shield: entity.stats.shield,
       xp: entity.stats.xp,
       rank: entity.stats.rank,
       kills: entity.stats.kills,
@@ -163,15 +215,30 @@ class RtsPersistence {
     }
   }
 
-  /// Snapshot all entities in [world] and persist to storage.
+  /// Snapshot all live entities in [world] (including moving enemy escorts,
+  /// squadmates, and permanent monuments!) and persist to storage.
   Future<void> saveWorld(RtsWorld world, String scopeKey) async {
+    _captureWorldIntoCache(world, scopeKey);
+    await _flushScope(scopeKey);
+  }
+
+  /// Synchronous snapshot into memory cache + fire-and-forget flush safe to
+  /// invoke from `State.dispose()` right before leaving the battlefield.
+  void saveWorldNow(RtsWorld world, String scopeKey) {
+    _captureWorldIntoCache(world, scopeKey);
+    unawaited(_flushScope(scopeKey));
+  }
+
+  void _captureWorldIntoCache(RtsWorld world, String scopeKey) {
     final map = _cache.putIfAbsent(scopeKey, () => <String, SavedRtsEntityState>{});
     for (final e in world.allEntities) {
-      if (e.isDying || e.isEphemeral || e.isEnemy) continue;
+      if (e.isDying || e.isEphemeral) continue;
       map[e.canonicalKey] = SavedRtsEntityState(
         x: e.x,
         y: e.y,
         heading: e.heading,
+        hp: e.stats.hp,
+        shield: e.stats.shield,
         xp: e.stats.xp,
         rank: e.stats.rank,
         kills: e.stats.kills,
@@ -179,7 +246,6 @@ class RtsPersistence {
       );
       e.hasSavedPose = true;
     }
-    await _flushScope(scopeKey);
   }
 
   /// Clear all saved layout overrides for [scopeKey].

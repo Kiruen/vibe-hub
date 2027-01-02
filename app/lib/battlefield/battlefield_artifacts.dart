@@ -60,6 +60,14 @@ class BattlefieldArtifacts {
   /// Determine whether an artifact path/command yields an intermediate or final product.
   static ArtifactTier classifyArtifactTier(String pathOrLabel) {
     final normalized = pathOrLabel.trim();
+    // Release binaries (e.g. app/build/outputs/flutter-apk/*.apk) are ALWAYS
+    // final deliverables even when nested inside a `/build/` output folder!
+    if (RegExp(
+      r'(\.apk$|\.aab$|\.exe$|\.msi$|\.dmg$|\.ipa$)',
+      caseSensitive: false,
+    ).hasMatch(normalized)) {
+      return ArtifactTier.finalProduct;
+    }
     if (_intermediateArtifactRx.hasMatch(normalized)) {
       return ArtifactTier.intermediate;
     }

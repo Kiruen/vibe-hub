@@ -1147,6 +1147,10 @@ class RtsModeStrip extends StatelessWidget {
     this.onAutoArrange,
     this.onOpenAiConsole,
     this.onFitAll,
+    this.onJumpNextBattle,
+    this.onJumpPrevBattle,
+    this.activeBattleCount = 0,
+    this.activeBattleIndex = 0,
     this.unifiedMode = false,
     this.backgroundRecordingEnabled = true,
     this.onToggleBackgroundRecording,
@@ -1169,6 +1173,10 @@ class RtsModeStrip extends StatelessWidget {
   final VoidCallback? onAutoArrange;
   final VoidCallback? onOpenAiConsole;
   final VoidCallback? onFitAll;
+  final VoidCallback? onJumpNextBattle;
+  final VoidCallback? onJumpPrevBattle;
+  final int activeBattleCount;
+  final int activeBattleIndex;
   final bool unifiedMode;
   final bool backgroundRecordingEnabled;
   final VoidCallback? onToggleBackgroundRecording;
@@ -1215,6 +1223,15 @@ class RtsModeStrip extends StatelessWidget {
                     selected: false,
                     accent: const Color(0xFFFDE047),
                     onTap: onFitAll!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                if (onJumpNextBattle != null) ...[
+                  _HotspotSwitchPill(
+                    count: activeBattleCount,
+                    index: activeBattleIndex,
+                    onNext: onJumpNextBattle!,
+                    onPrev: onJumpPrevBattle ?? onJumpNextBattle!,
                   ),
                   const SizedBox(width: 6),
                 ],
@@ -1628,6 +1645,105 @@ class RtsReplayBar extends StatelessWidget {
               child: Icon(Icons.close_rounded, color: Color(0xFF94A3B8), size: 17),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HotspotSwitchPill extends StatelessWidget {
+  const _HotspotSwitchPill({
+    required this.count,
+    required this.index,
+    required this.onNext,
+    required this.onPrev,
+  });
+
+  final int count;
+  final int index;
+  final VoidCallback onNext;
+  final VoidCallback onPrev;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = count > 0;
+    final accent = active ? const Color(0xFFF97316) : const Color(0xFF94A3B8);
+    final label = count <= 0
+        ? '定位激战'
+        : (count == 1 ? '激战定位' : '激战 ${(index % count) + 1}/$count');
+
+    return Container(
+      decoration: BoxDecoration(
+        color: active
+            ? const Color(0xFF2B130B).withValues(alpha: 0.92)
+            : const Color(0xFF0F1714).withValues(alpha: 0.86),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: active ? accent.withValues(alpha: 0.85) : const Color(0xFF33473A),
+          width: active ? 1.15 : 1.0,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (count > 1)
+            InkWell(
+              onTap: onPrev,
+              borderRadius: const BorderRadius.horizontal(left: Radius.circular(14)),
+              child: const Padding(
+                padding: EdgeInsets.fromLTRB(6, 5, 3, 5),
+                child: Icon(
+                  Icons.chevron_left_rounded,
+                  size: 15,
+                  color: Color(0xFFFDBA74),
+                ),
+              ),
+            ),
+          InkWell(
+            onTap: onNext,
+            borderRadius: BorderRadius.horizontal(
+              left: Radius.circular(count > 1 ? 0 : 14),
+              right: Radius.circular(count > 1 ? 0 : 14),
+            ),
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: count > 1 ? 4 : 9,
+                vertical: 5,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.local_fire_department_rounded,
+                    size: 13,
+                    color: accent,
+                  ),
+                  const SizedBox(width: 3),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      color: active ? const Color(0xFFFFEDD5) : const Color(0xFFCBD5E1),
+                      fontSize: 10.6,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (count > 1)
+            InkWell(
+              onTap: onNext,
+              borderRadius: const BorderRadius.horizontal(right: Radius.circular(14)),
+              child: const Padding(
+                padding: EdgeInsets.fromLTRB(3, 5, 6, 5),
+                child: Icon(
+                  Icons.chevron_right_rounded,
+                  size: 15,
+                  color: Color(0xFFFDBA74),
+                ),
+              ),
+            ),
         ],
       ),
     );
