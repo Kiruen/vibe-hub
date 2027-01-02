@@ -1844,10 +1844,12 @@ class RtsPainter extends CustomPainter {
           : null;
       final showPhasePrefix = phaseInfo != null &&
           (isSel || e.isLiveActive || e.hasPendingPrompt || phaseInfo.phase == RtsTaskPhase.debugging);
-      final rawText = e.label.length > 16 ? '${e.label.substring(0, 15)}…' : e.label;
+      final rawText = (isSel || inSquad)
+          ? e.displayFullName
+          : (e.label.length > 16 ? '${e.label.substring(0, 15)}…' : e.label);
       final isMonument = e.isBuilding && e.buildingKind == RtsBuildingKind.monument;
       final monOwnerTag = isMonument && e.armyRef != null && (isSel || camera.zoom >= 0.45)
-          ? ' · ${e.stackCount > 1 ? '${e.stackCount}对话' : (e.armyRef!.title.length > 6 ? '${e.armyRef!.title.substring(0, 6)}…' : e.armyRef!.title)}'
+          ? ' · ${e.stackCount > 1 ? '${e.stackCount}对话' : (isSel ? e.armyRef!.title : (e.armyRef!.title.length > 6 ? '${e.armyRef!.title.substring(0, 6)}…' : e.armyRef!.title))}'
           : '';
       final displayText = showPhasePrefix
           ? '[${phaseInfo.phase.shortLabel}] $rawText'

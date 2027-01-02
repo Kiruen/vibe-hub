@@ -213,13 +213,9 @@ class RtsSimulation {
     var followerCount = 0;
     if (world != null && unit.id.startsWith('army:')) {
       final armyKey = unit.id.substring('army:'.length);
-      final prefix = 'inl:$armyKey:';
-      final followers = world.units
-          .where((m) =>
-              !m.isEnemy &&
-              !m.isDying &&
-              m.id != unit.id &&
-              (m.id.startsWith(prefix) || m.armyRef?.key == armyKey))
+      final followers = world
+          .squadUnitsOf(armyKey)
+          .where((m) => !m.isDying && m.id != unit.id)
           .toList()
         ..sort((a, b) => a.id.compareTo(b.id));
       for (var i = 0; i < followers.length; i++) {
@@ -306,13 +302,9 @@ class RtsSimulation {
     // Command vehicle target order rallies its attached allied squad too!
     if (world != null && unit.id.startsWith('army:')) {
       final armyKey = unit.id.substring('army:'.length);
-      final prefix = 'inl:$armyKey:';
-      final followers = world.units
-          .where((m) =>
-              !m.isEnemy &&
-              !m.isDying &&
-              m.id != unit.id &&
-              (m.id.startsWith(prefix) || m.armyRef?.key == armyKey))
+      final followers = world
+          .squadUnitsOf(armyKey)
+          .where((m) => !m.isDying && m.id != unit.id)
           .toList()
         ..sort((a, b) => a.id.compareTo(b.id));
       for (var i = 0; i < followers.length; i++) {
@@ -416,13 +408,12 @@ class RtsSimulation {
     int limit = 4,
     bool combatOnly = false,
   }) {
-    final inSector = world.units
+    final inSector = world
+        .squadUnitsOf(armyKey)
         .where((u) =>
-            !u.isEnemy &&
             !u.isDying &&
             isEntityVisible(u) &&
             u.stats.hp > 0 &&
-            (u.armyRef?.key == armyKey || u.canonicalKey.contains(armyKey)) &&
             (!combatOnly || u.stats.attack > 0))
         .toList();
     if (inSector.isEmpty) {
@@ -460,14 +451,14 @@ class RtsSimulation {
         kind == BattleEventKind.fileDiff ||
         kind == BattleEventKind.reasoning) {
       anchor.isLiveActive = true;
-      for (final u in world.units) {
-        if (u.id.startsWith('inl:$armyKey:')) u.isLiveActive = true;
+      for (final u in world.inlineEntitiesOf(armyKey)) {
+        if (u.isUnit) u.isLiveActive = true;
       }
     } else if (kind == BattleEventKind.turnComplete ||
         kind == BattleEventKind.promptAlert) {
       anchor.isLiveActive = false;
-      for (final u in world.units) {
-        if (u.id.startsWith('inl:$armyKey:')) u.isLiveActive = false;
+      for (final u in world.inlineEntitiesOf(armyKey)) {
+        if (u.isUnit) u.isLiveActive = false;
       }
     }
     final baseLabel = _eventLabel(kind);
@@ -601,7 +592,7 @@ class RtsSimulation {
         anchor.hitFlash = 0.5;
         _spawnRing(anchor.x, anchor.y, const Color(0xFFEF4444), size: 62, settings: settings);
         _spawnBurst(anchor.x, anchor.y, const Color(0xFFEF4444), count: 14, speed: 64, settings: settings);
-        final liveEnemies = world.units.where((u) => u.isEnemy).length;
+        final liveEnemies = world.enemyUnitCount;
         if (liveEnemies < 14) {
           final causeNote = cleanDetail.isNotEmpty
               ? '触发依据：$cleanDetail（来自「$armyTitle」）'
@@ -1059,9 +1050,11 @@ class RtsSimulation {
       } else if (b.buildingKind == RtsBuildingKind.turret ||
           b.buildingKind == RtsBuildingKind.samSite) {
         if (b.cooldown > 0) b.cooldown = math.max(0, b.cooldown - dt);
-        // Fast skip: allied turrets skip spatial scans completely when no enemies exist!
+        // Fast skip: allied turrets skip spatial scans completely when no enemies exist,
+        // and stagger off-screen turret scans 4x just like off-screen units!
         RtsEntity? enemy;
-        if (b.isEnemy || world.enemyCount > 0) {
+        if ((b.isEnemy || world.enemyCount > 0) &&
+            (inView || ((b.seed + _tickCounter) & 3) == 0)) {
           enemy = world.nearestMatching(
             b.x,
             b.y,

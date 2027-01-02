@@ -2704,6 +2704,7 @@ class RtsBuilder {
           snap,
           compactHistorical: !isFull,
           updateFocus: army.key == focusedArmyKey,
+          rebuildSpatial: false,
         );
         final score = (army.isFighting ? 10000 : 0) +
             (army.hasPendingPrompt ? 5000 : 0) +
@@ -2713,6 +2714,9 @@ class RtsBuilder {
           defaultFocus = army;
         }
       }
+    }
+    if (world.spatialDirty) {
+      world.rebuildSpatial();
     }
     if (defaultFocus != null && world.focusArmy == null) {
       final snap = loadedSnapshots?[defaultFocus.key];
@@ -3035,8 +3039,10 @@ class RtsBuilder {
     bool compactHistorical = false,
     bool updateFocus = true,
     List<RealEnemySpec> verifiedAiEnemies = const [],
+    bool rebuildSpatial = true,
   }) {
     final prefix = 'inl:${army.key}:';
+    final incrementalSpatial = rebuildSpatial && !world.spatialDirty;
     // Once a conversation is expanded at full scale (or currently focused),
     // never shrink it back to compact mode on background refreshes!
     final effectiveCompact = compactHistorical &&
@@ -3048,18 +3054,14 @@ class RtsBuilder {
     }
 
     // Snapshot prior live state (HP, shield, lastHitTime, deployProgress, XP, pose)
-    // BEFORE replacing inline deployment so re-hydration NEVER heals or teleports units!
+    // using the O(local army size) inline index instead of scanning all 10k entities!
     final prevInline = <String, RtsEntity>{};
-    final staleIds = <String>[];
-    for (final e in world.allEntities) {
-      if (e.id.startsWith(prefix)) {
-        prevInline[e.id] = e;
-        staleIds.add(e.id);
-      }
+    final staleIds = <String>{};
+    for (final e in world.inlineEntitiesOf(army.key)) {
+      prevInline[e.id] = e;
+      staleIds.add(e.id);
     }
-    for (final id in staleIds) {
-      world.removeEntity(id, rebuild: false);
-    }
+    world.removeEntities(staleIds, rebuild: incrementalSpatial);
 
     final skirmish = buildSkirmish(
       army: army,
@@ -3197,7 +3199,7 @@ class RtsBuilder {
               armyRef: existing.armyRef ?? army,
               seed: existing.seed,
             )..lastHitTime = existing.lastHitTime,
-            rebuild: false,
+            rebuild: incrementalSpatial,
           );
           continue;
         }
@@ -3236,7 +3238,7 @@ class RtsBuilder {
             armyRef: army,
             seed: r.seed,
           ),
-          rebuild: false,
+          rebuild: incrementalSpatial,
         );
         continue;
       }
@@ -3294,7 +3296,7 @@ class RtsBuilder {
       } else {
         resEnt.deployProgress = 0.08;
       }
-      world.addEntity(resEnt, rebuild: false);
+      world.addEntity(resEnt, rebuild: incrementalSpatial);
     }
 
     for (final u in unitPool) {
@@ -3379,7 +3381,7 @@ class RtsBuilder {
           unitEnt.targetEntityId = prevU.targetEntityId;
         }
       }
-      world.addEntity(unitEnt, rebuild: false);
+      world.addEntity(unitEnt, rebuild: incrementalSpatial);
     }
 
     // Keep surviving/retreating/dying inline units that already existed on screen
@@ -3396,7 +3398,7 @@ class RtsBuilder {
             localResolvedKeys.contains(oldE.resolutionKey)) {
           continue;
         }
-        world.addEntity(oldE, rebuild: false);
+        world.addEntity(oldE, rebuild: incrementalSpatial);
       }
     }
 
@@ -3410,6 +3412,7 @@ class RtsBuilder {
       army: army,
       skirmish: skirmish,
       hq: hq,
+      incrementalSpatial: incrementalSpatial,
     );
 
     if (updateFocus) {
@@ -3431,7 +3434,9 @@ class RtsBuilder {
     } else if (sharedMerged > 0) {
       world.mergedOpCount += sharedMerged;
     }
-    world.rebuildSpatial();
+    if (rebuildSpatial && world.spatialDirty) {
+      world.rebuildSpatial();
+    }
 
     return Offset(
       anchorX.clamp(world.bounds.left + 80, world.bounds.right - 80),
@@ -3467,6 +3472,7 @@ class RtsBuilder {
     required BattleArmy army,
     required RtsWorld skirmish,
     required RtsEntity? hq,
+    bool incrementalSpatial = false,
   }) {
     final specs = <({String slug, String label, String subtitle, String detail, String anchorKind, Color color})>[];
     final seenSlugs = <String>{};
@@ -3585,8 +3591,8 @@ class RtsBuilder {
               buildProgress: 1.0,
             ),
           );
-          world.removeEntity(existing.id, rebuild: false);
-          world.addEntity(upgraded, rebuild: false);
+          world.removeEntity(existing.id, rebuild: incrementalSpatial);
+          world.addEntity(upgraded, rebuild: incrementalSpatial);
         }
         continue;
       }
@@ -3643,7 +3649,7 @@ class RtsBuilder {
             buildProgress: 1.0,
           ),
         ),
-        rebuild: false,
+        rebuild: incrementalSpatial,
       );
     }
   }

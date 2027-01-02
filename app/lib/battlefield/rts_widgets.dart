@@ -142,14 +142,20 @@ class RtsTopHudBar extends StatelessWidget {
                     ],
                   ],
                 ),
-                _RtsMarqueeText(
-                  text: '\$${world.credits} · 电${world.powerProduced}/${world.powerUsed} · ${world.totalProjectCount}基地 · $uniqueCount单位',
-                  style: TextStyle(
-                    color: lowPower
-                        ? const Color(0xFFF87171)
-                        : const Color(0xFF86EFAC),
-                    fontSize: 10.0,
-                    fontWeight: FontWeight.w600,
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '\$${world.credits} · 电${world.powerProduced}/${world.powerUsed} · ${world.totalProjectCount}基地 · $uniqueCount单位',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(
+                      color: lowPower
+                          ? const Color(0xFFF87171)
+                          : const Color(0xFF86EFAC),
+                      fontSize: 10.0,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
@@ -368,7 +374,7 @@ class _HudIconBtn extends StatelessWidget {
       tooltip: tooltip,
       visualDensity: VisualDensity.compact,
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+      constraints: const BoxConstraints(minWidth: 28, minHeight: 32),
       icon: Icon(icon, color: color, size: 19),
     );
   }
@@ -536,7 +542,10 @@ class _RtsMinimapPainter extends CustomPainter {
 
     // Rebuild batched unit/resource points at most ~6.5 Hz (camera box stays live at 60 FPS!).
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final worldSig = identityHashCode(world) ^ (world.units.length << 4) ^ (world.buildings.length << 12);
+    final worldSig = identityHashCode(world) ^
+        (world.units.length << 4) ^
+        (world.buildings.length << 12) ^
+        (world.resources.length << 20);
     final needRebuild = worldSig != _lastCacheWorldHash ||
         cacheKey != _lastCacheKey ||
         selectedEntityId != _lastCacheSelId ||
@@ -877,12 +886,17 @@ class RtsEntityInspector extends StatelessWidget {
                         ),
                         const SizedBox(width: 4),
                         const Text(
-                          '点此看全貌',
+                          '详情',
                           style: TextStyle(
                             color: Color(0xFF64748B),
                             fontSize: 9.0,
                             fontWeight: FontWeight.w600,
                           ),
+                        ),
+                        const Icon(
+                          Icons.chevron_right_rounded,
+                          size: 11,
+                          color: Color(0xFF64748B),
                         ),
                       ],
                     ),
@@ -2035,11 +2049,9 @@ class _EntityRoleInfo {
 _EntityRoleInfo _describeEntityRole(RtsEntity entity, RtsWorld? world) {
   final army = entity.armyRef;
   if (entity.id.startsWith('army:')) {
-    final subOps = world == null
+    final subOps = (world == null || army == null)
         ? 0
-        : world.units
-            .where((u) => army != null && u.id.startsWith('inl:${army.key}:'))
-            .length;
+        : world.inlineUnitCountOf(army.key);
     final satCount = army?.satellites.length ?? 0;
     final parts = <String>[
       if (army != null) '项目 ${army.projectLabel}',

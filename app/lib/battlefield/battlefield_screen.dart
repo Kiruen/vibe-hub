@@ -395,19 +395,19 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
           updateFocus: isFocus,
         );
       } else if (snap != null && !isLive && !army.hasPendingPrompt) {
-        final prefix = 'inl:${army.key}:';
-        for (final u in _world.units) {
-          if (u.id.startsWith(prefix)) {
-            u.isLiveActive = false;
-            u.isCompleted = true;
-            if (RtsSimulation.isEscortEnemy(u)) {
-              u.targetEntityId = null;
-            }
+        for (final u in _world.inlineEntitiesOf(army.key)) {
+          if (!u.isUnit) continue;
+          u.isLiveActive = false;
+          u.isCompleted = true;
+          if (RtsSimulation.isEscortEnemy(u)) {
+            u.targetEntityId = null;
           }
         }
       }
     }
-    _world.rebuildSpatial();
+    if (_world.spatialDirty) {
+      _world.rebuildSpatial();
+    }
   }
 
   Future<void> _initAsync() async {
@@ -2292,7 +2292,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       if (_draggingEntityId != null) {
                         final ent = _world.entityById(_draggingEntityId);
                         if (ent != null) {
-                          _world.rebuildSpatial();
+                          if (!_world.moveEntityInSpatial(ent) &&
+                              _world.spatialDirty) {
+                            _world.rebuildSpatial();
+                          }
                           final scope = RtsPersistence.scopeForWorld(_world);
                           _persistence.saveEntity(_world, scope, ent, immediate: true);
                           _audio.play(BattleSfxKind.confirm, _settings);

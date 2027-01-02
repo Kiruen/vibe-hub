@@ -1691,8 +1691,8 @@ void main() {
     );
     await tester.pump();
     expect(find.text('对话主车'), findsOneWidget);
-    expect(find.text('点此看全貌'), findsOneWidget);
-    await tester.tap(find.text('点此看全貌'));
+    expect(find.text('详情'), findsOneWidget);
+    await tester.tap(find.text('详情'));
     await tester.pumpAndSettle();
     expect(find.text('这是什么？ / 所属小队'), findsOneWidget);
     expect(find.text('完整属性数值'), findsOneWidget);
@@ -4566,6 +4566,294 @@ void main() {
       );
       expect(settled.x, 3200);
       expect(live.deployProgress, greaterThan(0.2));
+    });
+
+    test('RtsWorld expanding-ring nearestMatching matches brute force for maxDist > 900', () {
+      final units = <RtsEntity>[
+        // Close match slightly outside first ring (360) diagonally -> (310, 310) d=438.4
+        RtsEntity(
+          id: 'diag_far',
+          canonicalKey: 'diag_far',
+          category: RtsEntityCategory.unit,
+          faction: RtsFaction.enemy,
+          unitKind: RtsUnitKind.tank,
+          label: 'Diag',
+          subtitle: '',
+          x: 2310,
+          y: 2310,
+          radius: 14,
+          teamColor: const Color(0xFFF43F5E),
+          stats: RtsStats(hp: 100, maxHp: 100),
+        ),
+        // Truly closest match along axis at d=410 (outside ring 1=360, inside ring 2=438.4)
+        RtsEntity(
+          id: 'axis_near',
+          canonicalKey: 'axis_near',
+          category: RtsEntityCategory.unit,
+          faction: RtsFaction.enemy,
+          unitKind: RtsUnitKind.tank,
+          label: 'Axis',
+          subtitle: '',
+          x: 2410,
+          y: 2000,
+          radius: 14,
+          teamColor: const Color(0xFFF43F5E),
+          stats: RtsStats(hp: 100, maxHp: 100),
+        ),
+        // Distant target at d=1500 (found only by >900 radius)
+        RtsEntity(
+          id: 'far_only',
+          canonicalKey: 'far_only',
+          category: RtsEntityCategory.resource,
+          faction: RtsFaction.neutral,
+          resourceKind: RtsResourceKind.oreIntermediate,
+          label: 'Ore',
+          subtitle: '',
+          x: 3500,
+          y: 2000,
+          radius: 18,
+          teamColor: const Color(0xFFFBBF24),
+          stats: RtsStats(hp: 100, maxHp: 100, cargo: 100, maxCargo: 100),
+        ),
+      ];
+      final world = RtsWorld(
+        isSkirmish: false,
+        title: 'spatial',
+        bounds: const Rect.fromLTWH(0, 0, 5000, 5000),
+        terrainSignature: 1,
+        biome: BiomeType.oliveBase,
+        liveState: RtsLiveState.fighting,
+        buildings: const [],
+        units: units.where((e) => e.isUnit).toList(),
+        resources: units.where((e) => e.isResource).toList(),
+        basePads: const [],
+        roads: const [],
+        waterBodies: const [],
+        ridges: const [],
+        orePatches: const [],
+        trees: const [],
+        powerProduced: 100,
+        powerUsed: 0,
+        credits: 0,
+      );
+
+      final hitEnemy = world.nearestMatching(
+        2000,
+        2000,
+        (e) => e.isEnemy,
+        maxDist: 1600,
+      );
+      expect(hitEnemy?.id, 'axis_near');
+
+      final hitOre = world.nearestMatching(
+        2000,
+        2000,
+        (e) => e.resourceKind == RtsResourceKind.oreIntermediate,
+        maxDist: 1600,
+      );
+      expect(hitOre?.id, 'far_only');
+
+      final missOre = world.nearestMatching(
+        2000,
+        2000,
+        (e) => e.resourceKind == RtsResourceKind.oreIntermediate,
+        maxDist: 1400,
+      );
+      expect(missOre, isNull);
+    });
+
+    test('RtsWorld inline, squad, enemyUnitCount & batch removeEntities indexes stay exact', () {
+      final army = BattlefieldMapper.build(
+        _sampleInput(),
+        layoutMode: BattleLayoutMode.project,
+        version: 1,
+      ).armies.first;
+      final world = RtsWorld(
+        isSkirmish: false,
+        title: 'idx',
+        bounds: const Rect.fromLTWH(0, 0, 2000, 2000),
+        terrainSignature: 1,
+        biome: BiomeType.oliveBase,
+        liveState: RtsLiveState.fighting,
+        buildings: [],
+        units: [],
+        resources: [],
+        basePads: const [],
+        roads: const [],
+        waterBodies: const [],
+        ridges: const [],
+        orePatches: const [],
+        trees: const [],
+        powerProduced: 100,
+        powerUsed: 0,
+        credits: 0,
+      );
+
+      final leader = RtsEntity(
+        id: 'army:${army.key}',
+        canonicalKey: 'legion:${army.key}',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: RtsUnitKind.tank,
+        label: 'Leader',
+        subtitle: '',
+        x: 100,
+        y: 100,
+        radius: 16,
+        teamColor: const Color(0xFF4ADE80),
+        armyRef: army,
+        stats: RtsStats(hp: 200, maxHp: 200),
+      );
+      final u1 = RtsEntity(
+        id: 'inl:${army.key}:u1',
+        canonicalKey: 'u1',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: RtsUnitKind.infantry,
+        label: 'U1',
+        subtitle: '',
+        x: 130,
+        y: 100,
+        radius: 10,
+        teamColor: const Color(0xFF4ADE80),
+        armyRef: army,
+        stats: RtsStats(hp: 80, maxHp: 80),
+      );
+      final r1 = RtsEntity(
+        id: 'inl:${army.key}:r1',
+        canonicalKey: 'r1',
+        category: RtsEntityCategory.resource,
+        faction: RtsFaction.neutral,
+        resourceKind: RtsResourceKind.oreIntermediate,
+        label: 'R1',
+        subtitle: '',
+        x: 160,
+        y: 100,
+        radius: 14,
+        teamColor: const Color(0xFFFBBF24),
+        armyRef: army,
+        stats: RtsStats(hp: 100, maxHp: 100),
+      );
+      final enemyBld = RtsEntity(
+        id: 'enemy:bld1',
+        canonicalKey: 'eb1',
+        category: RtsEntityCategory.building,
+        faction: RtsFaction.enemy,
+        buildingKind: RtsBuildingKind.turret,
+        label: 'Turret',
+        subtitle: '',
+        x: 500,
+        y: 500,
+        radius: 18,
+        teamColor: const Color(0xFFF43F5E),
+        stats: RtsStats(hp: 200, maxHp: 200),
+      );
+      final enemyUnit = RtsEntity(
+        id: 'enemy:u1',
+        canonicalKey: 'eu1',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.enemy,
+        unitKind: RtsUnitKind.drone,
+        label: 'Drone',
+        subtitle: '',
+        x: 520,
+        y: 520,
+        radius: 12,
+        teamColor: const Color(0xFFF43F5E),
+        stats: RtsStats(hp: 90, maxHp: 90),
+      );
+
+      world
+        ..addEntity(leader)
+        ..addEntity(u1)
+        ..addEntity(r1)
+        ..addEntity(enemyBld)
+        ..addEntity(enemyUnit);
+
+      expect(world.inlineEntitiesOf(army.key).length, 2);
+      expect(world.inlineUnitCountOf(army.key), 1);
+      expect(world.squadUnitsOf(army.key).map((e) => e.id).toSet(),
+          {'army:${army.key}', 'inl:${army.key}:u1'});
+      expect(world.enemyCount, 2);
+      expect(world.enemyUnitCount, 1);
+
+      // Replace existing enemy unit without setting spatialDirty or double-counting
+      world.addEntity(
+        RtsEntity(
+          id: 'enemy:u1',
+          canonicalKey: 'eu1',
+          category: RtsEntityCategory.unit,
+          faction: RtsFaction.enemy,
+          unitKind: RtsUnitKind.tank,
+          label: 'Tank',
+          subtitle: '',
+          x: 530,
+          y: 520,
+          radius: 14,
+          teamColor: const Color(0xFFF43F5E),
+          stats: RtsStats(hp: 150, maxHp: 150),
+        ),
+      );
+      expect(world.spatialDirty, isFalse);
+      expect(world.enemyCount, 2);
+      expect(world.enemyUnitCount, 1);
+
+      final removed = world.removeEntities({'inl:${army.key}:u1', 'inl:${army.key}:r1', 'enemy:u1'});
+      expect(removed, 3);
+      expect(world.inlineEntitiesOf(army.key), isEmpty);
+      expect(world.inlineUnitCountOf(army.key), 0);
+      expect(world.squadUnitsOf(army.key).map((e) => e.id).toList(), ['army:${army.key}']);
+      expect(world.enemyCount, 1);
+      expect(world.enemyUnitCount, 0);
+      expect(world.spatialDirty, isFalse);
+    });
+
+    testWidgets('RtsTopHudBar fits full counters cleanly on narrow 360px screen', (tester) async {
+      final world = RtsWorld(
+        isSkirmish: false,
+        title: 'hud',
+        bounds: const Rect.fromLTWH(0, 0, 2000, 2000),
+        terrainSignature: 1,
+        biome: BiomeType.oliveBase,
+        liveState: RtsLiveState.fighting,
+        buildings: const [],
+        units: const [],
+        resources: const [],
+        basePads: const [],
+        roads: const [],
+        waterBodies: const [],
+        ridges: const [],
+        orePatches: const [],
+        trees: const [],
+        powerProduced: 13856,
+        powerUsed: 5147,
+        credits: 200800,
+        totalProjectCount: 41,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 360,
+              child: RtsTopHudBar(
+                world: world,
+                isSkirmish: false,
+                sfxEnabled: true,
+                sessionMode: RtsSessionMode.live,
+                replayStep: 0,
+                onBack: () {},
+                onToggleSfx: () {},
+                onCycleTime: () {},
+                onFitWorld: () {},
+                onOpenSettings: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('41基地'), findsOneWidget);
+      expect(find.byType(FittedBox), findsOneWidget);
     });
   });
 }

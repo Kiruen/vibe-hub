@@ -847,29 +847,55 @@ class RtsSpatialGrid {
     bool Function(RtsEntity e) test, {
     required double maxDist,
   }) {
-    final minX = _cell(x - maxDist);
-    final maxX = _cell(x + maxDist);
-    final minY = _cell(y - maxDist);
-    final maxY = _cell(y + maxDist);
+    if (maxDist <= 0) return null;
+    // Expand concentric square rings outward so close matches finish in O(local)
+    // while guaranteeing mathematically exact Euclidean nearest-neighbor results.
+    final step = cellSize * 3.0;
     RtsEntity? best;
     var bestD2 = maxDist * maxDist;
-    for (var cy = minY; cy <= maxY; cy++) {
-      for (var cx = minX; cx <= maxX; cx++) {
-        final b = _buckets[_pack(cx, cy)];
-        if (b == null) continue;
-        for (var i = 0; i < b.length; i++) {
-          final e = b[i];
-          final dx = e.x - x;
-          final dy = e.y - y;
-          final d2 = dx * dx + dy * dy;
-          if (d2 >= bestD2) continue;
-          if (!test(e)) continue;
-          bestD2 = d2;
-          best = e;
+    var prevMinX = 0;
+    var prevMaxX = -1;
+    var prevMinY = 0;
+    var prevMaxY = -1;
+    var radius = step < maxDist ? step : maxDist;
+    while (true) {
+      final minX = _cell(x - radius);
+      final maxX = _cell(x + radius);
+      final minY = _cell(y - radius);
+      final maxY = _cell(y + radius);
+      for (var cy = minY; cy <= maxY; cy++) {
+        final inInnerY = cy >= prevMinY && cy <= prevMaxY;
+        for (var cx = minX; cx <= maxX; cx++) {
+          if (inInnerY && cx >= prevMinX && cx <= prevMaxX) continue;
+          final b = _buckets[_pack(cx, cy)];
+          if (b == null) continue;
+          for (var i = 0; i < b.length; i++) {
+            final e = b[i];
+            final dx = e.x - x;
+            final dy = e.y - y;
+            final d2 = dx * dx + dy * dy;
+            if (d2 >= bestD2) continue;
+            if (!test(e)) continue;
+            bestD2 = d2;
+            best = e;
+          }
         }
       }
+      if (best != null && bestD2 <= radius * radius) {
+        return best;
+      }
+      if (radius >= maxDist) {
+        return best;
+      }
+      prevMinX = minX;
+      prevMaxX = maxX;
+      prevMinY = minY;
+      prevMaxY = maxY;
+      final limit = best != null ? math.min(maxDist, math.sqrt(bestD2)) : maxDist;
+      if (limit <= radius) return best;
+      final next = radius + step;
+      radius = next < limit ? next : limit;
     }
-    return best;
   }
 
   RtsEntity? hitTest(
@@ -1024,10 +1050,115 @@ class RtsWorld {
   final Set<String> expandedArmyKeys = {};
 
   final Map<String, RtsEntity> _byId = {};
+  final Map<String, Set<String>> _inlineIdsByArmyKey = {};
+  final Map<String, Set<String>> _squadUnitIdsByArmyKey = {};
   final RtsSpatialGrid _spatial;
   bool spatialDirty = false;
   int enemyCount = 0;
+  int enemyUnitCount = 0;
   int sharedFileCount = 0;
+
+  static String? _inlineArmyKeyOf(RtsEntity entity) {
+    final id = entity.id;
+    if (!id.startsWith('inl:')) return null;
+    final refKey = entity.armyRef?.key;
+    if (refKey != null && id.startsWith('inl:$refKey:')) {
+      return refKey;
+    }
+    // `army.key` is normally `<hostId>::<threadId>`, while the local suffix may
+    // also contain colons (e.g. `inl:h1::t1:cmd:git_push`). Skip `::` first.
+    final dbl = id.indexOf('::', 4);
+    final sep = id.indexOf(':', dbl >= 0 ? dbl + 2 : 4);
+    return sep > 4 ? id.substring(4, sep) : null;
+  }
+
+  void _trackEntity(RtsEntity entity) {
+    final inlKey = _inlineArmyKeyOf(entity);
+    if (inlKey != null) {
+      (_inlineIdsByArmyKey[inlKey] ??= <String>{}).add(entity.id);
+    }
+    if (entity.isUnit && !entity.isEnemy && entity.armyRef != null) {
+      (_squadUnitIdsByArmyKey[entity.armyRef!.key] ??= <String>{}).add(entity.id);
+    }
+  }
+
+  void _untrackEntity(RtsEntity entity) {
+    final inlKey = _inlineArmyKeyOf(entity);
+    if (inlKey != null) {
+      final bucket = _inlineIdsByArmyKey[inlKey];
+      if (bucket != null) {
+        bucket.remove(entity.id);
+        if (bucket.isEmpty) _inlineIdsByArmyKey.remove(inlKey);
+      }
+    }
+    if (entity.isUnit && !entity.isEnemy && entity.armyRef != null) {
+      final bucket = _squadUnitIdsByArmyKey[entity.armyRef!.key];
+      if (bucket != null) {
+        bucket.remove(entity.id);
+        if (bucket.isEmpty) _squadUnitIdsByArmyKey.remove(entity.armyRef!.key);
+      }
+    }
+  }
+
+  /// O(local army size) lookup of inline entities (`inl:<armyKey>:*`).
+  Iterable<RtsEntity> inlineEntitiesOf(String armyKey) sync* {
+    final ids = _inlineIdsByArmyKey[armyKey];
+    if (ids == null || ids.isEmpty) return;
+    for (final id in ids) {
+      final e = _byId[id];
+      if (e != null) yield e;
+    }
+  }
+
+  /// Snapshot list of inline entity IDs (`inl:<armyKey>:*`) safe for mutation.
+  List<String> inlineIdsOf(String armyKey) {
+    final ids = _inlineIdsByArmyKey[armyKey];
+    if (ids == null || ids.isEmpty) return const <String>[];
+    return ids.toList(growable: false);
+  }
+
+  /// O(local army size) count of inline units (`inl:<armyKey>:*`).
+  int inlineUnitCountOf(String armyKey) {
+    final ids = _inlineIdsByArmyKey[armyKey];
+    if (ids == null || ids.isEmpty) return 0;
+    var count = 0;
+    for (final id in ids) {
+      final e = _byId[id];
+      if (e != null && e.isUnit) count++;
+    }
+    return count;
+  }
+
+  /// O(squad size) lookup of allied units belonging to [armyKey] (including
+  /// `army:<key>`, `inl:<key>:*`, and any unit referencing `armyRef.key`).
+  List<RtsEntity> squadUnitsOf(String armyKey) {
+    final out = <RtsEntity>[];
+    final seen = <String>{};
+    final squadIds = _squadUnitIdsByArmyKey[armyKey];
+    if (squadIds != null) {
+      for (final id in squadIds) {
+        final e = _byId[id];
+        if (e != null && e.isUnit && !e.isEnemy && seen.add(id)) {
+          out.add(e);
+        }
+      }
+    }
+    final inlIds = _inlineIdsByArmyKey[armyKey];
+    if (inlIds != null) {
+      for (final id in inlIds) {
+        if (!seen.add(id)) continue;
+        final e = _byId[id];
+        if (e != null && e.isUnit && !e.isEnemy) {
+          out.add(e);
+        }
+      }
+    }
+    final leader = _byId['army:$armyKey'];
+    if (leader != null && leader.isUnit && !leader.isEnemy && seen.add(leader.id)) {
+      out.add(leader);
+    }
+    return out;
+  }
 
   bool get isLowPower => powerUsed > powerProduced;
   double get powerRatio => powerProduced <= 0
@@ -1045,7 +1176,9 @@ class RtsWorld {
   /// Dynamically add a new unique entity (used by `RtsCommandApi` & inline op deployment).
   /// Pass `rebuild: false` during batch inserts and call [rebuildSpatial] once at the end.
   void addEntity(RtsEntity entity, {bool rebuild = true}) {
-    removeEntity(entity.id, rebuild: false, reclaimPower: false);
+    if (_byId.containsKey(entity.id)) {
+      removeEntity(entity.id, rebuild: rebuild, reclaimPower: false);
+    }
     if (entity.isBuilding) {
       buildings.add(entity);
     } else if (entity.isResource) {
@@ -1054,12 +1187,16 @@ class RtsWorld {
       units.add(entity);
     }
     _byId[entity.id] = entity;
+    _trackEntity(entity);
     if (rebuild) {
       if (spatialDirty) {
         rebuildSpatial();
       } else {
         _spatial.insert(entity);
-        if (entity.isEnemy && entity.stats.hp > 0) enemyCount++;
+        if (entity.isEnemy && entity.stats.hp > 0) {
+          enemyCount++;
+          if (entity.isUnit) enemyUnitCount++;
+        }
         if (entity.id.startsWith('gfile:') && entity.stackCount >= 2) {
           sharedFileCount++;
         }
@@ -1078,6 +1215,7 @@ class RtsWorld {
   }) {
     final removed = _byId.remove(id);
     if (removed == null) return null;
+    _untrackEntity(removed);
     if (removed.isBuilding) {
       buildings.removeWhere((e) => e.id == id);
     } else if (removed.isResource) {
@@ -1100,6 +1238,7 @@ class RtsWorld {
         _spatial.remove(removed);
         if (removed.isEnemy && removed.stats.hp > 0) {
           enemyCount = math.max(0, enemyCount - 1);
+          if (removed.isUnit) enemyUnitCount = math.max(0, enemyUnitCount - 1);
         }
         if (removed.id.startsWith('gfile:') && removed.stackCount >= 2) {
           sharedFileCount = math.max(0, sharedFileCount - 1);
@@ -1111,16 +1250,76 @@ class RtsWorld {
     return removed;
   }
 
+  /// Batch-remove multiple entities in a single pass per affected category
+  /// instead of N full-list scans.
+  int removeEntities(
+    Set<String> ids, {
+    bool rebuild = true,
+    bool reclaimPower = true,
+  }) {
+    if (ids.isEmpty) return 0;
+    final removedIds = <String>{};
+    var hasBld = false;
+    var hasRes = false;
+    var hasUnit = false;
+    for (final id in ids) {
+      final removed = _byId.remove(id);
+      if (removed == null) continue;
+      removedIds.add(id);
+      _untrackEntity(removed);
+      if (removed.isBuilding) {
+        hasBld = true;
+        if (reclaimPower && !removed.isEnemy) {
+          final pd = removed.stats.powerDelta;
+          if (pd > 0) {
+            powerProduced = math.max(0, powerProduced - pd);
+          } else if (pd < 0) {
+            powerUsed = math.max(0, powerUsed + pd);
+          }
+        }
+      } else if (removed.isResource) {
+        hasRes = true;
+      } else {
+        hasUnit = true;
+      }
+      if (rebuild && !spatialDirty) {
+        _spatial.remove(removed);
+        if (removed.isEnemy && removed.stats.hp > 0) {
+          enemyCount = math.max(0, enemyCount - 1);
+          if (removed.isUnit) enemyUnitCount = math.max(0, enemyUnitCount - 1);
+        }
+        if (removed.id.startsWith('gfile:') && removed.stackCount >= 2) {
+          sharedFileCount = math.max(0, sharedFileCount - 1);
+        }
+      } else {
+        spatialDirty = true;
+      }
+    }
+    if (hasBld) buildings.removeWhere((e) => removedIds.contains(e.id));
+    if (hasRes) resources.removeWhere((e) => removedIds.contains(e.id));
+    if (hasUnit) units.removeWhere((e) => removedIds.contains(e.id));
+    if (rebuild && spatialDirty) rebuildSpatial();
+    return removedIds.length;
+  }
+
   void rebuildIndex() {
     _byId.clear();
+    _inlineIdsByArmyKey.clear();
+    _squadUnitIdsByArmyKey.clear();
     for (var i = 0; i < buildings.length; i++) {
-      _byId[buildings[i].id] = buildings[i];
+      final e = buildings[i];
+      _byId[e.id] = e;
+      _trackEntity(e);
     }
     for (var i = 0; i < units.length; i++) {
-      _byId[units[i].id] = units[i];
+      final e = units[i];
+      _byId[e.id] = e;
+      _trackEntity(e);
     }
     for (var i = 0; i < resources.length; i++) {
-      _byId[resources[i].id] = resources[i];
+      final e = resources[i];
+      _byId[e.id] = e;
+      _trackEntity(e);
     }
     rebuildSpatial();
   }
@@ -1128,11 +1327,15 @@ class RtsWorld {
   void rebuildSpatial() {
     _spatial.rebuildLists(buildings, resources, units);
     var enemies = 0;
+    var enemyUnits = 0;
     for (var i = 0; i < buildings.length; i++) {
       if (buildings[i].isEnemy && buildings[i].stats.hp > 0) enemies++;
     }
     for (var i = 0; i < units.length; i++) {
-      if (units[i].isEnemy && units[i].stats.hp > 0) enemies++;
+      if (units[i].isEnemy && units[i].stats.hp > 0) {
+        enemies++;
+        enemyUnits++;
+      }
     }
     var shared = 0;
     for (var i = 0; i < resources.length; i++) {
@@ -1140,6 +1343,7 @@ class RtsWorld {
       if (r.id.startsWith('gfile:') && r.stackCount >= 2) shared++;
     }
     enemyCount = enemies;
+    enemyUnitCount = enemyUnits;
     sharedFileCount = shared;
     spatialDirty = false;
   }
@@ -1176,8 +1380,7 @@ class RtsWorld {
     bool Function(RtsEntity e) test, {
     double maxDist = 2000,
   }) {
-    // Use O(local-radius) spatial buckets whenever radius fits nicely inside the grid.
-    if (maxDist <= 900) {
+    if (!spatialDirty) {
       return _spatial.nearestMatching(x, y, test, maxDist: maxDist);
     }
     RtsEntity? best;
