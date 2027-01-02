@@ -277,6 +277,11 @@ class RtsTerrainCache {
       canvas.drawLine(Offset(r.left + 8, r.bottom - 8), Offset(r.left + 8, r.bottom - 8 - cl), hazardPaint);
       canvas.drawLine(Offset(r.right - 8, r.bottom - 8), Offset(r.right - 8 - cl, r.bottom - 8), hazardPaint);
       canvas.drawLine(Offset(r.right - 8, r.bottom - 8), Offset(r.right - 8, r.bottom - 8 - cl), hazardPaint);
+
+      // Optional Red Alert 2 perimeter concrete/sandbag walls with east & south gates
+      if (pad.drawPerimeterWalls) {
+        _drawPerimeterWalls(canvas, pad.rect, einkFriendly: einkFriendly);
+      }
     }
 
     // 7. Ore & Gem ground crystal beds
@@ -342,5 +347,85 @@ class RtsTerrainCache {
     _signature = sig;
     _worldBounds = bounds;
     _scale = fitScale;
+  }
+
+  /// Draws crisp Red Alert 2–style perimeter sandbag/concrete walls around a
+  /// base pad with wide east and south gate openings for vehicles to exit.
+  void _drawPerimeterWalls(
+    Canvas canvas,
+    Rect r, {
+    required bool einkFriendly,
+  }) {
+    final wallFill = einkFriendly
+        ? const Color(0xFF9CA3AF)
+        : const Color(0xFF6B7280);
+    final wallTop = einkFriendly
+        ? const Color(0xFFD1D5DB)
+        : const Color(0xFF9CA3AF);
+    final shadow = Paint()..color = Colors.black.withValues(alpha: 0.30);
+    final postFill = einkFriendly
+        ? const Color(0xFF4B5563)
+        : const Color(0xFF475569);
+
+    void drawWallSeg(Rect seg) {
+      canvas.drawRect(seg.shift(const Offset(3, 4)), shadow);
+      canvas.drawRect(seg, Paint()..color = wallFill);
+      canvas.drawRect(
+        Rect.fromLTWH(seg.left, seg.top, seg.width, math.min(4.0, seg.height * 0.45)),
+        Paint()..color = wallTop,
+      );
+    }
+
+    const thick = 9.0;
+    const inset = 6.0;
+    final left = r.left - inset;
+    final right = r.right + inset;
+    final top = r.top - inset;
+    final bottom = r.bottom + inset;
+
+    // North wall (continuous)
+    drawWallSeg(Rect.fromLTWH(left, top, right - left, thick));
+    // West wall (continuous)
+    drawWallSeg(Rect.fromLTWH(left, top, thick, bottom - top));
+    // East wall (wide central gate opening for units heading to objectives)
+    final eastGateTop = r.center.dy - 58;
+    final eastGateBot = r.center.dy + 58;
+    if (eastGateTop > top + 24) {
+      drawWallSeg(Rect.fromLTWH(right - thick, top, thick, eastGateTop - top));
+    }
+    if (bottom > eastGateBot + 24) {
+      drawWallSeg(Rect.fromLTWH(right - thick, eastGateBot, thick, bottom - eastGateBot));
+    }
+    // South wall (wide central gate opening)
+    final southGateL = r.center.dx - 48;
+    final southGateR = r.center.dx + 48;
+    if (southGateL > left + 24) {
+      drawWallSeg(Rect.fromLTWH(left, bottom - thick, southGateL - left, thick));
+    }
+    if (right > southGateR + 24) {
+      drawWallSeg(Rect.fromLTWH(southGateR, bottom - thick, right - southGateR, thick));
+    }
+
+    // Concrete bastion corner pillars & gate bollards
+    final posts = <Offset>[
+      Offset(left + 4.5, top + 4.5),
+      Offset(right - 4.5, top + 4.5),
+      Offset(left + 4.5, bottom - 4.5),
+      Offset(right - 4.5, bottom - 4.5),
+      Offset(right - 4.5, eastGateTop),
+      Offset(right - 4.5, eastGateBot),
+      Offset(southGateL, bottom - 4.5),
+      Offset(southGateR, bottom - 4.5),
+    ];
+    for (final p in posts) {
+      canvas.drawRect(
+        Rect.fromCenter(center: p, width: 13, height: 13),
+        Paint()..color = postFill,
+      );
+      canvas.drawRect(
+        Rect.fromCenter(center: p.translate(0, -1), width: 7, height: 7),
+        Paint()..color = const Color(0xFFF59E0B).withValues(alpha: 0.72),
+      );
+    }
   }
 }

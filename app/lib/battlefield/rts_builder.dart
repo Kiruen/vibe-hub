@@ -20,14 +20,331 @@ class _RtsRng {
   }
 
   double range(double a, double b) => a + (b - a) * next();
-  int nextInt(int max) => max <= 0 ? 0 : (next() * max).floor().clamp(0, max - 1);
 }
 
-/// Compiles VibeHub domain state into a unified **Command & Conquer: Red Alert**
-/// open-map RTS world for BOTH single-conversation Skirmish and global Theater.
+/// Semantic mapping result transforming a raw tool/command/item into a
+/// clever, human-readable Red Alert 2 entity with zero `pwsh.exe -Co...` noise.
+class _OpSemantics {
+  const _OpSemantics({
+    required this.label,
+    required this.canonicalKey,
+    required this.unitKind,
+    required this.roleDesc,
+    this.preferResourceKind,
+  });
+
+  final String label;
+  final String canonicalKey;
+  final RtsUnitKind unitKind;
+  final String roleDesc;
+  final RtsResourceKind? preferResourceKind;
+}
+
+class _MergedOp {
+  _MergedOp({
+    required this.id,
+    required this.sem,
+    required this.opKind,
+    required this.rawCommand,
+    required this.detail,
+    required this.firstOrder,
+    required this.lastOrder,
+    required this.primaryTargetPath,
+  });
+
+  final String id;
+  final _OpSemantics sem;
+  final TacticalOpKind opKind;
+  String rawCommand;
+  String detail;
+  final int firstOrder;
+  int lastOrder;
+  int count = 1;
+  int additions = 0;
+  int deletions = 0;
+  bool anyRunning = false;
+  bool lastFailed = false;
+  int failCount = 0;
+  String? primaryTargetPath;
+}
+
+class _MergedArtifact {
+  _MergedArtifact({
+    required this.canonicalKey,
+    required this.label,
+    required this.path,
+    required this.tier,
+    required this.firstOrder,
+  });
+
+  final String canonicalKey;
+  final String label;
+  final String path;
+  ArtifactTier tier;
+  final int firstOrder;
+  bool isRead = false;
+  bool isWrite = false;
+  bool anyRunning = false;
+  int readHits = 0;
+  int writeHits = 0;
+  int additions = 0;
+  int deletions = 0;
+  int lastOrder = 0;
+}
+
+/// Compiles VibeHub domain state into a unified **Red Alert 2** open-map RTS
+/// world with **strict real-time sync**, **chronological replay timeline**,
+/// **clever semantic mapping**, and **zero duplicate/clone entities**.
 class RtsBuilder {
-  /// Build a rich, open-terrain 1800×1200 Red Alert RTS skirmish map for ONE
-  /// conversation — zero boxed zone panels, zero static flowchart arrows!
+  /// Cleverly classify any raw [ChatItem] into a unique Red Alert role & name.
+  /// Eliminates ugly repeated `pwsh.exe" -Command '$...` strings!
+  static _OpSemantics _classifyOpSemantics(ChatItem it, TacticalOpKind opKind) {
+    final raw = _extractCleanCommand(it);
+    final lower = raw.toLowerCase();
+    final titleLower = (it.title ?? '').toLowerCase();
+
+    // 1. Specific high-value developer operations mapped to iconic RA2 roles!
+    if (lower.contains('build_apk') ||
+        lower.contains('assemblerelease') ||
+        lower.contains('flutter build')) {
+      return const _OpSemantics(
+        label: '总装 APK 打包',
+        canonicalKey: 'cmd:build_apk',
+        unitKind: RtsUnitKind.apocalypse,
+        roleDesc: '战车工厂重型总装任务',
+        preferResourceKind: RtsResourceKind.gemFinal,
+      );
+    }
+    if (lower.contains('adb') && lower.contains('install')) {
+      return const _OpSemantics(
+        label: '超时空真机部署',
+        canonicalKey: 'cmd:adb_install',
+        unitKind: RtsUnitKind.chopper,
+        roleDesc: '空降安装 APK 到目标设备',
+        preferResourceKind: RtsResourceKind.gemFinal,
+      );
+    }
+    if (lower.contains('monkey') || lower.contains('am start')) {
+      return const _OpSemantics(
+        label: '前线启动检阅',
+        canonicalKey: 'cmd:app_launch',
+        unitKind: RtsUnitKind.chopper,
+        roleDesc: '唤醒客户端进行实机检阅',
+      );
+    }
+    if (lower.contains('apksigner') || lower.contains('jarsigner')) {
+      return const _OpSemantics(
+        label: '军徽签名认证',
+        canonicalKey: 'cmd:sign_apk',
+        unitKind: RtsUnitKind.samVehicle,
+        roleDesc: '安装包签名与完整性校验',
+      );
+    }
+    if (lower.contains('flutter test') || lower.contains('npm test') || lower.contains('pytest')) {
+      return const _OpSemantics(
+        label: '实弹演习测试',
+        canonicalKey: 'cmd:run_tests',
+        unitKind: RtsUnitKind.artillery,
+        roleDesc: '自动化测试火力验收',
+        preferResourceKind: RtsResourceKind.oreIntermediate,
+      );
+    }
+    if (lower.contains('flutter analyze') || lower.contains('eslint') || lower.contains('tsc')) {
+      return const _OpSemantics(
+        label: '雷达静态检查',
+        canonicalKey: 'cmd:static_analyze',
+        unitKind: RtsUnitKind.drone,
+        roleDesc: '全线代码规范与类型扫描',
+        preferResourceKind: RtsResourceKind.intelBeacon,
+      );
+    }
+    if (lower.contains('git commit')) {
+      return const _OpSemantics(
+        label: '封存代码提交',
+        canonicalKey: 'cmd:git_commit',
+        unitKind: RtsUnitKind.harvester,
+        roleDesc: '将战果装车封存写入版本库',
+        preferResourceKind: RtsResourceKind.gemFinal,
+      );
+    }
+    if (lower.contains('git push')) {
+      return const _OpSemantics(
+        label: '远端战报推送',
+        canonicalKey: 'cmd:git_push',
+        unitKind: RtsUnitKind.chopper,
+        roleDesc: '空运提交至远端仓库',
+        preferResourceKind: RtsResourceKind.gemFinal,
+      );
+    }
+    if (lower.contains('git status') || lower.contains('git diff') || lower.contains('git log')) {
+      return const _OpSemantics(
+        label: '战区态势检视',
+        canonicalKey: 'cmd:git_inspect',
+        unitKind: RtsUnitKind.drone,
+        roleDesc: '查看 Git 变更与分支态势',
+        preferResourceKind: RtsResourceKind.intelBeacon,
+      );
+    }
+    if (lower.contains('remove-item') || lower.contains('rm ') || lower.contains('del ')) {
+      return const _OpSemantics(
+        label: '工兵清障排雷',
+        canonicalKey: 'cmd:cleanup',
+        unitKind: RtsUnitKind.engineer,
+        roleDesc: '清理旧文件与废弃产物',
+      );
+    }
+    if (lower.contains('select-string') || lower.contains('grep') || lower.contains('rg ')) {
+      return const _OpSemantics(
+        label: '情报检索雷达',
+        canonicalKey: 'cmd:search_code',
+        unitKind: RtsUnitKind.drone,
+        roleDesc: '跨文件正则/符号检索',
+        preferResourceKind: RtsResourceKind.intelBeacon,
+      );
+    }
+    if (lower.contains('get-childitem') || lower.contains('ls ') || lower.contains('dir ')) {
+      return const _OpSemantics(
+        label: '地形目录测绘',
+        canonicalKey: 'cmd:list_dir',
+        unitKind: RtsUnitKind.drone,
+        roleDesc: '测绘工程目录与文件分布',
+        preferResourceKind: RtsResourceKind.intelBeacon,
+      );
+    }
+
+    // 2. Semantic handling for structured item kinds & file changes
+    if (it.kind == 'reasoning') {
+      return const _OpSemantics(
+        label: '参谋部推演',
+        canonicalKey: 'op:reasoning',
+        unitKind: RtsUnitKind.mcv,
+        roleDesc: '模型思考分析与方案推演',
+      );
+    }
+    if (it.kind == 'plan') {
+      return const _OpSemantics(
+        label: '作战路线图',
+        canonicalKey: 'op:plan',
+        unitKind: RtsUnitKind.infantry,
+        roleDesc: '步骤分解与任务规划',
+      );
+    }
+    if (it.kind == 'subagent') {
+      final lbl = BattlefieldArtifacts.shortLabel(
+        it.title?.isNotEmpty == true ? it.title! : '特种空降',
+        12,
+      );
+      return _OpSemantics(
+        label: '空降:$lbl',
+        canonicalKey: 'op:subagent:${lbl.toLowerCase()}',
+        unitKind: RtsUnitKind.chopper,
+        roleDesc: '并行子代理协同作战',
+      );
+    }
+
+    if (it.changes.isNotEmpty) {
+      final first = it.changes.first;
+      final base = BattlefieldArtifacts.shortLabel(
+        first.name.isNotEmpty ? first.name : first.path,
+        14,
+      );
+      final totalDiff = it.changes.fold<int>(
+        0,
+        (acc, c) => acc + c.additions + c.deletions,
+      );
+      final isHuge = totalDiff >= 80;
+      return _OpSemantics(
+        label: '改:$base',
+        canonicalKey: 'edit:${base.toLowerCase()}',
+        unitKind: isHuge ? RtsUnitKind.apocalypse : RtsUnitKind.engineer,
+        roleDesc: isHuge ? '大规模核心重构施工' : '代码修改焊接施工',
+        preferResourceKind: RtsResourceKind.constructionSite,
+      );
+    }
+
+    if (opKind == TacticalOpKind.read || titleLower.contains('read_file')) {
+      final m = RegExp(r'([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)').firstMatch(raw);
+      final target = m != null ? BattlefieldArtifacts.shortLabel(m.group(1)!, 14) : '代码文件';
+      return _OpSemantics(
+        label: '读:$target',
+        canonicalKey: 'read:${target.toLowerCase()}',
+        unitKind: RtsUnitKind.drone,
+        roleDesc: '单文件侦察读取',
+        preferResourceKind: RtsResourceKind.intelBeacon,
+      );
+    }
+
+    if (opKind == TacticalOpKind.write || titleLower.contains('write_file')) {
+      final m = RegExp(r'([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)').firstMatch(raw);
+      final target = m != null ? BattlefieldArtifacts.shortLabel(m.group(1)!, 14) : '新文件';
+      return _OpSemantics(
+        label: '写:$target',
+        canonicalKey: 'write:${target.toLowerCase()}',
+        unitKind: RtsUnitKind.engineer,
+        roleDesc: '创建/写入文件目标',
+        preferResourceKind: RtsResourceKind.constructionSite,
+      );
+    }
+
+    if (opKind == TacticalOpKind.error || it.status == 'failed') {
+      return const _OpSemantics(
+        label: '异常战损排查',
+        canonicalKey: 'op:error_check',
+        unitKind: RtsUnitKind.samVehicle,
+        roleDesc: '异常拦截与故障告警',
+      );
+    }
+
+    // 3. Fallback: strip pwsh/powershell wrapper noise cleanly!
+    final stripped = raw
+        .replaceFirst(
+          RegExp(r'^(?:"?C:[^"]*pwsh\.exe"?|pwsh(?:\.exe)?|powershell(?:\.exe)?|cmd(?:\.exe)?)\s*(?:-[A-Za-z]+\s+)*', caseSensitive: false),
+          '',
+        )
+        .replaceAll(RegExp("^[\"'\\s]+|[\"'\\s]+\$"), '')
+        .trim();
+    final short = BattlefieldArtifacts.shortLabel(
+      stripped.isNotEmpty ? stripped : (it.title ?? '战术指令'),
+      12,
+    );
+    return _OpSemantics(
+      label: short,
+      canonicalKey: 'cmd:misc:${short.toLowerCase()}',
+      unitKind: RtsUnitKind.artillery,
+      roleDesc: '终端指令执行',
+    );
+  }
+
+  static String _extractCleanCommand(ChatItem it) {
+    final det = it.detail?.trim() ?? '';
+    if (det.isNotEmpty) {
+      final first = det
+          .split(RegExp(r'\r?\n'))
+          .map((s) => s.trim())
+          .firstWhere((s) => s.isNotEmpty, orElse: () => '');
+      if (first.startsWith(r'$ ')) {
+        return first.substring(2).trim();
+      }
+      if (first.isNotEmpty) return first;
+    }
+    final t = it.title?.trim() ?? '';
+    if (t.isNotEmpty && t != 'command_execution' && t != 'dynamic_tool') {
+      return t;
+    }
+    return it.text.trim().replaceAll(RegExp(r'\s+'), ' ');
+  }
+
+  static String _normalizePathKey(String raw) {
+    final norm = raw.trim().replaceAll('\\', '/').toLowerCase();
+    final parts = norm.split('/').where((p) => p.isNotEmpty).toList();
+    if (parts.length >= 2) {
+      return '${parts[parts.length - 2]}/${parts.last}';
+    }
+    return parts.isEmpty ? norm : parts.last;
+  }
+
+  /// Build a strictly synchronized, zero-clone **Red Alert 2 Skirmish World**
+  /// for a single conversation with chronological [RtsReplayEvent] timeline.
   static RtsWorld buildSkirmish({
     required BattleArmy army,
     required ThreadSnapshotData? snapshot,
@@ -43,8 +360,9 @@ class RtsBuilder {
         );
 
     const bounds = Rect.fromLTWH(0, 0, 1800, 1200);
-    final rng = _RtsRng(stableHash32('skirmish::${army.key}'));
+    final rng = _RtsRng(stableHash32('ra2::${army.key}'));
     final sum = arena.summary;
+
     final buildings = <RtsEntity>[];
     final units = <RtsEntity>[];
     final resources = <RtsEntity>[];
@@ -53,45 +371,227 @@ class RtsBuilder {
     final waterBodies = <RtsWaterBody>[];
     final ridges = <RtsRidge>[];
     final trees = <RtsTreeProp>[];
+    final replayTimeline = <RtsReplayEvent>[];
 
-    // ---- 1. Organic Open-Map Base Pad (West / South-West) ----
-    const baseRect = Rect.fromLTWH(130, 410, 490, 460);
+    // ---- 1. Deduplicate ALL real items chronologically (strict 1:1 identity!) ----
+    final mergedOps = <String, _MergedOp>{};
+    final mergedArtifacts = <String, _MergedArtifact>{};
+    final orderedItems = <ChatItem>[];
+    final seenItemIds = <String>{};
+
+    final sources = <ThreadSnapshotData>[
+      if (snapshot != null) snapshot,
+      for (final c in childSnapshots) c.snapshot,
+    ];
+    for (final src in sources) {
+      for (final it in src.items) {
+        if (!seenItemIds.add(it.id)) continue;
+        if (it.kind != 'tool' &&
+            it.kind != 'reasoning' &&
+            it.kind != 'plan' &&
+            it.kind != 'subagent' &&
+            it.kind != 'error' &&
+            it.changes.isEmpty) {
+          continue;
+        }
+        orderedItems.add(it);
+      }
+    }
+
+    var stepIdx = 1; // step 0 = HQ Construction Yard deployed!
+    var liveRunningCount = 0;
+    var failedOpCount = 0;
+    var totalAdd = 0;
+    var totalDel = 0;
+
+    final filePathRx = RegExp(
+      r'([A-Za-z]:[\\/][^\s"\x27<>|\r\n]+|/(?:[\w.\-]+/)+[\w.\-]+|(?:[\w.\-]+[\\/])+[\w.\-]+\.[\w]+)',
+    );
+
+    for (final it in orderedItems) {
+      final opKind = BattlefieldArtifacts.classifyItem(it);
+      final sem = _classifyOpSemantics(it, opKind);
+      final isRun = it.isRunning;
+      final isFail = it.status == 'failed' || it.kind == 'error';
+      if (isRun) liveRunningCount++;
+      if (isFail) failedOpCount++;
+
+      // Deduplicate artifacts by normalized path (NEVER duplicate the same file!)
+      String? primaryArtKey;
+      var itemAdd = 0;
+      var itemDel = 0;
+
+      for (final ch in it.changes) {
+        itemAdd += ch.additions;
+        itemDel += ch.deletions;
+        totalAdd += ch.additions;
+        totalDel += ch.deletions;
+        final fullPath = ch.path.isNotEmpty ? ch.path : ch.name;
+        final aKey = _normalizePathKey(fullPath);
+        primaryArtKey ??= aKey;
+        final tier = BattlefieldArtifacts.classifyArtifactTier(fullPath);
+        final art = mergedArtifacts.putIfAbsent(
+          aKey,
+          () => _MergedArtifact(
+            canonicalKey: 'art:$aKey',
+            label: BattlefieldArtifacts.shortLabel(
+              ch.name.isNotEmpty ? ch.name : fullPath,
+              15,
+            ),
+            path: fullPath,
+            tier: tier,
+            firstOrder: stepIdx,
+          ),
+        );
+        art.isWrite = true;
+        art.writeHits++;
+        art.additions += ch.additions;
+        art.deletions += ch.deletions;
+        art.lastOrder = stepIdx;
+        if (tier == ArtifactTier.finalProduct) art.tier = ArtifactTier.finalProduct;
+        if (isRun) art.anyRunning = true;
+      }
+
+      if (it.changes.isEmpty) {
+        final rawCmd = _extractCleanCommand(it);
+        final m = filePathRx.firstMatch(rawCmd);
+        if (m != null) {
+          final p = m.group(1) ?? '';
+          // Only treat REAL files (with an extension, not bare dirs like `app`/`vibe-hub`) as artifacts!
+          final baseName = p.split(RegExp(r'[\\/]')).last;
+          final looksLikeFile = RegExp(r'^[^.\s]+\.[A-Za-z0-9]{1,8}$').hasMatch(baseName) ||
+              baseName.toLowerCase() == 'dockerfile' ||
+              baseName.toLowerCase() == 'makefile';
+          if (looksLikeFile) {
+            final aKey = _normalizePathKey(p);
+            primaryArtKey ??= aKey;
+            final isWrite = opKind == TacticalOpKind.write || opKind == TacticalOpKind.edit;
+            final tier = BattlefieldArtifacts.classifyArtifactTier(p);
+            final art = mergedArtifacts.putIfAbsent(
+              aKey,
+              () => _MergedArtifact(
+                canonicalKey: 'art:$aKey',
+                label: BattlefieldArtifacts.shortLabel(p, 15),
+                path: p,
+                tier: tier,
+                firstOrder: stepIdx,
+              ),
+            );
+            if (isWrite) {
+              art.isWrite = true;
+              art.writeHits++;
+            } else {
+              art.isRead = true;
+              art.readHits++;
+            }
+            art.lastOrder = stepIdx;
+            if (isRun) art.anyRunning = true;
+          }
+        }
+      }
+
+      // Deduplicate repeated operations into a SINGLE unique veteran unit!
+      final existing = mergedOps[sem.canonicalKey];
+      if (existing != null) {
+        existing.count++;
+        existing.lastOrder = stepIdx;
+        existing.additions += itemAdd;
+        existing.deletions += itemDel;
+        existing.rawCommand = _extractCleanCommand(it);
+        existing.anyRunning = existing.anyRunning || isRun;
+        existing.lastFailed = isFail;
+        if (isFail) existing.failCount++;
+        if (primaryArtKey != null) existing.primaryTargetPath ??= primaryArtKey;
+      } else {
+        mergedOps[sem.canonicalKey] = _MergedOp(
+          id: 'op:${sem.canonicalKey}',
+          sem: sem,
+          opKind: opKind,
+          rawCommand: _extractCleanCommand(it),
+          detail: it.detail ?? it.text,
+          firstOrder: stepIdx,
+          lastOrder: stepIdx,
+          primaryTargetPath: primaryArtKey,
+        )
+          ..additions = itemAdd
+          ..deletions = itemDel
+          ..anyRunning = isRun
+          ..lastFailed = isFail
+          ..failCount = isFail ? 1 : 0;
+      }
+
+      replayTimeline.add(RtsReplayEvent(
+        step: stepIdx,
+        entityId: 'op:${sem.canonicalKey}',
+        label: sem.label,
+        kindLabel: sem.unitKind.label,
+        accent: isFail ? const Color(0xFFEF4444) : sem.unitKind.accent,
+        failed: isFail,
+      ));
+      stepIdx++;
+    }
+
+    // ---- 2. Determine TRUE Real-Time Sync State (NO fake combat when done!) ----
+    final bool isConversationLiveFighting =
+        liveRunningCount > 0 || army.isFighting;
+    final RtsLiveState liveState;
+    if (isConversationLiveFighting) {
+      liveState = RtsLiveState.fighting;
+    } else if (army.hasPendingPrompt) {
+      liveState = RtsLiveState.waiting;
+    } else if (failedOpCount > 0) {
+      liveState = RtsLiveState.errorAlert;
+    } else {
+      liveState = RtsLiveState.ceasefire;
+    }
+
+    // ---- 3. Organic Open-Map Base Pad with RA2 Perimeter Sandbags/Walls ----
+    const baseRect = Rect.fromLTWH(130, 410, 500, 470);
     final basePads = <RtsBasePad>[
       RtsBasePad(
         rect: baseRect,
         accent: army.hostColor,
         biome: BiomeType.oliveBase,
-        label: '${army.projectLabel} 前进基地',
+        label: '${army.projectLabel} 基地',
         online: army.stance != ArmyStance.offline,
+        drawPerimeterWalls: true,
       ),
     ];
 
-    final maxHpBase = 900.0 + army.powerLevel * 300.0 + army.cachedTurns * 15.0;
-    final hqId = 'bld:hq';
-    final refineryId = 'bld:refinery';
-    final radarId = 'bld:radar';
-    final factoryId = 'bld:factory';
-    final barracksId = 'bld:barracks';
-    final helipadId = 'bld:helipad';
+    final hasBattleLab = sum.reasoningOps >= 3 || army.cachedTurns >= 6 || totalAdd >= 80;
 
+    // Realistic Red Alert Power Gauge: healthy surplus unless context window nears exhaustion (>=80%)!
     final ctxUsed = army.cachedContextPct.clamp(5, 99);
-    final powerProduced = 160 + (100 - ctxUsed) * 2 + (army.pinned ? 60 : 0);
-    final powerUsed = 80 + sum.cmdOps * 4 + sum.writeOps * 3 + ctxUsed;
+    final buildingDrain = 40 + (hasBattleLab ? 20 : 0);
+    final powerProduced = ctxUsed >= 85
+        ? buildingDrain + 20
+        : (ctxUsed >= 75 ? buildingDrain + 60 : 220 + (100 - ctxUsed) * 2 + (army.pinned ? 40 : 0));
+    final powerUsed = ctxUsed >= 80
+        ? powerProduced + (ctxUsed - 75) * 4
+        : math.min(powerProduced - 40, 80 + ctxUsed + mergedOps.length * 2);
 
-    // Main Construction Yard / HQ
+    final maxHpBase = 1000.0 + army.powerLevel * 280.0 + army.cachedTurns * 15.0;
+    final dmgPenalty = math.min(0.45, failedOpCount * 0.08);
+    final hqHp = maxHpBase * (1.0 - dmgPenalty);
+
+    // HQ Construction Yard (step 0 — foundation of every conversation!)
     buildings.add(RtsEntity(
-      id: hqId,
+      id: 'bld:hq',
+      canonicalKey: 'bld:hq',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.hqYard,
       label: army.title,
-      subtitle: '${army.projectLabel} · ${army.hostLabel}',
-      detail: '指挥中心：对话「${army.rawTitle}」\n轮次 ${army.cachedTurns} · 工具 ${army.cachedTools} · diff +${army.cachedDiffAdd}/-${army.cachedDiffDel}',
+      subtitle: '${liveState.label} · ${army.projectLabel}',
+      detail: '建造厂：对话「${army.rawTitle}」\n轮次 ${army.cachedTurns} · 唯一操作 ${mergedOps.length} · 原始步数 ${orderedItems.length}\nDiff +$totalAdd / -$totalDel',
       x: 270,
-      y: 620,
+      y: 625,
       radius: 44,
       teamColor: army.hostColor,
-      active: army.isActiveVisual,
+      isLiveActive: liveState == RtsLiveState.fighting,
+      isCompleted: liveState == RtsLiveState.ceasefire,
+      isFailed: failedOpCount > 0,
+      spawnOrder: 0,
       pinned: army.pinned,
       hasPendingPrompt: army.hasPendingPrompt,
       showLabel: true,
@@ -99,33 +599,34 @@ class RtsBuilder {
       armyRef: army,
       seed: army.seed,
       stats: RtsStats(
-        hp: maxHpBase,
+        hp: hqHp,
         maxHp: maxHpBase,
-        armor: 45,
-        attack: 0,
+        armor: 48,
         powerDelta: 40,
         rank: (army.powerLevel - 1).clamp(0, 3),
-        kills: army.cachedTools + army.cachedTurns,
-        additions: army.cachedDiffAdd,
-        deletions: army.cachedDiffDel,
+        kills: orderedItems.length,
+        additions: totalAdd,
+        deletions: totalDel,
       ),
     ));
 
-    // Power Plant
+    // Power Plant = Context Window Headroom!
     buildings.add(RtsEntity(
       id: 'bld:power',
+      canonicalKey: 'bld:power',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.powerPlant,
-      label: '发电厂',
-      subtitle: '上下文负载 $ctxUsed%',
-      detail: '提供基地电力，映射当前对话上下文剩余容量。',
+      label: '磁能发电厂',
+      subtitle: '上下文已用 $ctxUsed%',
+      detail: '上下文剩余越多电力越充沛；低电时雷达罩自动关闭、防御射速降低。',
       x: 195,
       y: 505,
       radius: 30,
       teamColor: army.hostColor,
-      active: true,
-      showLabel: false,
+      isLiveActive: powerProduced >= powerUsed,
+      isCompleted: true,
+      spawnOrder: 0,
       stats: RtsStats(
         hp: 520,
         maxHp: 520,
@@ -135,20 +636,23 @@ class RtsBuilder {
       ),
     ));
 
-    // Radar Dome (Reasoning / Thinking Ops)
+    // Radar Dome = Thinking & Search hub (spins ONLY when live active or standby low speed!)
     buildings.add(RtsEntity(
-      id: radarId,
+      id: 'bld:radar',
+      canonicalKey: 'bld:radar',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.radarDome,
       label: '雷达站',
-      subtitle: '推演 ${sum.reasoningOps} 次',
-      detail: '持续扫描全图情报与侦察信标，映射模型思考与检索推演。',
+      subtitle: '推演 ${sum.reasoningOps} · 侦察 ${sum.readOps}',
+      detail: '映射思考与检索操作；对话已停火时转入低功耗静默警戒。',
       x: 345,
       y: 485,
       radius: 30,
       teamColor: army.hostColor,
-      active: army.isFighting || sum.reasoningOps > 0,
+      isLiveActive: liveState == RtsLiveState.fighting && (sum.reasoningOps > 0 || sum.readOps > 0),
+      isCompleted: true,
+      spawnOrder: math.min(1, math.max(0, stepIdx - 1)),
       showLabel: true,
       labelPriority: 70,
       stats: RtsStats(
@@ -157,51 +661,59 @@ class RtsBuilder {
         armor: 20,
         range: 340,
         powerDelta: -30,
-        kills: sum.reasoningOps,
+        kills: sum.reasoningOps + sum.readOps,
       ),
     ));
 
-    // Ore Refinery (Intermediate & Final economy depot)
+    // Ore Refinery = Cumulative Artifact / Diff Settlement
     buildings.add(RtsEntity(
-      id: refineryId,
+      id: 'bld:refinery',
+      canonicalKey: 'bld:refinery',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.refinery,
       label: '矿石精炼厂',
       subtitle: '中间 ${sum.intermediateCount} · 最终 ${sum.finalCount}',
-      detail: '采矿车将野外中间产物矿石与交付金矿运回此处精炼结算。',
-      x: 475,
+      detail: '汇总所有唯一产物与 Diff 收益（+$totalAdd / -$totalDel）。',
+      x: 480,
       y: 525,
       radius: 36,
       teamColor: army.hostColor,
-      active: true,
+      isLiveActive: liveState == RtsLiveState.fighting,
+      isCompleted: true,
+      spawnOrder: math.min(2, math.max(0, stepIdx - 1)),
       showLabel: true,
       labelPriority: 72,
       stats: RtsStats(
         hp: 760,
         maxHp: 760,
         armor: 32,
-        cargo: (sum.intermediateCount * 40 + sum.finalCount * 120).toDouble(),
-        maxCargo: math.max(400, (sum.intermediateCount * 50 + sum.finalCount * 150)).toDouble(),
+        cargo: (sum.intermediateCount * 40 + sum.finalCount * 120 + totalAdd).toDouble(),
+        maxCargo: math.max(400, (sum.intermediateCount * 60 + sum.finalCount * 160 + totalAdd + 100)).toDouble(),
         powerDelta: -35,
-        kills: sum.intermediateCount + sum.finalCount,
+        kills: mergedArtifacts.length,
+        additions: totalAdd,
+        deletions: totalDel,
       ),
     ));
 
-    // War Factory (Vehicles / Tanks / Artillery / Harvesters)
+    // War Factory = Active Tool Execution Bay
     buildings.add(RtsEntity(
-      id: factoryId,
+      id: 'bld:factory',
+      canonicalKey: 'bld:factory',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.warFactory,
       label: '战车工厂',
-      subtitle: '命令 ${sum.cmdOps} · 施工 ${sum.writeOps}',
-      detail: '集结并出动主战坦克、自行火炮与采矿车执行实战操作。',
-      x: 480,
+      subtitle: '唯一工具 ${mergedOps.length} · 运行中 $liveRunningCount',
+      detail: '工具/命令调用时亮灯出车；对话完成后大门闭合待命。',
+      x: 485,
       y: 695,
       radius: 38,
       teamColor: army.hostColor,
-      active: army.isFighting || sum.activeBgCount > 0,
+      isLiveActive: liveRunningCount > 0,
+      isCompleted: liveRunningCount == 0,
+      spawnOrder: math.min(2, math.max(0, stepIdx - 1)),
       showLabel: true,
       labelPriority: 68,
       stats: RtsStats(
@@ -209,48 +721,84 @@ class RtsBuilder {
         maxHp: 820,
         armor: 36,
         powerDelta: -40,
-        kills: sum.cmdOps,
+        kills: mergedOps.length,
       ),
     ));
 
-    // Barracks (Infantry & Engineers)
+    // Barracks = Infantry / Plan / Subagent hub
     buildings.add(RtsEntity(
-      id: barracksId,
+      id: 'bld:barracks',
+      canonicalKey: 'bld:barracks',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.barracks,
       label: '兵营',
-      subtitle: '突击与工程编制',
-      detail: '训练突击步兵小队与战地工程师，前往前线巡逻与抢修施工。',
+      subtitle: '计划与特种编队',
+      detail: '训练计划路线、工兵与协同子代理单元。',
       x: 205,
       y: 745,
       radius: 30,
       teamColor: army.hostColor,
-      active: true,
-      showLabel: false,
+      isLiveActive: liveRunningCount > 0,
+      isCompleted: true,
+      spawnOrder: 0,
       stats: RtsStats(
         hp: 540,
         maxHp: 540,
         armor: 24,
         powerDelta: -20,
-        kills: army.satellites.length,
+        kills: army.satellites.length + 1,
       ),
     ));
 
-    // Helipad (Final Deliverable Air Extraction)
+    // Battle Lab = High-tier reasoning / complex architecture unlock!
+    if (hasBattleLab) {
+      buildings.add(RtsEntity(
+        id: 'bld:lab',
+        canonicalKey: 'bld:lab',
+        category: RtsEntityCategory.building,
+        faction: RtsFaction.allied,
+        buildingKind: RtsBuildingKind.battleLab,
+        label: '作战实验室',
+        subtitle: '高阶推演科技解锁',
+        detail: '因本场对话包含深度思考/多轮规划/大规模改动，已解锁高阶科技实验室。',
+        x: 345,
+        y: 635,
+        radius: 26,
+        teamColor: const Color(0xFFE879F9),
+        isLiveActive: liveState == RtsLiveState.fighting,
+        isCompleted: true,
+        spawnOrder: math.min(3, math.max(0, stepIdx - 1)),
+        showLabel: true,
+        labelPriority: 65,
+        stats: RtsStats(
+          hp: 600,
+          maxHp: 600,
+          armor: 26,
+          powerDelta: -45,
+          rank: 2,
+          kills: sum.reasoningOps,
+        ),
+      ));
+    }
+
+    // Helipad = Final Deliverables Extraction Pad
     buildings.add(RtsEntity(
-      id: helipadId,
+      id: 'bld:helipad',
+      canonicalKey: 'bld:helipad',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.helipad,
       label: '空军停机坪',
-      subtitle: '交付 ${sum.finalCount} · 直升机出击',
-      detail: '侦察无人机与武装直升机起降坪，负责远程侦察与最终产物核验。',
+      subtitle: '最终交付 ${sum.finalCount} 件',
+      detail: '最终交付产物（APK、核心代码、文档报告）空运停放区。',
       x: 345,
-      y: 790,
+      y: 795,
       radius: 34,
       teamColor: army.hostColor,
-      active: army.isFighting || sum.finalCount > 0,
+      isLiveActive: liveRunningCount > 0,
+      isCompleted: true,
+      spawnOrder: math.min(3, math.max(0, stepIdx - 1)),
       showLabel: true,
       labelPriority: 66,
       stats: RtsStats(
@@ -262,98 +810,94 @@ class RtsBuilder {
       ),
     ));
 
-    // Two Defense Turrets guarding base approaches
+    // Sentry Turret & SAM Site (honestly reflect errors / pending prompts!)
     buildings.add(RtsEntity(
       id: 'bld:turret-n',
+      canonicalKey: 'bld:turret-n',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.turret,
-      label: '北门哨戒炮',
-      subtitle: '自动防卫警戒',
-      detail: '监视北翼通道与野外目标，异常/告警时开火拦截。',
-      x: 565,
+      label: '哨戒炮',
+      subtitle: failedOpCount > 0 ? '拦截异常 $failedOpCount 次' : '阵地安全',
+      detail: '监控构建/命令错误；有异常时亮红灯警戒。',
+      x: 575,
       y: 445,
       radius: 20,
-      teamColor: army.hostColor,
-      active: true,
+      teamColor: failedOpCount > 0 ? const Color(0xFFEF4444) : army.hostColor,
+      isLiveActive: liveState == RtsLiveState.fighting,
+      isFailed: failedOpCount > 0,
+      spawnOrder: 0,
       stats: RtsStats(
         hp: 380,
         maxHp: 380,
         armor: 28,
         attack: 36,
-        range: 250,
-        ammo: 120,
-        maxAmmo: 120,
+        range: 240,
         powerDelta: -15,
-        fireRate: 1.4,
+        kills: failedOpCount,
       ),
     ));
     buildings.add(RtsEntity(
       id: 'bld:sam-s',
+      canonicalKey: 'bld:sam-s',
       category: RtsEntityCategory.building,
       faction: RtsFaction.allied,
       buildingKind: RtsBuildingKind.samSite,
-      label: '南翼防空阵地',
-      subtitle: army.hasPendingPrompt ? '警戒：等待指令' : '空域防护',
-      detail: '拦截异常/战损警报，监控挂起指令。',
-      x: 575,
-      y: 830,
+      label: '防空阵地',
+      subtitle: army.hasPendingPrompt ? '待令警戒' : '空域静默',
+      detail: '当会话等待你决策/确认时亮起黄色警戒信标。',
+      x: 585,
+      y: 835,
       radius: 21,
-      teamColor: army.hostColor,
-      active: army.hasPendingPrompt || army.isFighting,
+      teamColor: army.hasPendingPrompt ? const Color(0xFFFBBF24) : army.hostColor,
+      isLiveActive: army.hasPendingPrompt || liveState == RtsLiveState.fighting,
       hasPendingPrompt: army.hasPendingPrompt,
+      spawnOrder: 0,
       stats: RtsStats(
         hp: 400,
         maxHp: 400,
         armor: 30,
         attack: 52,
-        range: 290,
-        ammo: 16,
-        maxAmmo: 16,
+        range: 270,
         powerDelta: -20,
-        fireRate: 2.2,
       ),
     ));
 
-    // ---- 2. Natural Open Terrain: Water, Ridges, Dirt Roads ----
+    // ---- 4. Open Terrain: Water, Ridges, Curving Dirt Roads ----
     waterBodies.addAll([
       const RtsWaterBody(center: Offset(1040, 1080), rx: 220, ry: 95, rotation: -0.14),
       const RtsWaterBody(center: Offset(1640, 130), rx: 170, ry: 110, rotation: 0.25),
       const RtsWaterBody(center: Offset(140, 1080), rx: 150, ry: 90, rotation: 0.1),
     ]);
     ridges.addAll([
-      const RtsRidge(rect: Rect.fromLTWH(760, 120, 210, 82), seed: 11),
-      const RtsRidge(rect: Rect.fromLTWH(1420, 620, 220, 90), seed: 23),
-      const RtsRidge(rect: Rect.fromLTWH(690, 930, 190, 74), seed: 37),
+      const RtsRidge(rect: Rect.fromLTWH(760, 115, 210, 82), seed: 11),
+      const RtsRidge(rect: Rect.fromLTWH(1420, 630, 220, 90), seed: 23),
+      const RtsRidge(rect: Rect.fromLTWH(690, 935, 190, 74), seed: 37),
     ]);
-
     roads.addAll([
-      // Main east highway from base across central valley to final extraction ridge
       const RtsRoad(
         width: 34,
         points: [
-          Offset(510, 660),
-          Offset(720, 640),
+          Offset(520, 665),
+          Offset(730, 640),
           Offset(980, 580),
           Offset(1240, 520),
           Offset(1460, 420),
         ],
       ),
-      // North road to intel ridge & intermediate ore
       const RtsRoad(
         width: 26,
         points: [
-          Offset(510, 540),
-          Offset(690, 400),
-          Offset(920, 310),
-          Offset(1230, 280),
+          Offset(520, 540),
+          Offset(700, 405),
+          Offset(930, 315),
+          Offset(1230, 285),
         ],
       ),
-      // South mining road to ore valley
       const RtsRoad(
         width: 26,
         points: [
-          Offset(520, 740),
+          Offset(530, 745),
           Offset(760, 780),
           Offset(1030, 830),
           Offset(1310, 860),
@@ -361,515 +905,368 @@ class RtsBuilder {
       ),
     ]);
 
-    // ---- 3. Scatter Real Artifacts & Targets Organically Across the Open Map ----
-    final interArtifacts = arena.allArtifacts
-        .where((a) => a.tier == ArtifactTier.intermediate)
-        .take(10)
-        .toList();
-    final finalArtifacts = arena.allArtifacts
-        .where((a) => a.tier == ArtifactTier.finalProduct)
-        .take(10)
-        .toList();
-    final readOps = arena.allOps
-        .where((o) => o.kind == TacticalOpKind.read || o.kind == TacticalOpKind.reasoning)
-        .take(6)
-        .toList();
-    final writeOps = arena.allOps
-        .where((o) => o.kind == TacticalOpKind.write || o.kind == TacticalOpKind.edit)
-        .take(6)
-        .toList();
-    final cmdOps = arena.allOps
-        .where((o) =>
-            o.kind == TacticalOpKind.command ||
-            o.kind == TacticalOpKind.subagent ||
-            o.kind == TacticalOpKind.plan ||
-            o.kind == TacticalOpKind.error)
-        .take(8)
-        .toList();
-
-    final usedPositions = <Offset>[
-      for (final b in buildings) b.position,
-    ];
-
-    Offset pickClearSpot(double minX, double maxX, double minY, double maxY, double minDist) {
-      for (var attempt = 0; attempt < 40; attempt++) {
+    // ---- 5. Place STRICTLY UNIQUE Deduplicated Artifacts on the Open Map ----
+    final usedPos = <Offset>[for (final b in buildings) b.position];
+    Offset pickSpot(double minX, double maxX, double minY, double maxY, double minDist) {
+      for (var attempt = 0; attempt < 45; attempt++) {
         final px = rng.range(minX, maxX);
         final py = rng.range(minY, maxY);
-        final candidate = Offset(px, py);
-        if (baseRect.inflate(36).contains(candidate)) continue;
+        final c = Offset(px, py);
+        if (baseRect.inflate(42).contains(c)) continue;
         var ok = true;
         for (final w in waterBodies) {
-          final dx = (px - w.center.dx) / (w.rx + 28);
-          final dy = (py - w.center.dy) / (w.ry + 28);
+          final dx = (px - w.center.dx) / (w.rx + 30);
+          final dy = (py - w.center.dy) / (w.ry + 30);
           if (dx * dx + dy * dy < 1.0) {
             ok = false;
             break;
           }
         }
         if (!ok) continue;
-        for (final p in usedPositions) {
-          if ((p - candidate).distance < minDist) {
+        for (final p in usedPos) {
+          if ((p - c).distance < minDist) {
             ok = false;
             break;
           }
         }
         if (ok) {
-          usedPositions.add(candidate);
-          return candidate;
+          usedPos.add(c);
+          return c;
         }
       }
       final fallback = Offset(rng.range(minX, maxX), rng.range(minY, maxY));
-      usedPositions.add(fallback);
+      usedPos.add(fallback);
       return fallback;
     }
 
-    // Intermediate Ore Fields (South & Central)
-    final oreEntities = <RtsEntity>[];
-    if (interArtifacts.isEmpty) {
-      final p = pickClearSpot(720, 1080, 680, 910, 95);
-      orePatches.add(RtsOrePatch(center: p, radius: 66, isGem: false, seed: 1));
-      final ore = RtsEntity(
-        id: 'res:ore-default',
+    final artEntityIdByKey = <String, String>{};
+    final sortedArts = mergedArtifacts.values.toList()
+      ..sort((a, b) => a.firstOrder.compareTo(b.firstOrder));
+
+    // Take up to 22 most meaningful unique artifacts (never duplicate a file!)
+    for (var i = 0; i < sortedArts.length && i < 22; i++) {
+      final a = sortedArts[i];
+      final RtsResourceKind rk;
+      final Offset p;
+      if (a.isWrite && a.tier == ArtifactTier.finalProduct) {
+        rk = RtsResourceKind.gemFinal;
+        p = pickSpot(1200, 1620, 260, 860, 106);
+        if (i < 6) orePatches.add(RtsOrePatch(center: p, radius: 58, isGem: true, seed: i + 17));
+      } else if (a.isWrite) {
+        rk = RtsResourceKind.constructionSite;
+        p = pickSpot(760, 1220, 400, 740, 108);
+      } else if (a.tier == ArtifactTier.intermediate) {
+        rk = RtsResourceKind.oreIntermediate;
+        p = pickSpot(720, 1220, 580, 940, 102);
+        if (i < 6) orePatches.add(RtsOrePatch(center: p, radius: 56, isGem: false, seed: i + 5));
+      } else {
+        rk = RtsResourceKind.intelBeacon;
+        p = pickSpot(720, 1440, 180, 440, 108);
+      }
+
+      final eId = 'art:${a.canonicalKey}';
+      artEntityIdByKey[a.canonicalKey.replaceFirst('art:', '')] = eId;
+      final val = 260.0 + (a.readHits + a.writeHits) * 80.0 + a.additions * 3.0;
+      final isDone = !a.anyRunning && !isConversationLiveFighting;
+      final buildProg = rk == RtsResourceKind.constructionSite
+          ? (a.anyRunning ? 0.52 : 1.0)
+          : 1.0;
+
+      resources.add(RtsEntity(
+        id: eId,
+        canonicalKey: a.canonicalKey,
+        category: RtsEntityCategory.resource,
+        faction: rk == RtsResourceKind.oreIntermediate
+            ? RtsFaction.neutral
+            : RtsFaction.objective,
+        resourceKind: rk,
+        label: a.label,
+        subtitle: '读${a.readHits} · 写${a.writeHits} · +${a.additions}/-${a.deletions}',
+        detail: '${a.path}\n读取 ${a.readHits} 次 · 写入 ${a.writeHits} 次\n代码差异 +${a.additions}/-${a.deletions}',
+        x: p.dx,
+        y: p.dy,
+        radius: rk == RtsResourceKind.gemFinal ? 25 : 23,
+        teamColor: rk.accent,
+        isLiveActive: a.anyRunning,
+        isCompleted: isDone,
+        stackCount: a.readHits + a.writeHits,
+        spawnOrder: a.firstOrder,
+        isFinal: rk == RtsResourceKind.gemFinal,
+        showLabel: i < 8 || a.anyRunning || rk == RtsResourceKind.gemFinal,
+        labelPriority: a.anyRunning ? 85 : (rk == RtsResourceKind.gemFinal ? 66 : 42),
+        stats: RtsStats(
+          hp: val * buildProg,
+          maxHp: val,
+          armor: 18,
+          cargo: val,
+          maxCargo: val,
+          buildProgress: buildProg,
+          kills: a.readHits + a.writeHits,
+          additions: a.additions,
+          deletions: a.deletions,
+        ),
+      ));
+    }
+
+    // Ensure at least one objective ore/gem spot exists on an empty conversation
+    if (resources.isEmpty) {
+      final p = const Offset(980, 560);
+      orePatches.add(const RtsOrePatch(center: Offset(980, 560), radius: 64, isGem: false, seed: 1));
+      resources.add(RtsEntity(
+        id: 'art:empty-field',
+        canonicalKey: 'art:empty-field',
         category: RtsEntityCategory.resource,
         faction: RtsFaction.neutral,
         resourceKind: RtsResourceKind.oreIntermediate,
-        label: '临时矿脉',
-        subtitle: '等待采矿车开采',
-        detail: '对话尚未产生中间产物文件，矿脉保持储备状态。',
+        label: '待开发矿区',
+        subtitle: '尚无文件或产物',
         x: p.dx,
         y: p.dy,
-        radius: 26,
+        radius: 24,
         teamColor: const Color(0xFFFBBF24),
-        stats: RtsStats(hp: 500, maxHp: 500, cargo: 500, maxCargo: 500),
-      );
-      oreEntities.add(ore);
-      resources.add(ore);
-    } else {
-      for (var i = 0; i < interArtifacts.length; i++) {
-        final a = interArtifacts[i];
-        final p = pickClearSpot(700, 1260, 560, 950, 98);
-        if (i < 3) {
-          orePatches.add(RtsOrePatch(center: p, radius: 62, isGem: false, seed: i + 10));
-        }
-        final yieldAmt = 240.0 + a.hits * 90.0 + a.additions * 2.0;
-        final ent = RtsEntity(
-          id: 'res:inter-$i',
-          category: RtsEntityCategory.resource,
-          faction: RtsFaction.neutral,
-          resourceKind: RtsResourceKind.oreIntermediate,
-          label: a.label,
-          subtitle: '中间产物 · 命中 ${a.hits} 次',
-          detail: '${a.path}\n(+${a.additions}/-${a.deletions})',
-          x: p.dx,
-          y: p.dy,
-          radius: 24,
-          teamColor: const Color(0xFFFBBF24),
-          active: a.active,
-          artifactRef: a,
-          showLabel: i < 4 || a.active,
-          labelPriority: a.active ? 55 : 35,
-          stats: RtsStats(
-            hp: yieldAmt,
-            maxHp: yieldAmt,
-            cargo: yieldAmt,
-            maxCargo: yieldAmt,
-            additions: a.additions,
-            deletions: a.deletions,
-            kills: a.hits,
-          ),
-        );
-        oreEntities.add(ent);
-        resources.add(ent);
-      }
+        isCompleted: true,
+        spawnOrder: 0,
+        stats: RtsStats(hp: 300, maxHp: 300, cargo: 300, maxCargo: 300),
+      ));
     }
 
-    // Final Deliverable Gem Fields (East & North-East valley)
-    final gemEntities = <RtsEntity>[];
-    if (finalArtifacts.isEmpty) {
-      final p = pickClearSpot(1260, 1580, 290, 560, 100);
-      orePatches.add(RtsOrePatch(center: p, radius: 68, isGem: true, seed: 99));
-      final gem = RtsEntity(
-        id: 'res:gem-default',
+    // Place a dedicated Red Hostile Test/Anomaly Target on the eastern firing range
+    // so combat/test/error units fire at a REAL enemy target — NEVER at our own codebase!
+    final hasCombatUnits = mergedOps.values.any((op) =>
+        op.sem.unitKind == RtsUnitKind.artillery ||
+        op.sem.unitKind == RtsUnitKind.samVehicle ||
+        op.sem.unitKind == RtsUnitKind.tank ||
+        op.sem.unitKind == RtsUnitKind.apocalypse ||
+        op.lastFailed);
+    String? hostileTargetId;
+    if (hasCombatUnits || failedOpCount > 0) {
+      hostileTargetId = 'tgt:firing-range';
+      final tp = pickSpot(1320, 1620, 420, 740, 110);
+      resources.add(RtsEntity(
+        id: hostileTargetId,
+        canonicalKey: 'tgt:firing-range',
         category: RtsEntityCategory.resource,
         faction: RtsFaction.objective,
-        resourceKind: RtsResourceKind.gemFinal,
-        label: '交付金矿',
-        subtitle: '待最终产物成型',
-        detail: '代码变更或构建产物完成后将转化为高价值交付金矿。',
-        x: p.dx,
-        y: p.dy,
-        radius: 26,
-        teamColor: const Color(0xFF34D399),
-        isFinal: true,
-        stats: RtsStats(hp: 650, maxHp: 650, cargo: 650, maxCargo: 650),
-      );
-      gemEntities.add(gem);
-      resources.add(gem);
-    } else {
-      for (var i = 0; i < finalArtifacts.length; i++) {
-        final a = finalArtifacts[i];
-        final p = pickClearSpot(1180, 1630, 260, 860, 102);
-        if (i < 4) {
-          orePatches.add(RtsOrePatch(center: p, radius: 64, isGem: true, seed: i + 50));
-        }
-        final val = 380.0 + a.hits * 110.0 + a.additions * 4.0 + a.deletions * 2.0;
-        final ent = RtsEntity(
-          id: 'res:final-$i',
-          category: RtsEntityCategory.resource,
-          faction: RtsFaction.objective,
-          resourceKind: RtsResourceKind.gemFinal,
-          label: a.label,
-          subtitle: '最终产物 +${a.additions}/-${a.deletions}',
-          detail: '${a.path}\n命中 ${a.hits} 次',
-          x: p.dx,
-          y: p.dy,
-          radius: 26,
-          teamColor: const Color(0xFF34D399),
-          active: a.active,
-          isFinal: true,
-          artifactRef: a,
-          showLabel: i < 5 || a.active,
-          labelPriority: a.active ? 64 : 46,
-          stats: RtsStats(
-            hp: val,
-            maxHp: val,
-            armor: 18,
-            cargo: val,
-            maxCargo: val,
-            additions: a.additions,
-            deletions: a.deletions,
-            kills: a.hits,
-          ),
-        );
-        gemEntities.add(ent);
-        resources.add(ent);
-      }
-    }
-
-    // READ Intel Beacons (North & Central ridges)
-    final intelEntities = <RtsEntity>[];
-    final readCount = math.max(1, math.min(5, readOps.length));
-    for (var i = 0; i < readCount; i++) {
-      final op = i < readOps.length ? readOps[i] : null;
-      final p = pickClearSpot(720, 1460, 180, 440, 105);
-      final ent = RtsEntity(
-        id: 'res:intel-$i',
-        category: RtsEntityCategory.resource,
-        faction: RtsFaction.objective,
-        resourceKind: RtsResourceKind.intelBeacon,
-        label: op?.label ?? '侦察信标',
-        subtitle: op != null ? op.kind.label : '情报待采集',
-        detail: op?.command ?? '等待无人机飞抵扫描。',
-        x: p.dx,
-        y: p.dy,
-        radius: 22,
-        teamColor: const Color(0xFF38BDF8),
-        active: op?.active ?? army.isFighting,
-        opRef: op,
-        showLabel: i < 3 || (op?.active ?? false),
-        labelPriority: (op?.active ?? false) ? 60 : 32,
+        resourceKind: RtsResourceKind.hostileTarget,
+        label: failedOpCount > 0 ? '异常告警堡垒 ($failedOpCount)' : '实弹演习靶堡',
+        subtitle: failedOpCount > 0 ? '待排除构建/命令异常' : '测试与构建验证目标',
+        detail: failedOpCount > 0
+            ? '累计发生 $failedOpCount 次失败/异常，主力炮火与防空单位正在锁定压制。'
+            : '前线靶场掩体，用于承载测试、打包与验收命令的火力验证（不会攻击己方代码文件）。',
+        x: tp.dx,
+        y: tp.dy,
+        radius: 28,
+        teamColor: const Color(0xFFEF4444),
+        isLiveActive: liveState == RtsLiveState.fighting,
+        isFailed: failedOpCount > 0,
+        isCompleted: failedOpCount == 0 && !isConversationLiveFighting,
+        spawnOrder: 0,
+        showLabel: true,
+        labelPriority: failedOpCount > 0 ? 92 : 64,
         stats: RtsStats(
-          hp: 300,
-          maxHp: 300,
-          armor: 12,
-          kills: 1,
+          hp: failedOpCount > 0 ? 600 : 480,
+          maxHp: 600,
+          armor: 36,
+          kills: failedOpCount,
         ),
-      );
-      intelEntities.add(ent);
-      resources.add(ent);
+      ));
     }
 
-    // WRITE/EDIT Construction Sites (Central / East frontline)
-    final buildSites = <RtsEntity>[];
-    final writeCount = math.max(1, math.min(5, writeOps.length));
-    for (var i = 0; i < writeCount; i++) {
-      final op = i < writeOps.length ? writeOps[i] : null;
-      final p = pickClearSpot(760, 1340, 420, 740, 110);
-      final progress = op == null ? 1.0 : (op.active ? 0.45 : 0.92);
-      final maxHp = 450.0 + (op?.additions ?? 0) * 3.0;
-      final ent = RtsEntity(
-        id: 'res:site-$i',
-        category: RtsEntityCategory.resource,
-        faction: RtsFaction.objective,
-        resourceKind: RtsResourceKind.constructionSite,
-        label: op?.label ?? '前线工地',
-        subtitle: op != null ? '+${op.additions}/-${op.deletions}' : '施工整备',
-        detail: op?.command ?? '工程师抢修与代码写入目标。',
-        x: p.dx,
-        y: p.dy,
-        radius: 26,
-        teamColor: const Color(0xFFFB923C),
-        active: op?.active ?? army.isFighting,
-        opRef: op,
-        showLabel: i < 3 || (op?.active ?? false),
-        labelPriority: (op?.active ?? false) ? 62 : 40,
+    // ---- 6. Place STRICTLY UNIQUE Mobile Units (1 per semantic operation!) ----
+    final sortedOps = mergedOps.values.toList()
+      ..sort((a, b) => a.firstOrder.compareTo(b.firstOrder));
+    var mergedDuplicateCount = 0;
+
+    for (var i = 0; i < sortedOps.length && i < 20; i++) {
+      final op = sortedOps[i];
+      if (op.count > 1) mergedDuplicateCount += (op.count - 1);
+
+      // Semantically match unit class to the RIGHT target type!
+      // - Combat/Test/Error units -> Red Hostile Target (NEVER our own code files!)
+      // - Engineers / Edit units -> Construction Site (welding, NOT shooting!)
+      // - Recon Drones -> Intel Beacons (blue scan pings, NOT shooting!)
+      // - Harvesters -> Ore/Gem Mines (gathering, NOT shooting!)
+      String? targetId;
+      final kind = op.sem.unitKind;
+      final isEditOp = op.sem.preferResourceKind == RtsResourceKind.constructionSite ||
+          kind == RtsUnitKind.engineer;
+      final isReconOp = kind == RtsUnitKind.drone;
+      final isHarvestOp = kind == RtsUnitKind.harvester;
+
+      if (isEditOp) {
+        targetId = (op.primaryTargetPath != null ? artEntityIdByKey[op.primaryTargetPath!] : null) ??
+            resources
+                .where((r) =>
+                    r.resourceKind == RtsResourceKind.constructionSite ||
+                    r.resourceKind == RtsResourceKind.gemFinal)
+                .map((r) => r.id)
+                .firstOrNull;
+      } else if (isReconOp) {
+        targetId = (op.primaryTargetPath != null ? artEntityIdByKey[op.primaryTargetPath!] : null) ??
+            resources
+                .where((r) => r.resourceKind == RtsResourceKind.intelBeacon)
+                .map((r) => r.id)
+                .firstOrNull;
+      } else if (isHarvestOp) {
+        targetId = resources
+                .where((r) =>
+                    r.resourceKind == RtsResourceKind.gemFinal ||
+                    r.resourceKind == RtsResourceKind.oreIntermediate)
+                .map((r) => r.id)
+                .firstOrNull;
+      } else {
+        targetId = hostileTargetId ??
+            resources
+                .where((r) => r.resourceKind == RtsResourceKind.hostileTarget)
+                .map((r) => r.id)
+                .firstOrNull;
+      }
+
+      final targetEnt = targetId != null
+          ? resources.where((r) => r.id == targetId).firstOrNull
+          : null;
+
+      // Park calmly in crisp tactical positions when completed/ceasefire;
+      // engage near target when actively running!
+      final Offset pos;
+      if (op.anyRunning && targetEnt != null) {
+        final ang = (i * 1.15) % (math.pi * 2);
+        pos = Offset(
+          (targetEnt.x + math.cos(ang) * 78).clamp(660, 1650),
+          (targetEnt.y + math.sin(ang) * 62).clamp(180, 1020),
+        );
+      } else {
+        // Neat staging formation outside the War Factory / Helipad / Barracks!
+        final col = i % 5;
+        final row = i ~/ 5;
+        pos = Offset(
+          685.0 + col * 68.0 + (row.isOdd ? 18 : 0),
+          455.0 + row * 78.0,
+        );
+      }
+
+      final activeOrder = switch (kind) {
+        RtsUnitKind.harvester => RtsOrderKind.harvest,
+        RtsUnitKind.engineer => RtsOrderKind.repair,
+        RtsUnitKind.drone => RtsOrderKind.recon,
+        RtsUnitKind.chopper => RtsOrderKind.patrol,
+        RtsUnitKind.infantry => RtsOrderKind.guard,
+        _ => isEditOp
+            ? RtsOrderKind.repair
+            : (targetEnt?.resourceKind == RtsResourceKind.hostileTarget
+                ? RtsOrderKind.attack
+                : RtsOrderKind.guard),
+      };
+
+      final baseHp = switch (op.sem.unitKind) {
+        RtsUnitKind.apocalypse || RtsUnitKind.mcv => 520.0,
+        RtsUnitKind.tank || RtsUnitKind.harvester => 320.0,
+        RtsUnitKind.artillery || RtsUnitKind.chopper => 240.0,
+        _ => 150.0,
+      };
+      final maxHp = baseHp + (op.count - 1) * 55.0 + op.additions * 1.2;
+      final hp = op.lastFailed ? maxHp * 0.62 : maxHp;
+      final rank = op.count >= 6
+          ? 3
+          : op.count >= 3
+              ? 2
+              : op.count >= 2
+                  ? 1
+                  : 0;
+
+      units.add(RtsEntity(
+        id: op.id,
+        canonicalKey: op.sem.canonicalKey,
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: op.sem.unitKind,
+        label: op.count > 1 ? '${op.sem.label} ×${op.count}' : op.sem.label,
+        subtitle: '${op.sem.roleDesc}${op.anyRunning ? ' · 执行中' : ' · 已驻防'}',
+        detail: '最新指令：${op.rawCommand}\n累计执行：${op.count} 次${op.failCount > 0 ? '（失败 ${op.failCount} 次）' : ''}\n${op.detail.length > 180 ? op.detail.substring(0, 180) : op.detail}',
+        x: pos.dx,
+        y: pos.dy,
+        heading: targetEnt != null ? math.atan2(targetEnt.y - pos.dy, targetEnt.x - pos.dx) : 0,
+        turretAngle: targetEnt != null ? math.atan2(targetEnt.y - pos.dy, targetEnt.x - pos.dx) : 0,
+        radius: op.sem.unitKind == RtsUnitKind.apocalypse ? 18 : 15,
+        teamColor: op.lastFailed ? const Color(0xFFEF4444) : army.hostColor,
+        homeEntityId: op.sem.unitKind.isAir
+            ? 'bld:helipad'
+            : (op.sem.unitKind == RtsUnitKind.harvester ? 'bld:refinery' : 'bld:factory'),
+        targetEntityId: targetId,
+        order: op.anyRunning ? activeOrder : RtsOrderKind.idle,
+        defaultOrder: activeOrder,
+        patrolCenterX: pos.dx,
+        patrolCenterY: pos.dy,
+        patrolRadius: 68,
+        isLiveActive: op.anyRunning,
+        isCompleted: !op.anyRunning,
+        isFailed: op.lastFailed,
+        stackCount: op.count,
+        spawnOrder: op.firstOrder,
+        showLabel: op.anyRunning || op.count >= 2 || op.lastFailed || i < 6,
+        labelPriority: op.anyRunning ? 96 : (op.lastFailed ? 84 : 50),
+        seed: stableHash32(op.sem.canonicalKey),
         stats: RtsStats(
-          hp: maxHp * progress,
+          hp: hp,
           maxHp: maxHp,
-          armor: 24,
-          buildProgress: progress,
-          additions: op?.additions ?? 0,
-          deletions: op?.deletions ?? 0,
+          armor: 14 + rank * 8,
+          attack: op.sem.unitKind == RtsUnitKind.harvester ? 0 : 28 + rank * 14,
+          range: op.sem.unitKind == RtsUnitKind.artillery ? 280 : (op.sem.unitKind.isAir ? 165 : 145),
+          speed: op.sem.unitKind.isAir ? 112 : 64,
+          ammo: 40 + op.count * 10,
+          maxAmmo: 40 + op.count * 10,
+          cargo: op.sem.unitKind == RtsUnitKind.harvester ? 120 : 0,
+          maxCargo: op.sem.unitKind == RtsUnitKind.harvester ? 160 : 0,
+          rank: rank,
+          kills: op.count,
+          additions: op.additions,
+          deletions: op.deletions,
+          fireRate: op.sem.unitKind == RtsUnitKind.artillery ? 2.4 : 1.35,
         ),
-      );
-      buildSites.add(ent);
-      resources.add(ent);
+      ));
     }
 
-    // ---- 4. Spawn Real Independent Mobile RTS Units! ----
-    // 2-3 Harvesters actively cycling between Ore/Gem fields & Refinery
-    final harvesterCount = (1 + (interArtifacts.length + finalArtifacts.length) ~/ 4).clamp(2, 4);
-    for (var i = 0; i < harvesterCount; i++) {
-      final target = i.isEven
-          ? oreEntities[i % oreEntities.length]
-          : gemEntities[i % gemEntities.length];
-      final sx = 540.0 + (i % 2) * 34;
-      final sy = 530.0 + i * 38;
+    // If a conversation has zero snapshot items yet, put its single unique MCV lead unit!
+    if (units.isEmpty) {
       units.add(RtsEntity(
-        id: 'unit:harv-$i',
+        id: 'unit:lead-mcv',
+        canonicalKey: 'legion:${army.key}',
         category: RtsEntityCategory.unit,
         faction: RtsFaction.allied,
-        unitKind: RtsUnitKind.harvester,
-        label: '采矿车 #${i + 1}',
-        subtitle: target.isFinal ? '采集交付金矿' : '开采中间产物',
-        detail: '自动往返矿石精炼厂与野外矿脉，实时采掘并结算产值。',
-        x: sx,
-        y: sy,
-        radius: 17,
+        unitKind: RtsUnitKind.fromUnitClass(army.unitClass),
+        label: army.title,
+        subtitle: '${army.unitClass.className} · ${liveState.label}',
+        detail: '当前对话暂无可解析的操作明细，点击进入对话或等待同步。',
+        x: 690,
+        y: 625,
+        radius: 18,
         teamColor: army.hostColor,
-        homeEntityId: refineryId,
-        targetEntityId: target.id,
-        order: RtsOrderKind.harvest,
-        active: true,
-        seed: i * 17 + 3,
+        homeEntityId: 'bld:hq',
+        order: liveState == RtsLiveState.fighting ? RtsOrderKind.patrol : RtsOrderKind.idle,
+        defaultOrder: RtsOrderKind.patrol,
+        isLiveActive: liveState == RtsLiveState.fighting,
+        isCompleted: liveState == RtsLiveState.ceasefire,
+        spawnOrder: 0,
+        armyRef: army,
+        showLabel: true,
+        labelPriority: 90,
         stats: RtsStats(
-          hp: 340,
-          maxHp: 340,
-          armor: 28,
-          speed: 58,
-          cargo: rng.range(10, 60),
-          maxCargo: 160,
-          kills: 0,
+          hp: 400 + army.powerLevel * 80.0,
+          maxHp: 400 + army.powerLevel * 80.0,
+          armor: 32,
+          attack: 48,
+          range: 180,
+          speed: 62,
+          rank: (army.powerLevel - 1).clamp(0, 3),
+          kills: army.cachedTools,
         ),
       ));
     }
 
-    // MCV Lead Vehicle representing the conversation's main Harness
-    units.add(RtsEntity(
-      id: 'unit:mcv-lead',
-      category: RtsEntityCategory.unit,
-      faction: RtsFaction.allied,
-      unitKind: army.unitClass == UnitClass.commandVec
-          ? RtsUnitKind.mcv
-          : RtsUnitKind.apocalypse,
-      label: army.unitClass == UnitClass.commandVec ? '机动指挥车' : '旗舰天启重坦',
-      subtitle: '${army.unitClass.harnessLabel} 主战核心',
-      detail: '主导本场对话战役的旗舰单位，随活跃战况向前线推进并护卫基地。',
-      x: 615,
-      y: 635,
-      radius: 20,
-      teamColor: army.hostColor,
-      homeEntityId: hqId,
-      targetEntityId: buildSites.first.id,
-      order: army.isFighting ? RtsOrderKind.attack : RtsOrderKind.patrol,
-      patrolCenterX: 740,
-      patrolCenterY: 620,
-      patrolRadius: 150,
-      active: true,
-      showLabel: false,
-      armyRef: army,
-      seed: 101,
-      stats: RtsStats(
-        hp: 620 + army.powerLevel * 80.0,
-        maxHp: 620 + army.powerLevel * 80.0,
-        armor: 44,
-        attack: 68 + army.powerLevel * 12,
-        range: 205,
-        speed: 44,
-        ammo: 80,
-        maxAmmo: 80,
-        rank: (army.powerLevel - 1).clamp(0, 3),
-        kills: army.cachedTools,
-        fireRate: 1.5,
-      ),
-    ));
-
-    // Tanks & Artillery for CMD / Exec operations
-    final armorCount = (2 + cmdOps.length).clamp(3, 8);
-    for (var i = 0; i < armorCount; i++) {
-      final op = i < cmdOps.length ? cmdOps[i] : null;
-      final isArtillery = i % 3 == 1;
-      final isHeavy = !isArtillery && (op?.active ?? false);
-      final kind = isArtillery
-          ? RtsUnitKind.artillery
-          : (isHeavy ? RtsUnitKind.apocalypse : RtsUnitKind.tank);
-      final target = (buildSites.isNotEmpty && i.isEven)
-          ? buildSites[i % buildSites.length]
-          : gemEntities[i % gemEntities.length];
-      final angle = rng.range(0, math.pi * 2);
-      final sx = 630.0 + math.cos(angle) * 65 + (i % 3) * 32;
-      final sy = 560.0 + math.sin(angle) * 90 + (i ~/ 3) * 42;
-      units.add(RtsEntity(
-        id: 'unit:armor-$i',
-        category: RtsEntityCategory.unit,
-        faction: RtsFaction.allied,
-        unitKind: kind,
-        label: op?.label ?? '${kind.label} #${i + 1}',
-        subtitle: op != null ? op.kind.label : '前线机动装甲',
-        detail: op?.command ?? '负责前线火力压制与命令行执行。',
-        x: sx.clamp(220, 1500),
-        y: sy.clamp(200, 980),
-        radius: isHeavy ? 18 : 16,
-        teamColor: army.hostColor,
-        homeEntityId: factoryId,
-        targetEntityId: target.id,
-        order: (op?.active ?? army.isFighting)
-            ? RtsOrderKind.attack
-            : RtsOrderKind.patrol,
-        patrolCenterX: target.x - (isArtillery ? 170 : 90),
-        patrolCenterY: target.y,
-        patrolRadius: isArtillery ? 110 : 140,
-        active: op?.active ?? army.isFighting,
-        opRef: op,
-        seed: 200 + i * 19,
-        stats: RtsStats(
-          hp: isArtillery ? 220 : (isHeavy ? 460 : 310),
-          maxHp: isArtillery ? 220 : (isHeavy ? 460 : 310),
-          armor: isArtillery ? 12 : (isHeavy ? 38 : 26),
-          attack: isArtillery ? 78 : (isHeavy ? 56 : 42),
-          range: isArtillery ? 305 : (isHeavy ? 185 : 165),
-          speed: isArtillery ? 46 : (isHeavy ? 48 : 66),
-          ammo: isArtillery ? 24 : 60,
-          maxAmmo: isArtillery ? 24 : 60,
-          fireRate: isArtillery ? 2.6 : 1.35,
-          rank: (op?.active ?? false) ? 2 : (i % 2),
-          kills: op == null ? i : 1,
-        ),
-      ));
-    }
-
-    // Engineers rushing to WRITE/EDIT Construction Sites
-    final engCount = buildSites.length.clamp(2, 4);
-    for (var i = 0; i < engCount; i++) {
-      final site = buildSites[i % buildSites.length];
-      units.add(RtsEntity(
-        id: 'unit:eng-$i',
-        category: RtsEntityCategory.unit,
-        faction: RtsFaction.allied,
-        unitKind: RtsUnitKind.engineer,
-        label: '战地工程师 #${i + 1}',
-        subtitle: '施工 ${site.label}',
-        detail: '前往代码修改/写入目标点，进行抢修与建造焊接。',
-        x: 340.0 + i * 28,
-        y: 710.0 + (i % 2) * 28,
-        radius: 12,
-        teamColor: const Color(0xFFFDE047),
-        homeEntityId: barracksId,
-        targetEntityId: site.id,
-        order: RtsOrderKind.repair,
-        active: site.active || army.isFighting,
-        seed: 300 + i * 11,
-        stats: RtsStats(
-          hp: 130,
-          maxHp: 130,
-          armor: 8,
-          attack: 18, // repair rate
-          range: 46,
-          speed: 74,
-          kills: 1,
-        ),
-      ));
-    }
-
-    // Recon Drones & Attack Choppers scanning READ Intel Beacons
-    final airCount = (2 + readOps.length).clamp(3, 6);
-    for (var i = 0; i < airCount; i++) {
-      final isChopper = i.isEven;
-      final beacon = intelEntities[i % intelEntities.length];
-      units.add(RtsEntity(
-        id: 'unit:air-$i',
-        category: RtsEntityCategory.unit,
-        faction: RtsFaction.allied,
-        unitKind: isChopper ? RtsUnitKind.chopper : RtsUnitKind.drone,
-        label: isChopper ? '武装直升机 #${i ~/ 2 + 1}' : '侦察无人机 #${i ~/ 2 + 1}',
-        subtitle: '扫描 ${beacon.label}',
-        detail: isChopper
-            ? '低空武装巡逻与前线火力支援。'
-            : '绕飞情报信标，发射蓝光侦察扫描弧。',
-        x: 380.0 + i * 35,
-        y: 770.0 - i * 40,
-        radius: 15,
-        teamColor: isChopper ? const Color(0xFF22D3EE) : const Color(0xFF34D399),
-        homeEntityId: helipadId,
-        targetEntityId: beacon.id,
-        order: isChopper ? RtsOrderKind.patrol : RtsOrderKind.recon,
-        patrolCenterX: beacon.x,
-        patrolCenterY: beacon.y,
-        patrolRadius: isChopper ? 130 : 88,
-        active: true,
-        seed: 400 + i * 23,
-        stats: RtsStats(
-          hp: isChopper ? 240 : 120,
-          maxHp: isChopper ? 240 : 120,
-          armor: isChopper ? 14 : 6,
-          attack: isChopper ? 38 : 10,
-          range: isChopper ? 180 : 130,
-          speed: isChopper ? 105 : 128,
-          ammo: isChopper ? 60 : 99,
-          maxAmmo: isChopper ? 60 : 99,
-          fireRate: isChopper ? 0.95 : 1.7,
-        ),
-      ));
-    }
-
-    // Loose Infantry Squad ("一堆小人") marching between base & front
-    final infantryCount = (6 + army.satellites.length * 2).clamp(6, 12);
-    for (var i = 0; i < infantryCount; i++) {
-      final anchor = i < infantryCount ~/ 2
-          ? Offset(680.0 + (i % 4) * 44, 520.0 + (i % 3) * 62)
-          : Offset(940.0 + (i % 4) * 46, 560.0 + (i % 3) * 58);
-      final target = i % 2 == 0
-          ? buildSites[i % buildSites.length]
-          : oreEntities[i % oreEntities.length];
-      units.add(RtsEntity(
-        id: 'unit:inf-$i',
-        category: RtsEntityCategory.unit,
-        faction: RtsFaction.allied,
-        unitKind: RtsUnitKind.infantry,
-        label: '突击步兵 #${i + 1}',
-        subtitle: '步兵作战小队',
-        detail: '协同坦克、火炮推进前线并执行警戒搜索。',
-        x: anchor.dx,
-        y: anchor.dy,
-        radius: 9,
-        teamColor: army.hostColor,
-        homeEntityId: barracksId,
-        targetEntityId: target.id,
-        order: army.isFighting ? RtsOrderKind.attack : RtsOrderKind.patrol,
-        patrolCenterX: anchor.dx + rng.range(-30, 50),
-        patrolCenterY: anchor.dy + rng.range(-30, 30),
-        patrolRadius: 95,
-        active: army.isFighting || i < 4,
-        squadSize: 2,
-        seed: 500 + i * 7,
-        stats: RtsStats(
-          hp: 95,
-          maxHp: 95,
-          armor: 5,
-          attack: 14,
-          range: 115,
-          speed: 52,
-          ammo: 90,
-          maxAmmo: 90,
-          fireRate: 0.78,
-        ),
-      ));
-    }
-
-    // ---- 5. Organic Pine Groves Around Map Edges & Ridges ----
-    for (var i = 0; i < 68; i++) {
-      final p = pickClearSpot(55, 1745, 65, 1140, 42);
-      if ((p - const Offset(510, 650)).distance < 210) continue;
+    // Organic pine groves around edges
+    for (var i = 0; i < 62; i++) {
+      final p = pickSpot(55, 1745, 65, 1140, 42);
+      if ((p - const Offset(520, 650)).distance < 210) continue;
       trees.add(RtsTreeProp(
         x: p.dx,
         y: p.dy,
@@ -878,17 +1275,18 @@ class RtsBuilder {
       ));
     }
 
-    final totalCredits = 1200 +
-        sum.intermediateCount * 120 +
+    final totalCredits = 1000 +
+        sum.intermediateCount * 100 +
         sum.finalCount * 350 +
-        army.cachedDiffAdd * 3;
+        totalAdd * 4;
 
     return RtsWorld(
       isSkirmish: true,
       title: army.title,
       bounds: bounds,
-      terrainSignature: Object.hash(army.key, arena.allOps.length, arena.allArtifacts.length),
+      terrainSignature: Object.hash(army.key, mergedOps.length, mergedArtifacts.length),
       biome: BiomeType.oliveBase,
+      liveState: liveState,
       buildings: buildings,
       units: units,
       resources: resources,
@@ -901,18 +1299,20 @@ class RtsBuilder {
       powerProduced: powerProduced,
       powerUsed: powerUsed,
       credits: totalCredits,
+      replayTimeline: replayTimeline,
       focusArmy: army,
       arenaSnapshot: arena,
+      mergedOpCount: mergedDuplicateCount,
       totalProjectCount: 1,
       totalLegionCount: 1,
+      activeRunningCount: liveRunningCount,
+      failedCount: failedOpCount,
     );
   }
 
-  /// Build an open continental **Red Alert Global Theater** map from a compiled
-  /// [BattleWorldSnapshot] (strictly preserving T3 ↔ Codex deduplication!).
-  /// Every project = a real Red Alert base complex; every conversation = an
-  /// independent mobile multi-unit battalion ("一堆小人") patrolling, skirmishing,
-  /// and harvesting ore across open terrain.
+  /// Build the **Global Unified Red Alert Theater** where EVERY project is a
+  /// unique base complex and EVERY canonical conversation is STRICTLY ONE unique
+  /// unit (no duplicate cloned escort units!).
   static RtsWorld buildTheater(BattleWorldSnapshot snapshot) {
     final rng = _RtsRng(snapshot.terrainSignature ^ 0x2468ace);
     final buildings = <RtsEntity>[];
@@ -929,47 +1329,36 @@ class RtsBuilder {
     var powerProduced = 0;
     var powerUsed = 0;
     var totalCredits = 0;
+    var liveFightingCount = 0;
+    var waitingCount = 0;
 
-    // 1. Project Base Complexes (organic open-map Red Alert pads, NOT cramped boxes!)
     final hqByTownId = <String, String>{};
-    final refByTownId = <String, String>{};
 
-    // Group towns per island to connect them with curving dirt roads.
     for (final island in snapshot.islands) {
       final islandTowns = snapshot.towns
           .where((t) => t.islandId == island.id)
           .toList()
         ..sort((a, b) => b.armyCount.compareTo(a.armyCount));
 
-      // Place a couple of natural lakes near island corners
       waterBodies.add(RtsWaterBody(
-        center: Offset(
-          island.bounds.left + 95,
-          island.bounds.bottom - 95,
-        ),
+        center: Offset(island.bounds.left + 95, island.bounds.bottom - 95),
         rx: 110,
         ry: 64,
         rotation: -0.2,
       ));
       ridges.add(RtsRidge(
-        rect: Rect.fromLTWH(
-          island.bounds.right - 210,
-          island.bounds.top + 60,
-          160,
-          62,
-        ),
+        rect: Rect.fromLTWH(island.bounds.right - 210, island.bounds.top + 60, 160, 62),
         seed: stableHash32(island.id),
       ));
 
-      // Connect top towns with curving dirt highways
       for (var i = 0; i + 1 < islandTowns.length && i < 16; i++) {
         final a = Offset(islandTowns[i].x, islandTowns[i].y);
         final b = Offset(islandTowns[i + 1].x, islandTowns[i + 1].y);
         final mid = Offset(
-          (a.dx + b.dx) * 0.5 + rng.range(-45, 45),
-          (a.dy + b.dy) * 0.5 + rng.range(-45, 45),
+          (a.dx + b.dx) * 0.5 + rng.range(-40, 40),
+          (a.dy + b.dy) * 0.5 + rng.range(-40, 40),
         );
-        roads.add(RtsRoad(points: [a, mid, b], width: 24));
+        roads.add(RtsRoad(points: [a, mid, b], width: 22));
       }
 
       for (final town in islandTowns) {
@@ -978,39 +1367,33 @@ class RtsBuilder {
         final padH = math.min(town.bayRect.height * 0.84, isMajor ? 210.0 : 145.0);
         final cx = town.bayRect.center.dx;
         final cy = town.bayRect.center.dy;
-        final padRect = Rect.fromCenter(
-          center: Offset(cx, cy),
-          width: padW,
-          height: padH,
-        );
-
         basePads.add(RtsBasePad(
-          rect: padRect,
+          rect: Rect.fromCenter(center: Offset(cx, cy), width: padW, height: padH),
           accent: town.accent,
           biome: town.biome,
           label: town.label,
           online: island.online,
+          drawPerimeterWalls: isMajor,
         ));
 
         final hqId = 'hq:${town.id}';
-        final refId = 'ref:${town.id}';
         hqByTownId[town.id] = hqId;
-        refByTownId[town.id] = refId;
-
         final maxHp = 1000.0 + town.armyCount * 45.0;
         buildings.add(RtsEntity(
           id: hqId,
+          canonicalKey: 'base:${town.id}',
           category: RtsEntityCategory.building,
           faction: RtsFaction.allied,
           buildingKind: RtsBuildingKind.hqYard,
           label: town.label,
-          subtitle: '集团军基地 · ${town.armyCount} 个下级军团',
+          subtitle: '集团军基地 · ${town.armyCount} 个唯一对话',
           detail: '项目集团军：${town.label}\n活跃激战 ${town.activeCount} · 未读 ${town.unreadCount}',
-          x: cx - 24,
-          y: cy - 8,
+          x: cx - 18,
+          y: cy - 6,
           radius: 34,
           teamColor: town.accent,
-          active: town.activeCount > 0,
+          isLiveActive: town.activeCount > 0,
+          isCompleted: town.activeCount == 0,
           pinned: town.pinned,
           showLabel: true,
           labelPriority: town.activeCount > 0 ? 96 : (town.armyCount >= 5 ? 78 : 52),
@@ -1031,112 +1414,25 @@ class RtsBuilder {
 
         if (isMajor) {
           buildings.add(RtsEntity(
-            id: refId,
-            category: RtsEntityCategory.building,
-            faction: RtsFaction.allied,
-            buildingKind: RtsBuildingKind.refinery,
-            label: '${town.label} 精炼厂',
-            subtitle: '补给与产物精炼',
-            x: cx + padW * 0.28,
-            y: cy - padH * 0.22,
-            radius: 26,
-            teamColor: town.accent,
-            active: town.activeCount > 0,
-            townRef: town,
-            stats: RtsStats(
-              hp: 640,
-              maxHp: 640,
-              armor: 30,
-              powerDelta: -20,
-              cargo: town.armyCount * 35.0,
-              maxCargo: math.max(300.0, town.armyCount * 50.0),
-              kills: town.armyCount,
-            ),
-          ));
-          buildings.add(RtsEntity(
             id: 'rad:${town.id}',
+            canonicalKey: 'rad:${town.id}',
             category: RtsEntityCategory.building,
             faction: RtsFaction.allied,
             buildingKind: RtsBuildingKind.radarDome,
             label: '${town.label} 雷达',
-            subtitle: '战区情报扫描',
-            x: cx - padW * 0.30,
-            y: cy - padH * 0.26,
-            radius: 22,
+            subtitle: '战区态势监控',
+            x: cx - padW * 0.28,
+            y: cy - padH * 0.24,
+            radius: 21,
             teamColor: town.accent,
-            active: town.activeCount > 0 || island.online,
+            isLiveActive: town.activeCount > 0,
+            isCompleted: true,
             townRef: town,
-            stats: RtsStats(
-              hp: 420,
-              maxHp: 420,
-              armor: 18,
-              range: 260,
-              powerDelta: -15,
-              kills: town.activeCount,
-            ),
-          ));
-
-          // Nearby ore field for this major base's harvester!
-          final orePos = Offset(
-            cx + padW * 0.56 + rng.range(12, 46),
-            cy + rng.range(-36, 48),
-          );
-          final oreId = 'ore:${town.id}';
-          orePatches.add(RtsOrePatch(
-            center: orePos,
-            radius: 44,
-            isGem: town.pinned || town.activeCount > 0,
-            seed: stableHash32(oreId),
-          ));
-          resources.add(RtsEntity(
-            id: oreId,
-            category: RtsEntityCategory.resource,
-            faction: town.pinned ? RtsFaction.objective : RtsFaction.neutral,
-            resourceKind: town.pinned
-                ? RtsResourceKind.gemFinal
-                : RtsResourceKind.oreIntermediate,
-            label: '${town.label} 矿脉',
-            subtitle: '战区资源储备',
-            x: orePos.dx,
-            y: orePos.dy,
-            radius: 20,
-            teamColor: town.pinned
-                ? const Color(0xFF34D399)
-                : const Color(0xFFFBBF24),
-            isFinal: town.pinned,
-            stats: RtsStats(hp: 600, maxHp: 600, cargo: 600, maxCargo: 600),
-          ));
-
-          // Spawn a roving harvester between this ore field and the refinery
-          units.add(RtsEntity(
-            id: 'harv:${town.id}',
-            category: RtsEntityCategory.unit,
-            faction: RtsFaction.allied,
-            unitKind: RtsUnitKind.harvester,
-            label: '${town.label} 采矿车',
-            subtitle: '自动往返采掘',
-            x: (cx + orePos.dx) * 0.5,
-            y: (cy + orePos.dy) * 0.5,
-            radius: 15,
-            teamColor: town.accent,
-            homeEntityId: refId,
-            targetEntityId: oreId,
-            order: RtsOrderKind.harvest,
-            active: town.activeCount > 0,
-            townRef: town,
-            stats: RtsStats(
-              hp: 320,
-              maxHp: 320,
-              armor: 26,
-              speed: 52,
-              cargo: 40,
-              maxCargo: 160,
-            ),
+            stats: RtsStats(hp: 420, maxHp: 420, armor: 18, range: 240, powerDelta: -15),
           ));
         }
       }
 
-      // Perimeter trees around island outskirts
       for (var i = 0; i < 16; i++) {
         final onEdge = i % 4;
         final tx = onEdge == 0
@@ -1149,124 +1445,78 @@ class RtsBuilder {
             : (onEdge == 3
                 ? island.bounds.bottom - rng.range(18, 65)
                 : rng.range(island.bounds.top + 40, island.bounds.bottom - 40));
-        trees.add(RtsTreeProp(
-          x: tx,
-          y: ty,
-          scale: rng.range(0.85, 1.35),
-          seed: i + stableHash32(island.id),
-        ));
+        trees.add(RtsTreeProp(x: tx, y: ty, scale: rng.range(0.85, 1.35), seed: i));
       }
     }
 
-    // 2. Every Conversation Sub-Legion -> Independent Mobile Multi-Unit Battalion ("一堆小人")
-    final maxFullEscorts = snapshot.armies.length > 180 ? 120 : snapshot.armies.length;
-    for (var i = 0; i < snapshot.armies.length; i++) {
-      final army = snapshot.armies[i];
-      final hqId = hqByTownId[army.townId];
+    // STRICTLY 1 UNIQUE ENTITY per canonical conversation (ZERO cloned escorts!)
+    for (final army in snapshot.armies) {
+      final isLive = army.stance == ArmyStance.fighting;
+      final isWait = army.hasPendingPrompt || army.stance == ArmyStance.waiting;
+      if (isLive) liveFightingCount++;
+      if (isWait) waitingCount++;
+
       final baseKind = RtsUnitKind.fromUnitClass(army.unitClass);
       final leadKind = army.powerLevel >= 4 && baseKind == RtsUnitKind.tank
           ? RtsUnitKind.apocalypse
           : baseKind;
-      final isHot = army.isActiveVisual || army.unread || army.pinned;
-      final spawnEscorts = i < maxFullEscorts || isHot;
-      final squadCount = army.isFighting
-          ? (3 + army.satellites.length).clamp(3, 6)
-          : (army.pinned || army.unread ? 2 : (spawnEscorts ? 2 : 1));
 
       final leadHp = 220.0 + army.powerLevel * 85.0 + army.cachedTurns * 8.0;
       final leadAtk = 28 + army.powerLevel * 12 + army.cachedTools ~/ 3;
-      final patrolR = army.isFighting ? 115.0 : (army.isReserve ? 48.0 : 76.0);
 
       units.add(RtsEntity(
         id: 'army:${army.key}',
+        canonicalKey: 'legion:${army.key}',
         category: RtsEntityCategory.unit,
         faction: RtsFaction.allied,
         unitKind: leadKind,
         label: army.title,
         subtitle: '${army.projectLabel} · ${army.stance.label}',
-        detail: '${army.rawTitle}\n兵种 ${army.unitClass.className} · 战果 ${army.cachedTools} · +${army.cachedDiffAdd}/-${army.cachedDiffDel}',
+        detail: '${army.rawTitle}\n兵种 ${army.unitClass.className} · 绑定子任务 ${army.satellites.length}\n战果 ${army.cachedTools} · +${army.cachedDiffAdd}/-${army.cachedDiffDel}',
         x: army.x,
         y: army.y,
-        radius: isHot ? 16 : 13,
+        radius: isLive || isWait ? 16 : 13,
         teamColor: army.hostColor,
-        homeEntityId: hqId,
-        order: army.isFighting
-            ? RtsOrderKind.attack
-            : (army.hasPendingPrompt ? RtsOrderKind.guard : RtsOrderKind.patrol),
+        homeEntityId: hqByTownId[army.townId],
+        order: isLive
+            ? RtsOrderKind.patrol
+            : (isWait ? RtsOrderKind.guard : RtsOrderKind.idle),
+        defaultOrder: isLive ? RtsOrderKind.patrol : RtsOrderKind.idle,
         patrolCenterX: army.x,
         patrolCenterY: army.y,
-        patrolRadius: patrolR,
-        active: army.isActiveVisual,
+        patrolRadius: isLive ? 82 : 36,
+        isLiveActive: isLive,
+        isCompleted: !isLive && !isWait,
+        isFailed: army.stance == ArmyStance.offline,
         pinned: army.pinned,
         unread: army.unread,
-        hasPendingPrompt: army.hasPendingPrompt,
-        showLabel: army.isActiveVisual || army.pinned || army.unread || army.powerLevel >= 3,
-        labelPriority: army.isFighting
-            ? 92
-            : (army.hasPendingPrompt ? 88 : (army.unread ? 76 : (army.pinned ? 68 : 28))),
+        hasPendingPrompt: isWait,
+        showLabel: isLive || isWait || army.pinned || army.unread || army.powerLevel >= 3,
+        labelPriority: isLive ? 94 : (isWait ? 88 : (army.unread ? 76 : (army.pinned ? 68 : 28))),
         armyRef: army,
-        squadSize: squadCount,
+        // Visual richness of wrapped T3/Codex children without cloning entity identities!
+        squadSize: (1 + army.satellites.length).clamp(1, 5),
         seed: army.seed,
         stats: RtsStats(
           hp: leadHp,
           maxHp: leadHp,
           armor: 16 + army.powerLevel * 6,
           attack: leadAtk,
-          range: leadKind == RtsUnitKind.chopper || leadKind == RtsUnitKind.drone ? 155 : 135,
-          speed: leadKind.isAir ? 78 : (army.isFighting ? 56 : 36),
+          range: leadKind.isAir ? 155 : 135,
+          speed: leadKind.isAir ? 78 : 52,
           ammo: 60,
           maxAmmo: 60,
           rank: (army.powerLevel - 1).clamp(0, 3),
           kills: army.cachedTools + army.cachedTurns,
           additions: army.cachedDiffAdd,
           deletions: army.cachedDiffDel,
-          fireRate: army.isFighting ? 1.15 : 2.1,
         ),
       ));
-
-      // Add real satellite escort units for active/pinned/T3-wrapped sub-legions!
-      if (isHot && (army.satellites.isNotEmpty || army.isFighting)) {
-        final escorts = army.satellites.isNotEmpty
-            ? army.satellites.take(3).toList()
-            : null;
-        final extraN = escorts != null ? escorts.length : (army.isFighting ? 2 : 0);
-        for (var e = 0; e < extraN; e++) {
-          final ang = (e / math.max(1, extraN)) * math.pi * 2;
-          final ek = escorts != null
-              ? RtsUnitKind.fromUnitClass(escorts[e].unitClass)
-              : RtsUnitKind.infantry;
-          units.add(RtsEntity(
-            id: 'escort:${army.key}:$e',
-            category: RtsEntityCategory.unit,
-            faction: RtsFaction.allied,
-            unitKind: ek,
-            label: escorts != null ? escorts[e].label : '${army.title} 步兵班',
-            subtitle: '隶属 ${army.title}',
-            x: army.x + math.cos(ang) * 28,
-            y: army.y + math.sin(ang) * 28,
-            radius: ek == RtsUnitKind.infantry ? 9 : 12,
-            teamColor: army.hostColor,
-            homeEntityId: 'army:${army.key}',
-            order: RtsOrderKind.patrol,
-            patrolCenterX: army.x,
-            patrolCenterY: army.y,
-            patrolRadius: 56,
-            active: army.isActiveVisual,
-            armyRef: army,
-            seed: army.seed + e * 31,
-            stats: RtsStats(
-              hp: ek == RtsUnitKind.infantry ? 90 : 180,
-              maxHp: ek == RtsUnitKind.infantry ? 90 : 180,
-              armor: 10,
-              attack: 16,
-              range: 110,
-              speed: ek.isAir ? 92 : 62,
-              fireRate: 1.3,
-            ),
-          ));
-        }
-      }
     }
+
+    final liveState = liveFightingCount > 0
+        ? RtsLiveState.fighting
+        : (waitingCount > 0 ? RtsLiveState.waiting : RtsLiveState.ceasefire);
 
     return RtsWorld(
       isSkirmish: false,
@@ -1274,6 +1524,7 @@ class RtsBuilder {
       bounds: bounds,
       terrainSignature: snapshot.terrainSignature,
       biome: BiomeType.oliveBase,
+      liveState: liveState,
       buildings: buildings,
       units: units,
       resources: resources,
@@ -1289,6 +1540,7 @@ class RtsBuilder {
       deduplicatedCount: snapshot.stats.deduplicatedCount,
       totalProjectCount: snapshot.stats.towns,
       totalLegionCount: snapshot.stats.armies,
+      activeRunningCount: liveFightingCount,
     );
   }
 }

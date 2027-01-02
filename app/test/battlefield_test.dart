@@ -13,6 +13,7 @@ import 'package:vibe_hub/battlefield/battlefield_settings.dart';
 import 'package:vibe_hub/battlefield/battlefield_simulation.dart';
 import 'package:vibe_hub/battlefield/rts_builder.dart';
 import 'package:vibe_hub/battlefield/rts_models.dart';
+import 'package:vibe_hub/battlefield/rts_persistence.dart';
 import 'package:vibe_hub/battlefield/rts_simulation.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/meta_models.dart';
@@ -629,7 +630,17 @@ void main() {
 
     expect(find.text('红警沙盘'), findsOneWidget);
     expect(find.text('← 返回全局战区'), findsOneWidget);
+    expect(find.text('实时'), findsOneWidget);
+    expect(find.text('回放'), findsOneWidget);
     expect(find.text('战况明细'), findsWidgets);
+
+    // Toggle into Replay mode and verify scrubber bar appears!
+    await tester.tap(find.text('回放'));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('#0 基地展开'), findsOneWidget);
+    expect(find.byType(Slider), findsOneWidget);
+    await tester.tap(find.text('实时'));
+    await tester.pump(const Duration(milliseconds: 120));
 
     await tester.tap(find.text('战况明细').first);
     await tester.pump();
@@ -653,14 +664,14 @@ void main() {
     );
   });
 
-  test('Red Alert RTS builder creates independent entities with numeric stats & simulation moves them', () {
+  test('RTS v2 enforces zero clones, semantic naming, strict ceasefire & replay timeline', () {
     final primarySnap = ThreadSnapshotData(
       threadId: 't3:cmd-1',
       hostId: 'h1',
       title: '主指挥',
       cwd: '/repos/pay',
       projectId: 'p1',
-      status: 'active',
+      status: 'idle',
       more: false,
       before: null,
       items: const [
@@ -673,16 +684,40 @@ void main() {
           status: 'completed',
         ),
         ChatItem(
+          id: 'p1',
+          kind: 'tool',
+          title: 'command_execution',
+          text: 'pwsh',
+          detail: r'$ "C:\Program Files\PowerShell\7\pwsh.exe" -Command "flutter test"',
+          status: 'completed',
+        ),
+        ChatItem(
+          id: 'p2',
+          kind: 'tool',
+          title: 'command_execution',
+          text: 'pwsh',
+          detail: r'$ "C:\Program Files\PowerShell\7\pwsh.exe" -Command "flutter test"',
+          status: 'completed',
+        ),
+        ChatItem(
+          id: 'p3',
+          kind: 'tool',
+          title: 'command_execution',
+          text: 'pwsh',
+          detail: r'$ "C:\Program Files\PowerShell\7\pwsh.exe" -Command "pwsh.exe -Command scripts/build_apk.ps1"',
+          status: 'completed',
+        ),
+        ChatItem(
           id: 'w1',
           kind: 'tool',
           title: 'edit_file',
           text: '写网关',
-          status: 'inProgress',
+          status: 'completed',
           changes: [
             FileDiffEntry(
               path: r'C:\repos\pay\gateway.dart',
               name: 'gateway.dart',
-              additions: 60,
+              additions: 90,
               deletions: 12,
               diff: '',
             ),
@@ -695,6 +730,22 @@ void main() {
             ),
           ],
         ),
+        ChatItem(
+          id: 'w2',
+          kind: 'tool',
+          title: 'edit_file',
+          text: '再改网关',
+          status: 'completed',
+          changes: [
+            FileDiffEntry(
+              path: r'C:\repos\pay\gateway.dart',
+              name: 'gateway.dart',
+              additions: 15,
+              deletions: 4,
+              diff: '',
+            ),
+          ],
+        ),
       ],
     );
 
@@ -703,44 +754,185 @@ void main() {
       layoutMode: BattleLayoutMode.project,
       version: 1,
     );
-    final army = snap.armyByKey('h1::t3:cmd-1')!;
-    final world = RtsBuilder.buildSkirmish(army: army, snapshot: primarySnap);
+    // Construct a genuinely idle/ended army for strict ceasefire verification
+    final baseArmy = snap.armyByKey('h1::t3:cmd-1')!;
+    final idleArmy = BattleArmy(
+      key: baseArmy.key,
+      hostId: baseArmy.hostId,
+      threadId: baseArmy.threadId,
+      townId: baseArmy.townId,
+      islandId: baseArmy.islandId,
+      title: baseArmy.title,
+      rawTitle: baseArmy.rawTitle,
+      x: baseArmy.x,
+      y: baseArmy.y,
+      unitClass: baseArmy.unitClass,
+      stance: ArmyStance.camping,
+      hostColor: baseArmy.hostColor,
+      hostLabel: baseArmy.hostLabel,
+      projectLabel: baseArmy.projectLabel,
+      aiCategory: baseArmy.aiCategory,
+      tags: baseArmy.tags,
+      pinned: baseArmy.pinned,
+      unread: baseArmy.unread,
+      hidden: baseArmy.hidden,
+      archived: baseArmy.archived,
+      hasDraft: baseArmy.hasDraft,
+      hasNote: baseArmy.hasNote,
+      isFavorite: baseArmy.isFavorite,
+      hasPendingPrompt: false,
+      updatedAtMs: baseArmy.updatedAtMs,
+      activeSinceSec: null,
+      recencyScore: baseArmy.recencyScore,
+      powerLevel: baseArmy.powerLevel,
+      cachedTurns: 6,
+      cachedTools: baseArmy.cachedTools,
+      cachedReasonings: baseArmy.cachedReasonings,
+      cachedDiffAdd: baseArmy.cachedDiffAdd,
+      cachedDiffDel: baseArmy.cachedDiffDel,
+      cachedContextPct: baseArmy.cachedContextPct,
+      scheduledCount: baseArmy.scheduledCount,
+      forkParentKey: baseArmy.forkParentKey,
+      satellites: baseArmy.satellites,
+      seed: baseArmy.seed,
+    );
 
+    final world = RtsBuilder.buildSkirmish(army: idleArmy, snapshot: primarySnap);
+
+    // 1. Buildings + BattleLab unlocked on complex diff/turns
     expect(world.buildings.any((b) => b.buildingKind == RtsBuildingKind.hqYard), isTrue);
     expect(world.buildings.any((b) => b.buildingKind == RtsBuildingKind.refinery), isTrue);
     expect(world.buildings.any((b) => b.buildingKind == RtsBuildingKind.warFactory), isTrue);
-    expect(world.units.any((u) => u.unitKind == RtsUnitKind.harvester), isTrue);
-    expect(world.units.any((u) => u.unitKind == RtsUnitKind.infantry), isTrue);
-    expect(world.units.every((u) => u.stats.maxHp > 0 && u.stats.speed > 0), isTrue);
+    expect(world.buildings.any((b) => b.buildingKind == RtsBuildingKind.battleLab), isTrue);
 
-    final harvester = world.units.firstWhere((u) => u.unitKind == RtsUnitKind.harvester);
-    final startPos = harvester.position;
-    final startCredits = world.credits;
-    final sim = RtsSimulation();
-    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+    // 2. STRICT zero-clone uniqueness across ALL entities!
+    final skKeys = world.allEntities.map((e) => e.canonicalKey).toList();
+    expect(skKeys.toSet().length, skKeys.length,
+        reason: 'every skirmish entity must have a unique canonicalKey');
 
-    // Issue explicit move order to a tank
-    final tank = world.units.firstWhere(
-      (u) => u.unitKind == RtsUnitKind.tank || u.unitKind == RtsUnitKind.apocalypse,
+    // 3. Smart semantic naming: NO pwsh.exe clones; repeated flutter test merges ×2!
+    expect(world.units.any((u) => u.label.toLowerCase().contains('pwsh')), isFalse);
+    final testUnit = world.units.firstWhere((u) => u.canonicalKey == 'cmd:run_tests');
+    expect(testUnit.stackCount, 2);
+    expect(testUnit.label, contains('实弹演习测试'));
+    expect(testUnit.label, contains('×2'));
+    // Combat/test units MUST target the Red Hostile Test Bunker, NEVER our own codebase files!
+    final hostile = world.resources.firstWhere(
+      (r) => r.resourceKind == RtsResourceKind.hostileTarget,
     );
-    sim.issueMoveOrder(tank, 950, 720, world.bounds);
-    expect(tank.order, RtsOrderKind.move);
+    expect(testUnit.targetEntityId, hostile.id);
+    // Edit units MUST perform welding/construction (repair), NEVER shoot their own file!
+    final editUnit = world.units.firstWhere((u) => u.canonicalKey == 'edit:gateway.dart');
+    expect(editUnit.defaultOrder, RtsOrderKind.repair);
+    expect(world.units.any((u) => u.canonicalKey == 'cmd:build_apk'), isTrue);
+    expect(world.mergedOpCount, greaterThanOrEqualTo(2));
+    // Healthy normal conversation MUST NOT falsely trigger low power!
+    expect(world.isLowPower, isFalse);
 
-    for (var i = 0; i < 400; i++) {
+    // Duplicate edits to gateway.dart fold into ONE unique resource!
+    final gatewayNodes = world.resources
+        .where((r) => r.label.contains('gateway.dart'))
+        .toList();
+    expect(gatewayNodes.length, 1);
+
+    // 4. STRICT LIVE ceasefire sync: ended/idle conversation fires ZERO fake shots & ZERO drift!
+    expect(world.liveState, RtsLiveState.ceasefire);
+    final sim = RtsSimulation();
+    final playedSfx = <BattleSfxKind>[];
+    sim.onSfx = playedSfx.add;
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+    final initialPositions = {for (final u in world.units) u.id: u.position};
+    for (var i = 0; i < 200; i++) {
       sim.step(rawDt: 0.05, world: world, settings: settings);
     }
+    expect(sim.projectiles, isEmpty);
+    expect(playedSfx, isEmpty);
+    for (final u in world.units) {
+      expect((u.position - initialPositions[u.id]!).distance, lessThan(0.01));
+    }
 
-    // Units genuinely moved across the open terrain map!
-    expect((harvester.position - startPos).distance, greaterThan(40));
-    expect((tank.position - const Offset(950, 720)).distance, lessThan(220));
-    // Economy loop actually yields credits or cargo progress over time
-    expect(world.credits >= startCredits, isTrue);
+    // Active combat demo/firing MUST emit audible SFX!
+    sim.triggerDemoSalvo(testUnit, world, settings);
+    expect(playedSfx, contains(BattleSfxKind.sword));
 
-    // Global Theater also builds independent mobile multi-unit battalions
+    // 5. Explicit player move order moves unit even in ceasefire
+    final tank = world.units.firstWhere((u) => u.canonicalKey == 'cmd:build_apk');
+    sim.issueMoveOrder(tank, 980, 720, world.bounds);
+    for (var i = 0; i < 240; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    expect((tank.position - const Offset(980, 720)).distance, lessThan(60));
+
+    // 6. REPLAY chronological timeline hides future entities & steps forward cleanly
+    expect(world.maxReplayStep, 6);
+    sim.enterReplayMode(world, startStep: 0, autoPlay: false);
+    expect(sim.sessionMode, RtsSessionMode.replay);
+    expect(sim.isEntityVisible(world.entityById('bld:hq')!), isTrue);
+    expect(sim.isEntityVisible(tank), isFalse);
+    sim.seekReplay(world, world.maxReplayStep, settings);
+    expect(sim.isEntityVisible(tank), isTrue);
+
+    // 7. Global Theater: STRICT 1 unique unit per canonical conversation (ZERO cloned escorts!)
     final theater = RtsBuilder.buildTheater(snap);
-    expect(theater.buildings, isNotEmpty);
-    expect(theater.units.length, greaterThanOrEqualTo(snap.armies.length));
+    final thKeys = theater.allEntities.map((e) => e.canonicalKey).toList();
+    expect(thKeys.toSet().length, thKeys.length,
+        reason: 'theater entities must be strictly unique');
+    expect(theater.units.length, snap.armies.length);
     expect(theater.deduplicatedCount, 2);
+  });
+
+  test('RtsPersistence preserves rearranged positions & attributes and auto-arranges cleanly', () async {
+    SharedPreferences.setMockInitialValues({});
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final world1 = RtsBuilder.buildTheater(snap);
+    final store = RtsPersistence();
+    final unit = world1.units.first;
+    unit.x = 777.5;
+    unit.y = 444.2;
+    unit.heading = 1.25;
+    unit.stats.xp = 120;
+    unit.stats.rank = 3;
+    unit.stats.kills = 42;
+    store.saveEntity(world1, 'theater', unit, immediate: true);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    // Reload cleanly with a fresh RtsPersistence + rebuilt world
+    final store2 = RtsPersistence();
+    await store2.loadScope('theater');
+    final world2 = RtsBuilder.buildTheater(snap);
+    final restoredCount = store2.applyToWorld(world2, 'theater');
+    expect(restoredCount, 1);
+    final restoredUnit = world2.units.firstWhere(
+      (u) => u.canonicalKey == unit.canonicalKey,
+    );
+    expect(restoredUnit.x, closeTo(777.5, 0.2));
+    expect(restoredUnit.y, closeTo(444.2, 0.2));
+    expect(restoredUnit.heading, closeTo(1.25, 0.01));
+    expect(restoredUnit.stats.xp, 120);
+    expect(restoredUnit.stats.rank, 3);
+    expect(restoredUnit.stats.kills, 42);
+    expect(restoredUnit.hasSavedPose, isTrue);
+
+    // Auto-arrange perimeter & parade formations
+    RtsPersistence.applyAutoFormation(world2, RtsFormationPreset.parade);
+    final paradePos = world2.units.map((u) => u.position).toList();
+    expect(paradePos.length, world2.units.length);
+    for (var i = 0; i < paradePos.length; i++) {
+      for (var j = i + 1; j < paradePos.length; j++) {
+        expect((paradePos[i] - paradePos[j]).distance, greaterThanOrEqualTo(50));
+      }
+    }
+    await store2.saveWorld(world2, 'theater');
+
+    // Clear restores default behavior cleanly
+    await store2.clearScope('theater');
+    expect(store2.cachedScope('theater'), isEmpty);
+    store.dispose();
+    store2.dispose();
   });
 
   testWidgets('BattlefieldArenaSheetContent exposes onOpenChat callback',

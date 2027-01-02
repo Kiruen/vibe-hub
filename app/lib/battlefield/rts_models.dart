@@ -5,9 +5,31 @@ import 'battlefield_models.dart';
 /// Broad category of an independent RTS world object.
 enum RtsEntityCategory { building, unit, resource }
 
+/// Synchronized clock mode for the battlefield.
+enum RtsSessionMode {
+  live('实时', '与对话实时状态严格同步：结束即停火待命'),
+  replay('回放', '按时间轴逐步重演整场战役建造与交火');
+
+  const RtsSessionMode(this.label, this.subtitle);
+  final String label;
+  final String subtitle;
+}
+
+/// Real-world operational state synchronized from conversation & items.
+enum RtsLiveState {
+  fighting('激战中', Color(0xFF4ADE80)),
+  waiting('待令警戒', Color(0xFFFBBF24)),
+  ceasefire('已停火·待命', Color(0xFF94A3B8)),
+  errorAlert('战损告警', Color(0xFFEF4444));
+
+  const RtsLiveState(this.label, this.color);
+  final String label;
+  final Color color;
+}
+
 /// Active AI / player order executing on an RTS unit or building.
 enum RtsOrderKind {
-  idle('待命'),
+  idle('驻防待命'),
   move('机动转移'),
   attack('交火攻击'),
   harvest('采集矿石'),
@@ -23,11 +45,13 @@ enum RtsOrderKind {
   final String label;
 }
 
-/// Iconic Command & Conquer: Red Alert base structures.
+/// Iconic Command & Conquer: Red Alert 2 base structures mapped 1:1 to real
+/// conversation infrastructure.
 enum RtsBuildingKind {
   hqYard('建造厂', Color(0xFFF59E0B)),
-  powerPlant('发电厂', Color(0xFF38BDF8)),
+  powerPlant('磁能发电厂', Color(0xFF38BDF8)),
   radarDome('雷达站', Color(0xFFA78BFA)),
+  battleLab('作战实验室', Color(0xFFE879F9)),
   warFactory('战车工厂', Color(0xFFFB923C)),
   barracks('兵营', Color(0xFF4ADE80)),
   refinery('矿石精炼厂', Color(0xFFFBBF24)),
@@ -40,18 +64,19 @@ enum RtsBuildingKind {
   final Color accent;
 }
 
-/// Independent mobile RTS unit classes.
+/// Independent mobile RTS unit classes mapped cleanly from semantic operations
+/// and Harness engines.
 enum RtsUnitKind {
   mcv('机动基地车', Color(0xFFA78BFA)),
   apocalypse('天启重坦', Color(0xFFFB923C)),
-  tank('主战坦克', Color(0xFF38BDF8)),
-  artillery('自行火炮', Color(0xFFF87171)),
-  harvester('采矿车', Color(0xFFFBBF24)),
+  tank('犀牛坦克', Color(0xFF38BDF8)),
+  artillery('V3火箭车', Color(0xFFF87171)),
+  harvester('武装采矿车', Color(0xFFFBBF24)),
   chopper('武装直升机', Color(0xFF22D3EE)),
-  drone('侦察无人机', Color(0xFF34D399)),
+  drone('火箭飞行兵', Color(0xFF34D399)),
   engineer('战地工程师', Color(0xFFFDE047)),
   infantry('突击步兵', Color(0xFF4ADE80)),
-  samVehicle('防空导弹车', Color(0xFF60A5FA));
+  samVehicle('防空履带车', Color(0xFF60A5FA));
 
   const RtsUnitKind(this.label, this.accent);
   final String label;
@@ -78,12 +103,13 @@ enum RtsUnitKind {
   }
 }
 
-/// Open-terrain resource veins, supply crates, intel beacons & build sites.
+/// Open-terrain resource veins, intel beacons, construction & hostile targets.
 enum RtsResourceKind {
   oreIntermediate('中间产物矿脉', Color(0xFFFBBF24)),
   gemFinal('最终交付金矿', Color(0xFF34D399)),
   intelBeacon('侦察情报信标', Color(0xFF38BDF8)),
-  constructionSite('前线施工目标', Color(0xFFFB923C));
+  constructionSite('代码施工目标', Color(0xFFFB923C)),
+  hostileTarget('演习/异常靶标', Color(0xFFEF4444));
 
   const RtsResourceKind(this.label, this.accent);
   final String label;
@@ -158,10 +184,32 @@ class RtsStats {
   }
 }
 
-/// An independent RTS entity (building, mobile unit, or open-terrain resource).
+/// Chronological replay beat mapped strictly from a real conversation turn/op.
+class RtsReplayEvent {
+  const RtsReplayEvent({
+    required this.step,
+    required this.entityId,
+    required this.label,
+    required this.kindLabel,
+    required this.accent,
+    this.isBuild = false,
+    this.failed = false,
+  });
+
+  final int step;
+  final String entityId;
+  final String label;
+  final String kindLabel;
+  final Color accent;
+  final bool isBuild;
+  final bool failed;
+}
+
+/// A strictly **unique** independent RTS entity (no clones/duplicates!).
 class RtsEntity {
   RtsEntity({
     required this.id,
+    required this.canonicalKey,
     required this.category,
     required this.faction,
     required this.label,
@@ -179,6 +227,7 @@ class RtsEntity {
     this.heading = 0,
     this.turretAngle = 0,
     this.order = RtsOrderKind.idle,
+    this.defaultOrder = RtsOrderKind.idle,
     this.targetEntityId,
     this.homeEntityId,
     this.goalX,
@@ -186,7 +235,11 @@ class RtsEntity {
     this.patrolCenterX,
     this.patrolCenterY,
     this.patrolRadius = 90,
-    this.active = false,
+    this.isLiveActive = false,
+    this.isCompleted = true,
+    this.isFailed = false,
+    this.stackCount = 1,
+    this.spawnOrder = 0,
     this.pinned = false,
     this.unread = false,
     this.hasPendingPrompt = false,
@@ -201,12 +254,18 @@ class RtsEntity {
     this.squadSize = 1,
     this.baseScale = 1.0,
     this.isPlayerOrdered = false,
+    this.hasSavedPose = false,
   }) {
+    homeX = x;
+    homeY = y;
     patrolCenterX ??= x;
     patrolCenterY ??= y;
   }
 
   final String id;
+
+  /// Guaranteed unique semantic identity across the world (no duplicate clones).
+  final String canonicalKey;
   final RtsEntityCategory category;
   final RtsFaction faction;
   final String label;
@@ -218,6 +277,8 @@ class RtsEntity {
   final RtsUnitKind? unitKind;
   final RtsResourceKind? resourceKind;
 
+  late final double homeX;
+  late final double homeY;
   double x;
   double y;
   double vx = 0;
@@ -229,6 +290,7 @@ class RtsEntity {
   final RtsStats stats;
 
   RtsOrderKind order;
+  final RtsOrderKind defaultOrder;
   String? targetEntityId;
   String? homeEntityId;
   double? goalX;
@@ -237,7 +299,17 @@ class RtsEntity {
   double? patrolCenterY;
   final double patrolRadius;
 
-  bool active;
+  /// Strictly true ONLY when the underlying thread/item is actually running!
+  bool isLiveActive;
+  final bool isCompleted;
+  final bool isFailed;
+
+  /// How many repeated operations/hits folded into this single unique entity.
+  final int stackCount;
+
+  /// Chronological step index for Replay mode (`0..totalReplaySteps`).
+  final int spawnOrder;
+
   final bool pinned;
   final bool unread;
   final bool hasPendingPrompt;
@@ -248,7 +320,7 @@ class RtsEntity {
   final int squadSize;
   final double baseScale;
 
-  // Dynamic runtime animation states (updated every simulation tick)
+  // Dynamic runtime animation states
   double cooldown = 0;
   double hitFlash = 0;
   double recoil = 0;
@@ -256,7 +328,9 @@ class RtsEntity {
   double orbitAngle = 0;
   double taskTimer = 0;
   double trailTimer = 0;
+  double smokeTimer = 0;
   bool isPlayerOrdered;
+  bool hasSavedPose;
 
   // Domain references for deep inspection / navigation
   final BattleArmy? armyRef;
@@ -264,6 +338,7 @@ class RtsEntity {
   final BattleArtifactNode? artifactRef;
   final BattleOpDetail? opRef;
 
+  bool get active => isLiveActive || isPlayerOrdered;
   bool get isBuilding => category == RtsEntityCategory.building;
   bool get isUnit => category == RtsEntityCategory.unit;
   bool get isResource => category == RtsEntityCategory.resource;
@@ -277,6 +352,7 @@ class RtsEntity {
   }
 
   Color get accentColor {
+    if (isFailed) return const Color(0xFFEF4444);
     if (buildingKind != null) return buildingKind!.accent;
     if (unitKind != null) return unitKind!.accent;
     if (resourceKind != null) return resourceKind!.accent;
@@ -330,7 +406,12 @@ class RtsProjectile {
 }
 
 class RtsCrater {
-  RtsCrater({required this.x, required this.y, required this.radius, this.alpha = 0.55});
+  RtsCrater({
+    required this.x,
+    required this.y,
+    required this.radius,
+    this.alpha = 0.55,
+  });
   double x;
   double y;
   double radius;
@@ -373,12 +454,14 @@ class RtsBasePad {
     required this.biome,
     required this.label,
     this.online = true,
+    this.drawPerimeterWalls = false,
   });
   final Rect rect;
   final Color accent;
   final BiomeType biome;
   final String label;
   final bool online;
+  final bool drawPerimeterWalls;
 }
 
 class RtsRoad {
@@ -465,22 +548,25 @@ class RtsSpatialGrid {
     return out;
   }
 
-  RtsEntity? hitTest(double wx, double wy, {double extraPadding = 12}) {
+  RtsEntity? hitTest(
+    double wx,
+    double wy, {
+    double extraPadding = 12,
+    bool Function(RtsEntity e)? visibleFilter,
+  }) {
     final probe = Rect.fromCircle(
       center: Offset(wx, wy),
-      radius: 46 + extraPadding,
+      radius: 48 + extraPadding,
     );
     final candidates = queryRect(probe);
     RtsEntity? best;
     var bestScore = double.infinity;
     for (final e in candidates) {
+      if (visibleFilter != null && !visibleFilter(e)) continue;
       final d = (Offset(e.x, e.y) - Offset(wx, wy)).distance;
       final hitR = e.radius + extraPadding;
       if (d > hitR) continue;
-      // Favor units slightly over huge HQ pads when clicking directly on top.
-      final categoryBias = e.isUnit
-          ? 0.0
-          : (e.isResource ? 4.0 : 8.0);
+      final categoryBias = e.isUnit ? 0.0 : (e.isResource ? 4.0 : 8.0);
       final score = d + categoryBias;
       if (score < bestScore) {
         bestScore = score;
@@ -491,8 +577,7 @@ class RtsSpatialGrid {
   }
 }
 
-/// Complete open-map Red Alert RTS world snapshot (used for BOTH Global
-/// Theater and Single-Conversation Skirmish — one unified engine!).
+/// Complete open-map Red Alert 2 RTS world snapshot.
 class RtsWorld {
   RtsWorld({
     required this.isSkirmish,
@@ -500,6 +585,7 @@ class RtsWorld {
     required this.bounds,
     required this.terrainSignature,
     required this.biome,
+    required this.liveState,
     required this.buildings,
     required this.units,
     required this.resources,
@@ -512,11 +598,15 @@ class RtsWorld {
     required this.powerProduced,
     required this.powerUsed,
     required this.credits,
+    this.replayTimeline = const [],
     this.focusArmy,
     this.arenaSnapshot,
     this.deduplicatedCount = 0,
+    this.mergedOpCount = 0,
     this.totalProjectCount = 0,
     this.totalLegionCount = 0,
+    this.activeRunningCount = 0,
+    this.failedCount = 0,
   }) : _spatial = RtsSpatialGrid(cellSize: 120) {
     rebuildIndex();
   }
@@ -527,17 +617,22 @@ class RtsWorld {
   final int terrainSignature;
   final BiomeType biome;
 
+  /// Strictly reflects real-time conversation/theater status!
+  final RtsLiveState liveState;
+
   final List<RtsEntity> buildings;
   final List<RtsEntity> units;
   final List<RtsEntity> resources;
 
-  // Terrain decoration primitives baked into `RtsTerrainCache`
   final List<RtsBasePad> basePads;
   final List<RtsRoad> roads;
   final List<RtsWaterBody> waterBodies;
   final List<RtsRidge> ridges;
   final List<RtsOrePatch> orePatches;
   final List<RtsTreeProp> trees;
+
+  /// Chronological replay timeline (real conversation sequence).
+  final List<RtsReplayEvent> replayTimeline;
 
   int powerProduced;
   int powerUsed;
@@ -546,8 +641,11 @@ class RtsWorld {
   final BattleArmy? focusArmy;
   final BattleArenaSnapshot? arenaSnapshot;
   final int deduplicatedCount;
+  final int mergedOpCount;
   final int totalProjectCount;
   final int totalLegionCount;
+  final int activeRunningCount;
+  final int failedCount;
 
   final Map<String, RtsEntity> _byId = {};
   final RtsSpatialGrid _spatial;
@@ -556,6 +654,8 @@ class RtsWorld {
   double get powerRatio => powerProduced <= 0
       ? 1.0
       : (powerProduced / math.max(1, powerUsed)).clamp(0.0, 2.0);
+  int get maxReplayStep =>
+      replayTimeline.isEmpty ? 0 : replayTimeline.last.step;
 
   void rebuildIndex() {
     _byId.clear();
@@ -583,8 +683,18 @@ class RtsWorld {
 
   RtsEntity? entityById(String? id) => id == null ? null : _byId[id];
 
-  RtsEntity? hitTest(double wx, double wy, {double extraPadding = 12}) =>
-      _spatial.hitTest(wx, wy, extraPadding: extraPadding);
+  RtsEntity? hitTest(
+    double wx,
+    double wy, {
+    double extraPadding = 12,
+    bool Function(RtsEntity e)? visibleFilter,
+  }) =>
+      _spatial.hitTest(
+        wx,
+        wy,
+        extraPadding: extraPadding,
+        visibleFilter: visibleFilter,
+      );
 
   List<RtsEntity> queryRect(Rect rect) => _spatial.queryRect(rect);
 

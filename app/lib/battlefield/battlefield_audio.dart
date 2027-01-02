@@ -50,6 +50,18 @@ class BattlefieldAudio {
         if (_disposed) return;
         await _ensureWavFile(kind);
       }
+      // Pre-warm primary voice so the very first combat shot plays immediately.
+      if (!_disposed) {
+        final first = _acquirePlayer();
+        if (first != null) {
+          final ready = _readyFutures[first];
+          if (ready != null) await ready;
+          final warmup = _filePathCache[BattleSfxKind.tap];
+          if (warmup != null) {
+            await first.setSource(DeviceFileSource(warmup));
+          }
+        }
+      }
     } catch (e) {
       debugPrint('BattlefieldAudio preload warning: $e');
     } finally {
@@ -127,7 +139,7 @@ class BattlefieldAudio {
       if (!dir.existsSync()) {
         dir.createSync(recursive: true);
       }
-      final file = File('${dir.path}/${kind.name}_v2.wav');
+      final file = File('${dir.path}/${kind.name}_v3.wav');
       if (!file.existsSync() || file.lengthSync() != bytes.length) {
         await file.writeAsBytes(bytes, flush: true);
       }
@@ -191,8 +203,11 @@ class BattlefieldAudio {
       BattleSfxKind.horn =>
         _arpeggio([261.63, 329.63, 392.0], 0.095, wave: _Wave.square, amp: 0.30),
       BattleSfxKind.sword => _mix(
-          _noise(0.09, amp: 0.42),
-          _tone(880, 140, 0.11, wave: _Wave.saw, amp: 0.36),
+          _noise(0.14, amp: 0.52),
+          _mix(
+            _tone(240, 48, 0.20, wave: _Wave.saw, amp: 0.58),
+            _tone(620, 110, 0.09, wave: _Wave.square, amp: 0.30),
+          ),
         ),
       BattleSfxKind.magic =>
         _arpeggio([659.25, 880.0, 1046.5, 1318.5], 0.05, wave: _Wave.sine, amp: 0.42),

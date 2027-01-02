@@ -12,6 +12,8 @@ class RtsTopHudBar extends StatelessWidget {
     required this.world,
     required this.isSkirmish,
     required this.sfxEnabled,
+    required this.sessionMode,
+    required this.replayStep,
     required this.onBack,
     required this.onToggleSfx,
     required this.onCycleTime,
@@ -23,6 +25,8 @@ class RtsTopHudBar extends StatelessWidget {
   final RtsWorld world;
   final bool isSkirmish;
   final bool sfxEnabled;
+  final RtsSessionMode sessionMode;
+  final int replayStep;
   final bool loadingArena;
   final VoidCallback onBack;
   final VoidCallback onToggleSfx;
@@ -33,12 +37,24 @@ class RtsTopHudBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final lowPower = world.isLowPower;
+    final isReplay = sessionMode == RtsSessionMode.replay;
+    final syncColor = isReplay
+        ? const Color(0xFF38BDF8)
+        : world.liveState.color;
+    final syncLabel = isReplay
+        ? '回放 $replayStep/${world.maxReplayStep}'
+        : '实时·${world.liveState.label}';
+    final uniqueCount = world.units.length;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
       decoration: BoxDecoration(
         color: const Color(0xFF0F1714).withValues(alpha: 0.92),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF3F5243)),
+        border: Border.all(
+          color: isReplay
+              ? const Color(0xFF0284C7).withValues(alpha: 0.85)
+              : const Color(0xFF3F5243),
+        ),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: 0.45),
@@ -78,6 +94,34 @@ class RtsTopHudBar extends StatelessWidget {
                         ),
                       ),
                     ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: syncColor.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: syncColor.withValues(alpha: 0.65), width: 0.8),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            isReplay ? Icons.play_arrow_rounded : Icons.circle,
+                            size: isReplay ? 10 : 6.5,
+                            color: syncColor,
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            syncLabel,
+                            style: TextStyle(
+                              color: syncColor,
+                              fontSize: 9.2,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                     if (loadingArena) ...[
                       const SizedBox(width: 6),
                       const SizedBox(
@@ -92,14 +136,14 @@ class RtsTopHudBar extends StatelessWidget {
                   ],
                 ),
                 Text(
-                  '\$${world.credits} · 电${world.powerProduced}/${world.powerUsed} · ${world.units.length}单位',
+                  '\$${world.credits} · 电${world.powerProduced}/${world.powerUsed} · $uniqueCount唯一实体',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: lowPower
                         ? const Color(0xFFF87171)
                         : const Color(0xFF86EFAC),
-                    fontSize: 10.2,
+                    fontSize: 10.0,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -177,6 +221,7 @@ class RtsMinimapWidget extends StatelessWidget {
     required this.selectedEntityId,
     required this.onJumpToWorld,
     required this.repaint,
+    this.visibleFilter,
     this.width = 116,
     this.height = 78,
   });
@@ -187,6 +232,7 @@ class RtsMinimapWidget extends StatelessWidget {
   final String? selectedEntityId;
   final void Function(double wx, double wy) onJumpToWorld;
   final Listenable repaint;
+  final bool Function(RtsEntity e)? visibleFilter;
   final double width;
   final double height;
 
@@ -224,6 +270,7 @@ class RtsMinimapWidget extends StatelessWidget {
             camera: camera,
             viewportSize: viewportSize,
             selectedEntityId: selectedEntityId,
+            visibleFilter: visibleFilter,
             repaint: repaint,
           ),
         ),
@@ -238,6 +285,7 @@ class _RtsMinimapPainter extends CustomPainter {
     required this.camera,
     required this.viewportSize,
     required this.selectedEntityId,
+    this.visibleFilter,
     required Listenable repaint,
   }) : super(repaint: repaint);
 
@@ -245,6 +293,7 @@ class _RtsMinimapPainter extends CustomPainter {
   final BattlefieldCamera camera;
   final Size viewportSize;
   final String? selectedEntityId;
+  final bool Function(RtsEntity e)? visibleFilter;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -284,11 +333,13 @@ class _RtsMinimapPainter extends CustomPainter {
 
     // Resources (ore/gem/intel/site)
     for (final r in world.resources) {
+      if (visibleFilter != null && !visibleFilter!(r)) continue;
       canvas.drawCircle(map(r.x, r.y), 2.0, Paint()..color = r.teamColor);
     }
 
     // Buildings
     for (final bld in world.buildings) {
+      if (visibleFilter != null && !visibleFilter!(bld)) continue;
       final c = map(bld.x, bld.y);
       canvas.drawRect(
         Rect.fromCenter(center: c, width: 4.0, height: 4.0),
@@ -298,6 +349,7 @@ class _RtsMinimapPainter extends CustomPainter {
 
     // Moving units
     for (final u in world.units) {
+      if (visibleFilter != null && !visibleFilter!(u)) continue;
       final c = map(u.x, u.y);
       final isSel = u.id == selectedEntityId;
       canvas.drawCircle(
@@ -373,7 +425,7 @@ class RtsEntityInspector extends StatelessWidget {
     final hasCargo = s.maxCargo > 0 && !isBuildSite;
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      padding: const EdgeInsets.fromLTRB(12, 10, 14, 10),
       decoration: BoxDecoration(
         color: const Color(0xFF0E1713).withValues(alpha: 0.94),
         borderRadius: BorderRadius.circular(14),
@@ -393,9 +445,18 @@ class RtsEntityInspector extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Header
+          // Header (close button placed cleanly on the left so right-edge floating balls never cover it!)
           Row(
             children: [
+              InkWell(
+                onTap: onClose,
+                borderRadius: BorderRadius.circular(12),
+                child: const Padding(
+                  padding: EdgeInsets.all(4),
+                  child: Icon(Icons.close_rounded, color: Color(0xFFCBD5E1), size: 17),
+                ),
+              ),
+              const SizedBox(width: 4),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                 decoration: BoxDecoration(
@@ -427,30 +488,14 @@ class RtsEntityInspector extends StatelessWidget {
                   ),
                 ),
               ),
-              if (entity.isUnit)
-                Container(
-                  margin: const EdgeInsets.only(right: 4),
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF14532D).withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(5),
-                  ),
-                  child: Text(
-                    entity.order.label,
-                    style: const TextStyle(
-                      color: Color(0xFF86EFAC),
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              InkWell(
-                onTap: onClose,
-                child: const Padding(
-                  padding: EdgeInsets.all(2),
-                  child: Icon(Icons.close_rounded, color: Color(0xFF94A3B8), size: 17),
-                ),
-              ),
+              if (entity.isFailed)
+                _StateBadge('战损', const Color(0xFFEF4444))
+              else if (entity.hasPendingPrompt)
+                _StateBadge('待令', const Color(0xFFFBBF24))
+              else if (entity.isLiveActive)
+                _StateBadge('执行中', const Color(0xFF4ADE80))
+              else if (entity.isCompleted)
+                _StateBadge('已停火·完工', const Color(0xFF94A3B8)),
             ],
           ),
           const SizedBox(height: 5),
@@ -496,6 +541,14 @@ class RtsEntityInspector extends StatelessWidget {
             runSpacing: 4,
             children: [
               _StatChip('护甲', '${s.armor}'),
+              if (entity.hasSavedPose)
+                _StatChip('位置', '已存', color: const Color(0xFF4ADE80)),
+              if (entity.stackCount > 1)
+                _StatChip('合并', '×${entity.stackCount}',
+                    color: const Color(0xFFFDE047)),
+              if (entity.spawnOrder > 0)
+                _StatChip('时间轴', '#${entity.spawnOrder}',
+                    color: const Color(0xFF38BDF8)),
               if (s.attack > 0) _StatChip('火力', '${s.attack}'),
               if (s.range > 0) _StatChip('射程', '${s.range.round()}'),
               if (s.speed > 0) _StatChip('速度', '${s.speed.round()}'),
@@ -721,22 +774,36 @@ class RtsModeStrip extends StatelessWidget {
     super.key,
     required this.isSkirmish,
     required this.layoutMode,
+    required this.sessionMode,
     required this.onSelectLayout,
+    required this.onSelectSessionMode,
     required this.onReturnTheater,
     required this.onOpenDetails,
     required this.onToggleCommandHint,
     required this.commandMode,
+    this.arrangeMode = false,
+    this.onToggleArrangeMode,
+    this.onAutoArrange,
     this.deduplicatedCount = 0,
+    this.mergedOpCount = 0,
+    this.hasReplayTimeline = false,
   });
 
   final bool isSkirmish;
   final BattleLayoutMode layoutMode;
+  final RtsSessionMode sessionMode;
   final ValueChanged<BattleLayoutMode> onSelectLayout;
+  final ValueChanged<RtsSessionMode> onSelectSessionMode;
   final VoidCallback onReturnTheater;
   final VoidCallback onOpenDetails;
   final VoidCallback onToggleCommandHint;
   final bool commandMode;
+  final bool arrangeMode;
+  final VoidCallback? onToggleArrangeMode;
+  final VoidCallback? onAutoArrange;
   final int deduplicatedCount;
+  final int mergedOpCount;
+  final bool hasReplayTimeline;
 
   @override
   Widget build(BuildContext context) {
@@ -752,6 +819,32 @@ class RtsModeStrip extends StatelessWidget {
                   onTap: onReturnTheater,
                 ),
                 const SizedBox(width: 6),
+                _SessionTogglePill(
+                  mode: sessionMode,
+                  replayEnabled: hasReplayTimeline,
+                  onChanged: onSelectSessionMode,
+                ),
+                if (onToggleArrangeMode != null &&
+                    sessionMode == RtsSessionMode.live) ...[
+                  const SizedBox(width: 6),
+                  _ModeChip(
+                    label: arrangeMode ? '排布中(拖单位)' : '自由布阵',
+                    selected: arrangeMode,
+                    accent: const Color(0xFFFBBF24),
+                    onTap: onToggleArrangeMode!,
+                  ),
+                ],
+                if (onAutoArrange != null &&
+                    sessionMode == RtsSessionMode.live) ...[
+                  const SizedBox(width: 6),
+                  _ModeChip(
+                    label: '自动布阵',
+                    selected: false,
+                    accent: const Color(0xFF34D399),
+                    onTap: onAutoArrange!,
+                  ),
+                ],
+                const SizedBox(width: 6),
                 _ModeChip(
                   label: '战况明细',
                   selected: false,
@@ -765,6 +858,25 @@ class RtsModeStrip extends StatelessWidget {
                   accent: const Color(0xFF4ADE80),
                   onTap: onToggleCommandHint,
                 ),
+                if (mergedOpCount > 0) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0F1714).withValues(alpha: 0.85),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFF33473A)),
+                    ),
+                    child: Text(
+                      '合并重复 $mergedOpCount',
+                      style: const TextStyle(
+                        color: Color(0xFF86EFAC),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
               ]
             : [
                 for (final mode in BattleLayoutMode.values) ...[
@@ -773,6 +885,24 @@ class RtsModeStrip extends StatelessWidget {
                     selected: mode == layoutMode,
                     accent: const Color(0xFFFDE047),
                     onTap: () => onSelectLayout(mode),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                if (onToggleArrangeMode != null) ...[
+                  _ModeChip(
+                    label: arrangeMode ? '排布中(拖单位)' : '自由布阵',
+                    selected: arrangeMode,
+                    accent: const Color(0xFFFBBF24),
+                    onTap: onToggleArrangeMode!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                if (onAutoArrange != null) ...[
+                  _ModeChip(
+                    label: '自动布阵',
+                    selected: false,
+                    accent: const Color(0xFF34D399),
+                    onTap: onAutoArrange!,
                   ),
                   const SizedBox(width: 6),
                 ],
@@ -794,6 +924,250 @@ class RtsModeStrip extends StatelessWidget {
                     ),
                   ),
               ],
+      ),
+    );
+  }
+}
+
+class _StateBadge extends StatelessWidget {
+  const _StateBadge(this.label, this.color);
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(right: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: color.withValues(alpha: 0.6), width: 0.8),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontSize: 9.8,
+          fontWeight: FontWeight.w800,
+        ),
+      ),
+    );
+  }
+}
+
+class _SessionTogglePill extends StatelessWidget {
+  const _SessionTogglePill({
+    required this.mode,
+    required this.replayEnabled,
+    required this.onChanged,
+  });
+
+  final RtsSessionMode mode;
+  final bool replayEnabled;
+  final ValueChanged<RtsSessionMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget seg(RtsSessionMode m, Color accent) {
+      final sel = mode == m;
+      final enabled = m == RtsSessionMode.live || replayEnabled;
+      return GestureDetector(
+        onTap: enabled ? () => onChanged(m) : null,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+          decoration: BoxDecoration(
+            color: sel ? accent.withValues(alpha: 0.28) : Colors.transparent,
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Text(
+            m.label,
+            style: TextStyle(
+              color: !enabled
+                  ? const Color(0xFF475569)
+                  : (sel ? accent : const Color(0xFFCBD5E1)),
+              fontSize: 11.2,
+              fontWeight: sel ? FontWeight.w800 : FontWeight.w600,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F1714).withValues(alpha: 0.90),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF3B4D41)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          seg(RtsSessionMode.live, const Color(0xFF4ADE80)),
+          seg(RtsSessionMode.replay, const Color(0xFF38BDF8)),
+        ],
+      ),
+    );
+  }
+}
+
+/// Sleek bottom-edge **Chronological Replay Timeline Scrubber** shown in
+/// [RtsSessionMode.replay].
+class RtsReplayBar extends StatelessWidget {
+  const RtsReplayBar({
+    super.key,
+    required this.world,
+    required this.currentStep,
+    required this.playing,
+    required this.speed,
+    required this.onTogglePlay,
+    required this.onCycleSpeed,
+    required this.onSeek,
+    required this.onExitReplay,
+  });
+
+  final RtsWorld world;
+  final int currentStep;
+  final bool playing;
+  final double speed;
+  final VoidCallback onTogglePlay;
+  final VoidCallback onCycleSpeed;
+  final ValueChanged<int> onSeek;
+  final VoidCallback onExitReplay;
+
+  @override
+  Widget build(BuildContext context) {
+    final maxStep = world.maxReplayStep;
+    RtsReplayEvent? activeEv;
+    for (final ev in world.replayTimeline) {
+      if (ev.step == currentStep) {
+        activeEv = ev;
+        break;
+      }
+    }
+    final beatText = currentStep == 0
+        ? '#0 基地展开'
+        : (activeEv != null
+            ? '#${activeEv.step} ${activeEv.label}'
+            : '#$currentStep/$maxStep');
+    final speedLabel = speed == speed.roundToDouble()
+        ? '${speed.toInt()}x'
+        : '${speed}x';
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 5, 10, 5),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0A1418).withValues(alpha: 0.94),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: const Color(0xFF38BDF8).withValues(alpha: 0.72),
+          width: 1.2,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.5),
+            blurRadius: 10,
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            onPressed: maxStep > 0 ? onTogglePlay : null,
+            tooltip: playing ? '暂停回放' : '播放回放',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            icon: Icon(
+              playing ? Icons.pause_circle_filled_rounded : Icons.play_circle_filled_rounded,
+              color: const Color(0xFF38BDF8),
+              size: 26,
+            ),
+          ),
+          const SizedBox(width: 2),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        beatText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: activeEv?.accent ?? const Color(0xFFFDE047),
+                          fontSize: 10.6,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '$currentStep/$maxStep',
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 9.8,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+                SizedBox(
+                  height: 20,
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 3,
+                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                      overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+                      activeTrackColor: const Color(0xFF38BDF8),
+                      inactiveTrackColor: const Color(0xFF1E293B),
+                      thumbColor: const Color(0xFFFDE047),
+                    ),
+                    child: Slider(
+                      min: 0,
+                      max: math.max(1, maxStep).toDouble(),
+                      divisions: maxStep > 0 ? maxStep : 1,
+                      value: currentStep.clamp(0, math.max(1, maxStep)).toDouble(),
+                      onChanged: maxStep > 0 ? (v) => onSeek(v.round()) : null,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
+          GestureDetector(
+            onTap: onCycleSpeed,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3.5),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E293B),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.5)),
+              ),
+              child: Text(
+                speedLabel,
+                style: const TextStyle(
+                  color: Color(0xFF7DD3FC),
+                  fontSize: 10.2,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          InkWell(
+            onTap: onExitReplay,
+            child: const Padding(
+              padding: EdgeInsets.all(2),
+              child: Icon(Icons.close_rounded, color: Color(0xFF94A3B8), size: 17),
+            ),
+          ),
+        ],
       ),
     );
   }
