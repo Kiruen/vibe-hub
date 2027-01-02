@@ -1051,7 +1051,7 @@ class RtsBuilder {
         label: failedOpCount > 0 ? '异常告警堡垒 ($failedOpCount)' : '实弹演习靶堡',
         subtitle: failedOpCount > 0 ? '待排除构建/命令异常' : '测试与构建验证目标',
         detail: failedOpCount > 0
-            ? '累计发生 $failedOpCount 次失败/异常，主力炮火与防空单位正在锁定压制。'
+            ? '累计发生 $failedOpCount 次失败/异常，按异常次数强化堡垒护盾并伴随护卫编队，主力炮火与防空单位正在锁定压制。'
             : '前线靶场掩体，用于承载测试、打包与验收命令的火力验证（不会攻击己方代码文件）。',
         x: tp.dx,
         y: tp.dy,
@@ -1064,12 +1064,92 @@ class RtsBuilder {
         showLabel: true,
         labelPriority: failedOpCount > 0 ? 92 : 64,
         stats: RtsStats(
-          hp: failedOpCount > 0 ? 600 : 480,
-          maxHp: 600,
-          armor: 36,
+          hp: failedOpCount > 0 ? 380.0 + failedOpCount * 110.0 : 480.0,
+          maxHp: failedOpCount > 0 ? 380.0 + failedOpCount * 110.0 : 480.0,
+          shield: failedOpCount > 0 ? 80.0 + failedOpCount * 25.0 : 0.0,
+          maxShield: failedOpCount > 0 ? 80.0 + failedOpCount * 25.0 : 0.0,
+          armor: failedOpCount > 0 ? (28 + failedOpCount * 4).clamp(28, 48) : 36,
           kills: failedOpCount,
         ),
       ));
+
+      // Spawn strictly mapped enemy escort defenders when a live battle actually
+      // has real errors/failures (zero enemies spawned during idle ceasefire!).
+      if (failedOpCount > 0 &&
+          (liveState == RtsLiveState.fighting || isConversationLiveFighting)) {
+        final escorts = <({RtsUnitKind kind, String label, int squad, double hp, double shield, int atk})>[
+          (
+            kind: RtsUnitKind.drone,
+            label: '异常警戒无人机',
+            squad: 1,
+            hp: 110 + failedOpCount * 18.0,
+            shield: 36 + failedOpCount * 8.0,
+            atk: 14,
+          ),
+          if (failedOpCount >= 3)
+            (
+              kind: RtsUnitKind.infantry,
+              label: '异常突击班',
+              squad: 3,
+              hp: 135 + failedOpCount * 16.0,
+              shield: 24 + failedOpCount * 6.0,
+              atk: 16,
+            ),
+          if (failedOpCount >= 5)
+            (
+              kind: RtsUnitKind.tank,
+              label: '异常磁暴坦克',
+              squad: 1,
+              hp: 260 + failedOpCount * 22.0,
+              shield: 65 + failedOpCount * 10.0,
+              atk: 26,
+            ),
+        ];
+        for (var k = 0; k < escorts.length; k++) {
+          final eSpec = escorts[k];
+          final ang = -math.pi * 0.65 + k * 1.15;
+          final ex = (tp.dx + math.cos(ang) * 76.0).clamp(660.0, 1710.0);
+          final ey = (tp.dy + math.sin(ang) * 62.0).clamp(150.0, 1060.0);
+          units.add(RtsEntity(
+            id: 'enemy:escort-$k',
+            canonicalKey: 'enemy:escort:${army.key}:$k',
+            category: RtsEntityCategory.unit,
+            faction: RtsFaction.enemy,
+            unitKind: eSpec.kind,
+            label: eSpec.label,
+            subtitle: '异常伴随护卫 · 交战中',
+            detail: '因当前对话累计出现 $failedOpCount 次失败/异常而部署的红方护卫单位，会在战区内主动迎击我方单位。',
+            x: ex,
+            y: ey,
+            heading: math.atan2(560 - ey, 720 - ex),
+            turretAngle: math.atan2(560 - ey, 720 - ex),
+            radius: eSpec.kind == RtsUnitKind.tank ? 17 : 13,
+            teamColor: const Color(0xFFEF4444),
+            order: RtsOrderKind.attack,
+            defaultOrder: RtsOrderKind.attack,
+            patrolCenterX: tp.dx,
+            patrolCenterY: tp.dy,
+            patrolRadius: 92,
+            isLiveActive: true,
+            showLabel: true,
+            labelPriority: 88,
+            squadSize: eSpec.squad,
+            deployProgress: 0.35,
+            seed: stableHash32('enemy:escort:${army.key}:$k'),
+            stats: RtsStats(
+              hp: eSpec.hp,
+              maxHp: eSpec.hp,
+              shield: eSpec.shield,
+              maxShield: eSpec.shield,
+              armor: eSpec.kind == RtsUnitKind.tank ? 22 : 10,
+              attack: eSpec.atk,
+              range: eSpec.kind == RtsUnitKind.tank ? 210 : 165,
+              speed: eSpec.kind == RtsUnitKind.drone ? 88 : 54,
+              fireRate: eSpec.kind == RtsUnitKind.tank ? 2.0 : 1.55,
+            ),
+          ));
+        }
+      }
     }
 
     // ---- 6. Place STRICTLY UNIQUE Mobile Units (1 per semantic operation!) ----
@@ -1578,14 +1658,14 @@ class RtsBuilder {
       (armyByKey[army.townId] ??= <BattleArmy>[]).add(army);
     }
 
-    const hostGap = 920.0;
-    const sectorGapX = 240.0;
-    const sectorGapY = 240.0;
-    const unitStepX = 68.0;
-    const unitStepY = 64.0;
+    const hostGap = 1500.0;
+    const sectorGapX = 480.0;
+    const sectorGapY = 420.0;
+    const unitStepX = 420.0;
+    const unitStepY = 300.0;
 
-    var hostCursorX = 220.0;
-    var maxWorldY = 1400.0;
+    var hostCursorX = 340.0;
+    var maxWorldY = 1600.0;
 
     for (final island in snapshot.islands) {
       final islandTowns = snapshot.towns
@@ -1615,12 +1695,12 @@ class RtsBuilder {
         final n = list.length;
         final unitCols = n == 0
             ? 0
-            : math.max(5, math.min(26, math.sqrt(n * 1.65).ceil()));
+            : math.max(4, math.min(20, math.sqrt(n * 1.35).ceil()));
         final unitRows = n == 0 ? 0 : (n / unitCols).ceil();
         final stagingW = unitCols * unitStepX;
-        final stagingH = unitRows == 0 ? 0.0 : (58.0 + unitRows * unitStepY);
-        final sectorW = math.max(padW + 140.0, stagingW + 80.0);
-        final sectorH = padH + stagingH + 60.0;
+        final stagingH = unitRows == 0 ? 0.0 : (160.0 + unitRows * unitStepY);
+        final sectorW = math.max(padW + 300.0, stagingW + 220.0);
+        final sectorH = padH + stagingH + 160.0;
         sectors.add((
           town: town,
           armies: list,
@@ -2007,7 +2087,7 @@ class RtsBuilder {
         final gridOriginX = sectorLeft +
             (sec.width - (sec.unitCols * unitStepX)) * 0.5 +
             unitStepX * 0.5;
-        final gridOriginY = padRect.bottom + 58.0;
+        final gridOriginY = padRect.bottom + 150.0;
 
         for (var uIdx = 0; uIdx < sec.armies.length; uIdx++) {
           final army = sec.armies[uIdx];
@@ -2256,13 +2336,14 @@ class RtsBuilder {
     final baseX = selfUnit?.x ?? (hq != null ? hq.x + 280.0 : world.bounds.center.dx);
     final baseY = selfUnit?.y ?? (hq != null ? hq.y - 120.0 : world.bounds.center.dy);
     final spreadAngle = ((army.seed % 360) * math.pi) / 180.0;
-    final anchorX = baseX + math.cos(spreadAngle) * (compactHistorical ? 54.0 : 96.0);
-    final anchorY = baseY + math.sin(spreadAngle) * (compactHistorical ? 42.0 : 72.0);
-    final localScale = compactHistorical ? 0.42 : 0.72;
+    final anchorX = baseX + math.cos(spreadAngle) * (compactHistorical ? 14.0 : 24.0);
+    final anchorY = baseY + math.sin(spreadAngle) * (compactHistorical ? 10.0 : 18.0);
+    final localScale = compactHistorical ? 0.36 : 0.56;
 
-    // Translate skirmish's op units & resource nodes neatly into the inline zone
-    const srcOriginX = 680.0;
-    const srcOriginY = 440.0;
+    // Center skirmish around its own tactical midpoint so deployed squads stay
+    // neatly inside each conversation's dedicated cell without spilling onto neighbors.
+    const srcOriginX = 1040.0;
+    const srcOriginY = 580.0;
 
     // Keep background/historical expansions snappy by capping low-priority nodes
     // while ALWAYS keeping full detail when focused (`compactHistorical == false`).
@@ -2451,11 +2532,11 @@ class RtsBuilder {
           turretAngle: u.turretAngle,
           order: u.order,
           defaultOrder: u.defaultOrder,
-          homeEntityId: hq?.id ?? selfUnit?.id,
+          homeEntityId: u.isEnemy ? null : (hq?.id ?? selfUnit?.id),
           targetEntityId: mappedTarget,
           patrolCenterX: nx,
           patrolCenterY: ny,
-          patrolRadius: compactHistorical ? 34 : 56,
+          patrolRadius: compactHistorical ? 22 : 42,
           isLiveActive: u.isLiveActive,
           isCompleted: u.isCompleted,
           isFailed: u.isFailed,
@@ -2465,7 +2546,7 @@ class RtsBuilder {
           labelPriority: compactHistorical ? 55 : u.labelPriority,
           armyRef: army,
           squadSize: u.squadSize,
-          deployProgress: compactHistorical ? 0.55 : 0.2,
+          deployProgress: compactHistorical ? 0.55 : (u.isEnemy ? u.deployProgress : 0.2),
           seed: u.seed,
         ),
         rebuild: false,

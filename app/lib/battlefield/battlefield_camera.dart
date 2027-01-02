@@ -13,7 +13,7 @@ class BattlefieldCamera {
   double _targetZoom = 0.72;
   bool _animating = false;
 
-  static const double minZoom = 0.06;
+  static const double minZoom = 0.02;
   static const double maxZoom = 3.0;
 
   bool get isAnimating => _animating;

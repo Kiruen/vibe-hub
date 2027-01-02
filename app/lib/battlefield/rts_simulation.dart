@@ -69,6 +69,7 @@ class RtsSimulation {
   int _particleCursor = 0;
   int _textCursor = 0;
   int _enemySpawnSeq = 0;
+  final Map<String, int> _armyErrorCounts = {};
   int activeParticleCount = 0;
   int activeTextCount = 0;
 
@@ -259,6 +260,37 @@ class RtsSimulation {
     _spawnFloat(entity.x, entity.y - 24, '演练开火', const Color(0xFFFDE047));
   }
 
+  List<RtsEntity> _sectorUnits(
+    RtsWorld world,
+    String armyKey,
+    RtsEntity anchor, {
+    int limit = 4,
+    bool combatOnly = false,
+  }) {
+    final inSector = world.units
+        .where((u) =>
+            !u.isEnemy &&
+            !u.isDying &&
+            isEntityVisible(u) &&
+            u.stats.hp > 0 &&
+            (u.armyRef?.key == armyKey || u.canonicalKey.contains(armyKey)) &&
+            (!combatOnly || u.stats.attack > 0))
+        .toList();
+    if (inSector.isEmpty) {
+      inSector.addAll(world.units.where((u) =>
+          !u.isEnemy &&
+          !u.isDying &&
+          isEntityVisible(u) &&
+          u.stats.hp > 0 &&
+          (!combatOnly || u.stats.attack > 0) &&
+          (u.position - anchor.position).distance <= 520));
+    }
+    inSector.sort((a, b) => (a.position - anchor.position)
+        .distanceSquared
+        .compareTo((b.position - anchor.position).distanceSquared));
+    return inSector.take(limit).toList();
+  }
+
   BattleSfxKind? triggerThreadEvent({
     required RtsWorld world,
     required String armyKey,
@@ -286,32 +318,157 @@ class RtsSimulation {
     if (settings.showFloatingText) {
       _spawnFloat(anchor.x, anchor.y - 22, label, _eventColor(kind));
     }
-    _spawnRing(anchor.x, anchor.y, _eventColor(kind), size: 30, settings: settings);
 
-    if (kind == BattleEventKind.toolStrike || kind == BattleEventKind.turnStart) {
-      final tgt = world.nearestMatching(
-        anchor.x,
-        anchor.y,
-        (e) => e.id != anchor.id && e.isResource,
-        maxDist: 520,
-      );
-      if (tgt != null) {
-        _fireWeapon(anchor, tgt, settings, force: true);
-      }
-    } else if (kind == BattleEventKind.fileDiff) {
-      _spawnBurst(anchor.x, anchor.y, const Color(0xFFFB923C), count: 10, speed: 52, settings: settings);
-    } else if (kind == BattleEventKind.error) {
-      anchor.hitFlash = 0.4;
-      _spawnBurst(anchor.x, anchor.y, const Color(0xFFEF4444), count: 12, speed: 60, settings: settings);
-      spawnEnemyUnit(
-        world,
-        kind: RtsUnitKind.drone,
-        x: anchor.x + _rng.range(95, 165) * (_rng.nextBool() ? 1 : -1),
-        y: anchor.y + _rng.range(-90, 90),
-        label: '异常突袭机',
-        ttlSeconds: 90,
-        settings: settings,
-      );
+    switch (kind) {
+      case BattleEventKind.reasoning:
+        // Wide cyan radar scan wave + inner echo + spin nearby radar dome
+        _spawnRing(anchor.x, anchor.y, const Color(0xFF38BDF8), size: 86, settings: settings);
+        _spawnRing(anchor.x, anchor.y, const Color(0xFF7DD3FC), size: 46, settings: settings);
+        final dome = world.nearestMatching(
+          anchor.x,
+          anchor.y,
+          (e) => e.buildingKind == RtsBuildingKind.radarDome && !e.isEnemy,
+          maxDist: 900,
+        );
+        if (dome != null) {
+          dome.turretAngle += 1.4;
+          _spawnRing(dome.x, dome.y, const Color(0xFF38BDF8), size: 68, settings: settings);
+        }
+        break;
+
+      case BattleEventKind.plan:
+        _spawnRing(anchor.x, anchor.y, const Color(0xFFFDE047), size: 72, settings: settings);
+        for (final u in _sectorUnits(world, armyKey, anchor, limit: 4)) {
+          _spawnRing(u.x, u.y, const Color(0xFF38BDF8), size: 28, settings: settings);
+        }
+        break;
+
+      case BattleEventKind.turnStart:
+      case BattleEventKind.toolStrike:
+        _spawnRing(
+          anchor.x,
+          anchor.y,
+          _eventColor(kind),
+          size: kind == BattleEventKind.turnStart ? 76 : 44,
+          settings: settings,
+        );
+        final targetMaxDist = world.isSkirmish ? 1250.0 : 820.0;
+        final tgt = world.nearestMatching(
+              anchor.x,
+              anchor.y,
+              (e) => e.id != anchor.id && (e.isEnemy || e.resourceKind == RtsResourceKind.hostileTarget) && e.stats.hp > 0,
+              maxDist: targetMaxDist,
+            ) ??
+            world.nearestMatching(
+              anchor.x,
+              anchor.y,
+              (e) => e.id != anchor.id && e.isResource,
+              maxDist: targetMaxDist,
+            );
+        if (tgt != null) {
+          final shooters = _sectorUnits(world, armyKey, anchor, limit: 3, combatOnly: true);
+          if (shooters.isEmpty) {
+            _fireWeapon(anchor, tgt, settings, force: true);
+          } else {
+            for (final s in shooters) {
+              s.turretAngle = math.atan2(tgt.y - s.y, tgt.x - s.x);
+              _fireWeapon(s, tgt, settings, force: true);
+            }
+          }
+          _spawnRing(tgt.x, tgt.y, const Color(0xFFFB923C), size: 34, settings: settings);
+        }
+        break;
+
+      case BattleEventKind.fileDiff:
+        _spawnRing(anchor.x, anchor.y, const Color(0xFFFB923C), size: 42, settings: settings);
+        final fileNode = world.nearestMatching(
+          anchor.x,
+          anchor.y,
+          (e) =>
+              e.id != anchor.id &&
+              (e.id.startsWith('gfile:') ||
+                  e.resourceKind == RtsResourceKind.constructionSite ||
+                  e.resourceKind == RtsResourceKind.gemFinal),
+          maxDist: world.isSkirmish ? 1250.0 : 820.0,
+        );
+        if (fileNode != null) {
+          final workers = _sectorUnits(world, armyKey, anchor, limit: 2);
+          final welders = workers.isEmpty ? [anchor] : workers;
+          for (final w in welders) {
+            projectiles.add(RtsProjectile(
+              kind: RtsProjectileKind.laserWeld,
+              x: w.x,
+              y: w.y,
+              startX: w.x,
+              startY: w.y,
+              tx: fileNode.x + _rng.range(-8, 8),
+              ty: fileNode.y + _rng.range(-6, 6),
+              speed: 4.0,
+              color: const Color(0xFFFBBF24),
+              damage: 0,
+              sourceId: w.id,
+              targetId: fileNode.id,
+            ));
+          }
+          _spawnBurst(fileNode.x, fileNode.y, const Color(0xFFFB923C), count: 14, speed: 60, settings: settings);
+          _spawnRing(fileNode.x, fileNode.y, const Color(0xFFFBBF24), size: 38, settings: settings);
+        } else {
+          _spawnBurst(anchor.x, anchor.y, const Color(0xFFFB923C), count: 12, speed: 54, settings: settings);
+        }
+        break;
+
+      case BattleEventKind.error:
+        final errCount = (_armyErrorCounts[armyKey] ?? 0) + 1;
+        _armyErrorCounts[armyKey] = errCount;
+        anchor.hitFlash = 0.5;
+        _spawnRing(anchor.x, anchor.y, const Color(0xFFEF4444), size: 62, settings: settings);
+        _spawnBurst(anchor.x, anchor.y, const Color(0xFFEF4444), count: 14, speed: 64, settings: settings);
+        final liveEnemies = world.units.where((u) => u.isEnemy).length;
+        if (liveEnemies < 14) {
+          spawnEnemyUnit(
+            world,
+            kind: RtsUnitKind.drone,
+            x: anchor.x + _rng.range(95, 165) * (_rng.nextBool() ? 1 : -1),
+            y: anchor.y + _rng.range(-90, 90),
+            label: '异常突袭机',
+            ttlSeconds: 90,
+            settings: settings,
+          );
+          if (errCount % 2 == 0 && liveEnemies < 13) {
+            spawnEnemyUnit(
+              world,
+              kind: RtsUnitKind.infantry,
+              x: anchor.x + _rng.range(110, 185) * (_rng.nextBool() ? 1 : -1),
+              y: anchor.y + _rng.range(-100, 100),
+              label: '异常突击班',
+              ttlSeconds: 95,
+              settings: settings,
+            );
+          }
+          if (errCount >= 3 && errCount % 3 == 0 && liveEnemies < 12) {
+            spawnEnemyUnit(
+              world,
+              kind: RtsUnitKind.tank,
+              x: anchor.x + _rng.range(130, 210) * (_rng.nextBool() ? 1 : -1),
+              y: anchor.y + _rng.range(-110, 110),
+              label: '异常磁暴坦克',
+              ttlSeconds: 110,
+              settings: settings,
+            );
+          }
+        }
+        break;
+
+      case BattleEventKind.turnComplete:
+        _spawnRing(anchor.x, anchor.y, const Color(0xFF4ADE80), size: 84, settings: settings);
+        for (final u in _sectorUnits(world, armyKey, anchor, limit: 4)) {
+          _spawnRing(u.x, u.y, const Color(0xFF4ADE80), size: 32, settings: settings);
+        }
+        break;
+
+      default:
+        _spawnRing(anchor.x, anchor.y, _eventColor(kind), size: 34, settings: settings);
+        break;
     }
 
     return switch (kind) {

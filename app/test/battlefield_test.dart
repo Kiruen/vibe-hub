@@ -1504,4 +1504,122 @@ void main() {
 
     store.dispose();
   });
+
+  test('Spacious mega-map grid, error-scaled enemy escorts & coordinated skirmish volleys', () {
+    // 1. Unified mega-map places neighboring conversation units far apart
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final unified = RtsBuilder.buildUnifiedWorld(snap);
+    final armyUnits = unified.units
+        .where((u) => u.id.startsWith('army:'))
+        .toList();
+    expect(armyUnits.length, greaterThanOrEqualTo(2));
+    for (var i = 0; i < armyUnits.length; i++) {
+      for (var j = i + 1; j < armyUnits.length; j++) {
+        final dist = (armyUnits[i].position - armyUnits[j].position).distance;
+        expect(dist, greaterThanOrEqualTo(280.0),
+            reason: 'neighboring conversations must not overlap when squads deploy');
+      }
+    }
+
+    // 2. Active fighting skirmish with 5 errors scales bunker shield/HP & spawns escorts
+    final fightingArmy = snap.armies.firstWhere((a) => a.stance == ArmyStance.fighting);
+    final errorSnap = ThreadSnapshotData(
+      threadId: fightingArmy.threadId,
+      hostId: fightingArmy.hostId,
+      title: fightingArmy.title,
+      cwd: '/repos/pay',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: [
+        for (var i = 0; i < 5; i++)
+          ChatItem(
+            id: 'err-$i',
+            kind: 'tool',
+            title: 'command_execution',
+            text: 'fail $i',
+            detail: i == 0
+                ? 'scripts/build_apk.ps1'
+                : 'flutter test case_$i',
+            status: 'failed',
+          ),
+        const ChatItem(
+          id: 'diff-1',
+          kind: 'tool',
+          title: 'edit_file',
+          text: 'fix',
+          status: 'inProgress',
+          changes: [
+            FileDiffEntry(
+              path: 'app/lib/battlefield/rts_simulation.dart',
+              name: 'rts_simulation.dart',
+              additions: 10,
+              deletions: 2,
+              diff: '',
+            ),
+          ],
+        ),
+      ],
+    );
+    final skirmish = RtsBuilder.buildSkirmish(army: fightingArmy, snapshot: errorSnap);
+    final bunker = skirmish.resources
+        .firstWhere((r) => r.resourceKind == RtsResourceKind.hostileTarget);
+    expect(bunker.stats.maxHp, greaterThan(600));
+    expect(bunker.stats.maxShield, greaterThan(100));
+    final escorts = skirmish.units.where((u) => u.isEnemy).toList();
+    expect(escorts.length, 3,
+        reason: '5 live errors must deploy drone + infantry + tank escorts');
+    expect(escorts.map((e) => e.canonicalKey).toSet().length, escorts.length);
+
+    // 3. Coordinated triggerThreadEvent choreography
+    final sim = RtsSimulation();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+    sim.triggerThreadEvent(
+      world: skirmish,
+      armyKey: fightingArmy.key,
+      armyTitle: fightingArmy.title,
+      kind: BattleEventKind.toolStrike,
+      settings: settings,
+    );
+    expect(sim.projectiles.length, greaterThanOrEqualTo(2),
+        reason: 'toolStrike must launch a coordinated multi-unit volley');
+
+    sim.projectiles.clear();
+    sim.triggerThreadEvent(
+      world: skirmish,
+      armyKey: fightingArmy.key,
+      armyTitle: fightingArmy.title,
+      kind: BattleEventKind.fileDiff,
+      settings: settings,
+    );
+    expect(
+      sim.projectiles.any((p) => p.kind == RtsProjectileKind.laserWeld),
+      isTrue,
+      reason: 'fileDiff must emit visible golden laserWeld arc to file node',
+    );
+
+    // Error escalation: #1 = +1 drone, #2 = +2 (drone + infantry)
+    final beforeE = skirmish.units.where((u) => u.isEnemy).length;
+    sim.triggerThreadEvent(
+      world: skirmish,
+      armyKey: fightingArmy.key,
+      armyTitle: fightingArmy.title,
+      kind: BattleEventKind.error,
+      settings: settings,
+    );
+    expect(skirmish.units.where((u) => u.isEnemy).length, beforeE + 1);
+    sim.triggerThreadEvent(
+      world: skirmish,
+      armyKey: fightingArmy.key,
+      armyTitle: fightingArmy.title,
+      kind: BattleEventKind.error,
+      settings: settings,
+    );
+    expect(skirmish.units.where((u) => u.isEnemy).length, beforeE + 3);
+  });
 }
