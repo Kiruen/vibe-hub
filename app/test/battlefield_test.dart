@@ -19,6 +19,7 @@ import 'package:vibe_hub/battlefield/rts_models.dart';
 import 'package:vibe_hub/battlefield/rts_persistence.dart';
 import 'package:vibe_hub/battlefield/rts_recorder.dart';
 import 'package:vibe_hub/battlefield/rts_simulation.dart';
+import 'package:vibe_hub/battlefield/rts_widgets.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/meta_models.dart';
 import 'package:vibe_hub/services/codex_client.dart';
@@ -1621,5 +1622,43 @@ void main() {
       settings: settings,
     );
     expect(skirmish.units.where((u) => u.isEnemy).length, beforeE + 3);
+  });
+
+  testWidgets('RtsEntityInspector displays role badge, marquee title & opens Super Detail sheet', (tester) async {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final armyUnit = world.units.firstWhere((u) => u.id.startsWith('army:'));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: RtsEntityInspector(
+              entity: armyUnit,
+              world: world,
+              isFollowing: false,
+              isSkirmish: false,
+              commandMode: false,
+              onToggleFollow: () {},
+              onToggleCommandMode: () {},
+              onDemoSalvo: () {},
+              onClose: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('对话主车'), findsOneWidget);
+    expect(find.text('点此看全貌'), findsOneWidget);
+    await tester.tap(find.text('点此看全貌'));
+    await tester.pumpAndSettle();
+    expect(find.text('这是什么？ / 所属小队'), findsOneWidget);
+    expect(find.text('完整属性数值'), findsOneWidget);
+    expect(find.text('空间与标识元数据'), findsOneWidget);
   });
 }

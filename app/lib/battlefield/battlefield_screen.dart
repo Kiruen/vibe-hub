@@ -891,8 +891,8 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     final focusArmy = _world.focusArmy;
     final isReplay = _sim.sessionMode == RtsSessionMode.replay;
     final minimapBottom = (isReplay
-            ? (selected != null ? 242 : 84)
-            : (selected != null ? 186 : 22)) +
+            ? (selected != null ? 260 : 84)
+            : (selected != null ? 204 : 22)) +
         bottomInset;
 
     return Scaffold(
@@ -1176,6 +1176,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                   bottom: 10 + bottomInset,
                   child: RtsEntityInspector(
                     entity: selected,
+                    world: _world,
                     isFollowing: _followEntityId == selected.id,
                     isSkirmish: false,
                     commandMode: _commandMode,

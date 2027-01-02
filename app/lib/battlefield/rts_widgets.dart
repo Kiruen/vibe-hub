@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'battlefield_camera.dart';
@@ -140,10 +141,8 @@ class RtsTopHudBar extends StatelessWidget {
                     ],
                   ],
                 ),
-                Text(
-                  '\$${world.credits} · 电${world.powerProduced}/${world.powerUsed} · ${world.totalProjectCount}基地 · $uniqueCount单位',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                _RtsMarqueeText(
+                  text: '\$${world.credits} · 电${world.powerProduced}/${world.powerUsed} · ${world.totalProjectCount}基地 · $uniqueCount单位',
                   style: TextStyle(
                     color: lowPower
                         ? const Color(0xFFF87171)
@@ -407,6 +406,7 @@ class RtsEntityInspector extends StatelessWidget {
     required this.onToggleCommandMode,
     required this.onDemoSalvo,
     required this.onClose,
+    this.world,
     this.onEnterSkirmish,
     this.onOpenDetails,
     this.onOpenChat,
@@ -416,6 +416,7 @@ class RtsEntityInspector extends StatelessWidget {
   });
 
   final RtsEntity entity;
+  final RtsWorld? world;
   final bool isFollowing;
   final bool isSkirmish;
   final bool commandMode;
@@ -490,17 +491,43 @@ class RtsEntityInspector extends StatelessWidget {
               ),
               const SizedBox(width: 7),
               Expanded(
-                child: Text(
-                  '${entity.label}$rankStars',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Color(0xFFF8FAFC),
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w800,
+                child: InkWell(
+                  onTap: () => showRtsEntitySuperDetailSheet(
+                    context,
+                    entity: entity,
+                    world: world,
+                    onDemoSalvo: onDemoSalvo,
+                    onEnterSkirmish: onEnterSkirmish,
+                    onOpenDetails: onOpenDetails,
+                    onOpenChat: onOpenChat,
+                  ),
+                  borderRadius: BorderRadius.circular(6),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 1),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: _RtsMarqueeText(
+                            text: '${entity.label}$rankStars',
+                            style: const TextStyle(
+                              color: Color(0xFFF8FAFC),
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        const Icon(
+                          Icons.open_in_full_rounded,
+                          size: 12.5,
+                          color: Color(0xFF94A3B8),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
+              const SizedBox(width: 5),
               if (entity.isRetreating)
                 _StateBadge('撤离退场', const Color(0xFF94A3B8))
               else if (entity.deployProgress < 0.95)
@@ -521,6 +548,68 @@ class RtsEntityInspector extends StatelessWidget {
                 _StateBadge('已停火·完工', const Color(0xFF94A3B8)),
             ],
           ),
+          // Self-explanatory role / squad summary line (marquee + tap for Super Detail)
+          Builder(builder: (context) {
+            final role = _describeEntityRole(entity, world);
+            return InkWell(
+              onTap: () => showRtsEntitySuperDetailSheet(
+                context,
+                entity: entity,
+                world: world,
+                onDemoSalvo: onDemoSalvo,
+                onEnterSkirmish: onEnterSkirmish,
+                onOpenDetails: onOpenDetails,
+                onOpenChat: onOpenChat,
+              ),
+              borderRadius: BorderRadius.circular(5),
+              child: Padding(
+                padding: const EdgeInsets.only(top: 3, bottom: 1, left: 2),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: role.color.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: role.color.withValues(alpha: 0.45),
+                          width: 0.7,
+                        ),
+                      ),
+                      child: Text(
+                        role.badge,
+                        style: TextStyle(
+                          color: role.color,
+                          fontSize: 9.2,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: _RtsMarqueeText(
+                        text: role.summary,
+                        style: const TextStyle(
+                          color: Color(0xFFCBD5E1),
+                          fontSize: 10.2,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    const Text(
+                      '点此看全貌',
+                      style: TextStyle(
+                        color: Color(0xFF64748B),
+                        fontSize: 9.0,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
           const SizedBox(height: 5),
           // Primary HP & secondary bar
           Row(
@@ -1374,6 +1463,547 @@ class _ModeChip extends StatelessWidget {
             fontSize: 11.5,
             fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Pure-Flutter auto-scrolling horizontal marquee for overflowing HUD labels.
+/// Stays completely idle (zero timers/animations) when text fits naturally.
+class _RtsMarqueeText extends StatefulWidget {
+  const _RtsMarqueeText({
+    required this.text,
+    required this.style,
+  });
+
+  final String text;
+  final TextStyle style;
+
+  @override
+  State<_RtsMarqueeText> createState() => _RtsMarqueeTextState();
+}
+
+class _RtsMarqueeTextState extends State<_RtsMarqueeText> {
+  final ScrollController _scroll = ScrollController();
+  Timer? _timer;
+  bool _forward = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scheduleNext(pauseMs: 1100));
+  }
+
+  @override
+  void didUpdateWidget(covariant _RtsMarqueeText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _timer?.cancel();
+      _forward = true;
+      if (_scroll.hasClients) _scroll.jumpTo(0);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scheduleNext(pauseMs: 1100));
+    }
+  }
+
+  void _scheduleNext({required int pauseMs}) {
+    _timer?.cancel();
+    if (!mounted || !_scroll.hasClients) return;
+    final max = _scroll.position.maxScrollExtent;
+    if (max <= 2.0) return; // Text fits completely — stay idle!
+
+    _timer = Timer(Duration(milliseconds: pauseMs), () {
+      if (!mounted || !_scroll.hasClients) return;
+      final extent = _scroll.position.maxScrollExtent;
+      if (extent <= 2.0) return;
+      final target = _forward ? extent : 0.0;
+      final dist = (_scroll.offset - target).abs();
+      final ms = (dist / 0.042).round().clamp(900, 9000);
+      _scroll
+          .animateTo(
+            target,
+            duration: Duration(milliseconds: ms),
+            curve: Curves.linear,
+          )
+          .whenComplete(() {
+        if (!mounted) return;
+        _forward = !_forward;
+        _scheduleNext(pauseMs: 1200);
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SingleChildScrollView(
+      controller: _scroll,
+      scrollDirection: Axis.horizontal,
+      physics: const NeverScrollableScrollPhysics(),
+      child: Text(
+        widget.text,
+        maxLines: 1,
+        softWrap: false,
+        style: widget.style,
+      ),
+    );
+  }
+}
+
+class _EntityRoleInfo {
+  const _EntityRoleInfo({
+    required this.badge,
+    required this.color,
+    required this.summary,
+    required this.explanation,
+  });
+
+  final String badge;
+  final Color color;
+  final String summary;
+  final String explanation;
+}
+
+_EntityRoleInfo _describeEntityRole(RtsEntity entity, RtsWorld? world) {
+  final army = entity.armyRef;
+  if (entity.id.startsWith('army:')) {
+    final subOps = world == null
+        ? 0
+        : world.units
+            .where((u) => army != null && u.id.startsWith('inl:${army.key}:'))
+            .length;
+    final satCount = army?.satellites.length ?? 0;
+    final parts = <String>[
+      if (army != null) '项目 ${army.projectLabel}',
+      '主车代表整个对话',
+      if (satCount > 0) '含 $satCount 绑定子任务',
+      if (subOps > 0) '周围 $subOps 个操作兵种',
+      entity.subtitle.contains('·') ? entity.subtitle.split('·').last.trim() : entity.subtitle,
+    ];
+    return _EntityRoleInfo(
+      badge: '对话主车',
+      color: const Color(0xFF38BDF8),
+      summary: parts.join(' · '),
+      explanation:
+          '这辆主战单位不是单轮对话，而是整个对话（军团）的指挥主车。周围以相同对话前缀部署的小单位才是该对话里的具体操作（测试、构建、读写、侦察、报错护卫等）；绑定进来的 Codex 子线程会折叠计入本车小队人数（×${entity.squadSize}）。',
+    );
+  }
+  if (entity.id.startsWith('inl:')) {
+    return _EntityRoleInfo(
+      badge: '操作子兵',
+      color: const Color(0xFFFBBF24),
+      summary: entity.subtitle,
+      explanation:
+          '该单位属于某个对话内部的具体语义操作兵种（如实弹测试火炮、代码焊接工程师、读文件侦察机等）。重复执行的同类操作会自动合并为单个老兵单位并提升星级与血量。',
+    );
+  }
+  if (entity.id.startsWith('gfile:')) {
+    return _EntityRoleInfo(
+      badge: '共享文件',
+      color: const Color(0xFF34D399),
+      summary: entity.subtitle,
+      explanation:
+          '这是跨对话全局唯一的文件/产物节点。无论有多少个对话同时读或改这个文件，地图上都只保留这 1 个节点，方便直观看出多个对话是否在协作或并发修改同一处代码。',
+    );
+  }
+  if (entity.isEnemy) {
+    return _EntityRoleInfo(
+      badge: '敌方单位',
+      color: const Color(0xFFF43F5E),
+      summary: entity.subtitle,
+      explanation:
+          '真实失败/异常或指挥台生成的敌对单位/掩体，会主动锁定我方并触发防卫炮塔开火、护盾损耗、击毁赏金与经验升级。',
+    );
+  }
+  if (entity.isBuilding) {
+    return _EntityRoleInfo(
+      badge: '基地设施',
+      color: const Color(0xFFFDE047),
+      summary: entity.subtitle,
+      explanation:
+          '项目集团军的功能建筑（基地车/电厂/雷达/矿厂/战车厂/停机坪/船坞/实验室/防卫炮塔），承担电力、研发、生产和自动防空反击职能。',
+    );
+  }
+  return _EntityRoleInfo(
+    badge: entity.isResource ? '资源/靶标' : '独立实体',
+    color: entity.accentColor,
+    summary: entity.subtitle,
+    explanation: '拥有独立坐标、血量、护甲与生命周期的战场实体，可点击、机动、演练或查看完整明细。',
+  );
+}
+
+/// Full-detail modal bottom sheet displaying untruncated title, role/squad
+/// explanation, complete numeric stats, spatial metadata, and linked sub-units.
+Future<void> showRtsEntitySuperDetailSheet(
+  BuildContext context, {
+  required RtsEntity entity,
+  RtsWorld? world,
+  VoidCallback? onDemoSalvo,
+  VoidCallback? onEnterSkirmish,
+  VoidCallback? onOpenDetails,
+  VoidCallback? onOpenChat,
+}) {
+  final s = entity.stats;
+  final role = _describeEntityRole(entity, world);
+  final army = entity.armyRef;
+  final targetEnt = world?.entityById(entity.targetEntityId);
+  final homeEnt = world?.entityById(entity.homeEntityId);
+  final subUnits = (world != null && entity.id.startsWith('army:') && army != null)
+      ? world.units
+          .where((u) => u.id.startsWith('inl:${army.key}:'))
+          .toList()
+      : const <RtsEntity>[];
+  final rankStars = s.rank > 0 ? ' ${'★' * s.rank.clamp(0, 3)}' : '';
+
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: const Color(0xFF0C1411),
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+    ),
+    builder: (ctx) {
+      return DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.62,
+        minChildSize: 0.35,
+        maxChildSize: 0.92,
+        builder: (_, scrollController) {
+          return ListView(
+            controller: scrollController,
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+            children: [
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF33473A),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: entity.accentColor.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(color: entity.accentColor.withValues(alpha: 0.7)),
+                    ),
+                    child: Text(
+                      entity.typeLabel,
+                      style: TextStyle(
+                        color: entity.accentColor,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: role.color.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(color: role.color.withValues(alpha: 0.6)),
+                    ),
+                    child: Text(
+                      role.badge,
+                      style: TextStyle(
+                        color: role.color,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    icon: const Icon(Icons.close_rounded, color: Color(0xFFCBD5E1), size: 20),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              SelectableText(
+                '${entity.label}$rankStars',
+                style: const TextStyle(
+                  color: Color(0xFFF8FAFC),
+                  fontSize: 17,
+                  fontWeight: FontWeight.w900,
+                  height: 1.25,
+                ),
+              ),
+              const SizedBox(height: 4),
+              SelectableText(
+                entity.subtitle,
+                style: const TextStyle(
+                  color: Color(0xFF94A3B8),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 12),
+              // Role & Squad Explanation Card
+              Container(
+                padding: const EdgeInsets.all(11),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF13201B),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: role.color.withValues(alpha: 0.38)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '这是什么？ / 所属小队',
+                      style: TextStyle(
+                        color: role.color,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      role.explanation,
+                      style: const TextStyle(
+                        color: Color(0xFFE2E8F0),
+                        fontSize: 11.5,
+                        height: 1.42,
+                      ),
+                    ),
+                    if (army != null && army.satellites.isNotEmpty) ...[
+                      const SizedBox(height: 7),
+                      Text(
+                        '绑定子任务（${army.satellites.length}）：${army.satellites.map((x) => x.label).join('、')}',
+                        style: const TextStyle(
+                          color: Color(0xFF86EFAC),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                    if (subUnits.isNotEmpty) ...[
+                      const SizedBox(height: 7),
+                      Text(
+                        '当前已展开的所属操作小队（${subUnits.length} 个兵种）：',
+                        style: const TextStyle(
+                          color: Color(0xFFFDE047),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        children: [
+                          for (final u in subUnits.take(16))
+                            _StatChip(u.typeLabel, u.label, color: u.accentColor),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '完整属性数值',
+                style: TextStyle(
+                  color: Color(0xFFFDE047),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  _StatChip('HP', '${s.hp.round()}/${s.maxHp.round()}',
+                      color: const Color(0xFF4ADE80)),
+                  if (s.maxShield > 0)
+                    _StatChip('护盾', '${s.shield.round()}/${s.maxShield.round()}',
+                        color: const Color(0xFF38BDF8)),
+                  _StatChip('护甲', '${s.armor}'),
+                  _StatChip('火力', '${s.attack}'),
+                  _StatChip('射程', '${s.range.round()}'),
+                  _StatChip('速度', '${s.speed.round()}'),
+                  _StatChip('射速', '${s.fireRate.toStringAsFixed(2)}s'),
+                  if (s.maxAmmo > 0) _StatChip('弹药', '${s.ammo}/${s.maxAmmo}'),
+                  if (s.maxCargo > 0)
+                    _StatChip('载荷', '${s.cargo.round()}/${s.maxCargo.round()}',
+                        color: const Color(0xFFFBBF24)),
+                  _StatChip('施工', '${(s.buildProgress * 100).round()}%'),
+                  _StatChip('部署', '${(entity.deployProgress * 100).round()}%'),
+                  _StatChip('电力', s.powerDelta > 0 ? '+${s.powerDelta}' : '${s.powerDelta}'),
+                  _StatChip('星级', 'Lv.${s.rank}'),
+                  _StatChip('经验', '${s.xp} XP', color: const Color(0xFF38BDF8)),
+                  _StatChip('战果', '${s.kills}'),
+                  _StatChip('编组', '×${entity.squadSize}'),
+                  _StatChip('合并', '×${entity.stackCount}'),
+                  if (s.additions > 0 || s.deletions > 0)
+                    _StatChip('差异', '+${s.additions}/-${s.deletions}',
+                        color: const Color(0xFF34D399)),
+                  if (entity.ttlSeconds != null)
+                    _StatChip(
+                      '寿命',
+                      '${(entity.ttlSeconds! - entity.ageSeconds).clamp(0, 9999).round()}/${entity.ttlSeconds!.round()}s',
+                      color: const Color(0xFFFCA5A5),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '空间与标识元数据',
+                style: TextStyle(
+                  color: Color(0xFFFDE047),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF101B16),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFF283A30)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _MetaLine('实体 ID', entity.id),
+                    _MetaLine('唯一键', entity.canonicalKey),
+                    _MetaLine('坐标', '(${entity.x.round()}, ${entity.y.round()})  半径 ${entity.radius.round()}'),
+                    _MetaLine('生命周期', entity.lifecycle.name),
+                    _MetaLine('指令状态', '${entity.order.name}（默认 ${entity.defaultOrder.name}）'),
+                    if (homeEnt != null) _MetaLine('归属建筑', '${homeEnt.label} (${homeEnt.id})'),
+                    if (targetEnt != null) _MetaLine('锁定目标', '${targetEnt.label} (${targetEnt.id})'),
+                    if (army != null) _MetaLine('所属项目/主机', '${army.projectLabel} · ${army.hostLabel}'),
+                  ],
+                ),
+              ),
+              if (entity.detail.trim().isNotEmpty) ...[
+                const SizedBox(height: 12),
+                const Text(
+                  '完整原始详情',
+                  style: TextStyle(
+                    color: Color(0xFFFDE047),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF101B16),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0xFF283A30)),
+                  ),
+                  child: SelectableText(
+                    entity.detail,
+                    style: const TextStyle(
+                      color: Color(0xFFE2E8F0),
+                      fontSize: 11.5,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (onDemoSalvo != null)
+                    _ActionBtn(
+                      label: '演练开火',
+                      icon: Icons.auto_awesome_rounded,
+                      color: const Color(0xFFFB923C),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onDemoSalvo();
+                      },
+                    ),
+                  if (onEnterSkirmish != null)
+                    _ActionBtn(
+                      label: '定位展开沙盘',
+                      icon: Icons.zoom_in_map_rounded,
+                      color: const Color(0xFFFDE047),
+                      active: true,
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onEnterSkirmish();
+                      },
+                    ),
+                  if (onOpenDetails != null)
+                    _ActionBtn(
+                      label: '战况明细',
+                      icon: Icons.list_alt_rounded,
+                      color: const Color(0xFF38BDF8),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onOpenDetails();
+                      },
+                    ),
+                  if (onOpenChat != null)
+                    _ActionBtn(
+                      label: '进入对话',
+                      icon: Icons.chat_bubble_outline_rounded,
+                      color: const Color(0xFF4ADE80),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onOpenChat();
+                      },
+                    ),
+                ],
+              ),
+            ],
+          );
+        },
+      );
+    },
+  );
+}
+
+class _MetaLine extends StatelessWidget {
+  const _MetaLine(this.k, this.v);
+  final String k;
+  final String v;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: SelectableText.rich(
+        TextSpan(
+          children: [
+            TextSpan(
+              text: '$k：',
+              style: const TextStyle(
+                color: Color(0xFF94A3B8),
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            TextSpan(
+              text: v,
+              style: const TextStyle(
+                color: Color(0xFFE2E8F0),
+                fontSize: 11,
+              ),
+            ),
+          ],
         ),
       ),
     );
