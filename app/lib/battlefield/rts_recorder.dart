@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -108,6 +109,7 @@ class RtsBlackboxRecorder extends ChangeNotifier {
   int _diskBytesCache = 0;
   int _archiveFileCount = 0;
   int _totalRecordedCount = 0;
+  int _failedFlushCount = 0;
   Directory? _logDir;
   File? _logFile;
   Timer? _flushTimer;
@@ -122,6 +124,7 @@ class RtsBlackboxRecorder extends ChangeNotifier {
   int get totalRecordedCount => _totalRecordedCount;
   int get archiveFileCount => _archiveFileCount;
   int get diskBytes => _diskBytesCache;
+  int get failedFlushCount => _failedFlushCount;
   bool get isUnlimitedArchive => maxDiskBytes == null && maxDiskLines == null;
   String get logFilePath => _logFile?.path ?? '';
 
@@ -202,26 +205,28 @@ class RtsBlackboxRecorder extends ChangeNotifier {
       _diskBytesCache = totalBytes;
       if (files.isEmpty) return;
 
-      // Only load the tail of the most recent archive segment into RAM so
-      // startup stays instantaneous even after months of unbounded archival!
-      final latest = files.last;
-      final content = await _readTailString(latest, maxBytes: 256 * 1024);
-      final lines = const LineSplitter().convert(content);
-      final start = lines.length > maxMemoryEntries
-          ? lines.length - maxMemoryEntries
-          : 0;
+      // Only load the tail of the newest non-empty archive segment into RAM
+      // so startup stays instantaneous even after months of unbounded archival!
       _ring.clear();
       var maxSeq = 0;
-      for (var i = lines.length - 1; i >= start; i--) {
-        final line = lines[i].trim();
-        if (line.isEmpty) continue;
-        try {
-          final entry = RtsBlackboxEntry.fromJson(jsonDecode(line));
-          if (entry != null) {
-            _ring.addLast(entry);
-            if (entry.seq > maxSeq) maxSeq = entry.seq;
-          }
-        } catch (_) {}
+      for (var fi = files.length - 1; fi >= 0; fi--) {
+        final content = await _readTailString(files[fi], maxBytes: 256 * 1024);
+        final lines = const LineSplitter().convert(content);
+        final start = lines.length > maxMemoryEntries
+            ? lines.length - maxMemoryEntries
+            : 0;
+        for (var i = lines.length - 1; i >= start; i--) {
+          final line = lines[i].trim();
+          if (line.isEmpty) continue;
+          try {
+            final entry = RtsBlackboxEntry.fromJson(jsonDecode(line));
+            if (entry != null) {
+              _ring.addLast(entry);
+              if (entry.seq > maxSeq) maxSeq = entry.seq;
+            }
+          } catch (_) {}
+        }
+        if (_ring.isNotEmpty) break;
       }
       _seq = maxSeq + 1;
       _totalRecordedCount = maxSeq;
@@ -325,6 +330,14 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     final prefix = (threadTitle != null && threadTitle.isNotEmpty)
         ? '[$hostShort] ${_truncate(threadTitle, 20)}'
         : '[$hostShort] ${_truncate(threadId, 12)}';
+    final itemErr = item is Map ? (item['error']?.toString().trim() ?? '') : '';
+    if (threadTitle != null && threadTitle.isNotEmpty) {
+      (payload ??= <String, dynamic>{})['threadTitle'] = threadTitle;
+    }
+    if (itemErr.isNotEmpty) {
+      (payload ??= <String, dynamic>{})['error'] = itemErr;
+      ok = false;
+    }
 
     record(
       source: 'bg',
@@ -425,22 +438,25 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     if (_flushInFlight != null) {
       await _flushInFlight;
     }
-    final file = _resolveTodayFile();
-    if (file == null || _dirty.isEmpty) return;
+    while (_dirty.isNotEmpty) {
+      final file = _resolveTodayFile();
+      if (file == null) return;
+      final batch = List<RtsBlackboxEntry>.of(_dirty);
+      _dirty.clear();
 
-    final batch = List<RtsBlackboxEntry>.of(_dirty);
-    _dirty.clear();
-
-    final future = _writeAndTrim(file, batch);
-    _flushInFlight = future;
-    try {
-      await future;
-    } finally {
-      if (identical(_flushInFlight, future)) _flushInFlight = null;
+      final future = _writeAndTrim(file, batch);
+      _flushInFlight = future;
+      var ok = false;
+      try {
+        ok = await future;
+      } finally {
+        if (identical(_flushInFlight, future)) _flushInFlight = null;
+      }
+      if (!ok) break;
     }
   }
 
-  Future<void> _writeAndTrim(File file, List<RtsBlackboxEntry> batch) async {
+  Future<bool> _writeAndTrim(File file, List<RtsBlackboxEntry> batch) async {
     try {
       final existed = await file.exists();
       final prevLen = existed ? await file.length() : 0;
@@ -458,14 +474,22 @@ class RtsBlackboxRecorder extends ChangeNotifier {
       if (maxDiskBytes != null && newLen > maxDiskBytes!) {
         await _trimFile(file);
       }
+      return true;
     } catch (e) {
+      _failedFlushCount++;
+      // Re-queue failed batch at front (bounded) so transient I/O errors don't silently drop logs.
+      final cap = math.max(maxMemoryEntries * 2, 200);
+      _dirty.insertAll(0, batch);
+      if (_dirty.length > cap) {
+        _dirty.removeRange(cap, _dirty.length);
+      }
       debugPrint('RtsBlackboxRecorder flush warning: $e');
+      return false;
     }
   }
 
   Future<void> _trimFile(File file) async {
-    final capLines = maxDiskLines;
-    if (capLines == null) return;
+    final capLines = maxDiskLines ?? 5000;
     try {
       final before = await file.length();
       final lines = const LineSplitter().convert(await file.readAsString());
@@ -509,6 +533,8 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     _dirty.clear();
     _ring.clear();
     _totalRecordedCount = 0;
+    _seq = 1;
+    _logFile = null;
     final dir = _logDir;
     if (dir != null && await dir.exists()) {
       try {

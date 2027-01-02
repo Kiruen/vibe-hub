@@ -36,6 +36,7 @@ class BattlefieldAudio {
   final Map<BattleSfxKind, int> _lastPlayedMs = {};
   final List<AudioPlayer> _pool = [];
   final Map<AudioPlayer, Future<void>> _readyFutures = {};
+  final Set<AudioPlayer> _startedVoices = {};
   int _nextVoice = 0;
   bool _disposed = false;
   bool _preloading = false;
@@ -57,7 +58,7 @@ class BattlefieldAudio {
           final ready = _readyFutures[first];
           if (ready != null) await ready;
           final warmup = _filePathCache[BattleSfxKind.tap];
-          if (warmup != null) {
+          if (warmup != null && File(warmup).existsSync()) {
             await first.setSource(DeviceFileSource(warmup));
           }
         }
@@ -119,8 +120,13 @@ class BattlefieldAudio {
         source = DeviceFileSource(path);
       }
 
-      await player.stop();
+      if (_startedVoices.contains(player)) {
+        try {
+          await player.stop();
+        } catch (_) {}
+      }
       if (_disposed) return;
+      _startedVoices.add(player);
       await player.play(source, volume: vol);
     } catch (e) {
       debugPrint('BattlefieldAudio play failed ($kind): $e');
@@ -189,6 +195,7 @@ class BattlefieldAudio {
     }
     _pool.clear();
     _readyFutures.clear();
+    _startedVoices.clear();
   }
 
   /// Pure deterministic WAV synthesizer (exposed for unit tests).
@@ -230,7 +237,7 @@ class BattlefieldAudio {
       BattleSfxKind.oreDump =>
         _arpeggio([523.25, 659.25, 783.99, 1046.5], 0.042, wave: _Wave.sine, amp: 0.40),
       BattleSfxKind.radarPing =>
-        _tone(1280, 1180, 0.14, wave: _Wave.sine, amp: 0.32),
+        _tone(1280, 1180, 0.14, wave: _Wave.sine, amp: 0.22),
       BattleSfxKind.buildComplete =>
         _arpeggio([440.0, 554.37, 659.25, 880.0], 0.055, wave: _Wave.triangle, amp: 0.46),
     };

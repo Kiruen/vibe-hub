@@ -18,6 +18,8 @@ Future<void> showRtsAiCommandSheet({
   required RtsCommandApi api,
   required RtsAiDirector ai,
   RtsBlackboxRecorder? recorder,
+  Listenable? gatewayListenable,
+  VoidCallback? onOpenJarvisModelSettings,
   VoidCallback? onAfterMutate,
 }) {
   return showModalBottomSheet<void>(
@@ -33,6 +35,8 @@ Future<void> showRtsAiCommandSheet({
         api: api,
         ai: ai,
         recorder: recorder ?? RtsBlackboxRecorder.instance,
+        gatewayListenable: gatewayListenable,
+        onOpenJarvisModelSettings: onOpenJarvisModelSettings,
         onAfterMutate: onAfterMutate,
       ),
     ),
@@ -44,12 +48,16 @@ class _RtsAiCommandSheetBody extends StatefulWidget {
     required this.api,
     required this.ai,
     required this.recorder,
+    this.gatewayListenable,
+    this.onOpenJarvisModelSettings,
     this.onAfterMutate,
   });
 
   final RtsCommandApi api;
   final RtsAiDirector ai;
   final RtsBlackboxRecorder recorder;
+  final Listenable? gatewayListenable;
+  final VoidCallback? onOpenJarvisModelSettings;
   final VoidCallback? onAfterMutate;
 
   @override
@@ -78,14 +86,20 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
     super.initState();
     final cfg = widget.ai.config;
     _llmEnabled = cfg.enabled;
-    _preferLocalFirst = cfg.preferLocalFirst;
+    _preferLocalFirst = widget.ai.preferLocalFirst;
     _baseUrlCtrl = TextEditingController(text: cfg.baseUrl);
     _modelCtrl = TextEditingController(text: cfg.model);
     _apiKeyCtrl = TextEditingController(text: cfg.apiKey);
+    widget.gatewayListenable?.addListener(_onGatewayChanged);
+  }
+
+  void _onGatewayChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    widget.gatewayListenable?.removeListener(_onGatewayChanged);
     _tabs.dispose();
     _orderCtrl.dispose();
     _baseUrlCtrl.dispose();
@@ -400,40 +414,43 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
           ),
         ),
         const SizedBox(height: 12),
-        // Expandable ultra-fast LLM config
-        InkWell(
-          onTap: () => setState(() => _showLlmConfig = !_showLlmConfig),
-          borderRadius: BorderRadius.circular(10),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-            decoration: BoxDecoration(
-              color: const Color(0xFF141D19),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF33473A)),
-            ),
-            child: Row(
-              children: [
-                const Icon(Icons.bolt_rounded, color: Color(0xFFFBBF24), size: 17),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    'LLM API 设置 · ${_llmEnabled ? widget.ai.config.model : "当前纯本地 0 Token"}',
-                    style: const TextStyle(
-                      color: Color(0xFFE2E8F0),
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
+        if (widget.onOpenJarvisModelSettings != null)
+          _buildSharedJarvisCard()
+        else ...[
+          // Expandable standalone LLM config (fallback when Jarvis session isn't attached)
+          InkWell(
+            onTap: () => setState(() => _showLlmConfig = !_showLlmConfig),
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+              decoration: BoxDecoration(
+                color: const Color(0xFF141D19),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFF33473A)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.bolt_rounded, color: Color(0xFFFBBF24), size: 17),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'LLM API 设置 · ${_llmEnabled ? widget.ai.config.model : "当前纯本地 0 Token"}',
+                      style: const TextStyle(
+                        color: Color(0xFFE2E8F0),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
-                ),
-                Icon(
-                  _showLlmConfig ? Icons.expand_less_rounded : Icons.expand_more_rounded,
-                  color: const Color(0xFF94A3B8),
-                ),
-              ],
+                  Icon(
+                    _showLlmConfig ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                    color: const Color(0xFF94A3B8),
+                  ),
+                ],
+              ),
             ),
           ),
-        ),
-        if (_showLlmConfig) ...[
+          if (_showLlmConfig) ...[
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.all(11),
@@ -525,7 +542,120 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
             ),
           ),
         ],
+        ],
       ],
+    );
+  }
+
+  Widget _buildSharedJarvisCard() {
+    final ready = widget.ai.isUsingJarvisGateway;
+    final gw = widget.ai.attachedGateway;
+    final cachedTok = gw?.cached;
+    return Container(
+      padding: const EdgeInsets.all(11),
+      decoration: BoxDecoration(
+        color: const Color(0xFF121C18),
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(
+          color: (ready ? const Color(0xFF4ADE80) : const Color(0xFFFBBF24))
+              .withValues(alpha: 0.45),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.bolt_rounded,
+                color: ready ? const Color(0xFF4ADE80) : const Color(0xFFFBBF24),
+                size: 17,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '已复用贾维斯 LLM 接口',
+                  style: TextStyle(
+                    color: ready ? const Color(0xFF86EFAC) : const Color(0xFFFDE68A),
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: (ready ? const Color(0xFF22C55E) : const Color(0xFFF59E0B))
+                      .withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  ready ? '共享就绪' : '本地兜底',
+                  style: TextStyle(
+                    color: ready ? const Color(0xFF4ADE80) : const Color(0xFFFBBF24),
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            '当前引擎：${widget.ai.activeEngineLabel}'
+            '${cachedTok != null && cachedTok > 0 ? " · 提示词已缓存 $cachedTok tok" : ""}',
+            style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.2),
+          ),
+          const SizedBox(height: 2),
+          const Text(
+            '与贾维斯共用同一套模型、密钥及 Bridge 自动代理，零重复配置。',
+            style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5),
+          ),
+          const SizedBox(height: 4),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('本地极速优先（推荐）', style: TextStyle(color: Colors.white, fontSize: 12)),
+            subtitle: const Text('常规指令 0ms / 0 Token，仅模糊/未命中缓存指令调用贾维斯模型', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.2)),
+            value: _preferLocalFirst,
+            activeColor: const Color(0xFF4ADE80),
+            onChanged: (v) async {
+              setState(() => _preferLocalFirst = v);
+              await widget.ai.setPreferLocalFirst(v);
+            },
+          ),
+          Row(
+            children: [
+              TextButton(
+                onPressed: () async {
+                  await widget.ai.clearCache();
+                  if (mounted) {
+                    setState(() => _lastBadge = '已清空本地规则缓存');
+                  }
+                },
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  minimumSize: Size.zero,
+                ),
+                child: const Text('清缓存', style: TextStyle(color: Color(0xFFF87171), fontSize: 11.5)),
+              ),
+              const Spacer(),
+              OutlinedButton.icon(
+                onPressed: widget.onOpenJarvisModelSettings,
+                icon: const Icon(Icons.tune_rounded, size: 15),
+                label: const Text('贾维斯 LLM 配置'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFF86EFAC),
+                  side: const BorderSide(color: Color(0xFF335C44)),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: Size.zero,
+                  textStyle: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 

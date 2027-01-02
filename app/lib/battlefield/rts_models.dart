@@ -320,12 +320,12 @@ class RtsEntity {
   double? goalY;
   double? patrolCenterX;
   double? patrolCenterY;
-  final double patrolRadius;
+  double patrolRadius;
 
   /// Strictly true ONLY when the underlying thread/item is actually running!
   bool isLiveActive;
   final bool isCompleted;
-  final bool isFailed;
+  bool isFailed;
 
   /// How many repeated operations/hits folded into this single unique entity.
   final int stackCount;
@@ -713,7 +713,7 @@ class RtsWorld {
   /// Dynamically add a new unique entity (used by `RtsCommandApi` & inline op deployment).
   /// Pass `rebuild: false` during batch inserts and call [rebuildSpatial] once at the end.
   void addEntity(RtsEntity entity, {bool rebuild = true}) {
-    removeEntity(entity.id, rebuild: false);
+    removeEntity(entity.id, rebuild: false, reclaimPower: false);
     if (entity.isBuilding) {
       buildings.add(entity);
     } else if (entity.isResource) {
@@ -726,12 +726,25 @@ class RtsWorld {
   }
 
   /// Dynamically remove an entity by id (used by `destroy_structure` / `destroy_unit`).
-  RtsEntity? removeEntity(String id, {bool rebuild = true}) {
+  /// Reclaims allied building `powerDelta` automatically unless [reclaimPower] is false.
+  RtsEntity? removeEntity(
+    String id, {
+    bool rebuild = true,
+    bool reclaimPower = true,
+  }) {
     final removed = _byId.remove(id);
     if (removed == null) return null;
     buildings.removeWhere((e) => e.id == id);
     units.removeWhere((e) => e.id == id);
     resources.removeWhere((e) => e.id == id);
+    if (reclaimPower && removed.isBuilding && !removed.isEnemy) {
+      final pd = removed.stats.powerDelta;
+      if (pd > 0) {
+        powerProduced = math.max(0, powerProduced - pd);
+      } else if (pd < 0) {
+        powerUsed = math.max(0, powerUsed + pd);
+      }
+    }
     if (rebuild) rebuildSpatial();
     return removed;
   }

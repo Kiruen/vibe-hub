@@ -3,6 +3,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+import '../jarvis/model_settings.dart';
+import '../jarvis/session.dart';
 import '../models/codex_models.dart';
 import '../screens/chat_screen.dart';
 import '../services/codex_client.dart';
@@ -70,6 +72,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   final RtsTerrainCache _terrain = RtsTerrainCache();
   final RtsPersistence _persistence = RtsPersistence();
   final RtsAiDirector _ai = RtsAiDirector();
+  late final JarvisSession _jarvis;
   final Map<int, TextPainter> _labelCache = {};
 
   late final RtsCommandApi _api;
@@ -103,6 +106,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+
+    _jarvis = JarvisSession.of(widget.client);
+    _ai.attachGateway(() => _jarvis.d.ai);
 
     _api = RtsCommandApi(
       getWorld: () => _world,
@@ -183,6 +189,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   Future<void> _initAsync() async {
     await _settingsCtrl.load();
     await _ai.load();
+    // Reuse the app's shared Jarvis LLM gateway (Bridge proxy / user model config).
+    unawaited(
+      _jarvis.init().then((_) => _jarvis.configureGateway()).catchError((_) {}),
+    );
     if (_disposed) return;
 
     // Keep BattlefieldSettings and singleton recorder flag synchronized.
@@ -479,6 +489,15 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       api: _api,
       ai: _ai,
       recorder: RtsBlackboxRecorder.instance,
+      gatewayListenable: _jarvis,
+      onOpenJarvisModelSettings: () {
+        _audio.play(BattleSfxKind.tap, _settings);
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => JarvisModelSettings(_jarvis),
+          ),
+        );
+      },
       onAfterMutate: () {
         if (!_disposed && mounted) {
           setState(() {});

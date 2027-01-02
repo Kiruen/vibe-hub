@@ -237,7 +237,10 @@ class RtsCommandApi {
                 : (kind == RtsBuildingKind.turret
                     ? 240
                     : (kind == RtsBuildingKind.samSite ? 270 : 0)),
-            powerDelta: kind == RtsBuildingKind.powerPlant ? 140 : -20,
+            fireRate: kind == RtsBuildingKind.turret
+                ? 1.25
+                : (kind == RtsBuildingKind.samSite ? 1.45 : 1.0),
+            powerDelta: _buildingPowerDelta(kind),
           ),
         );
         world.addEntity(ent);
@@ -259,10 +262,25 @@ class RtsCommandApi {
         final ent = _resolveEntity(world, cmd);
         if (ent == null) return finish(false, '未找到目标实体');
         final amt = numOr('amount', 120).clamp(1, 5000);
-        ent.stats.hp = math.max(0, ent.stats.hp - amt);
+        var remaining = amt.toDouble();
+        var absorbed = 0.0;
+        if (ent.stats.shield > 0) {
+          absorbed = math.min(ent.stats.shield, remaining);
+          ent.stats.shield -= absorbed;
+          remaining -= absorbed;
+        }
+        ent.stats.hp = math.max(0, ent.stats.hp - remaining);
         ent.hitFlash = 0.5;
-        sim.spawnExplosion(ent.x, ent.y, settings, text: '-${amt.round()} HP');
+        sim.spawnExplosion(
+          ent.x,
+          ent.y,
+          settings,
+          text: absorbed > 0
+              ? '-${absorbed.round()}盾 -${remaining.round()}HP'
+              : '-${amt.round()} HP',
+        );
         if (ent.stats.hp <= 0) {
+          ent.stats.shield = 0;
           world.removeEntity(ent.id);
           return finish(
             true,
@@ -270,17 +288,17 @@ class RtsCommandApi {
             entityId: ent.id,
             sfx: BattleSfxKind.error,
             mutate: true,
-            data: {'destroyed': true, 'hp': 0},
+            data: {'destroyed': true, 'hp': 0, 'shieldAbsorbed': absorbed},
           );
         }
         persistence.saveEntity(world, scope, ent);
         return finish(
           true,
-          '破坏「${ent.label}」-$amt HP（剩余 ${ent.stats.hp.round()}/${ent.stats.maxHp.round()}）',
+          '破坏「${ent.label}」-$amt（护盾抵消 ${absorbed.round()}，剩余 ${ent.stats.hp.round()}/${ent.stats.maxHp.round()}）',
           entityId: ent.id,
           sfx: BattleSfxKind.sword,
           mutate: true,
-          data: {'destroyed': false, 'hp': ent.stats.hp},
+          data: {'destroyed': false, 'hp': ent.stats.hp, 'shieldAbsorbed': absorbed},
         );
 
       case 'repair_structure':
@@ -289,6 +307,10 @@ class RtsCommandApi {
         if (ent == null) return finish(false, '未找到目标实体');
         final amt = numOr('amount', ent.stats.maxHp).clamp(1, ent.stats.maxHp);
         ent.stats.hp = math.min(ent.stats.maxHp, ent.stats.hp + amt);
+        if (ent.stats.hp >= ent.stats.maxHp) {
+          ent.isFailed = false;
+          ent.stats.buildProgress = 1.0;
+        }
         sim.spawnEffectRing(ent.x, ent.y, const Color(0xFF4ADE80), settings, text: '已抢修');
         persistence.saveEntity(world, scope, ent);
         return finish(
@@ -360,6 +382,8 @@ class RtsCommandApi {
                 : (kind.isNaval || kind.isAir ? RtsOrderKind.patrol : RtsOrderKind.idle),
             goalX: rally.dx,
             goalY: rally.dy,
+            patrolCenterX: rally.dx,
+            patrolCenterY: rally.dy,
             targetEntityId: kind == RtsUnitKind.harvester
                 ? world.resources
                     .where((r) =>
@@ -426,9 +450,19 @@ class RtsCommandApi {
         final unit = _resolveEntity(world, cmd);
         final target = cmd['targetId'] != null
             ? world.entityById(cmd['targetId'].toString())
-            : world.resources
-                .where((r) => r.resourceKind == RtsResourceKind.hostileTarget)
-                .firstOrNull;
+            : (unit != null
+                ? (world.nearestMatching(
+                      unit.x,
+                      unit.y,
+                      (e) => e.isEnemy && e.stats.hp > 0,
+                      maxDist: 2400,
+                    ) ??
+                    world.resources
+                        .where((r) => r.resourceKind == RtsResourceKind.hostileTarget)
+                        .firstOrNull)
+                : world.resources
+                    .where((r) => r.resourceKind == RtsResourceKind.hostileTarget)
+                    .firstOrNull);
         if (unit == null || !unit.isUnit) {
           return finish(false, '未找到攻击单位');
         }
@@ -471,11 +505,12 @@ class RtsCommandApi {
       case 'stop_unit':
         if (cmd['all'] == true || cmd['entityId'] == null) {
           for (final u in world.units) {
+            if (u.isEnemy) continue;
             u.order = RtsOrderKind.idle;
             u.isPlayerOrdered = false;
             u.isLiveActive = false;
           }
-          return finish(true, '全军已停火待命', sfx: BattleSfxKind.tap, mutate: true);
+          return finish(true, '我方全军已停火待命', sfx: BattleSfxKind.tap, mutate: true);
         }
         final unit = _resolveEntity(world, cmd);
         if (unit == null) return finish(false, '未找到单位');
@@ -631,7 +666,7 @@ class RtsCommandApi {
         if (ent == null || nextName.isEmpty) {
           return finish(false, 'rename_entity 需要 entityId 和 label');
         }
-        // Create replacement preserving stats & position (final label field)
+        // Create replacement preserving EVERY dynamic & identity field (final label field)
         final updated = RtsEntity(
           id: ent.id,
           canonicalKey: ent.canonicalKey,
@@ -654,9 +689,15 @@ class RtsCommandApi {
           defaultOrder: ent.defaultOrder,
           targetEntityId: ent.targetEntityId,
           homeEntityId: ent.homeEntityId,
+          goalX: ent.goalX,
+          goalY: ent.goalY,
+          patrolCenterX: ent.patrolCenterX,
+          patrolCenterY: ent.patrolCenterY,
+          patrolRadius: ent.patrolRadius,
           isLiveActive: ent.isLiveActive,
           isCompleted: ent.isCompleted,
           isFailed: ent.isFailed,
+          isPlayerOrdered: ent.isPlayerOrdered,
           stackCount: ent.stackCount,
           spawnOrder: ent.spawnOrder,
           pinned: ent.pinned,
@@ -668,9 +709,27 @@ class RtsCommandApi {
           seed: ent.seed,
           armyRef: ent.armyRef,
           townRef: ent.townRef,
+          artifactRef: ent.artifactRef,
+          opRef: ent.opRef,
           squadSize: ent.squadSize,
           hasSavedPose: ent.hasSavedPose,
-        );
+          ttlSeconds: ent.ttlSeconds,
+          isEphemeral: ent.isEphemeral,
+          deployProgress: ent.deployProgress,
+        )
+          ..vx = ent.vx
+          ..vy = ent.vy
+          ..cooldown = ent.cooldown
+          ..hitFlash = ent.hitFlash
+          ..recoil = ent.recoil
+          ..animPhase = ent.animPhase
+          ..orbitAngle = ent.orbitAngle
+          ..trailTimer = ent.trailTimer
+          ..smokeTimer = ent.smokeTimer
+          ..ageSeconds = ent.ageSeconds
+          ..isRetreating = ent.isRetreating
+          ..retreatElapsed = ent.retreatElapsed
+          ..deathTimer = ent.deathTimer;
         world.addEntity(updated);
         return finish(true, '已重命名为「$nextName」', entityId: updated.id, mutate: true);
 
@@ -716,6 +775,9 @@ class RtsCommandApi {
       'buildings': byBuilding,
       'units': byUnit,
       'resources': w.resources.length,
+      'enemyCount': w.allEntities.where((e) => e.isEnemy).length,
+      'sharedFileCount': w.resources.where((r) => r.id.startsWith('gfile:') && r.stackCount >= 2).length,
+      'dyingCount': w.allEntities.where((e) => e.isDying).length,
       'recentEvents': eventLog.take(8).map((e) => e.toJson()).toList(),
     };
   }
@@ -916,6 +978,9 @@ class RtsCommandApi {
     for (final b in RtsBuildingKind.values) {
       if (b.name.toLowerCase() == k || b.label == raw) return b;
     }
+    if (k.contains('hq') || k.contains('yard') || k.contains('基地')) {
+      return RtsBuildingKind.hqYard;
+    }
     if (k.contains('naval') || k.contains('ship') || k.contains('船')) {
       return RtsBuildingKind.navalYard;
     }
@@ -945,16 +1010,16 @@ class RtsCommandApi {
     if (k.contains('chop') || k.contains('直升') || k.contains('空军')) {
       return RtsUnitKind.chopper;
     }
-    if (k.contains('drone') || k.contains('飞行') || k.contains('无人')) {
+    if (k.contains('drone') || k.contains('飞行') || k.contains('无人') || k.contains('侦察')) {
       return RtsUnitKind.drone;
     }
     if (k.contains('harv') || k.contains('采矿') || k.contains('矿车')) {
       return RtsUnitKind.harvester;
     }
-    if (k.contains('artil') || k.contains('v3') || k.contains('火箭')) {
+    if (k.contains('artil') || k.contains('v3') || k.contains('火箭') || k.contains('炮车') || k.contains('火炮') || k.contains('榴弹')) {
       return RtsUnitKind.artillery;
     }
-    if (k.contains('sam') || k.contains('防空')) return RtsUnitKind.samVehicle;
+    if (k.contains('sam') || k.contains('防空车') || k.contains('防空')) return RtsUnitKind.samVehicle;
     if (k.contains('eng') || k.contains('工程')) return RtsUnitKind.engineer;
     if (k.contains('inf') || k.contains('步兵') || k.contains('兵')) {
       return RtsUnitKind.infantry;
@@ -973,6 +1038,18 @@ class RtsCommandApi {
     if (k.contains('site') || k.contains('施工')) return RtsResourceKind.constructionSite;
     return RtsResourceKind.hostileTarget;
   }
+
+  static int _buildingPowerDelta(RtsBuildingKind k) => switch (k) {
+        RtsBuildingKind.hqYard => 80,
+        RtsBuildingKind.powerPlant => 160,
+        RtsBuildingKind.battleLab => -40,
+        RtsBuildingKind.warFactory => -35,
+        RtsBuildingKind.refinery || RtsBuildingKind.navalYard => -30,
+        RtsBuildingKind.radarDome => -25,
+        RtsBuildingKind.barracks || RtsBuildingKind.helipad => -20,
+        RtsBuildingKind.samSite => -18,
+        RtsBuildingKind.turret => -15,
+      };
 
   static double _buildingHp(RtsBuildingKind k) => switch (k) {
         RtsBuildingKind.hqYard => 1200,

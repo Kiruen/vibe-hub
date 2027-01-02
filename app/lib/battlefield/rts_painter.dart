@@ -159,7 +159,10 @@ class RtsPainter extends CustomPainter {
             Paint()..color = col,
           );
           if (e.id == selectedEntityId) {
+            canvas.save();
+            canvas.translate(e.x, e.y);
             _drawSelectionBrackets(canvas, e.radius * 1.4, const Color(0xFF4ADE80));
+            canvas.restore();
           }
         } else if (e.isResource) {
           canvas.drawRect(
@@ -579,8 +582,10 @@ class RtsPainter extends CustomPainter {
       case RtsBuildingKind.turret:
       case RtsBuildingKind.samSite:
         final isSam = b.buildingKind == RtsBuildingKind.samSite;
-        canvas.drawCircle(Offset.zero, r * 0.85, Paint()..color = const Color(0xFF475569));
-        canvas.drawCircle(Offset.zero, r * 0.65, Paint()..color = const Color(0xFF1E293B));
+        final baseSteel = b.isEnemy ? const Color(0xFF450A0A) : const Color(0xFF475569);
+        final innerMount = b.isEnemy ? const Color(0xFF2B0909) : const Color(0xFF1E293B);
+        canvas.drawCircle(Offset.zero, r * 0.85, Paint()..color = baseSteel);
+        canvas.drawCircle(Offset.zero, r * 0.65, Paint()..color = innerMount);
         canvas.save();
         canvas.rotate(b.turretAngle);
         final off = -b.recoil * 3.0;
@@ -588,7 +593,7 @@ class RtsPainter extends CustomPainter {
           canvas.drawRect(Rect.fromLTWH(-8 + off, -8, 18, 5), Paint()..color = const Color(0xFFEF4444));
           canvas.drawRect(Rect.fromLTWH(-8 + off, 3, 18, 5), Paint()..color = const Color(0xFFEF4444));
         } else {
-          canvas.drawRect(Rect.fromLTWH(0 + off, -3, 18, 6), Paint()..color = const Color(0xFFCBD5E1));
+          canvas.drawRect(Rect.fromLTWH(0 + off, -3, 18, 6), Paint()..color = flash ? Colors.white : const Color(0xFFCBD5E1));
         }
         canvas.drawCircle(Offset.zero, 8, Paint()..color = team);
         canvas.restore();
@@ -824,19 +829,40 @@ class RtsPainter extends CustomPainter {
       _drawSelectionBrackets(canvas, r * 1.15, const Color(0xFFFBBF24));
     }
 
+    // Shared global file nexus stack badge (×N conversations)
+    if (e.id.startsWith('gfile:') && e.stackCount >= 2) {
+      _drawStackBadge(canvas, '×${e.stackCount}', Offset(-r - 4, -r - 6));
+    }
+
+    final isHostileBunker = e.resourceKind == RtsResourceKind.hostileTarget;
+    if (isHostileBunker && e.stats.maxShield > 0 && e.stats.shield > 0) {
+      _drawHealthBar(
+        canvas,
+        yOffset: -r - 10,
+        width: 34,
+        ratio: e.stats.shieldRatio,
+        fillColor: const Color(0xFF38BDF8),
+        height: 2.3,
+        alwaysShow: true,
+      );
+    }
     if (selected ||
+        (isHostileBunker &&
+            (e.isFailed || e.isLiveActive || e.stats.hpRatio < 0.99)) ||
         (e.resourceKind == RtsResourceKind.constructionSite &&
             e.stats.buildProgress < 0.99)) {
       _drawHealthBar(
         canvas,
         yOffset: -r - 6,
-        width: 30,
+        width: isHostileBunker ? 34 : 30,
         ratio: e.resourceKind == RtsResourceKind.constructionSite
             ? e.stats.buildProgress
-            : e.stats.cargoRatio,
+            : (isHostileBunker ? e.stats.hpRatio : e.stats.cargoRatio),
         fillColor: e.resourceKind == RtsResourceKind.constructionSite
             ? const Color(0xFF38BDF8)
-            : (e.isFinal ? const Color(0xFF34D399) : const Color(0xFFFBBF24)),
+            : (isHostileBunker
+                ? const Color(0xFFF43F5E)
+                : (e.isFinal ? const Color(0xFF34D399) : const Color(0xFFFBBF24))),
         alwaysShow: true,
       );
     }
@@ -899,11 +925,12 @@ class RtsPainter extends CustomPainter {
           canvas.rotate(u.turretAngle);
           canvas.scale(s, s);
           final off = -u.recoil * 3.0;
+          final barrelColor = flash ? Colors.white : const Color(0xFFE5E7EB);
           if (kind == RtsUnitKind.apocalypse) {
-            canvas.drawRect(Rect.fromLTWH(2 + off, -3.6, 15, 2.5), Paint()..color = const Color(0xFFE5E7EB));
-            canvas.drawRect(Rect.fromLTWH(2 + off, 1.1, 15, 2.5), Paint()..color = const Color(0xFFE5E7EB));
+            canvas.drawRect(Rect.fromLTWH(2 + off, -3.6, 15, 2.5), Paint()..color = barrelColor);
+            canvas.drawRect(Rect.fromLTWH(2 + off, 1.1, 15, 2.5), Paint()..color = barrelColor);
           } else {
-            canvas.drawRect(Rect.fromLTWH(2 + off, -1.6, 14, 3.2), Paint()..color = const Color(0xFFE5E7EB));
+            canvas.drawRect(Rect.fromLTWH(2 + off, -1.6, 14, 3.2), Paint()..color = barrelColor);
           }
           canvas.drawRect(const Rect.fromLTWH(-5, -4.5, 10, 9), Paint()..color = team);
           canvas.restore();
@@ -969,6 +996,11 @@ class RtsPainter extends CustomPainter {
             Paint()..color = const Color(0xFF94A3B8)..strokeWidth = 2.2);
         canvas.drawLine(const Offset(-8, 8), const Offset(8, -8),
             Paint()..color = const Color(0xFF94A3B8)..strokeWidth = 2.2);
+        final rotorAlpha = acting ? (0.45 + 0.35 * math.sin(u.animPhase * 2.1).abs()) : 0.32;
+        final rotorPaint = Paint()..color = const Color(0xFFE2E8F0).withValues(alpha: rotorAlpha);
+        for (final ro in const [Offset(-8, -8), Offset(8, -8), Offset(-8, 8), Offset(8, 8)]) {
+          canvas.drawCircle(ro, 3.4, rotorPaint);
+        }
         canvas.drawCircle(Offset.zero, 4.5, Paint()..color = team);
         canvas.drawCircle(const Offset(4, 0), 2.2, Paint()..color = const Color(0xFF38BDF8));
         canvas.restore();
@@ -976,7 +1008,10 @@ class RtsPainter extends CustomPainter {
 
       case RtsUnitKind.engineer:
         final step = math.sin(u.animPhase) * 1.5;
+        // Welder backpack + bright yellow safety helmet
+        canvas.drawRect(Rect.fromLTWH(-5.8, -0.8 + step * 0.2, 3.0, 6.2), Paint()..color = const Color(0xFFFB923C));
         canvas.drawCircle(Offset(0, -4 + step * 0.4), 4.0, Paint()..color = const Color(0xFFFDE047));
+        canvas.drawRect(Rect.fromLTWH(-4.4, -3.2 + step * 0.4, 8.8, 1.8), Paint()..color = const Color(0xFFF59E0B));
         canvas.drawRect(Rect.fromLTWH(-3.5, 0, 7, 7), Paint()..color = const Color(0xFF0EA5E9));
         break;
 
@@ -1067,6 +1102,18 @@ class RtsPainter extends CustomPainter {
       _drawSelectionBrackets(canvas, u.radius + 5, const Color(0xFF4ADE80));
     }
 
+    // Subtle retreating indicator ring for units leaving the map edge
+    if (u.isRetreating) {
+      canvas.drawCircle(
+        Offset.zero,
+        u.radius + 5.0,
+        Paint()
+          ..color = const Color(0xFF94A3B8).withValues(alpha: 0.65)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.4,
+      );
+    }
+
     // Distinct crimson hazard halo for hostile enemy units & critical HP ring
     if (u.isEnemy) {
       final ep = 0.45 + 0.45 * math.sin(sim.worldTime * 5.8 + u.seed);
@@ -1140,41 +1187,7 @@ class RtsPainter extends CustomPainter {
 
     // Subtle stack badge (×N) when repeated identical operations folded into 1 unique veteran unit
     if (u.stackCount > 1 && (!compact || selected)) {
-      final text = '×${u.stackCount}';
-      final key = Object.hash('stk', text);
-      var tp = labelCache[key];
-      if (tp == null) {
-        tp = TextPainter(
-          text: TextSpan(
-            text: text,
-            style: const TextStyle(
-              color: Color(0xFFFEF08A),
-              fontSize: 8.5,
-              fontWeight: FontWeight.w900,
-            ),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        labelCache[key] = tp;
-      }
-      final rect = Rect.fromLTWH(
-        -u.radius - 4,
-        -u.radius - 5,
-        tp.width + 5,
-        tp.height + 2,
-      );
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(rect, const Radius.circular(3)),
-        Paint()..color = const Color(0xFF0F172A).withValues(alpha: 0.9),
-      );
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(rect, const Radius.circular(3)),
-        Paint()
-          ..color = const Color(0xFFF59E0B).withValues(alpha: 0.85)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.8,
-      );
-      tp.paint(canvas, Offset(rect.left + 2.5, rect.top + 1));
+      _drawStackBadge(canvas, '×${u.stackCount}', Offset(-u.radius - 4, -u.radius - 5));
     }
 
     canvas.restore();
@@ -1211,12 +1224,25 @@ class RtsPainter extends CustomPainter {
         case RtsProjectileKind.shell:
         case RtsProjectileKind.rocket:
         case RtsProjectileKind.samMissile:
-          // Ground shadow beneath arcing shell!
+          // Ground shadow beneath arcing shell / missile!
           canvas.drawCircle(
             Offset(p.x, p.y),
             3.2,
             Paint()..color = Colors.black.withValues(alpha: 0.35),
           );
+          if (p.kind == RtsProjectileKind.rocket || p.kind == RtsProjectileKind.samMissile) {
+            final tailT = (t - 0.10).clamp(0.0, 1.0);
+            final tx = p.startX + (p.tx - p.startX) * tailT;
+            final ty = p.startY + (p.ty - p.startY) * tailT - math.sin(tailT * math.pi) * p.arcHeight;
+            canvas.drawLine(
+              Offset(tx, ty),
+              Offset(p.x, p.y - arc),
+              Paint()
+                ..color = const Color(0xFFFB923C).withValues(alpha: 0.82)
+                ..strokeWidth = 3.0
+                ..strokeCap = StrokeCap.round,
+            );
+          }
           canvas.drawCircle(
             Offset(p.x, p.y - arc),
             p.kind == RtsProjectileKind.shell ? 4.2 : 3.4,
@@ -1277,7 +1303,52 @@ class RtsPainter extends CustomPainter {
         textDirection: TextDirection.ltr,
       )..layout();
       tp.paint(canvas, Offset(ft.x - tp.width * 0.5, ft.y - tp.height * 0.5));
+      tp.dispose();
     }
+  }
+
+  TextPainter _cachedPainter(int key, TextSpan span) {
+    final existing = labelCache[key];
+    if (existing != null) return existing;
+    if (labelCache.length > 260) {
+      for (final p in labelCache.values) {
+        p.dispose();
+      }
+      labelCache.clear();
+    }
+    final tp = TextPainter(
+      text: span,
+      textDirection: TextDirection.ltr,
+    )..layout();
+    labelCache[key] = tp;
+    return tp;
+  }
+
+  void _drawStackBadge(Canvas canvas, String text, Offset origin) {
+    final tp = _cachedPainter(
+      Object.hash('stk', text),
+      TextSpan(
+        text: text,
+        style: const TextStyle(
+          color: Color(0xFFFEF08A),
+          fontSize: 8.5,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+    );
+    final rect = Rect.fromLTWH(origin.dx, origin.dy, tp.width + 5, tp.height + 2);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, const Radius.circular(3)),
+      Paint()..color = const Color(0xFF0F172A).withValues(alpha: 0.9),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, const Radius.circular(3)),
+      Paint()
+        ..color = const Color(0xFFF59E0B).withValues(alpha: 0.85)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.8,
+    );
+    tp.paint(canvas, Offset(rect.left + 2.5, rect.top + 1));
   }
 
   void _drawLabels(
@@ -1308,22 +1379,20 @@ class RtsPainter extends CustomPainter {
     for (final e in candidates) {
       if (placed.length >= maxLabels && e.id != selected?.id) break;
       final isSel = e.id == selected?.id;
-      final key = Object.hash(e.label, isSel, e.isBuilding);
-      var tp = labelCache[key];
-      if (tp == null) {
-        tp = TextPainter(
-          text: TextSpan(
-            text: e.label.length > 14 ? '${e.label.substring(0, 13)}…' : e.label,
-            style: TextStyle(
-              color: isSel ? const Color(0xFFFEF08A) : const Color(0xFFF1F5F9),
-              fontSize: e.isBuilding || isSel ? 11.5 : 10.5,
-              fontWeight: e.isBuilding || isSel ? FontWeight.w800 : FontWeight.w600,
-            ),
+      final key = Object.hash(e.label, isSel, e.isBuilding, e.isEnemy);
+      final tp = _cachedPainter(
+        key,
+        TextSpan(
+          text: e.label.length > 16 ? '${e.label.substring(0, 15)}…' : e.label,
+          style: TextStyle(
+            color: isSel
+                ? const Color(0xFFFEF08A)
+                : (e.isEnemy ? const Color(0xFFFECDD3) : const Color(0xFFF1F5F9)),
+            fontSize: e.isBuilding || isSel ? 11.5 : 10.5,
+            fontWeight: e.isBuilding || isSel ? FontWeight.w800 : FontWeight.w600,
           ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        labelCache[key] = tp;
-      }
+        ),
+      );
 
       final padX = 5.0;
       final padY = 2.0;
@@ -1338,14 +1407,19 @@ class RtsPainter extends CustomPainter {
       canvas.drawRRect(
         RRect.fromRectAndRadius(rect, const Radius.circular(4)),
         Paint()
-          ..color = (isSel ? const Color(0xFF0F2F1F) : const Color(0xFF0F172A))
-              .withValues(alpha: 0.78),
+          ..color = (isSel
+                  ? const Color(0xFF0F2F1F)
+                  : (e.isEnemy ? const Color(0xFF3F0D18) : const Color(0xFF0F172A)))
+              .withValues(alpha: 0.80),
       );
-      if (isSel || e.isBuilding) {
+      if (isSel || e.isBuilding || e.isEnemy) {
         canvas.drawRRect(
           RRect.fromRectAndRadius(rect, const Radius.circular(4)),
           Paint()
-            ..color = (isSel ? const Color(0xFF4ADE80) : e.teamColor).withValues(alpha: 0.7)
+            ..color = (isSel
+                    ? const Color(0xFF4ADE80)
+                    : (e.isEnemy ? const Color(0xFFF43F5E) : e.teamColor))
+                .withValues(alpha: 0.78)
             ..style = PaintingStyle.stroke
             ..strokeWidth = 1.0,
         );

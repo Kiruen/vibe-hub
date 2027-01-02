@@ -106,13 +106,14 @@ class RtsSimulation {
   /// Hostile enemies and retreating units keep moving smoothly.
   bool isEntityActing(RtsEntity e, RtsWorld world) {
     if (e.isDying) return false;
-    if (e.isEnemy || e.isRetreating) return true;
-    if (e.isPlayerOrdered) return true;
     if (sessionMode == RtsSessionMode.replay) {
       if (!replayPlaying) return false;
+      if (e.isEnemy || e.isRetreating) return true;
       final beatId = currentReplayEntityId(world);
       return beatId != null && e.id == beatId;
     }
+    if (e.isEnemy || e.isRetreating) return true;
+    if (e.isPlayerOrdered) return true;
     // LIVE mode: strictly mirror real backend running state!
     return e.isLiveActive;
   }
@@ -299,6 +300,7 @@ class RtsSimulation {
     required BattlefieldSettings settings,
   }) {
     if (sessionMode == RtsSessionMode.replay) return null;
+    if (world.units.isEmpty && world.buildings.isEmpty) return null;
     final anchor = world.units.firstWhere(
       (u) => u.armyRef?.key == armyKey || u.canonicalKey == 'legion:$armyKey',
       orElse: () => world.buildings.isNotEmpty ? world.buildings.first : world.units.first,
@@ -368,7 +370,11 @@ class RtsSimulation {
         if (tgt != null) {
           final shooters = _sectorUnits(world, armyKey, anchor, limit: 3, combatOnly: true);
           if (shooters.isEmpty) {
-            _fireWeapon(anchor, tgt, settings, force: true);
+            if (anchor.stats.attack > 0) {
+              _fireWeapon(anchor, tgt, settings, force: true);
+            } else {
+              _spawnBurst(tgt.x, tgt.y, const Color(0xFFFB923C), count: 8, speed: 46, settings: settings);
+            }
           } else {
             for (final s in shooters) {
               s.turretAngle = math.atan2(tgt.y - s.y, tgt.x - s.x);
@@ -420,6 +426,9 @@ class RtsSimulation {
       case BattleEventKind.error:
         final errCount = (_armyErrorCounts[armyKey] ?? 0) + 1;
         _armyErrorCounts[armyKey] = errCount;
+        while (_armyErrorCounts.length > 128) {
+          _armyErrorCounts.remove(_armyErrorCounts.keys.first);
+        }
         anchor.hitFlash = 0.5;
         _spawnRing(anchor.x, anchor.y, const Color(0xFFEF4444), size: 62, settings: settings);
         _spawnBurst(anchor.x, anchor.y, const Color(0xFFEF4444), count: 14, speed: 64, settings: settings);
@@ -650,6 +659,7 @@ class RtsSimulation {
       }
       spawnExplosion(target.x, target.y, settings, text: '已摧毁！');
       // Smooth 0.55s wreckage fade instead of instant frame pop-out!
+      target.stats.shield = 0;
       target.deathTimer = 0.55;
       target.vx = 0;
       target.vy = 0;
@@ -1028,6 +1038,8 @@ class RtsSimulation {
         final d = _steerToward(u, gx, gy, spd, dt, arriveRadius: 8);
         if (d <= 12) {
           u.order = RtsOrderKind.idle;
+          u.goalX = null;
+          u.goalY = null;
           u.patrolCenterX = gx;
           u.patrolCenterY = gy;
           u.isPlayerOrdered = false;
@@ -1271,6 +1283,8 @@ class RtsSimulation {
         : shooter.buildingKind == RtsBuildingKind.turret
             ? RtsProjectileKind.shell
             : switch (shooter.unitKind) {
+                RtsUnitKind.tank => RtsProjectileKind.shell,
+                RtsUnitKind.apocalypse => RtsProjectileKind.shell,
                 RtsUnitKind.artillery => RtsProjectileKind.shell,
                 RtsUnitKind.destroyer => RtsProjectileKind.shell,
                 RtsUnitKind.submarine => RtsProjectileKind.rocket,
@@ -1283,7 +1297,10 @@ class RtsSimulation {
 
     final dist = (target.position - shooter.position).distance;
     final speed = switch (kind) {
-      RtsProjectileKind.shell => (170.0 / math.max(40, dist)).clamp(0.45, 1.2),
+      RtsProjectileKind.shell => (shooter.unitKind == RtsUnitKind.tank ||
+              shooter.unitKind == RtsUnitKind.apocalypse)
+          ? (265.0 / math.max(40, dist)).clamp(0.85, 2.2)
+          : (170.0 / math.max(40, dist)).clamp(0.45, 1.2),
       RtsProjectileKind.rocket || RtsProjectileKind.samMissile =>
         (260.0 / math.max(40, dist)).clamp(0.75, 1.9),
       RtsProjectileKind.laserWeld || RtsProjectileKind.reconPing => 3.5,
@@ -1312,7 +1329,10 @@ class RtsSimulation {
       sourceId: shooter.id,
       targetId: target.id,
       arcHeight: kind == RtsProjectileKind.shell
-          ? math.min(92.0, dist * 0.34)
+          ? ((shooter.unitKind == RtsUnitKind.tank ||
+                  shooter.unitKind == RtsUnitKind.apocalypse)
+              ? math.min(34.0, dist * 0.14)
+              : math.min(92.0, dist * 0.34))
           : (kind == RtsProjectileKind.samMissile ? 44.0 : 0.0),
     ));
 

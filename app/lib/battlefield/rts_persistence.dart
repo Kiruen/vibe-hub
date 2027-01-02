@@ -221,7 +221,7 @@ class RtsPersistence {
     bool animate = false,
   }) {
     if (preset == RtsFormationPreset.reset) return;
-    final units = world.units.where((u) => !u.isNaval).toList();
+    final units = world.units.where((u) => !u.isNaval && !u.isEnemy).toList();
     if (units.isEmpty) return;
 
     // Anchor around HQ in Skirmish, or world center / main base in Theater.
@@ -274,6 +274,8 @@ class RtsPersistence {
         } else {
           u.x = tx;
           u.y = ty;
+          u.goalX = null;
+          u.goalY = null;
           u.heading = 0;
           u.turretAngle = 0;
           u.patrolCenterX = u.x;
@@ -310,6 +312,8 @@ class RtsPersistence {
         } else {
           u.x = tx;
           u.y = ty;
+          u.goalX = null;
+          u.goalY = null;
           u.heading = ang;
           u.turretAngle = ang;
           u.patrolCenterX = u.x;

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../jarvis/gateway.dart';
 import 'rts_command_api.dart';
 
 /// User-supplied optional OpenAI-compatible LLM API config.
@@ -24,6 +25,21 @@ class RtsAiConfig {
   final String model;
 
   bool get isReady => enabled && baseUrl.trim().isNotEmpty && apiKey.trim().isNotEmpty;
+
+  RtsAiConfig copyWith({
+    bool? enabled,
+    bool? preferLocalFirst,
+    String? baseUrl,
+    String? apiKey,
+    String? model,
+  }) =>
+      RtsAiConfig(
+        enabled: enabled ?? this.enabled,
+        preferLocalFirst: preferLocalFirst ?? this.preferLocalFirst,
+        baseUrl: baseUrl ?? this.baseUrl,
+        apiKey: apiKey ?? this.apiKey,
+        model: model ?? this.model,
+      );
 
   /// One-tap presets for ultra-fast, ultra-low-cost OpenAI-compatible endpoints.
   static const List<({String label, String model, String baseUrl})> fastPresets = [
@@ -107,12 +123,59 @@ class RtsAiDirector {
       'arrange_formation(preset:perimeter|parade|reset);focus_camera(entityId?,x?,y?,zoom?);set_session_mode(mode:live|replay);query_state()';
 
   RtsAiConfig config = const RtsAiConfig();
+  Gateway? Function()? _gatewayProvider;
+  bool _preferLocalFirst = true;
   final Map<String, Map<String, dynamic>> _classifyCache = {};
   final Map<String, List<Map<String, dynamic>>> _orderCache = {};
   String? _cachedBriefing;
   String? _cachedBriefingSig;
   int _cachedBriefingTs = 0;
   bool _loaded = false;
+
+  /// Attach the app's shared Jarvis [Gateway] (`JarvisSession.of(client).d.ai`)
+  /// so the battlefield commander automatically shares the exact same endpoint,
+  /// model, key, and Bridge proxy (`jarvis.infer`) with zero duplicate config.
+  void attachGateway(Gateway? Function() provider) {
+    _gatewayProvider = provider;
+  }
+
+  /// Currently attached Jarvis [Gateway], if any.
+  Gateway? get attachedGateway => _gatewayProvider?.call();
+
+  /// Whether a live Jarvis [Gateway] is attached and configured.
+  bool get isUsingJarvisGateway {
+    final g = attachedGateway;
+    return g != null && g.enabled;
+  }
+
+  /// True when either the shared Jarvis gateway or a standalone config is ready.
+  bool get hasActiveLlm => isUsingJarvisGateway || config.isReady;
+
+  /// Whether local 0-token rules run before consulting the LLM.
+  bool get preferLocalFirst =>
+      _gatewayProvider != null ? _preferLocalFirst : config.preferLocalFirst;
+
+  Future<void> setPreferLocalFirst(bool value) async {
+    _preferLocalFirst = value;
+    await saveConfig(config.copyWith(preferLocalFirst: value));
+  }
+
+  String get activeModelLabel {
+    final g = attachedGateway;
+    if (g != null && g.enabled) return g.model;
+    if (config.isReady) return config.model;
+    return 'local';
+  }
+
+  String get activeEngineLabel {
+    final g = attachedGateway;
+    if (g != null && g.enabled) {
+      final mode = g.provider == 'auto' && g.proxy != null ? 'Bridge代理' : g.provider;
+      return '贾维斯 · ${g.model} ($mode)';
+    }
+    if (config.isReady) return '独立接口 · ${config.model}';
+    return _gatewayProvider != null ? '贾维斯未就绪（本地兜底）' : '纯本地 0 Token';
+  }
 
   Future<void> load() async {
     if (_loaded) return;
@@ -122,6 +185,7 @@ class RtsAiDirector {
     if (rawCfg != null && rawCfg.isNotEmpty) {
       try {
         config = RtsAiConfig.fromJson(jsonDecode(rawCfg) as Map<String, dynamic>);
+        _preferLocalFirst = config.preferLocalFirst;
       } catch (_) {}
     }
     final rawCache = prefs.getString(_clsCacheKey);
@@ -158,6 +222,7 @@ class RtsAiDirector {
 
   Future<void> saveConfig(RtsAiConfig next) async {
     config = next;
+    _preferLocalFirst = next.preferLocalFirst;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_cfgKey, jsonEncode(next.toJson()));
   }
@@ -184,7 +249,7 @@ class RtsAiDirector {
     if (cached != null) return cached;
 
     Map<String, dynamic>? result;
-    if (config.isReady) {
+    if (hasActiveLlm) {
       final reply = await _chatCompletion(
         system: 'Map dev command to RA2 JSON only: {"label":"<=8中文字","unitKind":"tank|apocalypse|artillery|harvester|chopper|drone|engineer|infantry|destroyer|submarine","role":"简述"}',
         user: rawCommand.length > 220 ? rawCommand.substring(0, 220) : rawCommand,
@@ -214,7 +279,7 @@ class RtsAiDirector {
     }
 
     String? text;
-    if (config.isReady) {
+    if (hasActiveLlm) {
       final compact = _compactState(summary);
       final reply = await _chatCompletion(
         system: '红警参谋长，用3行极简中文输出：1)态势 2)资源/风险 3)建议。禁废话。',
@@ -258,7 +323,7 @@ class RtsAiDirector {
     final localCmds = parseLocalNaturalOrder(clean);
     final isLocalHit =
         localCmds.isNotEmpty && !(localCmds.length == 1 && localCmds.first['cmd'] == 'query_state');
-    if (isLocalHit && (config.preferLocalFirst || !config.isReady) && !forceLlm) {
+    if (isLocalHit && (preferLocalFirst || !hasActiveLlm) && !forceLlm) {
       final results = api.executeBatch(localCmds, source: 'ai');
       return RtsAiOrderOutcome(
         results: results,
@@ -282,7 +347,7 @@ class RtsAiDirector {
     }
 
     // Tier 2: Compact LLM JSON array translation (strict max_tokens & 4s timeout)
-    if (config.isReady) {
+    if (hasActiveLlm) {
       final compact = _compactState(api.queryWorldSummary());
       final sys = '红警API编译器。仅输出JSON数组:[{cmd,...}]。Schema:$_compactSchema。状态:$compact';
       final reply = await _chatCompletion(
@@ -297,7 +362,7 @@ class RtsAiDirector {
         final estTok = ((sys.length + clean.length + (reply?.length ?? 0)) / 2.2).ceil();
         return RtsAiOrderOutcome(
           results: results,
-          engine: config.model,
+          engine: isUsingJarvisGateway ? '贾维斯:$activeModelLabel' : activeModelLabel,
           rawPlan: reply ?? jsonEncode(parsed),
           latencyMs: sw.elapsedMilliseconds,
           estimatedTokens: estTok,
@@ -331,6 +396,7 @@ class RtsAiDirector {
   static String _compactState(Map<String, dynamic> s) {
     final p = s['power'] as Map<String, dynamic>? ?? const {};
     return 'proj=${s['projects']} leg=${s['legions']} act=${s['activeRunning']} fail=${s['failed']} '
+        'enemies=${s['enemyCount'] ?? 0} shared=${s['sharedFileCount'] ?? 0} '
         'cred=${s['credits']} pwr=${p['produced']}/${p['used']} res=${s['resources']} '
         'st=${s['liveState']}';
   }
@@ -341,7 +407,11 @@ class RtsAiDirector {
     final lower = input.toLowerCase();
     final cmds = <Map<String, dynamic>>[];
 
-    final countMatch = RegExp(r'(\d+)\s*(?:辆|个|架|艘|座|队)?').firstMatch(input);
+    // Match explicit unit counters first (avoids parsing bare IDs like "101" as counts!)
+    final countMatch =
+        RegExp(r'(\d+)\s*(?:辆|个|架|艘|座|队|台|只)').firstMatch(input) ??
+        RegExp(r'(\d+)\s*(?:tank|destroyer|sub|chopper|drone|unit|infantry|troop)', caseSensitive: false)
+            .firstMatch(input);
     final count = countMatch != null
         ? (int.tryParse(countMatch.group(1)!) ?? 1).clamp(1, 8)
         : 1;
@@ -421,8 +491,12 @@ class RtsAiDirector {
       cmds.add({'cmd': 'train_unit', 'kind': 'infantry', 'count': count});
     }
 
-    // Resources / Targets
-    if (lower.contains('靶堡') || lower.contains('靶标') || lower.contains('敌军') || lower.contains('异常目标')) {
+    // Enemies / Resources / Targets
+    if (lower.contains('磁暴堡') || lower.contains('敌方堡垒')) {
+      cmds.add({'cmd': 'spawn_enemy', 'kind': 'bunker'});
+    } else if (lower.contains('敌军') || lower.contains('突袭') || lower.contains('enemy')) {
+      cmds.add({'cmd': 'spawn_enemy', 'kind': 'tank', 'count': count});
+    } else if (lower.contains('靶堡') || lower.contains('靶标') || lower.contains('演习靶') || lower.contains('异常目标')) {
       cmds.add({'cmd': 'spawn_resource', 'kind': 'hostileTarget'});
     } else if (lower.contains('金矿') || lower.contains('宝石')) {
       cmds.add({'cmd': 'spawn_resource', 'kind': 'gemFinal'});
@@ -464,9 +538,11 @@ class RtsAiDirector {
     final projects = (s['projects'] as num?)?.toInt() ?? 0;
     final legions = (s['legions'] as num?)?.toInt() ?? 0;
     final credits = (s['credits'] as num?)?.toInt() ?? 0;
-    return '1. 态势：当前统一战区共部署 $projects 个项目基地、$legions 个唯一对话军团；${active > 0 ? "$active 条战线正在激战执行" : "全军处于停火待命状态"}。\n'
+    final enemies = (s['enemyCount'] as num?)?.toInt() ?? 0;
+    final shared = (s['sharedFileCount'] as num?)?.toInt() ?? 0;
+    return '1. 态势：当前统一战区共部署 $projects 个项目基地、$legions 个唯一对话军团（共享文件枢纽 $shared 处）；${active > 0 ? "$active 条战线正在激战执行" : "全军处于停火待命状态"}${enemies > 0 ? "，敌军在场 $enemies 个" : ""}。\n'
         '2. 补给与风险：资金 \$$credits，电力 ${power['produced']}/${power['used']}（${low ? "⚠ 低电告警，建议补充发电厂或压缩上下文" : "充沛"}），异常战损 $failed 处。\n'
-        '3. 建议：${failed > 0 ? "优先锁死红色异常堡垒排查报错，完成后维修受损建筑。" : "可通过「指挥台」一键扩建海军船坞/造舰，或切换「自由布阵」持久化调整防线。"}';
+        '3. 建议：${enemies > 0 || failed > 0 ? "优先集火清理敌军与红色异常堡垒，完成后维修受损建筑。" : "可通过「指挥台」一键扩建海军船坞/造舰，或切换「自由布阵」持久化调整防线。"}';
   }
 
   Future<String?> _chatCompletion({
@@ -474,6 +550,25 @@ class RtsAiDirector {
     required String user,
     int maxTokens = 160,
   }) async {
+    // Prefer the app's shared Jarvis Gateway (supports Bridge proxy jarvis.infer,
+    // DeepSeek thinking-disabled, Ollama, and user-configured keys with zero duplication).
+    final gw = attachedGateway;
+    if (gw != null && gw.enabled) {
+      try {
+        final reply = await gw
+            .complete(
+              system,
+              user,
+              maxTokens: maxTokens,
+              randomness: 0,
+            )
+            .timeout(const Duration(seconds: 4));
+        return reply.trim().isEmpty ? null : reply;
+      } catch (_) {
+        return null;
+      }
+    }
+    if (!config.isReady) return null;
     try {
       final base = config.baseUrl.trim().replaceAll(RegExp(r'/$'), '');
       final uri = Uri.parse(

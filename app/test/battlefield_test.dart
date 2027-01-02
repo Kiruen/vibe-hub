@@ -20,6 +20,7 @@ import 'package:vibe_hub/battlefield/rts_persistence.dart';
 import 'package:vibe_hub/battlefield/rts_recorder.dart';
 import 'package:vibe_hub/battlefield/rts_simulation.dart';
 import 'package:vibe_hub/battlefield/rts_widgets.dart';
+import 'package:vibe_hub/jarvis/gateway.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/meta_models.dart';
 import 'package:vibe_hub/services/codex_client.dart';
@@ -1370,8 +1371,8 @@ void main() {
     final tempEnemy = sim.spawnEnemyUnit(
       world,
       kind: RtsUnitKind.infantry,
-      x: 1800,
-      y: 1800,
+      x: 220,
+      y: world.bounds.bottom - 220,
       label: '限时突袭兵',
       ttlSeconds: 1.0,
       settings: settings,
@@ -1521,10 +1522,18 @@ void main() {
     for (var i = 0; i < armyUnits.length; i++) {
       for (var j = i + 1; j < armyUnits.length; j++) {
         final dist = (armyUnits[i].position - armyUnits[j].position).distance;
-        expect(dist, greaterThanOrEqualTo(280.0),
-            reason: 'neighboring conversations must not overlap when squads deploy');
+        expect(dist, greaterThanOrEqualTo(150.0),
+            reason: 'neighboring conversations must keep readable separation');
       }
     }
+    final minNeighborDist = armyUnits
+        .map((u) => armyUnits
+            .where((o) => o.id != u.id)
+            .map((o) => (u.position - o.position).distance)
+            .reduce((a, b) => a < b ? a : b))
+        .reduce((a, b) => a < b ? a : b);
+    expect(minNeighborDist, lessThan(260.0),
+        reason: 'sweet-spot spacing must not leave overly sparse empty fields');
 
     // 2. Active fighting skirmish with 5 errors scales bunker shield/HP & spawns escorts
     final fightingArmy = snap.armies.firstWhere((a) => a.stance == ArmyStance.fighting);
@@ -1660,5 +1669,183 @@ void main() {
     expect(find.text('这是什么？ / 所属小队'), findsOneWidget);
     expect(find.text('完整属性数值'), findsOneWidget);
     expect(find.text('空间与标识元数据'), findsOneWidget);
+  });
+
+  test('Deep audit regressions: API power/shield/rename/stop, paused replay, tank shell & AI enemy routing', () async {
+    SharedPreferences.setMockInitialValues({});
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    final store = RtsPersistence();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+    final api = RtsCommandApi(
+      getWorld: () => world,
+      sim: sim,
+      persistence: store,
+      getSettings: () => settings,
+    );
+
+    // 1. Building power accounting reclaims on destroy_structure
+    final usedBefore = world.powerUsed;
+    final facRes = api.execute({'cmd': 'build_structure', 'kind': 'warFactory'});
+    expect(facRes.ok, isTrue);
+    expect(world.powerUsed, usedBefore + 35);
+    expect(api.execute({'cmd': 'destroy_structure', 'entityId': facRes.entityId}).ok, isTrue);
+    expect(world.powerUsed, usedBefore);
+
+    // 2. damage_unit absorbs shield before HP; repair clears isFailed & sets buildProgress=1
+    final eRes = api.execute({'cmd': 'spawn_enemy', 'kind': 'drone', 'x': 800, 'y': 600});
+    final drone = world.entityById(eRes.entityId!)!;
+    final initShield = drone.stats.shield;
+    final initHp = drone.stats.hp;
+    final dRes = api.execute({'cmd': 'damage_unit', 'entityId': drone.id, 'amount': 20});
+    expect(dRes.ok, isTrue);
+    expect(drone.stats.shield, closeTo(initShield - 20, 0.1));
+    expect(drone.stats.hp, closeTo(initHp, 0.1));
+    drone.isFailed = true;
+    drone.stats.buildProgress = 0.5;
+    api.execute({'cmd': 'repair_unit', 'entityId': drone.id});
+    expect(drone.isFailed, isFalse);
+    expect(drone.stats.buildProgress, closeTo(1.0, 0.01));
+
+    // 3. rename_entity preserves dynamic motion, patrol, TTL & retreating flags
+    drone.goalX = 999;
+    drone.goalY = 777;
+    drone.patrolRadius = 42;
+    drone.isRetreating = true;
+    drone.deathTimer = 0.2;
+    drone.ageSeconds = 3.5;
+    api.execute({'cmd': 'rename_entity', 'entityId': drone.id, 'label': '改名侦察机'});
+    final renamed = world.entityById(drone.id)!;
+    expect(renamed.label, '改名侦察机');
+    expect(renamed.goalX, closeTo(999, 0.1));
+    expect(renamed.goalY, closeTo(777, 0.1));
+    expect(renamed.patrolRadius, closeTo(42, 0.1));
+    expect(renamed.isRetreating, isTrue);
+    expect(renamed.deathTimer, closeTo(0.2, 0.01));
+    expect(renamed.ageSeconds, closeTo(3.5, 0.01));
+
+    // 4. stop_unit(all: true) spares enemies
+    api.execute({'cmd': 'stop_unit', 'all': true});
+    expect(renamed.order, RtsOrderKind.attack);
+
+    // 5. Paused replay freezes even enemies & retreating units
+    sim.sessionMode = RtsSessionMode.replay;
+    sim.replayPlaying = false;
+    expect(sim.isEntityActing(renamed, world), isFalse);
+    sim.enterLiveMode();
+
+    // 6. Auto-formation ignores hostile enemies
+    renamed.x = 1234;
+    renamed.y = 987;
+    RtsPersistence.applyAutoFormation(world, RtsFormationPreset.parade);
+    expect(renamed.x, closeTo(1234, 0.1));
+    expect(renamed.y, closeTo(987, 0.1));
+
+    // 7. Tank fires punchy shell projectile (not rifle tracer)
+    final tRes = api.execute({'cmd': 'train_unit', 'kind': 'tank', 'x': 600, 'y': 600});
+    final tank = world.entityById(tRes.entityId!)!;
+    sim.projectiles.clear();
+    sim.triggerDemoSalvo(tank, world, settings);
+    if (sim.projectiles.isNotEmpty) {
+      expect(sim.projectiles.first.kind, RtsProjectileKind.shell);
+    }
+
+    // 8. Local AI routes 敌军/突袭/磁暴堡 to spawn_enemy & avoids parsing bare IDs as counts
+    final enemyPlan = RtsAiDirector.parseLocalNaturalOrder('投放2辆敌军突袭');
+    expect(enemyPlan.first['cmd'], 'spawn_enemy');
+    expect(enemyPlan.first['count'], 2);
+    final bunkerPlan = RtsAiDirector.parseLocalNaturalOrder('刷一座磁暴堡');
+    expect(bunkerPlan.first['cmd'], 'spawn_enemy');
+    expect(bunkerPlan.first['kind'], 'bunker');
+    final targetPlan = RtsAiDirector.parseLocalNaturalOrder('投放一个演习靶堡');
+    expect(targetPlan.first['cmd'], 'spawn_resource');
+    final idPlan = RtsAiDirector.parseLocalNaturalOrder('造驱逐舰101');
+    expect(idPlan.first['count'], 1);
+
+    // 9. Blackbox clear() resets seq to 1
+    final rec = RtsBlackboxRecorder(maxMemoryEntries: 20, flushBatchSize: 10);
+    rec.record(source: 'sys', verb: 'a', summary: 'first');
+    rec.record(source: 'sys', verb: 'b', summary: 'second');
+    expect(rec.recentEntries().first.seq, 2);
+    await rec.clear();
+    rec.record(source: 'sys', verb: 'c', summary: 'after clear');
+    expect(rec.recentEntries().first.seq, 1);
+    rec.dispose();
+
+    store.dispose();
+  });
+
+  test('RtsAiDirector reuses shared Jarvis Gateway (proxy, local-first, permanent cache)', () async {
+    SharedPreferences.setMockInitialValues({});
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    final store = RtsPersistence();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+    final api = RtsCommandApi(
+      getWorld: () => world,
+      sim: sim,
+      persistence: store,
+      getSettings: () => settings,
+    );
+
+    var proxyCalls = 0;
+    final gw = Gateway()
+      ..provider = 'auto'
+      ..base = 'https://jarvis-proxy.local/v1'
+      ..proxyBase = 'https://jarvis-proxy.local/v1'
+      ..model = 'deepseek-flash'
+      ..proxy = (path, body) async {
+        proxyCalls++;
+        expect(path, 'chat/completions');
+        return {
+          'usage': {
+            'prompt_tokens_details': {'cached_tokens': 120},
+          },
+          'choices': [
+            {
+              'message': {
+                'content': '[{"cmd":"train_unit","kind":"chopper","count":2}]',
+              },
+            },
+          ],
+        };
+      };
+
+    final director = RtsAiDirector()..attachGateway(() => gw);
+    expect(director.isUsingJarvisGateway, isTrue);
+    expect(director.hasActiveLlm, isTrue);
+    expect(director.activeEngineLabel, contains('贾维斯'));
+    expect(director.activeEngineLabel, contains('deepseek-flash'));
+    expect(director.activeEngineLabel, contains('Bridge'));
+
+    // 1. Standard order stays 0-token local (0 calls to Jarvis proxy)
+    final localOut = await director.dispatchNaturalOrder('造2艘驱逐舰', api);
+    expect(localOut.engine, 'local');
+    expect(proxyCalls, 0);
+
+    // 2. Ambiguous natural order escalates through shared Jarvis Gateway
+    final llmOut = await director.dispatchNaturalOrder('空降两组支援力量', api);
+    expect(proxyCalls, 1);
+    expect(llmOut.engine, '贾维斯:deepseek-flash');
+    expect(llmOut.results.first.ok, isTrue);
+    expect(gw.cached, 120);
+
+    // 3. Repeating the exact same order hits permanent cache (still 1 proxy call!)
+    final cacheOut = await director.dispatchNaturalOrder('空降两组支援力量', api);
+    expect(proxyCalls, 1);
+    expect(cacheOut.cacheHit, isTrue);
+    expect(cacheOut.engine, 'cache');
+
+    store.dispose();
   });
 }

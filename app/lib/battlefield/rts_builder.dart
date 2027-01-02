@@ -1658,14 +1658,14 @@ class RtsBuilder {
       (armyByKey[army.townId] ??= <BattleArmy>[]).add(army);
     }
 
-    const hostGap = 1500.0;
-    const sectorGapX = 480.0;
-    const sectorGapY = 420.0;
-    const unitStepX = 420.0;
-    const unitStepY = 300.0;
+    const hostGap = 1080.0;
+    const sectorGapX = 290.0;
+    const sectorGapY = 260.0;
+    const unitStepX = 210.0;
+    const unitStepY = 165.0;
 
-    var hostCursorX = 340.0;
-    var maxWorldY = 1600.0;
+    var hostCursorX = 260.0;
+    var maxWorldY = 1400.0;
 
     for (final island in snapshot.islands) {
       final islandTowns = snapshot.towns
@@ -1698,9 +1698,9 @@ class RtsBuilder {
             : math.max(4, math.min(20, math.sqrt(n * 1.35).ceil()));
         final unitRows = n == 0 ? 0 : (n / unitCols).ceil();
         final stagingW = unitCols * unitStepX;
-        final stagingH = unitRows == 0 ? 0.0 : (160.0 + unitRows * unitStepY);
-        final sectorW = math.max(padW + 300.0, stagingW + 220.0);
-        final sectorH = padH + stagingH + 160.0;
+        final stagingH = unitRows == 0 ? 0.0 : (90.0 + unitRows * unitStepY);
+        final sectorW = math.max(padW + 200.0, stagingW + 120.0);
+        final sectorH = padH + stagingH + 100.0;
         sectors.add((
           town: town,
           armies: list,
@@ -2087,7 +2087,7 @@ class RtsBuilder {
         final gridOriginX = sectorLeft +
             (sec.width - (sec.unitCols * unitStepX)) * 0.5 +
             unitStepX * 0.5;
-        final gridOriginY = padRect.bottom + 150.0;
+        final gridOriginY = padRect.bottom + 82.0;
 
         for (var uIdx = 0; uIdx < sec.armies.length; uIdx++) {
           final army = sec.armies[uIdx];
@@ -2336,9 +2336,9 @@ class RtsBuilder {
     final baseX = selfUnit?.x ?? (hq != null ? hq.x + 280.0 : world.bounds.center.dx);
     final baseY = selfUnit?.y ?? (hq != null ? hq.y - 120.0 : world.bounds.center.dy);
     final spreadAngle = ((army.seed % 360) * math.pi) / 180.0;
-    final anchorX = baseX + math.cos(spreadAngle) * (compactHistorical ? 14.0 : 24.0);
-    final anchorY = baseY + math.sin(spreadAngle) * (compactHistorical ? 10.0 : 18.0);
-    final localScale = compactHistorical ? 0.36 : 0.56;
+    final anchorX = baseX + math.cos(spreadAngle) * (compactHistorical ? 10.0 : 18.0);
+    final anchorY = baseY + math.sin(spreadAngle) * (compactHistorical ? 8.0 : 14.0);
+    final localScale = compactHistorical ? 0.30 : 0.48;
 
     // Center skirmish around its own tactical midpoint so deployed squads stay
     // neatly inside each conversation's dedicated cell without spilling onto neighbors.
@@ -2536,7 +2536,7 @@ class RtsBuilder {
           targetEntityId: mappedTarget,
           patrolCenterX: nx,
           patrolCenterY: ny,
-          patrolRadius: compactHistorical ? 22 : 42,
+          patrolRadius: compactHistorical ? 18 : 34,
           isLiveActive: u.isLiveActive,
           isCompleted: u.isCompleted,
           isFailed: u.isFailed,
