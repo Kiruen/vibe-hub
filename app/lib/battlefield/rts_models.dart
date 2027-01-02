@@ -449,6 +449,61 @@ class RtsEntity {
   /// Smooth entrance/rollout progress (`0.0 -> 1.0`) so entities never pop in.
   double deployProgress;
 
+  // Spatial-grid incremental tracking (avoids full 3,800-entity rebuilds).
+  bool hasSpatialCell = false;
+  int spatialCellKey = 0;
+
+  // Zero-regex lazy-cached squad ownership & gfile reference keys.
+  bool _squadKeyResolved = false;
+  String? _cachedSquadKey;
+
+  static const _inlMarkers = <String>[
+    ':op:',
+    ':art:',
+    ':tgt:',
+    ':enemy:',
+    ':mon:',
+    ':unit:',
+    ':bldg:',
+    ':res:',
+  ];
+
+  /// Fast zero-RegExp owning conversation squad key (memoized once per entity).
+  String? get cachedSquadKey {
+    if (_squadKeyResolved) return _cachedSquadKey;
+    _squadKeyResolved = true;
+    final refKey = armyRef?.key;
+    if (refKey != null && refKey.isNotEmpty) {
+      return _cachedSquadKey = refKey;
+    }
+    if (id.startsWith('army:')) {
+      final tail = id.substring(5);
+      return _cachedSquadKey = tail.isEmpty ? null : tail;
+    }
+    if (id.startsWith('inl:')) {
+      final body = id.substring(4);
+      var bestIdx = -1;
+      for (var i = 0; i < _inlMarkers.length; i++) {
+        final idx = body.indexOf(_inlMarkers[i]);
+        if (idx > 0 && (bestIdx < 0 || idx < bestIdx)) bestIdx = idx;
+      }
+      if (bestIdx > 0) {
+        return _cachedSquadKey = body.substring(0, bestIdx);
+      }
+      final sep = body.lastIndexOf(':');
+      if (sep > 0) {
+        return _cachedSquadKey = body.substring(0, sep);
+      }
+      return _cachedSquadKey = body.isEmpty ? null : body;
+    }
+    return _cachedSquadKey = null;
+  }
+
+  /// True when this `gfile:` shared node references [squadKey] (fast substring).
+  @pragma('vm:prefer-inline')
+  bool gfileMentionsSquad(String squadKey) =>
+      id.startsWith('gfile:') && detail.contains(squadKey);
+
   /// Smooth exit/retreat state before an ephemeral unit leaves the map edge.
   bool isRetreating = false;
   double retreatElapsed = 0;
@@ -668,20 +723,62 @@ class RtsSpatialGrid {
 
   void _clearAndPool() {
     for (final list in _buckets.values) {
+      for (var i = 0; i < list.length; i++) {
+        list[i].hasSpatialCell = false;
+      }
       list.clear();
       _pool.add(list);
     }
     _buckets.clear();
   }
 
-  void _insert(RtsEntity e) {
-    final k = _pack(_cell(e.x), _cell(e.y));
+  void _insertAtKey(RtsEntity e, int k) {
     var bucket = _buckets[k];
     if (bucket == null) {
       bucket = _pool.isNotEmpty ? _pool.removeLast() : <RtsEntity>[];
       _buckets[k] = bucket;
     }
     bucket.add(e);
+    e.hasSpatialCell = true;
+    e.spatialCellKey = k;
+  }
+
+  void _insert(RtsEntity e) {
+    _insertAtKey(e, _pack(_cell(e.x), _cell(e.y)));
+  }
+
+  /// Insert a single newly added entity in O(1) without rebuilding the grid.
+  void insert(RtsEntity e) {
+    remove(e);
+    _insert(e);
+  }
+
+  /// Remove a single entity from its current spatial bucket in O(1).
+  void remove(RtsEntity e) {
+    if (!e.hasSpatialCell) return;
+    final oldBucket = _buckets[e.spatialCellKey];
+    if (oldBucket != null) {
+      final idx = oldBucket.indexOf(e);
+      if (idx >= 0) {
+        final last = oldBucket.removeLast();
+        if (idx < oldBucket.length) oldBucket[idx] = last;
+      }
+      if (oldBucket.isEmpty) {
+        _buckets.remove(e.spatialCellKey);
+        _pool.add(oldBucket);
+      }
+    }
+    e.hasSpatialCell = false;
+  }
+
+  /// Incrementally update [e]'s bucket when it moves. Returns `true` iff it
+  /// crossed a cell boundary (zero work when moving within the same cell!).
+  bool moveEntity(RtsEntity e) {
+    final newKey = _pack(_cell(e.x), _cell(e.y));
+    if (e.hasSpatialCell && e.spatialCellKey == newKey) return false;
+    remove(e);
+    _insertAtKey(e, newKey);
+    return true;
   }
 
   void rebuild(Iterable<RtsEntity> entities) {
@@ -923,6 +1020,12 @@ class RtsWorld {
   int get maxReplayStep =>
       replayTimeline.isEmpty ? 0 : replayTimeline.last.step;
 
+  /// Incrementally relocate [entity] in the spatial hash grid in O(1).
+  bool moveEntityInSpatial(RtsEntity entity) {
+    if (spatialDirty) return false;
+    return _spatial.moveEntity(entity);
+  }
+
   /// Dynamically add a new unique entity (used by `RtsCommandApi` & inline op deployment).
   /// Pass `rebuild: false` during batch inserts and call [rebuildSpatial] once at the end.
   void addEntity(RtsEntity entity, {bool rebuild = true}) {
@@ -936,7 +1039,15 @@ class RtsWorld {
     }
     _byId[entity.id] = entity;
     if (rebuild) {
-      rebuildSpatial();
+      if (spatialDirty) {
+        rebuildSpatial();
+      } else {
+        _spatial.insert(entity);
+        if (entity.isEnemy && entity.stats.hp > 0) enemyCount++;
+        if (entity.id.startsWith('gfile:') && entity.stackCount >= 2) {
+          sharedFileCount++;
+        }
+      }
     } else {
       spatialDirty = true;
     }
@@ -951,9 +1062,13 @@ class RtsWorld {
   }) {
     final removed = _byId.remove(id);
     if (removed == null) return null;
-    buildings.removeWhere((e) => e.id == id);
-    units.removeWhere((e) => e.id == id);
-    resources.removeWhere((e) => e.id == id);
+    if (removed.isBuilding) {
+      buildings.removeWhere((e) => e.id == id);
+    } else if (removed.isResource) {
+      resources.removeWhere((e) => e.id == id);
+    } else {
+      units.removeWhere((e) => e.id == id);
+    }
     if (reclaimPower && removed.isBuilding && !removed.isEnemy) {
       final pd = removed.stats.powerDelta;
       if (pd > 0) {
@@ -963,7 +1078,17 @@ class RtsWorld {
       }
     }
     if (rebuild) {
-      rebuildSpatial();
+      if (spatialDirty) {
+        rebuildSpatial();
+      } else {
+        _spatial.remove(removed);
+        if (removed.isEnemy && removed.stats.hp > 0) {
+          enemyCount = math.max(0, enemyCount - 1);
+        }
+        if (removed.id.startsWith('gfile:') && removed.stackCount >= 2) {
+          sharedFileCount = math.max(0, sharedFileCount - 1);
+        }
+      }
     } else {
       spatialDirty = true;
     }

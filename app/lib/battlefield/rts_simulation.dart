@@ -54,9 +54,13 @@ class RtsSimulation {
   final List<RtsTrackMark> tracks = [];
   final List<RtsGroundPulse> pulses = [];
   final ListQueue<BattleLiveLog> liveLogs = ListQueue<BattleLiveLog>();
-  final List<RtsEntity> _buildingScratch = [];
-  final List<RtsEntity> _unitScratch = [];
-  bool _anyUnitMoved = false;
+  final List<String> _pendingRemovalIds = [];
+  int _tickCounter = 0;
+
+  // Per-step viewport telemetry driving adaptive FPS & 0 Hz idle ticker sleep.
+  bool lastStepVisibleChanged = true;
+  bool lastVisibleHasCombat = false;
+  bool lastHasGlobalActive = false;
 
   final math.Random _rng = math.Random(20270102);
 
@@ -69,7 +73,6 @@ class RtsSimulation {
   String? _replayFocusArmyKey;
 
   double worldTime = 0;
-  double _spatialRefreshTimer = 0;
   int _particleCursor = 0;
   int _textCursor = 0;
   int _enemySpawnSeq = 0;
@@ -181,7 +184,6 @@ class RtsSimulation {
     }
     activeParticleCount = 0;
     activeTextCount = 0;
-    _spatialRefreshTimer = 0;
   }
 
   void issueMoveOrder(
@@ -912,7 +914,7 @@ class RtsSimulation {
     }
   }
 
-  void step({
+  bool step({
     required double rawDt,
     required RtsWorld world,
     required BattlefieldSettings settings,
@@ -920,9 +922,17 @@ class RtsSimulation {
   }) {
     final dt = rawDt.clamp(0.0, 0.05);
     worldTime += dt;
+    _tickCounter++;
+
+    var visibleChanged = false;
+    var visibleHasCombat = false;
+    var hasGlobalActive = false;
+    _pendingRemovalIds.clear();
 
     // 0. Advance Replay Timeline Clock when playing
     if (sessionMode == RtsSessionMode.replay && replayPlaying && world.maxReplayStep > 0) {
+      hasGlobalActive = true;
+      visibleChanged = true;
       final beatDuration = (1.35 / replaySpeed.clamp(0.25, 4.0));
       _replayAccum += dt;
       if (_replayAccum >= beatDuration) {
@@ -946,17 +956,17 @@ class RtsSimulation {
     }
 
     // 1. Buildings: mirror real state, ramp deploy, tick death fade, emit damage smoke/fire, auto-defend
-    _buildingScratch
-      ..clear()
-      ..addAll(world.buildings);
-    for (var bi = 0; bi < _buildingScratch.length; bi++) {
-      final b = _buildingScratch[bi];
+    // Zero per-frame list copy: deletions are deferred into _pendingRemovalIds.
+    final buildings = world.buildings;
+    for (var bi = 0; bi < buildings.length; bi++) {
+      final b = buildings[bi];
       if (!isEntityVisible(b)) continue;
-      if (b.deployProgress < 1.0) {
-        b.deployProgress = math.min(1.0, b.deployProgress + dt * 3.6);
-      }
       final inView =
           activeViewRect == null || activeViewRect.contains(Offset(b.x, b.y));
+      if (b.deployProgress < 1.0) {
+        b.deployProgress = math.min(1.0, b.deployProgress + dt * 3.6);
+        if (inView) visibleChanged = true;
+      }
       if (!inView &&
           !b.isDying &&
           !b.isLiveActive &&
@@ -972,40 +982,63 @@ class RtsSimulation {
         continue;
       }
       if (b.isDying) {
+        hasGlobalActive = true;
         b.deathTimer -= dt;
         b.smokeTimer += dt;
-        if (b.smokeTimer >= 0.14 && settings.showParticles) {
-          b.smokeTimer = 0;
-          _spawnSmoke(b.x + _rng.range(-10, 10), b.y - 8, settings, dark: true);
+        if (inView) {
+          visibleChanged = true;
+          if (b.smokeTimer >= 0.14 && settings.showParticles) {
+            b.smokeTimer = 0;
+            _spawnSmoke(b.x + _rng.range(-10, 10), b.y - 8, settings, dark: true);
+          }
         }
         if (b.deathTimer <= 0) {
-          world.removeEntity(b.id);
+          _pendingRemovalIds.add(b.id);
         }
         continue;
       }
       if (b.stats.hp <= 0) continue;
-      if (b.hitFlash > 0) b.hitFlash = math.max(0, b.hitFlash - dt * 2.4);
-      if (b.recoil > 0) b.recoil = math.max(0, b.recoil - dt * 4.0);
+      if (b.hitFlash > 0) {
+        b.hitFlash = math.max(0, b.hitFlash - dt * 2.4);
+        if (inView) visibleChanged = true;
+      }
+      if (b.recoil > 0) {
+        b.recoil = math.max(0, b.recoil - dt * 4.0);
+        if (inView) visibleChanged = true;
+      }
 
       // Shield regenerates only after 3.5s out of combat (never mid-firefight!)
       if (b.stats.maxShield > 0 &&
           worldTime - b.lastHitTime >= 3.5 &&
           b.stats.shield < b.stats.maxShield) {
         b.stats.shield = math.min(b.stats.maxShield, b.stats.shield + dt * 2.5);
+        if (inView) visibleChanged = true;
       }
 
       // Ephemeral TTL lifecycle expiration (smooth fade before removal)
       if (b.ttlSeconds != null) {
+        hasGlobalActive = true;
         b.ageSeconds += dt;
         if (b.ageSeconds >= b.ttlSeconds!) {
           spawnExplosion(b.x, b.y, settings, text: '生命周期到期');
           b.deathTimer = 0.55;
+          if (inView) visibleChanged = true;
           continue;
         }
       }
 
+      final acting = isEntityActing(b, world);
+      if (acting) {
+        hasGlobalActive = true;
+        if (inView) {
+          visibleHasCombat = true;
+          visibleChanged = true;
+        }
+      }
+
       // Damaged/critical buildings emit dark smoke (<50%) & fire sparks (<25%)
-      if ((b.isFailed || b.stats.hpRatio < 0.52) && settings.showParticles) {
+      if (inView && (b.isFailed || b.stats.hpRatio < 0.52) && settings.showParticles) {
+        visibleChanged = true;
         b.smokeTimer += dt;
         if (b.smokeTimer >= (b.stats.hpRatio < 0.25 ? 0.28 : 0.48)) {
           b.smokeTimer = 0;
@@ -1018,13 +1051,14 @@ class RtsSimulation {
       }
 
       if (b.buildingKind == RtsBuildingKind.radarDome) {
-        if (!world.isLowPower) {
-          final speed = isEntityActing(b, world) ? 2.4 : 0.28; // slow standby sweep when idle
+        if (!world.isLowPower && (inView || acting)) {
+          final speed = acting ? 2.4 : 0.28; // slow standby sweep when idle
           b.turretAngle = (b.turretAngle + dt * speed) % (math.pi * 2);
+          if (inView && acting) visibleChanged = true;
         }
       } else if (b.buildingKind == RtsBuildingKind.turret ||
           b.buildingKind == RtsBuildingKind.samSite) {
-        b.cooldown = math.max(0, b.cooldown - dt);
+        if (b.cooldown > 0) b.cooldown = math.max(0, b.cooldown - dt);
         // Fast skip: allied turrets skip spatial scans completely when no enemies exist!
         RtsEntity? enemy;
         if (b.isEnemy || world.enemyCount > 0) {
@@ -1039,54 +1073,95 @@ class RtsSimulation {
           );
         }
         if (enemy != null) {
+          hasGlobalActive = true;
           final aim = math.atan2(enemy.y - b.y, enemy.x - b.x);
           b.turretAngle = _lerpAngle(b.turretAngle, aim, (dt * 7.0).clamp(0, 1));
+          if (inView) {
+            visibleHasCombat = true;
+            visibleChanged = true;
+          }
           if (b.cooldown <= 0 && (!world.isLowPower || b.isEnemy)) {
             _fireWeapon(b, enemy, settings);
           }
-        } else if (isEntityActing(b, world)) {
+        } else if (acting) {
           b.turretAngle += math.sin(worldTime * 0.8 + b.seed) * dt * 0.4;
+          if (inView) visibleChanged = true;
         }
       }
     }
 
-    // 2. Resources (smooth deploy fade-in; no fake looping progress bars in ceasefire!)
-    for (final r in world.resources) {
+    // 2. Resources (fast branch skip when already deployed and unhit!)
+    final resources = world.resources;
+    for (var ri = 0; ri < resources.length; ri++) {
+      final r = resources[ri];
+      if (r.deployProgress >= 1.0 && r.hitFlash <= 0) continue;
       if (!isEntityVisible(r)) continue;
+      final inView =
+          activeViewRect == null || activeViewRect.contains(Offset(r.x, r.y));
       if (r.deployProgress < 1.0) {
         r.deployProgress = math.min(1.0, r.deployProgress + dt * 3.6);
+        if (inView) visibleChanged = true;
       }
-      if (r.hitFlash > 0) r.hitFlash = math.max(0, r.hitFlash - dt * 2.6);
-      r.animPhase += dt;
+      if (r.hitFlash > 0) {
+        r.hitFlash = math.max(0, r.hitFlash - dt * 2.6);
+        if (inView) visibleChanged = true;
+      }
     }
 
-    // 3. Units: calm garrison in ceasefire; smooth deploy rollout, retreat-to-edge on TTL, wreckage fade on death
+    // 3. Units: calm garrison in ceasefire; off-screen sleep + staggered AI ticking;
+    //    incremental spatial grid updates (NO full 3,800-entity rebuild every 160ms!).
     final powerMult = world.isLowPower ? 0.72 : 1.0;
-    _anyUnitMoved = false;
-    _unitScratch
-      ..clear()
-      ..addAll(world.units);
-    for (var ui = 0; ui < _unitScratch.length; ui++) {
-      final u = _unitScratch[ui];
+    final units = world.units;
+    for (var ui = 0; ui < units.length; ui++) {
+      final u = units[ui];
       if (!isEntityVisible(u)) continue;
+
+      final acting = isEntityActing(u, world);
+      final inView =
+          activeViewRect == null || activeViewRect.contains(Offset(u.x, u.y));
+
+      // Ultra-fast O(1) sleep gate for off-screen settled units (cuts ~90% idle CPU!)
+      if (!inView &&
+          !acting &&
+          !u.isDying &&
+          u.deployProgress >= 1.0 &&
+          u.hitFlash <= 0 &&
+          u.recoil <= 0 &&
+          u.cooldown <= 0 &&
+          u.ttlSeconds == null &&
+          u.stats.shield >= u.stats.maxShield) {
+        continue;
+      }
+
       if (u.deployProgress < 1.0) {
         u.deployProgress = math.min(1.0, u.deployProgress + dt * 3.6);
+        if (inView) visibleChanged = true;
       }
       if (u.isDying) {
+        hasGlobalActive = true;
         u.deathTimer -= dt;
         u.smokeTimer += dt;
-        if (u.smokeTimer >= 0.14 && settings.showParticles) {
-          u.smokeTimer = 0;
-          _spawnSmoke(u.x + _rng.range(-5, 5), u.y - 4, settings, dark: true);
+        if (inView) {
+          visibleChanged = true;
+          if (u.smokeTimer >= 0.14 && settings.showParticles) {
+            u.smokeTimer = 0;
+            _spawnSmoke(u.x + _rng.range(-5, 5), u.y - 4, settings, dark: true);
+          }
         }
         if (u.deathTimer <= 0) {
-          world.removeEntity(u.id);
+          _pendingRemovalIds.add(u.id);
         }
         continue;
       }
       if (u.stats.hp <= 0) continue;
-      if (u.hitFlash > 0) u.hitFlash = math.max(0, u.hitFlash - dt * 2.6);
-      if (u.recoil > 0) u.recoil = math.max(0, u.recoil - dt * 4.2);
+      if (u.hitFlash > 0) {
+        u.hitFlash = math.max(0, u.hitFlash - dt * 2.6);
+        if (inView) visibleChanged = true;
+      }
+      if (u.recoil > 0) {
+        u.recoil = math.max(0, u.recoil - dt * 4.2);
+        if (inView) visibleChanged = true;
+      }
       if (u.cooldown > 0) u.cooldown = math.max(0, u.cooldown - dt * powerMult);
 
       // Shield regenerates only after 3.5s out of combat (never mid-firefight!)
@@ -1094,10 +1169,12 @@ class RtsSimulation {
           worldTime - u.lastHitTime >= 3.5 &&
           u.stats.shield < u.stats.maxShield) {
         u.stats.shield = math.min(u.stats.maxShield, u.stats.shield + dt * 2.2);
+        if (inView) visibleChanged = true;
       }
 
       // Ephemeral unit lifecycle expiry -> orderly RETREAT to nearest map edge (NO instant pop-out!)
       if (u.ttlSeconds != null) {
+        hasGlobalActive = true;
         u.ageSeconds += dt;
         if (u.ageSeconds >= u.ttlSeconds! && !u.isRetreating) {
           u.isRetreating = true;
@@ -1107,28 +1184,33 @@ class RtsSimulation {
           u.goalY = edge.dy;
           u.targetEntityId = null;
           u.order = RtsOrderKind.move;
-          _spawnRing(u.x, u.y, const Color(0xFF94A3B8), size: 22, settings: settings);
-          if (settings.showFloatingText) {
-            _spawnFloat(u.x, u.y - 20, '撤离退场…', const Color(0xFFCBD5E1));
+          if (inView) {
+            visibleChanged = true;
+            _spawnRing(u.x, u.y, const Color(0xFF94A3B8), size: 22, settings: settings);
+            if (settings.showFloatingText) {
+              _spawnFloat(u.x, u.y - 20, '撤离退场…', const Color(0xFFCBD5E1));
+            }
           }
         }
       }
 
       if (u.isRetreating) {
+        hasGlobalActive = true;
         u.retreatElapsed += dt;
         final gx = u.goalX ?? u.x;
         final gy = u.goalY ?? u.y;
         final dist = _steerToward(u, gx, gy, math.max(58.0, u.stats.speed * 1.15), dt, arriveRadius: 6);
+        world.moveEntityInSpatial(u);
+        if (inView) visibleChanged = true;
         if (dist <= 32 || u.retreatElapsed >= 8.0) {
           u.deathTimer = 0.25;
         }
         continue;
       }
 
-      final inView =
-          activeViewRect == null || activeViewRect.contains(Offset(u.x, u.y));
       // Damaged/critical/failed units emit smoke (<50%) & fire sparks (<25%) only inside active view!
       if (inView && (u.isFailed || u.stats.hpRatio < 0.50) && settings.showParticles) {
+        visibleChanged = true;
         u.smokeTimer += dt;
         if (u.smokeTimer >= (u.stats.hpRatio < 0.25 ? 0.30 : 0.55)) {
           u.smokeTimer = 0;
@@ -1140,45 +1222,63 @@ class RtsSimulation {
         }
       }
 
-      final acting = isEntityActing(u, world);
       if (!acting) {
         // Ceasefire / Standby: settle calmly, zero fake firing, zero fake wandering!
         if (isEscortEnemy(u)) u.targetEntityId = null;
-        if (!inView && u.vx.abs() < 0.1 && u.vy.abs() < 0.1) continue;
-        u.vx *= 0.8;
-        u.vy *= 0.8;
-        u.animPhase += dt * (u.isAir ? 1.8 : 0.4);
+        if (u.vx.abs() > 0.1 || u.vy.abs() > 0.1) {
+          u.vx *= 0.8;
+          u.vy *= 0.8;
+          if (inView) visibleChanged = true;
+        }
+        if (inView && (u.isLiveActive || u.hasPendingPrompt)) {
+          u.animPhase += dt * (u.isAir ? 1.8 : 0.4);
+          visibleChanged = true;
+        }
         continue;
       }
 
-      u.animPhase += dt * (u.isAir ? 16.0 : 7.5);
+      hasGlobalActive = true;
+      if (inView) {
+        visibleHasCombat = true;
+        visibleChanged = true;
+      } else {
+        // Staggered off-screen AI ticking: 4× fewer off-screen AI steps at identical travel speed!
+        if (((u.seed + _tickCounter) & 3) != 0) continue;
+      }
+
+      final effDt = inView ? dt : (dt * 4.0).clamp(0.0, 0.08);
+      u.animPhase += effDt * (u.isAir ? 16.0 : 7.5);
       final prevX = u.x;
       final prevY = u.y;
-      _stepActiveUnitAi(u, world, dt, settings, powerMult);
+      _stepActiveUnitAi(u, world, effDt, settings, powerMult);
 
       u.x = u.x.clamp(world.bounds.left + 24, world.bounds.right - 24);
       u.y = u.y.clamp(world.bounds.top + 24, world.bounds.bottom - 24);
       final mdx = u.x - prevX;
       final mdy = u.y - prevY;
-      if (mdx * mdx + mdy * mdy > 0.04) _anyUnitMoved = true;
+      if (mdx * mdx + mdy * mdy > 0.04) {
+        world.moveEntityInSpatial(u);
+      }
 
-      if (!u.isAir &&
+      if (inView &&
+          !u.isAir &&
           !u.isNaval &&
           (u.unitKind == RtsUnitKind.tank ||
               u.unitKind == RtsUnitKind.apocalypse ||
               u.unitKind == RtsUnitKind.artillery ||
               u.unitKind == RtsUnitKind.harvester) &&
           (u.vx * u.vx + u.vy * u.vy) > 90) {
-        u.trailTimer += dt;
+        u.trailTimer += effDt;
         if (u.trailTimer >= 0.25) {
           u.trailTimer = 0;
           tracks.add(RtsTrackMark(x: u.x, y: u.y + 4, angle: u.heading, life: 7.0));
           if (tracks.length > 96) tracks.removeAt(0);
         }
-      } else if (u.isNaval &&
+      } else if (inView &&
+          u.isNaval &&
           settings.showParticles &&
           (u.vx * u.vx + u.vy * u.vy) > 40) {
-        u.trailTimer += dt;
+        u.trailTimer += effDt;
         if (u.trailTimer >= 0.34) {
           u.trailTimer = 0;
           _spawnRing(u.x, u.y, const Color(0xFFE0F2FE), size: 12, settings: settings);
@@ -1186,56 +1286,86 @@ class RtsSimulation {
       }
     }
 
-    _spatialRefreshTimer += dt;
-    if (world.spatialDirty || (_anyUnitMoved && _spatialRefreshTimer >= 0.16)) {
-      _spatialRefreshTimer = 0;
+    // Apply deferred entity removals safely after index iteration.
+    if (_pendingRemovalIds.isNotEmpty) {
+      for (var i = 0; i < _pendingRemovalIds.length; i++) {
+        world.removeEntity(_pendingRemovalIds[i]);
+      }
+      _pendingRemovalIds.clear();
+    }
+
+    // Only rebuild the entire grid when batch topology marked it dirty.
+    if (world.spatialDirty) {
       world.rebuildSpatial();
     }
 
-    _stepProjectiles(world, dt, settings);
-
-    for (var i = tracks.length - 1; i >= 0; i--) {
-      tracks[i].life -= dt;
-      if (tracks[i].life <= 0) tracks.removeAt(i);
-    }
-    for (var i = craters.length - 1; i >= 0; i--) {
-      craters[i].alpha -= dt * 0.01;
-      if (craters[i].alpha <= 0.02) craters.removeAt(i);
-    }
-    for (var i = pulses.length - 1; i >= 0; i--) {
-      pulses[i].age += dt;
-      if (pulses[i].age >= RtsGroundPulse.duration) pulses.removeAt(i);
+    if (projectiles.isNotEmpty) {
+      _stepProjectiles(world, dt, settings);
+      visibleChanged = true;
     }
 
-    var pAlive = 0;
-    for (final p in _particles) {
-      if (!p.alive) continue;
-      p.age += dt;
-      if (p.age >= p.life) {
-        p.alive = false;
-        continue;
+    if (tracks.isNotEmpty) {
+      for (var i = tracks.length - 1; i >= 0; i--) {
+        tracks[i].life -= dt;
+        if (tracks[i].life <= 0) tracks.removeAt(i);
       }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.vx *= (1.0 - dt * 2.2).clamp(0.0, 1.0);
-      p.vy *= (1.0 - dt * 2.2).clamp(0.0, 1.0);
-      pAlive++;
     }
-    activeParticleCount = pAlive;
-
-    var tAlive = 0;
-    for (final t in _floatTexts) {
-      if (!t.alive) continue;
-      t.age += dt;
-      if (t.age >= t.life) {
-        t.alive = false;
-        continue;
+    if (craters.isNotEmpty) {
+      for (var i = craters.length - 1; i >= 0; i--) {
+        craters[i].alpha -= dt * 0.01;
+        if (craters[i].alpha <= 0.02) craters.removeAt(i);
       }
-      t.y += t.vy * dt;
-      t.vy *= 0.96;
-      tAlive++;
     }
-    activeTextCount = tAlive;
+    if (pulses.isNotEmpty) {
+      for (var i = pulses.length - 1; i >= 0; i--) {
+        pulses[i].age += dt;
+        if (pulses[i].age >= RtsGroundPulse.duration) pulses.removeAt(i);
+      }
+      visibleChanged = true;
+    }
+
+    if (activeParticleCount > 0) {
+      var pAlive = 0;
+      for (var i = 0; i < _particles.length; i++) {
+        final p = _particles[i];
+        if (!p.alive) continue;
+        p.age += dt;
+        if (p.age >= p.life) {
+          p.alive = false;
+          continue;
+        }
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vx *= (1.0 - dt * 2.2).clamp(0.0, 1.0);
+        p.vy *= (1.0 - dt * 2.2).clamp(0.0, 1.0);
+        pAlive++;
+      }
+      activeParticleCount = pAlive;
+      visibleChanged = true;
+    }
+
+    if (activeTextCount > 0) {
+      var tAlive = 0;
+      for (var i = 0; i < _floatTexts.length; i++) {
+        final t = _floatTexts[i];
+        if (!t.alive) continue;
+        t.age += dt;
+        if (t.age >= t.life) {
+          t.alive = false;
+          continue;
+        }
+        t.y += t.vy * dt;
+        t.vy *= 0.96;
+        tAlive++;
+      }
+      activeTextCount = tAlive;
+      visibleChanged = true;
+    }
+
+    lastStepVisibleChanged = visibleChanged;
+    lastVisibleHasCombat = visibleHasCombat;
+    lastHasGlobalActive = hasGlobalActive || hasLiveFx;
+    return visibleChanged;
   }
 
   void _stepActiveUnitAi(

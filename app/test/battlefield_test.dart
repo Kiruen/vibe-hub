@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -24,6 +25,7 @@ import 'package:vibe_hub/battlefield/rts_painter.dart';
 import 'package:vibe_hub/battlefield/rts_persistence.dart';
 import 'package:vibe_hub/battlefield/rts_recorder.dart';
 import 'package:vibe_hub/battlefield/rts_simulation.dart';
+import 'package:vibe_hub/battlefield/rts_terrain.dart';
 import 'package:vibe_hub/battlefield/rts_viewport_streamer.dart';
 import 'package:vibe_hub/battlefield/rts_widgets.dart';
 import 'package:vibe_hub/jarvis/gateway.dart';
@@ -3958,5 +3960,290 @@ void main() {
       'createdAtMs': 1000000,
     });
     expect(atRule.nextTriggerAtMs, 2005000);
+  });
+
+  group('Extreme perf & battery optimizations', () {
+    RtsWorld makeWorld({
+      Rect bounds = const Rect.fromLTWH(0, 0, 2000, 2000),
+      List<RtsEntity>? units,
+      List<RtsEntity>? resources,
+    }) {
+      return RtsWorld(
+        isSkirmish: false,
+        title: 'perf-test',
+        bounds: bounds,
+        terrainSignature: 1,
+        biome: BiomeType.values.first,
+        liveState: RtsLiveState.waiting,
+        buildings: <RtsEntity>[],
+        units: units ?? <RtsEntity>[],
+        resources: resources ?? <RtsEntity>[],
+        basePads: const [],
+        roads: const [],
+        waterBodies: const [],
+        ridges: const [],
+        orePatches: const [],
+        trees: const [],
+        powerProduced: 100,
+        powerUsed: 20,
+        credits: 1000,
+      );
+    }
+
+    RtsEntity makeUnit({
+      required String id,
+      double x = 100,
+      double y = 100,
+      bool isEnemy = false,
+      bool active = false,
+      double hp = 100,
+      double maxHp = 100,
+      double deployProgress = 1.0,
+      RtsStats? stats,
+      String detail = '',
+    }) {
+      return RtsEntity(
+        id: id,
+        canonicalKey: id,
+        category: RtsEntityCategory.unit,
+        unitKind: RtsUnitKind.values.first,
+        faction: isEnemy ? RtsFaction.enemy : RtsFaction.allied,
+        label: id,
+        subtitle: '',
+        detail: detail,
+        x: x,
+        y: y,
+        radius: 14,
+        teamColor: isEnemy ? const Color(0xFFF43F5E) : const Color(0xFF4ADE80),
+        seed: id.hashCode,
+        isLiveActive: active,
+        deployProgress: deployProgress,
+        stats: stats ?? RtsStats(hp: hp, maxHp: maxHp, speed: 60),
+      );
+    }
+
+    test('RtsEntity.cachedSquadKey and gfileMentionsSquad avoid regex cleanly', () {
+      expect(makeUnit(id: 'army:h1::t1').cachedSquadKey, 'h1::t1');
+      expect(makeUnit(id: 'inl:h1::t1:op:42').cachedSquadKey, 'h1::t1');
+      expect(makeUnit(id: 'inl:h1::t1:enemy:9').cachedSquadKey, 'h1::t1');
+      expect(makeUnit(id: 'inl:h1::t1:extra').cachedSquadKey, 'h1::t1');
+      expect(makeUnit(id: 'plain-unit').cachedSquadKey, isNull);
+
+      final gf = RtsEntity(
+        id: 'gfile:app/main.dart',
+        canonicalKey: 'gfile:app/main.dart',
+        category: RtsEntityCategory.resource,
+        resourceKind: RtsResourceKind.values.first,
+        faction: RtsFaction.neutral,
+        label: 'main.dart',
+        subtitle: '',
+        detail: '关联对话: h1::t1, h2::t9',
+        x: 200,
+        y: 200,
+        radius: 20,
+        teamColor: const Color(0xFF38BDF8),
+        seed: 7,
+        stats: RtsStats(hp: 200, maxHp: 200),
+      );
+      expect(gf.gfileMentionsSquad('h1::t1'), isTrue);
+      expect(gf.gfileMentionsSquad('h9::missing'), isFalse);
+      expect(makeUnit(id: 'army:h1::t1', detail: 'h1::t1').gfileMentionsSquad('h1::t1'), isFalse);
+    });
+
+    test('RtsWorld spatial grid moves entities in O(1) and keeps counters synced', () {
+      final grid = RtsSpatialGrid(cellSize: 120);
+      final enemy = makeUnit(id: 'e1', x: 100, y: 100, isEnemy: true);
+      final gfile = RtsEntity(
+        id: 'gfile:src/a.dart',
+        canonicalKey: 'gfile:src/a.dart',
+        category: RtsEntityCategory.resource,
+        resourceKind: RtsResourceKind.values.first,
+        faction: RtsFaction.neutral,
+        label: 'a.dart',
+        subtitle: '',
+        x: 150,
+        y: 150,
+        radius: 20,
+        teamColor: const Color(0xFF38BDF8),
+        seed: 1,
+        stackCount: 2,
+        stats: RtsStats(hp: 100, maxHp: 100),
+      );
+
+      // Direct grid O(1) move verification
+      grid.insert(enemy);
+      enemy.x = 110;
+      enemy.y = 110;
+      expect(grid.moveEntity(enemy), isFalse);
+      enemy.x = 1400;
+      enemy.y = 1400;
+      expect(grid.moveEntity(enemy), isTrue);
+      expect(
+        grid.nearestMatching(100, 100, (e) => e.id == 'e1', maxDist: 200),
+        isNull,
+      );
+      expect(
+        grid.nearestMatching(1400, 1400, (e) => e.id == 'e1', maxDist: 100)?.id,
+        'e1',
+      );
+
+      // World O(1) add/move/remove + counters verification (rebuild: true uses O(1) path)
+      final world = makeWorld();
+      final worldEnemy = makeUnit(id: 'e2', x: 100, y: 100, isEnemy: true);
+      world.rebuildSpatial();
+      world.addEntity(worldEnemy);
+      world.addEntity(gfile);
+      expect(world.enemyCount, 1);
+      expect(world.sharedFileCount, 1);
+
+      worldEnemy.x = 110;
+      worldEnemy.y = 110;
+      expect(world.moveEntityInSpatial(worldEnemy), isFalse);
+
+      worldEnemy.x = 1400;
+      worldEnemy.y = 1400;
+      expect(world.moveEntityInSpatial(worldEnemy), isTrue);
+      expect(world.hitTest(100, 100, extraPadding: 20), isNull);
+      expect(world.hitTest(1400, 1400, extraPadding: 20)?.id, 'e2');
+
+      world.removeEntity('e2');
+      world.removeEntity('gfile:src/a.dart');
+      expect(world.enemyCount, 0);
+      expect(world.sharedFileCount, 0);
+      expect(world.units, isEmpty);
+      expect(world.resources, isEmpty);
+    });
+
+    test('RtsSimulation returns false when settled idle, sleeps off-screen, and removes dying units safely', () {
+      final settledVisible = makeUnit(id: 'u_vis', x: 200, y: 200, active: false);
+      final settledOffscreen = makeUnit(id: 'u_off', x: 2500, y: 2500, active: false);
+      final world = makeWorld(
+        bounds: const Rect.fromLTWH(0, 0, 3000, 3000),
+        units: [settledVisible, settledOffscreen],
+      );
+
+      final sim = RtsSimulation();
+      const settings = BattlefieldSettings();
+      const view = Rect.fromLTWH(0, 0, 600, 600);
+
+      final changed = sim.step(
+        rawDt: 0.016,
+        world: world,
+        settings: settings,
+        activeViewRect: view,
+      );
+      expect(changed, isFalse);
+      expect(sim.lastStepVisibleChanged, isFalse);
+      expect(sim.lastVisibleHasCombat, isFalse);
+      expect(sim.lastHasGlobalActive, isFalse);
+      expect(settledOffscreen.x, 2500);
+      expect(settledOffscreen.y, 2500);
+
+      // Dying unit completes death cleanly via deferred removal (no concurrent mod).
+      final dying = makeUnit(id: 'u_dying', x: 240, y: 240, hp: 0);
+      dying.deathTimer = 0.5;
+      world.addEntity(dying, rebuild: false);
+      world.rebuildSpatial();
+      for (var i = 0; i < 12; i++) {
+        sim.step(rawDt: 0.05, world: world, settings: settings, activeViewRect: view);
+      }
+      expect(world.entityById('u_dying'), isNull);
+    });
+
+    test('RtsPainter paints cleanly with bounded LRU label cache and zero saveLayer crashes', () {
+      final vet = makeUnit(
+        id: 'u_vet',
+        x: 300,
+        y: 300,
+        stats: RtsStats(hp: 100, maxHp: 100, rank: 5),
+      );
+      final units = <RtsEntity>[vet];
+      for (var i = 0; i < 60; i++) {
+        units.add(
+          makeUnit(id: 'u_$i', x: 100 + (i % 10) * 60.0, y: 100 + (i ~/ 10) * 60.0),
+        );
+      }
+      final world = makeWorld(units: units);
+
+      final sim = RtsSimulation();
+      final cam = BattlefieldCamera();
+      cam.focusOn(300, 300, targetZoom: 1.0);
+      final cache = <int, TextPainter>{};
+      // Pre-seed past old 260-entry wipe threshold to confirm bounded LRU holds up to 512.
+      for (var i = 0; i < 300; i++) {
+        cache[10000 + i] = TextPainter(
+          text: TextSpan(text: 'L$i', style: const TextStyle(fontSize: 10)),
+          textDirection: TextDirection.ltr,
+        )..layout();
+      }
+      final painter = RtsPainter(
+        world: world,
+        sim: sim,
+        camera: cam,
+        terrain: RtsTerrainCache(),
+        settings: const BattlefieldSettings(),
+        selectedEntityId: vet.id,
+        followEntityId: null,
+        labelCache: cache,
+        repaint: ValueNotifier<int>(0),
+      );
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      painter.paint(canvas, const Size(420, 800));
+      final pic = recorder.endRecording();
+      expect(cache.length, greaterThan(300));
+      expect(cache.length, lessThanOrEqualTo(512));
+      pic.dispose();
+      for (final tp in cache.values) {
+        tp.dispose();
+      }
+      RtsPainter.clearTransientTextCache();
+    });
+
+    testWidgets('RtsMinimapWidget renders batched points and accepts cacheKey updates', (tester) async {
+      final world = makeWorld(
+        units: [
+          makeUnit(id: 'u1', x: 300, y: 400, active: true),
+          makeUnit(id: 'e1', x: 800, y: 600, isEnemy: true),
+        ],
+      );
+      final cam = BattlefieldCamera();
+      final tick = ValueNotifier<int>(0);
+      addTearDown(tick.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RtsMinimapWidget(
+              world: world,
+              camera: cam,
+              viewportSize: const Size(400, 800),
+              selectedEntityId: 'u1',
+              cacheKey: 1,
+              repaint: tick,
+              onJumpToWorld: (_, __) {},
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(RtsMinimapWidget), findsOneWidget);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RtsMinimapWidget(
+              world: world,
+              camera: cam,
+              viewportSize: const Size(400, 800),
+              selectedEntityId: 'u1',
+              cacheKey: 2,
+              repaint: tick,
+              onJumpToWorld: (_, __) {},
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(RtsMinimapWidget), findsOneWidget);
+    });
   });
 }

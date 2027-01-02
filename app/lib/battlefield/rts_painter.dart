@@ -59,7 +59,6 @@ class RtsPainter extends CustomPainter {
     ..style = PaintingStyle.stroke
     ..strokeCap = StrokeCap.round;
   static final Paint _imgPaint = Paint()..filterQuality = FilterQuality.low;
-  static final Paint _alphaLayerPaint = Paint();
   static final Path _bunkerHex = Path()
     ..moveTo(-12, -14)
     ..lineTo(12, -14)
@@ -79,6 +78,28 @@ class RtsPainter extends CustomPainter {
     ..lineTo(-16, 8)
     ..lineTo(10, 8)
     ..close();
+  static final Path _gemOuter = Path()
+    ..moveTo(0, -16)
+    ..lineTo(13, -4)
+    ..lineTo(9, 10)
+    ..lineTo(-9, 10)
+    ..lineTo(-13, -4)
+    ..close();
+  static final Path _gemInner = Path()
+    ..moveTo(0, -12)
+    ..lineTo(7, -3)
+    ..lineTo(4, 6)
+    ..lineTo(-4, 6)
+    ..lineTo(-7, -3)
+    ..close();
+  static final Path _checkPath = Path()
+    ..moveTo(-6, 0)
+    ..lineTo(-1, 5)
+    ..lineTo(7, -5);
+  static final Path _monSpire = Path();
+  static final Path _monBevel = Path();
+  static final Path _monDiamond = Path();
+  static final Path _dashPath = Path();
   static final List<RtsEntity> _visibleScratch = [];
   static final List<RtsEntity> _groundScratch = [];
   static final List<RtsEntity> _airScratch = [];
@@ -88,29 +109,31 @@ class RtsPainter extends CustomPainter {
   static final List<RtsEntity> _hiAirScratch = [];
   static final List<RtsEntity> _labelCandScratch = [];
   static final List<Rect> _placedScratch = [];
+  static final Set<String> _inSquadIdScratch = {};
   static final Map<int, TextPainter> _floatTextCache = {};
 
-  static final RegExp _inlLocalPrefix = RegExp(r':(op|art|tgt|enemy|mon|unit|bldg|res):');
+  /// Per-entity overscan/deploy/death fade multiplier — replaces costly GPU `saveLayer`!
+  double _entityAlpha = 1.0;
 
-  /// Resolve the owning conversation squad key for ANY selected unit/entity.
-  static String? squadKeyForEntity(RtsEntity? e) {
-    if (e == null) return null;
-    final refKey = e.armyRef?.key;
-    if (refKey != null && refKey.isNotEmpty) return refKey;
-    if (e.id.startsWith('army:')) {
-      final tail = e.id.substring(5);
-      return tail.isEmpty ? null : tail;
+  @pragma('vm:prefer-inline')
+  Color _ca(Color c) =>
+      _entityAlpha >= 0.985 ? c : c.withValues(alpha: c.a * _entityAlpha);
+
+  static const int _maxLabelCache = 512;
+  static const int _maxFloatTextCache = 128;
+  static const int _maxNewLabelShapesPerFrame = 8;
+  int _labelShapesThisFrame = 0;
+
+  /// Dispose static floating-text painters when leaving the battlefield screen.
+  static void clearTransientTextCache() {
+    for (final tp in _floatTextCache.values) {
+      tp.dispose();
     }
-    if (e.id.startsWith('inl:')) {
-      final body = e.id.substring(4);
-      final m = _inlLocalPrefix.firstMatch(body);
-      if (m != null && m.start > 0) return body.substring(0, m.start);
-      final sep = body.lastIndexOf(':');
-      if (sep > 0) return body.substring(0, sep);
-      return body.isEmpty ? null : body;
-    }
-    return null;
+    _floatTextCache.clear();
   }
+
+  /// Resolve the owning conversation squad key for ANY selected unit/entity (zero RegExp).
+  static String? squadKeyForEntity(RtsEntity? e) => e?.cachedSquadKey;
 
   /// True when [e] belongs to the same conversation squad as [selected],
   /// including its MCV, inline op units, local resources/enemies, owned
@@ -122,13 +145,12 @@ class RtsPainter extends CustomPainter {
   }) {
     if (selected == null) return false;
     if (e.id == selected.id) return true;
-    final key = cachedSquadKey ?? squadKeyForEntity(selected);
-    if (key == null || key.isEmpty) return false;
-    if (e.id == 'army:$key') return true;
-    if (e.id.startsWith('inl:$key:')) return true;
-    if (e.armyRef?.key == key) return true;
-    if (e.id.startsWith('gfile:') && e.detail.contains(key)) return true;
-    return false;
+    final key = cachedSquadKey ?? e.cachedSquadKey;
+    final selKey = cachedSquadKey ?? selected.cachedSquadKey;
+    if (selKey == null || selKey.isEmpty) return false;
+    final ek = key == selKey ? key : e.cachedSquadKey;
+    if (ek == selKey) return true;
+    return e.gfileMentionsSquad(selKey);
   }
 
   /// Compute the set of all owning squad keys touched by [selectedEntityId] and
@@ -159,22 +181,8 @@ class RtsPainter extends CustomPainter {
   }) {
     if (e.id == selectedEntityId || multiSelectedIds.contains(e.id)) return true;
     if (squadKeys.isEmpty) return false;
-    final refKey = e.armyRef?.key;
-    if (refKey != null && squadKeys.contains(refKey)) return true;
-    if (e.id.startsWith('army:')) {
-      return squadKeys.contains(e.id.substring(5));
-    }
-    if (e.id.startsWith('inl:')) {
-      final body = e.id.substring(4);
-      final m = _inlLocalPrefix.firstMatch(body);
-      final k = m != null && m.start > 0
-          ? body.substring(0, m.start)
-          : (() {
-              final sep = body.lastIndexOf(':');
-              return sep > 0 ? body.substring(0, sep) : body;
-            })();
-      return squadKeys.contains(k);
-    }
+    final ek = e.cachedSquadKey;
+    if (ek != null && squadKeys.contains(ek)) return true;
     if (e.id.startsWith('gfile:')) {
       for (final k in squadKeys) {
         if (e.detail.contains(k)) return true;
@@ -188,6 +196,8 @@ class RtsPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    _labelShapesThisFrame = 0;
+    _entityAlpha = 1.0;
     final timeMode = settings.timeOfDay.resolve(DateTime.now());
     final bgColor = settings.einkFriendly
         ? const Color(0xFFE5E7EB)
@@ -220,43 +230,34 @@ class RtsPainter extends CustomPainter {
       canvas.drawRect(world.bounds, _fill);
     }
 
-    // 2. Tank tread tracks & blast craters
-    if (sim.tracks.isNotEmpty || sim.craters.isNotEmpty) {
+    // 2. Tank tread tracks & blast craters (skip sub-pixel flecks when far zoomed out)
+    if (camera.zoom >= 0.30 && (sim.tracks.isNotEmpty || sim.craters.isNotEmpty)) {
       _drawTracksAndCraters(canvas, visible);
     }
 
     // 2b. Subtle Red Alert placement grid when in peacetime arrange mode!
     if (arrangeMode) {
-      final gp = Paint()
+      _stroke
         ..color = const Color(0xFF4ADE80).withValues(alpha: 0.22)
         ..strokeWidth = 0.9;
       const step = 32.0;
       final minX = (visible.left / step).floor() * step;
       final minY = (visible.top / step).floor() * step;
       for (var gx = minX; gx <= visible.right; gx += step) {
-        canvas.drawLine(Offset(gx, visible.top), Offset(gx, visible.bottom), gp);
+        canvas.drawLine(Offset(gx, visible.top), Offset(gx, visible.bottom), _stroke);
       }
       for (var gy = minY; gy <= visible.bottom; gy += step) {
-        canvas.drawLine(Offset(visible.left, gy), Offset(visible.right, gy), gp);
+        canvas.drawLine(Offset(visible.left, gy), Offset(visible.right, gy), _stroke);
       }
       if (draggingEntityId != null) {
         final de = world.entityById(draggingEntityId);
         if (de != null) {
-          canvas.drawCircle(
-            de.position,
-            de.radius + 14,
-            Paint()
-              ..color = const Color(0xFFFDE047).withValues(alpha: 0.22)
-              ..style = PaintingStyle.fill,
-          );
-          canvas.drawCircle(
-            de.position,
-            de.radius + 14,
-            Paint()
-              ..color = const Color(0xFFFDE047).withValues(alpha: 0.9)
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 2.0,
-          );
+          _fill.color = const Color(0xFFFDE047).withValues(alpha: 0.22);
+          canvas.drawCircle(de.position, de.radius + 14, _fill);
+          _stroke
+            ..color = const Color(0xFFFDE047).withValues(alpha: 0.9)
+            ..strokeWidth = 2.0;
+          canvas.drawCircle(de.position, de.radius + 14, _stroke);
         }
       }
     }
@@ -286,9 +287,19 @@ class RtsPainter extends CustomPainter {
     final replayBeatId = sim.currentReplayEntityId(world);
     _groundScratch.clear();
     _airScratch.clear();
+    _inSquadIdScratch.clear();
     for (var i = 0; i < _visibleScratch.length; i++) {
       final e = _visibleScratch[i];
       if (!sim.isEntityVisible(e)) continue;
+      if (hasSquadSpotlight &&
+          isEntityInAnySquad(
+            e,
+            selectedSquadKeys,
+            selectedEntityId: selectedEntityId,
+            multiSelectedIds: multiSelectedIds,
+          )) {
+        _inSquadIdScratch.add(e.id);
+      }
       if (e.isAir) {
         _airScratch.add(e);
       } else {
@@ -311,13 +322,7 @@ class RtsPainter extends CustomPainter {
         final e = groundItems[i];
         final edgeA = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer);
         final isExp = _isExplicitlySelected(e.id);
-        final inSquad = hasSquadSpotlight &&
-            isEntityInAnySquad(
-              e,
-              selectedSquadKeys,
-              selectedEntityId: selectedEntityId,
-              multiSelectedIds: multiSelectedIds,
-            );
+        final inSquad = hasSquadSpotlight && _inSquadIdScratch.contains(e.id);
         final dimMul = hasSquadSpotlight && !inSquad ? 0.28 : 1.0;
         final a = edgeA * dotAlpha * dimMul;
         if (a <= 0.02) continue;
@@ -379,13 +384,7 @@ class RtsPainter extends CustomPainter {
         final e = airItems[i];
         final edgeA = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer);
         final isExp = _isExplicitlySelected(e.id);
-        final inSquad = hasSquadSpotlight &&
-            isEntityInAnySquad(
-              e,
-              selectedSquadKeys,
-              selectedEntityId: selectedEntityId,
-              multiSelectedIds: multiSelectedIds,
-            );
+        final inSquad = hasSquadSpotlight && _inSquadIdScratch.contains(e.id);
         final dimMul = hasSquadSpotlight && !inSquad ? 0.28 : 1.0;
         final a = edgeA * dotAlpha * dimMul;
         if (a <= 0.02) continue;
@@ -425,13 +424,7 @@ class RtsPainter extends CustomPainter {
       for (var i = 0; i < visibleEntities.length; i++) {
         final e = visibleEntities[i];
         if (!sim.isEntityVisible(e)) continue;
-        final inSquad = hasSquadSpotlight &&
-            isEntityInAnySquad(
-              e,
-              selectedSquadKeys,
-              selectedEntityId: selectedEntityId,
-              multiSelectedIds: multiSelectedIds,
-            );
+        final inSquad = hasSquadSpotlight && _inSquadIdScratch.contains(e.id);
         if (_isExplicitlySelected(e.id) ||
             inSquad ||
             (e.isBuilding && e.buildingKind == RtsBuildingKind.hqYard && e.labelPriority >= 60)) {
@@ -475,18 +468,8 @@ class RtsPainter extends CustomPainter {
           continue;
         }
         final isHiLink = hasSquadSpotlight &&
-            (isEntityInAnySquad(
-                  u,
-                  selectedSquadKeys,
-                  selectedEntityId: selectedEntityId,
-                  multiSelectedIds: multiSelectedIds,
-                ) ||
-                isEntityInAnySquad(
-                  target,
-                  selectedSquadKeys,
-                  selectedEntityId: selectedEntityId,
-                  multiSelectedIds: multiSelectedIds,
-                ));
+            (_inSquadIdScratch.contains(u.id) ||
+                _inSquadIdScratch.contains(target.id));
         if (highlightedOnly != isHiLink) continue;
         final linkColor = target.isLiveActive && u.isLiveActive
             ? const Color(0xFFF59E0B)
@@ -512,17 +495,10 @@ class RtsPainter extends CustomPainter {
     void drawWithOptionalFade(RtsEntity e, VoidCallback drawFn) {
       final a = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer) * spriteAlpha;
       if (a <= 0.015) return;
-      if (a >= 0.985) {
-        drawFn();
-        return;
-      }
-      // Allocate saveLayer ONLY for the tiny subset of currently fading entities!
-      final pad = e.radius * (e.isBuilding ? 2.25 : 1.8) + 22;
-      final bounds = Rect.fromCenter(center: e.position, width: pad * 2, height: pad * 2);
-      _alphaLayerPaint.color = Color.fromARGB((a * 255).round().clamp(0, 255), 255, 255, 255);
-      canvas.saveLayer(bounds, _alphaLayerPaint);
+      // Direct alpha modulation — ZERO GPU saveLayer render-target switches!
+      _entityAlpha = a >= 0.985 ? 1.0 : a;
       drawFn();
-      canvas.restore();
+      _entityAlpha = 1.0;
     }
 
     void drawSquadGlowHalo(RtsEntity e) {
@@ -607,12 +583,7 @@ class RtsPainter extends CustomPainter {
       _hiAirScratch.clear();
       for (var i = 0; i < groundItems.length; i++) {
         final e = groundItems[i];
-        if (isEntityInAnySquad(
-          e,
-          selectedSquadKeys,
-          selectedEntityId: selectedEntityId,
-          multiSelectedIds: multiSelectedIds,
-        )) {
+        if (_inSquadIdScratch.contains(e.id)) {
           _hiGroundScratch.add(e);
         } else {
           _dimGroundScratch.add(e);
@@ -620,12 +591,7 @@ class RtsPainter extends CustomPainter {
       }
       for (var i = 0; i < airItems.length; i++) {
         final e = airItems[i];
-        if (isEntityInAnySquad(
-          e,
-          selectedSquadKeys,
-          selectedEntityId: selectedEntityId,
-          multiSelectedIds: multiSelectedIds,
-        )) {
+        if (_inSquadIdScratch.contains(e.id)) {
           _hiAirScratch.add(e);
         } else {
           _dimAirScratch.add(e);
@@ -687,15 +653,11 @@ class RtsPainter extends CustomPainter {
 
     // 11. Subtle night/dusk tactical atmosphere tint
     if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
-      canvas.drawRect(
-        visible,
-        Paint()..color = const Color(0xFF0A192F).withValues(alpha: 0.24),
-      );
+      _fill.color = const Color(0xFF0A192F).withValues(alpha: 0.24);
+      canvas.drawRect(visible, _fill);
     } else if (!settings.einkFriendly && timeMode == BattleTimeOfDay.dusk) {
-      canvas.drawRect(
-        visible,
-        Paint()..color = const Color(0xFF451A03).withValues(alpha: 0.10),
-      );
+      _fill.color = const Color(0xFF451A03).withValues(alpha: 0.10);
+      canvas.drawRect(visible, _fill);
     }
 
     canvas.restore();
@@ -737,21 +699,12 @@ class RtsPainter extends CustomPainter {
       final col = e.buildingKind == RtsBuildingKind.radarDome || e.unitKind == RtsUnitKind.drone
           ? const Color(0xFF38BDF8)
           : const Color(0xFF4ADE80);
-      canvas.drawCircle(
-        e.position,
-        e.stats.range,
-        Paint()
-          ..color = col.withValues(alpha: 0.10)
-          ..style = PaintingStyle.fill,
-      );
-      canvas.drawCircle(
-        e.position,
-        e.stats.range,
-        Paint()
-          ..color = col.withValues(alpha: 0.55)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.6,
-      );
+      _fill.color = col.withValues(alpha: 0.10);
+      canvas.drawCircle(e.position, e.stats.range, _fill);
+      _stroke
+        ..color = col.withValues(alpha: 0.55)
+        ..strokeWidth = 1.6;
+      canvas.drawCircle(e.position, e.stats.range, _stroke);
     }
 
     // Active order waypoint / target line
@@ -775,25 +728,27 @@ class RtsPainter extends CustomPainter {
     }
     if (targetPos != null) {
       _drawDashedLine(canvas, e.position, targetPos, lineColor.withValues(alpha: 0.8), 1.8);
-      canvas.drawCircle(targetPos, 5, Paint()..color = lineColor.withValues(alpha: 0.8));
+      _fill.color = lineColor.withValues(alpha: 0.8);
+      canvas.drawCircle(targetPos, 5, _fill);
     }
   }
 
   void _drawGroundPulses(Canvas canvas) {
-    for (final p in sim.pulses) {
+    for (var i = 0; i < sim.pulses.length; i++) {
+      final p = sim.pulses[i];
       final t = (p.age / RtsGroundPulse.duration).clamp(0.0, 1.0);
       final r = 8 + t * 28;
       final alpha = 1.0 - t;
-      final paint = Paint()
+      _stroke
         ..color = p.color.withValues(alpha: alpha * 0.9)
-        ..style = PaintingStyle.stroke
         ..strokeWidth = 2.4;
-      canvas.drawCircle(Offset(p.x, p.y), r, paint);
+      canvas.drawCircle(Offset(p.x, p.y), r, _stroke);
       if (p.isAttack) {
-        canvas.drawLine(Offset(p.x - r * 0.6, p.y), Offset(p.x + r * 0.6, p.y), paint);
-        canvas.drawLine(Offset(p.x, p.y - r * 0.6), Offset(p.x, p.y + r * 0.6), paint);
+        canvas.drawLine(Offset(p.x - r * 0.6, p.y), Offset(p.x + r * 0.6, p.y), _stroke);
+        canvas.drawLine(Offset(p.x, p.y - r * 0.6), Offset(p.x, p.y + r * 0.6), _stroke);
       } else {
-        canvas.drawCircle(Offset(p.x, p.y), 4 * (1 - t * 0.5), Paint()..color = p.color.withValues(alpha: alpha));
+        _fill.color = p.color.withValues(alpha: alpha);
+        canvas.drawCircle(Offset(p.x, p.y), 4 * (1 - t * 0.5), _fill);
       }
     }
   }
@@ -810,26 +765,27 @@ class RtsPainter extends CustomPainter {
     final r = b.radius;
 
     // Ground drop shadow
+    _fill.color = _ca(Colors.black.withValues(alpha: 0.34));
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromCenter(center: const Offset(5, 7), width: r * 1.9, height: r * 1.5),
         const Radius.circular(6),
       ),
-      Paint()..color = Colors.black.withValues(alpha: 0.34),
+      _fill,
     );
 
     switch (b.buildingKind ?? RtsBuildingKind.hqYard) {
       case RtsBuildingKind.hqYard:
         // Classic Red Alert Construction Yard
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.8, height: r * 1.45),
-            Paint()..color = const Color(0xFF374151));
-        canvas.drawRect(Rect.fromCenter(center: const Offset(-6, -4), width: r * 1.2, height: r * 0.95),
-            Paint()..color = const Color(0xFF6B7280));
+        _fill.color = _ca(const Color(0xFF374151));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.8, height: r * 1.45), _fill);
+        _fill.color = _ca(const Color(0xFF6B7280));
+        canvas.drawRect(Rect.fromCenter(center: const Offset(-6, -4), width: r * 1.2, height: r * 0.95), _fill);
         // Yellow/black industrial crane roof stripe
-        canvas.drawRect(Rect.fromLTWH(r * 0.15, -r * 0.55, r * 0.62, r * 1.1),
-            Paint()..color = const Color(0xFF4B5563));
-        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.56, r * 0.9, 6),
-            Paint()..color = team);
+        _fill.color = _ca(const Color(0xFF4B5563));
+        canvas.drawRect(Rect.fromLTWH(r * 0.15, -r * 0.55, r * 0.62, r * 1.1), _fill);
+        _fill.color = _ca(team);
+        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.56, r * 0.9, 6), _fill);
         // Crane boom moves gently only when live/replaying, parked calmly in ceasefire
         final ang = sim.isEntityActing(b, world)
             ? math.sin(sim.worldTime * 0.9 + b.seed) * 0.35
@@ -837,8 +793,10 @@ class RtsPainter extends CustomPainter {
         canvas.save();
         canvas.translate(r * 0.36, 0);
         canvas.rotate(ang);
-        canvas.drawRect(const Rect.fromLTWH(-4, -3, 28, 5), Paint()..color = const Color(0xFFF59E0B));
-        canvas.drawCircle(Offset.zero, 5, Paint()..color = const Color(0xFF1F2937));
+        _fill.color = _ca(const Color(0xFFF59E0B));
+        canvas.drawRect(const Rect.fromLTWH(-4, -3, 28, 5), _fill);
+        _fill.color = _ca(const Color(0xFF1F2937));
+        canvas.drawCircle(Offset.zero, 5, _fill);
         canvas.restore();
         // Status beacon mirrors true state (green=fighting, amber=waiting, red=error, slate=ceasefire)
         final pulse = b.isLiveActive ? (math.sin(sim.worldTime * 5 + b.seed) * 0.5 + 0.5) : 0.7;
@@ -847,193 +805,191 @@ class RtsPainter extends CustomPainter {
             : (b.isLiveActive
                 ? const Color(0xFF4ADE80)
                 : (b.isFailed ? const Color(0xFFEF4444) : const Color(0xFF94A3B8)));
-        canvas.drawCircle(
-          Offset(-r * 0.45, r * 0.28),
-          4,
-          Paint()..color = beaconCol.withValues(alpha: 0.45 + pulse * 0.55),
-        );
+        _fill.color = _ca(beaconCol.withValues(alpha: 0.45 + pulse * 0.55));
+        canvas.drawCircle(Offset(-r * 0.45, r * 0.28), 4, _fill);
         break;
 
       case RtsBuildingKind.powerPlant:
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.7, height: r * 1.4),
-            Paint()..color = const Color(0xFF334155));
+        _fill.color = _ca(const Color(0xFF334155));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.7, height: r * 1.4), _fill);
         // Two glowing cooling turbines
+        final coreCol = _ca(world.isLowPower ? const Color(0xFFEF4444) : const Color(0xFF38BDF8));
         for (final dx in [-r * 0.35, r * 0.35]) {
-          canvas.drawCircle(Offset(dx, -2), r * 0.36, Paint()..color = const Color(0xFF475569));
-          canvas.drawCircle(Offset(dx, -2), r * 0.22,
-              Paint()..color = world.isLowPower ? const Color(0xFFEF4444) : const Color(0xFF38BDF8));
+          _fill.color = _ca(const Color(0xFF475569));
+          canvas.drawCircle(Offset(dx, -2), r * 0.36, _fill);
+          _fill.color = coreCol;
+          canvas.drawCircle(Offset(dx, -2), r * 0.22, _fill);
         }
         break;
 
       case RtsBuildingKind.radarDome:
         final acting = sim.isEntityActing(b, world);
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.55, height: r * 1.35),
-            Paint()..color = const Color(0xFF334155));
-        canvas.drawCircle(const Offset(0, -2), r * 0.52, Paint()..color = const Color(0xFF64748B));
+        _fill.color = _ca(const Color(0xFF334155));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.55, height: r * 1.35), _fill);
+        _fill.color = _ca(const Color(0xFF64748B));
+        canvas.drawCircle(const Offset(0, -2), r * 0.52, _fill);
         // Spinning radar dish + scan cone (dim/off when low power or ceasefire)
         canvas.save();
         canvas.translate(0, -2);
         canvas.rotate(b.turretAngle);
         if (!world.isLowPower && !settings.einkFriendly) {
+          _fill.color = _ca(const Color(0xFF38BDF8).withValues(alpha: acting ? 0.22 : 0.06));
           canvas.drawArc(
             Rect.fromCircle(center: Offset.zero, radius: r * (acting ? 2.15 : 1.5)),
             -0.42,
             0.84,
             true,
-            Paint()..color = const Color(0xFF38BDF8).withValues(alpha: acting ? 0.22 : 0.06),
+            _fill,
           );
         }
-        canvas.drawRect(Rect.fromLTWH(-3, -r * 0.46, 6, r * 0.92),
-            Paint()..color = world.isLowPower ? const Color(0xFF64748B) : const Color(0xFFE2E8F0));
-        canvas.drawRect(Rect.fromLTWH(2, -r * 0.28, 7, r * 0.56),
-            Paint()..color = world.isLowPower ? const Color(0xFF475569) : team);
+        _fill.color = _ca(world.isLowPower ? const Color(0xFF64748B) : const Color(0xFFE2E8F0));
+        canvas.drawRect(Rect.fromLTWH(-3, -r * 0.46, 6, r * 0.92), _fill);
+        _fill.color = _ca(world.isLowPower ? const Color(0xFF475569) : team);
+        canvas.drawRect(Rect.fromLTWH(2, -r * 0.28, 7, r * 0.56), _fill);
         canvas.restore();
         if (world.isLowPower) {
           final blink = (math.sin(sim.worldTime * 6) * 0.5 + 0.5);
-          canvas.drawCircle(
-            Offset(r * 0.48, -r * 0.42),
-            4.0,
-            Paint()..color = const Color(0xFFEF4444).withValues(alpha: 0.4 + blink * 0.6),
-          );
+          _fill.color = _ca(const Color(0xFFEF4444).withValues(alpha: 0.4 + blink * 0.6));
+          canvas.drawCircle(Offset(r * 0.48, -r * 0.42), 4.0, _fill);
         }
         break;
 
       case RtsBuildingKind.battleLab:
         // Iconic Red Alert 2 glowing purple/magenta Allied/Tech Battle Lab spire
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.72, height: r * 1.44),
-            Paint()..color = const Color(0xFF312E81));
-        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.58, r * 1.44, r * 0.3),
-            Paint()..color = const Color(0xFF581C87));
+        _fill.color = _ca(const Color(0xFF312E81));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.72, height: r * 1.44), _fill);
+        _fill.color = _ca(const Color(0xFF581C87));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.58, r * 1.44, r * 0.3), _fill);
         // Glass dome
-        canvas.drawCircle(const Offset(-2, -2), r * 0.48, Paint()..color = const Color(0xFF4C1D95));
+        _fill.color = _ca(const Color(0xFF4C1D95));
+        canvas.drawCircle(const Offset(-2, -2), r * 0.48, _fill);
         final labPulse = b.isLiveActive
             ? (0.62 + 0.38 * math.sin(sim.worldTime * 4.5 + b.seed))
             : 0.45;
-        canvas.drawCircle(
-          const Offset(-2, -2),
-          r * 0.32,
-          Paint()..color = const Color(0xFFE879F9).withValues(alpha: labPulse),
-        );
+        _fill.color = _ca(const Color(0xFFE879F9).withValues(alpha: labPulse));
+        canvas.drawCircle(const Offset(-2, -2), r * 0.32, _fill);
         // Tech spire mast
-        canvas.drawRect(Rect.fromLTWH(-2, -r * 0.85, 4, r * 0.6),
-            Paint()..color = const Color(0xFFE2E8F0));
-        canvas.drawCircle(
-          Offset(0, -r * 0.86),
-          4.2,
-          Paint()..color = const Color(0xFFF0ABFC).withValues(alpha: labPulse),
-        );
+        _fill.color = _ca(const Color(0xFFE2E8F0));
+        canvas.drawRect(Rect.fromLTWH(-2, -r * 0.85, 4, r * 0.6), _fill);
+        _fill.color = _ca(const Color(0xFFF0ABFC).withValues(alpha: labPulse));
+        canvas.drawCircle(Offset(0, -r * 0.86), 4.2, _fill);
         // Side capacitor coils
+        _fill.color = _ca(const Color(0xFFC084FC));
         for (final dx in [-r * 0.66, r * 0.5]) {
-          canvas.drawRect(Rect.fromLTWH(dx, -4, 5, 16), Paint()..color = const Color(0xFFC084FC));
+          canvas.drawRect(Rect.fromLTWH(dx, -4, 5, 16), _fill);
         }
         break;
 
       case RtsBuildingKind.refinery:
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.9, height: r * 1.4),
-            Paint()..color = const Color(0xFF44403C));
+        _fill.color = _ca(const Color(0xFF44403C));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.9, height: r * 1.4), _fill);
         // Ore hopper bay
-        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.42, r * 0.7, r * 0.85),
-            Paint()..color = const Color(0xFF292524));
+        _fill.color = _ca(const Color(0xFF292524));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.42, r * 0.7, r * 0.85), _fill);
+        _fill.color = _ca(const Color(0xFFFBBF24));
         canvas.drawRect(
           Rect.fromLTWH(-r * 0.64, -r * 0.34, r * 0.54, r * 0.68 * math.max(0.2, b.stats.cargoRatio)),
-          Paint()..color = const Color(0xFFFBBF24),
+          _fill,
         );
         // Smokestacks & roof
-        canvas.drawRect(Rect.fromLTWH(0, -r * 0.55, r * 0.76, r * 1.1),
-            Paint()..color = const Color(0xFF78716C));
-        canvas.drawRect(Rect.fromLTWH(0, -r * 0.55, r * 0.76, 6), Paint()..color = team);
-        canvas.drawCircle(Offset(r * 0.42, -r * 0.15), 7, Paint()..color = const Color(0xFF1C1917));
+        _fill.color = _ca(const Color(0xFF78716C));
+        canvas.drawRect(Rect.fromLTWH(0, -r * 0.55, r * 0.76, r * 1.1), _fill);
+        _fill.color = _ca(team);
+        canvas.drawRect(Rect.fromLTWH(0, -r * 0.55, r * 0.76, 6), _fill);
+        _fill.color = _ca(const Color(0xFF1C1917));
+        canvas.drawCircle(Offset(r * 0.42, -r * 0.15), 7, _fill);
         break;
 
       case RtsBuildingKind.warFactory:
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.95, height: r * 1.48),
-            Paint()..color = const Color(0xFF3F3F46));
+        _fill.color = _ca(const Color(0xFF3F3F46));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.95, height: r * 1.48), _fill);
         // Vehicle exit ramp bay — glows warm ONLY when actively executing!
-        canvas.drawRect(Rect.fromLTWH(r * 0.22, -r * 0.4, r * 0.74, r * 0.82),
-            Paint()..color = b.isLiveActive ? const Color(0xFF78350F) : const Color(0xFF18181B));
+        _fill.color = _ca(b.isLiveActive ? const Color(0xFF78350F) : const Color(0xFF18181B));
+        canvas.drawRect(Rect.fromLTWH(r * 0.22, -r * 0.4, r * 0.74, r * 0.82), _fill);
         if (b.isLiveActive) {
           final bayGlow = 0.45 + 0.4 * math.sin(sim.worldTime * 5.0);
-          canvas.drawRect(
-            Rect.fromLTWH(r * 0.30, -r * 0.28, r * 0.58, r * 0.56),
-            Paint()..color = const Color(0xFFFBBF24).withValues(alpha: bayGlow),
-          );
+          _fill.color = _ca(const Color(0xFFFBBF24).withValues(alpha: bayGlow));
+          canvas.drawRect(Rect.fromLTWH(r * 0.30, -r * 0.28, r * 0.58, r * 0.56), _fill);
         }
         // Roof stripes
-        canvas.drawRect(Rect.fromLTWH(-r * 0.88, -r * 0.6, r * 1.1, r * 1.2),
-            Paint()..color = const Color(0xFF52525B));
-        canvas.drawRect(Rect.fromLTWH(-r * 0.88, -r * 0.6, r * 1.1, 7),
-            Paint()..color = const Color(0xFFFB923C));
-        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.22, r * 0.72, 6),
-            Paint()..color = team);
+        _fill.color = _ca(const Color(0xFF52525B));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.88, -r * 0.6, r * 1.1, r * 1.2), _fill);
+        _fill.color = _ca(const Color(0xFFFB923C));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.88, -r * 0.6, r * 1.1, 7), _fill);
+        _fill.color = _ca(team);
+        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.22, r * 0.72, 6), _fill);
         break;
 
       case RtsBuildingKind.barracks:
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.65, height: r * 1.28),
-            Paint()..color = const Color(0xFF365314));
-        canvas.drawRect(Rect.fromLTWH(-r * 0.7, -r * 0.5, r * 1.4, r * 0.35),
-            Paint()..color = team);
-        canvas.drawRect(Rect.fromLTWH(-r * 0.28, r * 0.12, r * 0.56, r * 0.44),
-            Paint()..color = const Color(0xFF1A2E05));
+        _fill.color = _ca(const Color(0xFF365314));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.65, height: r * 1.28), _fill);
+        _fill.color = _ca(team);
+        canvas.drawRect(Rect.fromLTWH(-r * 0.7, -r * 0.5, r * 1.4, r * 0.35), _fill);
+        _fill.color = _ca(const Color(0xFF1A2E05));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.28, r * 0.12, r * 0.56, r * 0.44), _fill);
         break;
 
       case RtsBuildingKind.helipad:
-        canvas.drawCircle(Offset.zero, r * 0.92, Paint()..color = const Color(0xFF374151));
-        canvas.drawCircle(Offset.zero, r * 0.78,
-            Paint()
-              ..color = const Color(0xFFFBBF24)
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 2.6);
-        final hPaint = Paint()..color = const Color(0xFFF3F4F6);
-        canvas.drawRect(Rect.fromLTWH(-11, -13, 4.5, 26), hPaint);
-        canvas.drawRect(Rect.fromLTWH(6.5, -13, 4.5, 26), hPaint);
-        canvas.drawRect(const Rect.fromLTWH(-11, -2.5, 22, 5), hPaint);
+        _fill.color = _ca(const Color(0xFF374151));
+        canvas.drawCircle(Offset.zero, r * 0.92, _fill);
+        _stroke
+          ..color = _ca(const Color(0xFFFBBF24))
+          ..strokeWidth = 2.6;
+        canvas.drawCircle(Offset.zero, r * 0.78, _stroke);
+        _fill.color = _ca(const Color(0xFFF3F4F6));
+        canvas.drawRect(const Rect.fromLTWH(-11, -13, 4.5, 26), _fill);
+        canvas.drawRect(const Rect.fromLTWH(6.5, -13, 4.5, 26), _fill);
+        canvas.drawRect(const Rect.fromLTWH(-11, -2.5, 22, 5), _fill);
         break;
 
       case RtsBuildingKind.navalYard:
         // Coastal concrete dock piers framing a water slipway + gantry crane
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 2.0, height: r * 1.5),
-            Paint()..color = const Color(0xFF0C4A6E).withValues(alpha: 0.85));
+        _fill.color = _ca(const Color(0xFF0C4A6E).withValues(alpha: 0.85));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 2.0, height: r * 1.5), _fill);
         // Concrete left & top/bottom piers
-        canvas.drawRect(Rect.fromLTWH(-r * 0.98, -r * 0.72, r * 0.42, r * 1.44),
-            Paint()..color = const Color(0xFF64748B));
-        canvas.drawRect(Rect.fromLTWH(-r * 0.98, -r * 0.72, r * 1.96, r * 0.28),
-            Paint()..color = const Color(0xFF475569));
-        canvas.drawRect(Rect.fromLTWH(-r * 0.98, r * 0.44, r * 1.96, r * 0.28),
-            Paint()..color = const Color(0xFF475569));
+        _fill.color = _ca(const Color(0xFF64748B));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.98, -r * 0.72, r * 0.42, r * 1.44), _fill);
+        _fill.color = _ca(const Color(0xFF475569));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.98, -r * 0.72, r * 1.96, r * 0.28), _fill);
+        canvas.drawRect(Rect.fromLTWH(-r * 0.98, r * 0.44, r * 1.96, r * 0.28), _fill);
         // Slipway guide rails
-        canvas.drawLine(Offset(-r * 0.48, -r * 0.3), Offset(r * 0.86, -r * 0.3),
-            Paint()..color = const Color(0xFF38BDF8).withValues(alpha: 0.6)..strokeWidth = 2);
-        canvas.drawLine(Offset(-r * 0.48, r * 0.3), Offset(r * 0.86, r * 0.3),
-            Paint()..color = const Color(0xFF38BDF8).withValues(alpha: 0.6)..strokeWidth = 2);
+        _line
+          ..color = _ca(const Color(0xFF38BDF8).withValues(alpha: 0.6))
+          ..strokeWidth = 2;
+        canvas.drawLine(Offset(-r * 0.48, -r * 0.3), Offset(r * 0.86, -r * 0.3), _line);
+        canvas.drawLine(Offset(-r * 0.48, r * 0.3), Offset(r * 0.86, r * 0.3), _line);
         // Yellow naval gantry crane bar
-        canvas.drawRect(Rect.fromLTWH(-r * 0.15, -r * 0.76, 8, r * 1.52),
-            Paint()..color = const Color(0xFFF59E0B));
-        canvas.drawRect(Rect.fromLTWH(-r * 0.94, -r * 0.68, r * 0.36, 6),
-            Paint()..color = team);
+        _fill.color = _ca(const Color(0xFFF59E0B));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.15, -r * 0.76, 8, r * 1.52), _fill);
+        _fill.color = _ca(team);
+        canvas.drawRect(Rect.fromLTWH(-r * 0.94, -r * 0.68, r * 0.36, 6), _fill);
         break;
 
       case RtsBuildingKind.turret:
       case RtsBuildingKind.samSite:
         final isSam = b.buildingKind == RtsBuildingKind.samSite;
-        final baseSteel = b.isEnemy ? const Color(0xFF450A0A) : const Color(0xFF475569);
-        final innerMount = b.isEnemy ? const Color(0xFF2B0909) : const Color(0xFF1E293B);
-        canvas.drawCircle(Offset.zero, r * 0.85, Paint()..color = baseSteel);
-        canvas.drawCircle(Offset.zero, r * 0.65, Paint()..color = innerMount);
+        _fill.color = _ca(b.isEnemy ? const Color(0xFF450A0A) : const Color(0xFF475569));
+        canvas.drawCircle(Offset.zero, r * 0.85, _fill);
+        _fill.color = _ca(b.isEnemy ? const Color(0xFF2B0909) : const Color(0xFF1E293B));
+        canvas.drawCircle(Offset.zero, r * 0.65, _fill);
         canvas.save();
         canvas.rotate(b.turretAngle);
         final off = -b.recoil * 3.0;
         if (isSam) {
-          canvas.drawRect(Rect.fromLTWH(-8 + off, -8, 18, 5), Paint()..color = const Color(0xFFEF4444));
-          canvas.drawRect(Rect.fromLTWH(-8 + off, 3, 18, 5), Paint()..color = const Color(0xFFEF4444));
+          _fill.color = _ca(const Color(0xFFEF4444));
+          canvas.drawRect(Rect.fromLTWH(-8 + off, -8, 18, 5), _fill);
+          canvas.drawRect(Rect.fromLTWH(-8 + off, 3, 18, 5), _fill);
         } else {
-          canvas.drawRect(Rect.fromLTWH(0 + off, -3, 18, 6), Paint()..color = flash ? Colors.white : const Color(0xFFCBD5E1));
+          _fill.color = _ca(flash ? Colors.white : const Color(0xFFCBD5E1));
+          canvas.drawRect(Rect.fromLTWH(0 + off, -3, 18, 6), _fill);
         }
-        canvas.drawCircle(Offset.zero, 8, Paint()..color = team);
+        _fill.color = _ca(team);
+        canvas.drawCircle(Offset.zero, 8, _fill);
         canvas.restore();
         break;
 
       case RtsBuildingKind.monument:
-        // Permanent Deliverable Monument / Trophy Obelisk (e.g. .apk, .exe, .pdf, release builds)
+        // Permanent Deliverable Monument / Trophy Obelisk (reused static Paths!)
         final lower = b.label.toLowerCase();
         final isApk = lower.contains('apk') || lower.contains('aab') || lower.contains('总装');
         final isDoc = lower.contains('.pdf') || lower.contains('.html') || lower.contains('.md') || lower.contains('报告');
@@ -1043,77 +999,68 @@ class RtsPainter extends CustomPainter {
         final tierBonus = (b.stackCount - 1).clamp(0, 6) * 2.4;
         final spireH = r * 1.48 + tierBonus;
 
-        // Golden stone plinth & chamfered base terrace
-        canvas.drawRect(
-          Rect.fromCenter(center: Offset(0, r * 0.34), width: r * 1.72, height: r * 0.88),
-          Paint()..color = const Color(0xFF3F3A2D),
-        );
-        canvas.drawRect(
-          Rect.fromCenter(center: Offset(0, r * 0.30), width: r * 1.50, height: r * 0.68),
-          Paint()..color = const Color(0xFF78716C),
-        );
-        canvas.drawRect(
-          Rect.fromCenter(center: Offset(0, r * 0.24), width: r * 1.24, height: r * 0.42),
-          Paint()..color = const Color(0xFFFDE047).withValues(alpha: 0.72),
-        );
+        _fill.color = _ca(const Color(0xFF3F3A2D));
+        canvas.drawRect(Rect.fromCenter(center: Offset(0, r * 0.34), width: r * 1.72, height: r * 0.88), _fill);
+        _fill.color = _ca(const Color(0xFF78716C));
+        canvas.drawRect(Rect.fromCenter(center: Offset(0, r * 0.30), width: r * 1.50, height: r * 0.68), _fill);
+        _fill.color = _ca(const Color(0xFFFDE047).withValues(alpha: 0.72));
+        canvas.drawRect(Rect.fromCenter(center: Offset(0, r * 0.24), width: r * 1.24, height: r * 0.42), _fill);
 
-        // Stepped monolith obelisk rising skyward
-        final spirePath = Path()
+        _monSpire
+          ..reset()
           ..moveTo(-r * 0.42, r * 0.22)
           ..lineTo(-r * 0.24, -spireH * 0.78)
           ..lineTo(0, -spireH)
           ..lineTo(r * 0.24, -spireH * 0.78)
           ..lineTo(r * 0.42, r * 0.22)
           ..close();
-        canvas.drawPath(spirePath, Paint()..color = const Color(0xFF1F2937));
-        // Illuminated right bevel for pixel-3D depth
-        final bevelPath = Path()
+        _fill.color = _ca(const Color(0xFF1F2937));
+        canvas.drawPath(_monSpire, _fill);
+
+        _monBevel
+          ..reset()
           ..moveTo(0, r * 0.22)
           ..lineTo(0, -spireH)
           ..lineTo(r * 0.24, -spireH * 0.78)
           ..lineTo(r * 0.42, r * 0.22)
           ..close();
-        canvas.drawPath(bevelPath, Paint()..color = const Color(0xFF334155));
-        // Glowing golden edge trim
-        canvas.drawPath(
-          spirePath,
-          Paint()
-            ..color = const Color(0xFFFDE047).withValues(alpha: 0.65)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.2,
-        );
+        _fill.color = _ca(const Color(0xFF334155));
+        canvas.drawPath(_monBevel, _fill);
 
-        // Floating artifact emblem diamond at apex
+        _stroke
+          ..color = _ca(const Color(0xFFFDE047).withValues(alpha: 0.65))
+          ..strokeWidth = 1.2;
+        canvas.drawPath(_monSpire, _stroke);
+
         final pulse = 0.72 + 0.28 * math.sin(sim.worldTime * 3.0 + b.seed);
         final apexY = -spireH - 4.0 + math.sin(sim.worldTime * 2.2 + b.seed) * 1.5;
-        canvas.drawCircle(
-          Offset(0, apexY),
-          9.5 + (b.stats.rank * 1.5),
-          Paint()..color = gemColor.withValues(alpha: 0.22 * pulse),
-        );
-        final diamond = Path()
+        _fill.color = _ca(gemColor.withValues(alpha: 0.22 * pulse));
+        canvas.drawCircle(Offset(0, apexY), 9.5 + (b.stats.rank * 1.5), _fill);
+
+        _monDiamond
+          ..reset()
           ..moveTo(0, apexY - 6.5)
           ..lineTo(5.5, apexY)
           ..lineTo(0, apexY + 6.5)
           ..lineTo(-5.5, apexY)
           ..close();
-        canvas.drawPath(diamond, Paint()..color = gemColor);
-        canvas.drawPath(
-          diamond,
-          Paint()
-            ..color = Colors.white.withValues(alpha: 0.85)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 0.9,
-        );
+        _fill.color = _ca(gemColor);
+        canvas.drawPath(_monDiamond, _fill);
+        _stroke
+          ..color = _ca(Colors.white.withValues(alpha: 0.85))
+          ..strokeWidth = 0.9;
+        canvas.drawPath(_monDiamond, _stroke);
         break;
     }
 
     // Pending prompt alert beacon
     if (b.hasPendingPrompt) {
       final bob = math.sin(sim.worldTime * 6) * 3;
-      canvas.drawCircle(Offset(0, -r - 12 + bob), 7, Paint()..color = const Color(0xFFFBBF24));
-      canvas.drawRect(Rect.fromLTWH(-1.4, -r - 16 + bob, 2.8, 5.5), Paint()..color = Colors.black);
-      canvas.drawRect(Rect.fromLTWH(-1.4, -r - 9 + bob, 2.8, 2.4), Paint()..color = Colors.black);
+      _fill.color = _ca(const Color(0xFFFBBF24));
+      canvas.drawCircle(Offset(0, -r - 12 + bob), 7, _fill);
+      _fill.color = _ca(Colors.black);
+      canvas.drawRect(Rect.fromLTWH(-1.4, -r - 16 + bob, 2.8, 5.5), _fill);
+      canvas.drawRect(Rect.fromLTWH(-1.4, -r - 9 + bob, 2.8, 2.4), _fill);
     }
 
     if (selected) {
@@ -1123,24 +1070,16 @@ class RtsPainter extends CustomPainter {
     // Enemy hazard ring or critical low-HP warning outline
     if (b.isEnemy) {
       final ep = 0.45 + 0.45 * math.sin(sim.worldTime * 5.2 + b.seed);
-      canvas.drawCircle(
-        Offset.zero,
-        r * 1.12,
-        Paint()
-          ..color = const Color(0xFFF43F5E).withValues(alpha: ep * 0.65)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.0,
-      );
+      _stroke
+        ..color = _ca(const Color(0xFFF43F5E).withValues(alpha: ep * 0.65))
+        ..strokeWidth = 2.0;
+      canvas.drawCircle(Offset.zero, r * 1.12, _stroke);
     } else if (b.lifecycle == RtsEntityLifecycle.critical) {
       final cp = 0.35 + 0.55 * math.sin(sim.worldTime * 7.5 + b.seed);
-      canvas.drawCircle(
-        Offset.zero,
-        r * 1.08,
-        Paint()
-          ..color = const Color(0xFFEF4444).withValues(alpha: cp)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.8,
-      );
+      _stroke
+        ..color = _ca(const Color(0xFFEF4444).withValues(alpha: cp))
+        ..strokeWidth = 1.8;
+      canvas.drawCircle(Offset.zero, r * 1.08, _stroke);
     }
 
     // Building shield & HP bar
@@ -1177,147 +1116,103 @@ class RtsPainter extends CustomPainter {
       final haloColor = e.isLiveActive
           ? const Color(0xFFF59E0B)
           : const Color(0xFF38BDF8);
-      canvas.drawCircle(
-        Offset.zero,
-        r + 9 + pulse * 5,
-        Paint()
-          ..color = haloColor.withValues(alpha: 0.22 + pulse * 0.22)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.0,
-      );
+      _stroke
+        ..color = _ca(haloColor.withValues(alpha: 0.22 + pulse * 0.22))
+        ..strokeWidth = 2.0;
+      canvas.drawCircle(Offset.zero, r + 9 + pulse * 5, _stroke);
     }
 
     switch (e.resourceKind ?? RtsResourceKind.oreIntermediate) {
       case RtsResourceKind.oreIntermediate:
         final scale = 0.72 + 0.28 * e.stats.cargoRatio;
         canvas.scale(scale, scale);
-        canvas.drawOval(Rect.fromCenter(center: const Offset(2, 5), width: 32, height: 18),
-            Paint()..color = Colors.black.withValues(alpha: 0.25));
+        _fill.color = _ca(Colors.black.withValues(alpha: 0.25));
+        canvas.drawOval(Rect.fromCenter(center: const Offset(2, 5), width: 32, height: 18), _fill);
+        final amber = _ca(const Color(0xFFD97706));
+        final glint = _ca(const Color(0xFFFDE047));
         for (final o in const [Offset(-9, 2), Offset(8, 3), Offset(0, -7), Offset(-2, 4)]) {
-          canvas.drawRect(
-            Rect.fromCenter(center: o, width: 11, height: 9),
-            Paint()..color = const Color(0xFFD97706),
-          );
-          canvas.drawRect(
-            Rect.fromCenter(center: o.translate(-1, -1.5), width: 5, height: 4),
-            Paint()..color = const Color(0xFFFDE047),
-          );
+          _fill.color = amber;
+          canvas.drawRect(Rect.fromCenter(center: o, width: 11, height: 9), _fill);
+          _fill.color = glint;
+          canvas.drawRect(Rect.fromCenter(center: o.translate(-1, -1.5), width: 5, height: 4), _fill);
         }
         break;
 
       case RtsResourceKind.gemFinal:
-        // Glowing final deliverable gem / gold tech crate cluster
-        canvas.drawCircle(
-          Offset.zero,
-          r * (0.95 + pulse * 0.22),
-          Paint()..color = const Color(0xFF34D399).withValues(alpha: 0.16 + pulse * 0.12),
-        );
-        final path = Path()
-          ..moveTo(0, -16)
-          ..lineTo(13, -4)
-          ..lineTo(9, 10)
-          ..lineTo(-9, 10)
-          ..lineTo(-13, -4)
-          ..close();
-        canvas.drawPath(path, Paint()..color = const Color(0xFF059669));
-        final inner = Path()
-          ..moveTo(0, -12)
-          ..lineTo(7, -3)
-          ..lineTo(4, 6)
-          ..lineTo(-4, 6)
-          ..lineTo(-7, -3)
-          ..close();
-        canvas.drawPath(inner, Paint()..color = const Color(0xFF6EE7B7));
+        // Glowing final deliverable gem / gold tech crate cluster (reused static Paths!)
+        _fill.color = _ca(const Color(0xFF34D399).withValues(alpha: 0.16 + pulse * 0.12));
+        canvas.drawCircle(Offset.zero, r * (0.95 + pulse * 0.22), _fill);
+        _fill.color = _ca(const Color(0xFF059669));
+        canvas.drawPath(_gemOuter, _fill);
+        _fill.color = _ca(const Color(0xFF6EE7B7));
+        canvas.drawPath(_gemInner, _fill);
         break;
 
       case RtsResourceKind.intelBeacon:
         // Forward READ radar outpost beacon
-        canvas.drawCircle(
-          Offset.zero,
-          r * (0.7 + pulse * 0.9),
-          Paint()
-            ..color = const Color(0xFF38BDF8).withValues(alpha: (1 - pulse) * 0.55)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.0,
-        );
-        canvas.drawRect(Rect.fromCenter(center: const Offset(0, 4), width: 18, height: 10),
-            Paint()..color = const Color(0xFF334155));
-        canvas.drawRect(const Rect.fromLTWH(-2, -14, 4, 16), Paint()..color = const Color(0xFF94A3B8));
-        canvas.drawCircle(const Offset(0, -15), 5, Paint()..color = const Color(0xFF38BDF8));
+        _stroke
+          ..color = _ca(const Color(0xFF38BDF8).withValues(alpha: (1 - pulse) * 0.55))
+          ..strokeWidth = 2.0;
+        canvas.drawCircle(Offset.zero, r * (0.7 + pulse * 0.9), _stroke);
+        _fill.color = _ca(const Color(0xFF334155));
+        canvas.drawRect(Rect.fromCenter(center: const Offset(0, 4), width: 18, height: 10), _fill);
+        _fill.color = _ca(const Color(0xFF94A3B8));
+        canvas.drawRect(const Rect.fromLTWH(-2, -14, 4, 16), _fill);
+        _fill.color = _ca(const Color(0xFF38BDF8));
+        canvas.drawCircle(const Offset(0, -15), 5, _fill);
         break;
 
       case RtsResourceKind.constructionSite:
         // WRITE/EDIT construction site: orange active scaffold vs finished solid green/steel slab!
         final finished = e.isCompleted && e.stats.buildProgress >= 0.99;
-        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: 34, height: 24),
-            Paint()..color = finished ? const Color(0xFF1E3A2F) : const Color(0xFF44403C));
+        _fill.color = _ca(finished ? const Color(0xFF1E3A2F) : const Color(0xFF44403C));
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: 34, height: 24), _fill);
         final fillW = 28 * e.stats.buildProgress.clamp(0.12, 1.0);
-        canvas.drawRect(
-          Rect.fromLTWH(-14, -9, fillW, 18),
-          Paint()
-            ..color = finished
-                ? const Color(0xFF10B981)
-                : (e.active ? const Color(0xFFFB923C) : const Color(0xFF60A5FA)),
+        _fill.color = _ca(
+          finished
+              ? const Color(0xFF10B981)
+              : (e.active ? const Color(0xFFFB923C) : const Color(0xFF60A5FA)),
         );
-        canvas.drawRect(
-          Rect.fromCenter(center: Offset.zero, width: 34, height: 24),
-          Paint()
-            ..color = finished ? const Color(0xFF6EE7B7) : const Color(0xFFFDE047)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.0,
-        );
+        canvas.drawRect(Rect.fromLTWH(-14, -9, fillW, 18), _fill);
+        _stroke
+          ..color = _ca(finished ? const Color(0xFF6EE7B7) : const Color(0xFFFDE047))
+          ..strokeWidth = 2.0;
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: 34, height: 24), _stroke);
         if (finished) {
-          // Subtle completed checkmark
-          final chk = Paint()
-            ..color = Colors.white
-            ..strokeWidth = 2.0
-            ..style = PaintingStyle.stroke
-            ..strokeCap = StrokeCap.round
-            ..strokeJoin = StrokeJoin.round;
-          canvas.drawPath(
-            Path()
-              ..moveTo(-6, 0)
-              ..lineTo(-1, 5)
-              ..lineTo(7, -5),
-            chk,
-          );
+          _line
+            ..color = _ca(Colors.white)
+            ..strokeWidth = 2.0;
+          canvas.drawPath(_checkPath, _line);
         }
         break;
 
       case RtsResourceKind.hostileTarget:
         // Red Alert armored enemy test bunker / anomaly target!
-        canvas.drawCircle(
-          Offset.zero,
-          r * (0.95 + (e.isFailed ? pulse * 0.28 : 0.05)),
-          Paint()
-            ..color = const Color(0xFFEF4444).withValues(alpha: e.isFailed ? 0.24 : 0.14)
-            ..style = PaintingStyle.fill,
-        );
-        canvas.drawOval(
-          Rect.fromCenter(center: const Offset(3, 6), width: 38, height: 22),
-          Paint()..color = Colors.black.withValues(alpha: 0.32),
-        );
+        _fill.color = _ca(const Color(0xFFEF4444).withValues(alpha: e.isFailed ? 0.24 : 0.14));
+        canvas.drawCircle(Offset.zero, r * (0.95 + (e.isFailed ? pulse * 0.28 : 0.05)), _fill);
+        _fill.color = _ca(Colors.black.withValues(alpha: 0.32));
+        canvas.drawOval(Rect.fromCenter(center: const Offset(3, 6), width: 38, height: 22), _fill);
         // Octagonal armored bunker base (reused static Path!)
-        _fill.color = const Color(0xFF3F3F46);
+        _fill.color = _ca(const Color(0xFF3F3F46));
         canvas.drawPath(_bunkerHex, _fill);
         _stroke
-          ..color = const Color(0xFFEF4444)
+          ..color = _ca(const Color(0xFFEF4444))
           ..strokeWidth = 2.0;
         canvas.drawPath(_bunkerHex, _stroke);
         // Crosshair / anomaly core
-        canvas.drawCircle(Offset.zero, 8, Paint()..color = const Color(0xFF7F1D1D));
-        canvas.drawCircle(
-          Offset.zero,
-          4.5,
-          Paint()..color = Color.lerp(const Color(0xFFEF4444), const Color(0xFFFDE047), e.isFailed ? pulse : 0.25)!,
+        _fill.color = _ca(const Color(0xFF7F1D1D));
+        canvas.drawCircle(Offset.zero, 8, _fill);
+        _fill.color = _ca(
+          Color.lerp(const Color(0xFFEF4444), const Color(0xFFFDE047), e.isFailed ? pulse : 0.25)!,
         );
-        final xh = Paint()
-          ..color = const Color(0xFFFCA5A5).withValues(alpha: 0.85)
+        canvas.drawCircle(Offset.zero, 4.5, _fill);
+        _line
+          ..color = _ca(const Color(0xFFFCA5A5).withValues(alpha: 0.85))
           ..strokeWidth = 1.4;
-        canvas.drawLine(const Offset(-11, 0), const Offset(-5, 0), xh);
-        canvas.drawLine(const Offset(5, 0), const Offset(11, 0), xh);
-        canvas.drawLine(const Offset(0, -11), const Offset(0, -5), xh);
-        canvas.drawLine(const Offset(0, 5), const Offset(0, 11), xh);
+        canvas.drawLine(const Offset(-11, 0), const Offset(-5, 0), _line);
+        canvas.drawLine(const Offset(5, 0), const Offset(11, 0), _line);
+        canvas.drawLine(const Offset(0, -11), const Offset(0, -5), _line);
+        canvas.drawLine(const Offset(0, 5), const Offset(0, 11), _line);
         break;
     }
 
@@ -1386,13 +1281,14 @@ class RtsPainter extends CustomPainter {
         : 0.0;
 
     // Ground shadow
+    _fill.color = _ca(Colors.black.withValues(alpha: u.isAir && acting ? 0.24 : 0.34));
     canvas.drawOval(
       Rect.fromCenter(
         center: Offset(u.isAir && acting ? 6 : 2, u.isAir && acting ? 10 : 5),
         width: u.radius * (u.isAir ? 1.55 : 1.7),
         height: u.radius * 0.9,
       ),
-      Paint()..color = Colors.black.withValues(alpha: u.isAir && acting ? 0.24 : 0.34),
+      _fill,
     );
 
     canvas.translate(0, bob);
@@ -1408,12 +1304,14 @@ class RtsPainter extends CustomPainter {
         canvas.rotate(u.heading);
         canvas.scale(s, s);
         // Tracks
-        canvas.drawRect(const Rect.fromLTWH(-12, -9, 24, 5), Paint()..color = const Color(0xFF1F2937));
-        canvas.drawRect(const Rect.fromLTWH(-12, 4, 24, 5), Paint()..color = const Color(0xFF1F2937));
+        _fill.color = _ca(const Color(0xFF1F2937));
+        canvas.drawRect(const Rect.fromLTWH(-12, -9, 24, 5), _fill);
+        canvas.drawRect(const Rect.fromLTWH(-12, 4, 24, 5), _fill);
         // Armored Hull
-        canvas.drawRect(const Rect.fromLTWH(-10, -6, 20, 12), Paint()..color = team);
-        canvas.drawRect(const Rect.fromLTWH(-7, -4, 14, 8),
-            Paint()..color = kind == RtsUnitKind.mcv ? const Color(0xFFFDE047) : const Color(0xFF374151));
+        _fill.color = _ca(team);
+        canvas.drawRect(const Rect.fromLTWH(-10, -6, 20, 12), _fill);
+        _fill.color = _ca(kind == RtsUnitKind.mcv ? const Color(0xFFFDE047) : const Color(0xFF374151));
+        canvas.drawRect(const Rect.fromLTWH(-7, -4, 14, 8), _fill);
         canvas.restore();
 
         if (kind != RtsUnitKind.mcv) {
@@ -1421,14 +1319,15 @@ class RtsPainter extends CustomPainter {
           canvas.rotate(u.turretAngle);
           canvas.scale(s, s);
           final off = -u.recoil * 3.0;
-          final barrelColor = flash ? Colors.white : const Color(0xFFE5E7EB);
+          _fill.color = _ca(flash ? Colors.white : const Color(0xFFE5E7EB));
           if (kind == RtsUnitKind.apocalypse) {
-            canvas.drawRect(Rect.fromLTWH(2 + off, -3.6, 15, 2.5), Paint()..color = barrelColor);
-            canvas.drawRect(Rect.fromLTWH(2 + off, 1.1, 15, 2.5), Paint()..color = barrelColor);
+            canvas.drawRect(Rect.fromLTWH(2 + off, -3.6, 15, 2.5), _fill);
+            canvas.drawRect(Rect.fromLTWH(2 + off, 1.1, 15, 2.5), _fill);
           } else {
-            canvas.drawRect(Rect.fromLTWH(2 + off, -1.6, 14, 3.2), Paint()..color = barrelColor);
+            canvas.drawRect(Rect.fromLTWH(2 + off, -1.6, 14, 3.2), _fill);
           }
-          canvas.drawRect(const Rect.fromLTWH(-5, -4.5, 10, 9), Paint()..color = team);
+          _fill.color = _ca(team);
+          canvas.drawRect(const Rect.fromLTWH(-5, -4.5, 10, 9), _fill);
           canvas.restore();
         }
         break;
@@ -1437,89 +1336,108 @@ class RtsPainter extends CustomPainter {
       case RtsUnitKind.samVehicle:
         canvas.save();
         canvas.rotate(u.heading);
-        canvas.drawRect(const Rect.fromLTWH(-12, -8, 24, 16), Paint()..color = const Color(0xFF27272A));
-        canvas.drawRect(const Rect.fromLTWH(-9, -6, 18, 12), Paint()..color = team);
+        _fill.color = _ca(const Color(0xFF27272A));
+        canvas.drawRect(const Rect.fromLTWH(-12, -8, 24, 16), _fill);
+        _fill.color = _ca(team);
+        canvas.drawRect(const Rect.fromLTWH(-9, -6, 18, 12), _fill);
         canvas.restore();
         canvas.save();
         canvas.rotate(u.turretAngle);
         final off = -u.recoil * 3.5;
-        canvas.drawRect(
-          Rect.fromLTWH(-4 + off, -3, 21, 6),
-          Paint()..color = kind == RtsUnitKind.samVehicle ? const Color(0xFFEF4444) : const Color(0xFFFBBF24),
-        );
+        _fill.color = _ca(kind == RtsUnitKind.samVehicle ? const Color(0xFFEF4444) : const Color(0xFFFBBF24));
+        canvas.drawRect(Rect.fromLTWH(-4 + off, -3, 21, 6), _fill);
         canvas.restore();
         break;
 
       case RtsUnitKind.harvester:
         canvas.save();
         canvas.rotate(u.heading);
-        canvas.drawRect(const Rect.fromLTWH(-13, -9, 26, 18), Paint()..color = const Color(0xFF374151));
-        canvas.drawRect(const Rect.fromLTWH(-10, -7, 16, 14), Paint()..color = const Color(0xFFF59E0B));
+        _fill.color = _ca(const Color(0xFF374151));
+        canvas.drawRect(const Rect.fromLTWH(-13, -9, 26, 18), _fill);
+        _fill.color = _ca(const Color(0xFFF59E0B));
+        canvas.drawRect(const Rect.fromLTWH(-10, -7, 16, 14), _fill);
         // Visible ore cargo load inside hopper!
         if (u.stats.cargoRatio > 0.08) {
-          canvas.drawRect(
-            Rect.fromLTWH(-9, -5, 13 * u.stats.cargoRatio, 10),
-            Paint()..color = const Color(0xFFFDE047),
-          );
+          _fill.color = _ca(const Color(0xFFFDE047));
+          canvas.drawRect(Rect.fromLTWH(-9, -5, 13 * u.stats.cargoRatio, 10), _fill);
         }
         // Front mining jaws
-        canvas.drawRect(const Rect.fromLTWH(6, -8, 6, 4), Paint()..color = const Color(0xFF9CA3AF));
-        canvas.drawRect(const Rect.fromLTWH(6, 4, 6, 4), Paint()..color = const Color(0xFF9CA3AF));
+        _fill.color = _ca(const Color(0xFF9CA3AF));
+        canvas.drawRect(const Rect.fromLTWH(6, -8, 6, 4), _fill);
+        canvas.drawRect(const Rect.fromLTWH(6, 4, 6, 4), _fill);
         canvas.restore();
         break;
 
       case RtsUnitKind.chopper:
         canvas.save();
         canvas.rotate(u.heading);
-        canvas.drawOval(const Rect.fromLTWH(-10, -5, 22, 10), Paint()..color = team);
-        canvas.drawRect(const Rect.fromLTWH(-16, -2, 8, 4), Paint()..color = const Color(0xFF1F2937));
-        canvas.drawCircle(const Offset(6, 0), 3.5, Paint()..color = const Color(0xFF67E8F9));
+        _fill.color = _ca(team);
+        canvas.drawOval(const Rect.fromLTWH(-10, -5, 22, 10), _fill);
+        _fill.color = _ca(const Color(0xFF1F2937));
+        canvas.drawRect(const Rect.fromLTWH(-16, -2, 8, 4), _fill);
+        _fill.color = _ca(const Color(0xFF67E8F9));
+        canvas.drawCircle(const Offset(6, 0), 3.5, _fill);
         canvas.restore();
         // Rotor blades spin briskly only when acting, parked calmly when standing by!
         canvas.save();
         canvas.rotate(acting ? u.animPhase * 1.4 : 0.55);
-        canvas.drawLine(const Offset(-16, 0), const Offset(16, 0),
-            Paint()..color = const Color(0xFFE2E8F0).withValues(alpha: acting ? 0.78 : 0.9)..strokeWidth = 2.0);
-        canvas.drawLine(const Offset(0, -16), const Offset(0, 16),
-            Paint()..color = const Color(0xFFE2E8F0).withValues(alpha: acting ? 0.55 : 0.85)..strokeWidth = 1.6);
+        _line
+          ..color = _ca(const Color(0xFFE2E8F0).withValues(alpha: acting ? 0.78 : 0.9))
+          ..strokeWidth = 2.0;
+        canvas.drawLine(const Offset(-16, 0), const Offset(16, 0), _line);
+        _line
+          ..color = _ca(const Color(0xFFE2E8F0).withValues(alpha: acting ? 0.55 : 0.85))
+          ..strokeWidth = 1.6;
+        canvas.drawLine(const Offset(0, -16), const Offset(0, 16), _line);
         canvas.restore();
         break;
 
       case RtsUnitKind.drone:
         canvas.save();
         canvas.rotate(u.heading);
-        canvas.drawLine(const Offset(-8, -8), const Offset(8, 8),
-            Paint()..color = const Color(0xFF94A3B8)..strokeWidth = 2.2);
-        canvas.drawLine(const Offset(-8, 8), const Offset(8, -8),
-            Paint()..color = const Color(0xFF94A3B8)..strokeWidth = 2.2);
+        _line
+          ..color = _ca(const Color(0xFF94A3B8))
+          ..strokeWidth = 2.2;
+        canvas.drawLine(const Offset(-8, -8), const Offset(8, 8), _line);
+        canvas.drawLine(const Offset(-8, 8), const Offset(8, -8), _line);
         final rotorAlpha = acting ? (0.45 + 0.35 * math.sin(u.animPhase * 2.1).abs()) : 0.32;
-        final rotorPaint = Paint()..color = const Color(0xFFE2E8F0).withValues(alpha: rotorAlpha);
+        _fill.color = _ca(const Color(0xFFE2E8F0).withValues(alpha: rotorAlpha));
         for (final ro in const [Offset(-8, -8), Offset(8, -8), Offset(-8, 8), Offset(8, 8)]) {
-          canvas.drawCircle(ro, 3.4, rotorPaint);
+          canvas.drawCircle(ro, 3.4, _fill);
         }
-        canvas.drawCircle(Offset.zero, 4.5, Paint()..color = team);
-        canvas.drawCircle(const Offset(4, 0), 2.2, Paint()..color = const Color(0xFF38BDF8));
+        _fill.color = _ca(team);
+        canvas.drawCircle(Offset.zero, 4.5, _fill);
+        _fill.color = _ca(const Color(0xFF38BDF8));
+        canvas.drawCircle(const Offset(4, 0), 2.2, _fill);
         canvas.restore();
         break;
 
       case RtsUnitKind.engineer:
         final step = math.sin(u.animPhase) * 1.5;
         // Welder backpack + bright yellow safety helmet
-        canvas.drawRect(Rect.fromLTWH(-5.8, -0.8 + step * 0.2, 3.0, 6.2), Paint()..color = const Color(0xFFFB923C));
-        canvas.drawCircle(Offset(0, -4 + step * 0.4), 4.0, Paint()..color = const Color(0xFFFDE047));
-        canvas.drawRect(Rect.fromLTWH(-4.4, -3.2 + step * 0.4, 8.8, 1.8), Paint()..color = const Color(0xFFF59E0B));
-        canvas.drawRect(Rect.fromLTWH(-3.5, 0, 7, 7), Paint()..color = const Color(0xFF0EA5E9));
+        _fill.color = _ca(const Color(0xFFFB923C));
+        canvas.drawRect(Rect.fromLTWH(-5.8, -0.8 + step * 0.2, 3.0, 6.2), _fill);
+        _fill.color = _ca(const Color(0xFFFDE047));
+        canvas.drawCircle(Offset(0, -4 + step * 0.4), 4.0, _fill);
+        _fill.color = _ca(const Color(0xFFF59E0B));
+        canvas.drawRect(Rect.fromLTWH(-4.4, -3.2 + step * 0.4, 8.8, 1.8), _fill);
+        _fill.color = _ca(const Color(0xFF0EA5E9));
+        canvas.drawRect(const Rect.fromLTWH(-3.5, 0, 7, 7), _fill);
         break;
 
       case RtsUnitKind.infantry:
         // Draw a lively cluster of little troopers ("一堆小人")!
         final count = compact ? 1 : u.squadSize.clamp(1, 5);
+        final headCol = _ca(const Color(0xFFE5E7EB));
+        final bodyCol = _ca(team);
         for (var i = 0; i < count; i++) {
           final ox = count == 1 ? 0.0 : ((i % 3) - (count > 2 ? 1 : 0.5)) * 8.5;
           final oy = count == 1 ? 0.0 : (i ~/ 3) * 7.0 - (count > 3 ? 2.5 : 0.0);
           final bobI = math.sin(u.animPhase + i * 1.4) * (u.active ? 1.4 : 0.4);
-          canvas.drawCircle(Offset(ox, oy - 3 + bobI), 2.8, Paint()..color = const Color(0xFFE5E7EB));
-          canvas.drawRect(Rect.fromLTWH(ox - 2.6, oy - 0.5 + bobI, 5.2, 5.5), Paint()..color = team);
+          _fill.color = headCol;
+          canvas.drawCircle(Offset(ox, oy - 3 + bobI), 2.8, _fill);
+          _fill.color = bodyCol;
+          canvas.drawRect(Rect.fromLTWH(ox - 2.6, oy - 0.5 + bobI, 5.2, 5.5), _fill);
         }
         break;
 
@@ -1527,32 +1445,30 @@ class RtsPainter extends CustomPainter {
         // Naval Aegis Destroyer with hull, wake, bridge tower, rotating dual turret
         canvas.save();
         canvas.rotate(u.heading);
-        // Gentle white water wake
-        canvas.drawLine(
-          const Offset(-22, -7),
-          const Offset(-10, -4),
-          Paint()..color = const Color(0xFFE0F2FE).withValues(alpha: acting ? 0.55 : 0.25)..strokeWidth = 2,
-        );
-        canvas.drawLine(
-          const Offset(-22, 7),
-          const Offset(-10, 4),
-          Paint()..color = const Color(0xFFE0F2FE).withValues(alpha: acting ? 0.55 : 0.25)..strokeWidth = 2,
-        );
-        _fill.color = const Color(0xFF64748B);
+        _line
+          ..color = _ca(const Color(0xFFE0F2FE).withValues(alpha: acting ? 0.55 : 0.25))
+          ..strokeWidth = 2;
+        canvas.drawLine(const Offset(-22, -7), const Offset(-10, -4), _line);
+        canvas.drawLine(const Offset(-22, 7), const Offset(-10, 4), _line);
+        _fill.color = _ca(const Color(0xFF64748B));
         canvas.drawPath(_destroyerHull, _fill);
         _stroke
-          ..color = const Color(0xFFCBD5E1)
+          ..color = _ca(const Color(0xFFCBD5E1))
           ..strokeWidth = 1.0;
         canvas.drawPath(_destroyerHull, _stroke);
-        canvas.drawRect(const Rect.fromLTWH(-12, -5, 16, 10), Paint()..color = team);
-        canvas.drawRect(const Rect.fromLTWH(-9, -3.5, 8, 7), Paint()..color = const Color(0xFF0F172A));
+        _fill.color = _ca(team);
+        canvas.drawRect(const Rect.fromLTWH(-12, -5, 16, 10), _fill);
+        _fill.color = _ca(const Color(0xFF0F172A));
+        canvas.drawRect(const Rect.fromLTWH(-9, -3.5, 8, 7), _fill);
         canvas.restore();
         canvas.save();
         canvas.rotate(u.turretAngle);
         final off = -u.recoil * 2.5;
-        canvas.drawRect(Rect.fromLTWH(2 + off, -2.5, 12, 2.0), Paint()..color = const Color(0xFFE2E8F0));
-        canvas.drawRect(Rect.fromLTWH(2 + off, 0.5, 12, 2.0), Paint()..color = const Color(0xFFE2E8F0));
-        canvas.drawCircle(Offset.zero, 4.2, Paint()..color = const Color(0xFF334155));
+        _fill.color = _ca(const Color(0xFFE2E8F0));
+        canvas.drawRect(Rect.fromLTWH(2 + off, -2.5, 12, 2.0), _fill);
+        canvas.drawRect(Rect.fromLTWH(2 + off, 0.5, 12, 2.0), _fill);
+        _fill.color = _ca(const Color(0xFF334155));
+        canvas.drawCircle(Offset.zero, 4.2, _fill);
         canvas.restore();
         break;
 
@@ -1560,20 +1476,21 @@ class RtsPainter extends CustomPainter {
         // Stealth attack submarine with conning tower, periscope, faint wake
         canvas.save();
         canvas.rotate(u.heading);
-        canvas.drawLine(
-          const Offset(-20, 0),
-          const Offset(-12, 0),
-          Paint()..color = const Color(0xFF7DD3FC).withValues(alpha: acting ? 0.5 : 0.2)..strokeWidth = 3,
-        );
-        canvas.drawOval(const Rect.fromLTWH(-16, -5.5, 32, 11), Paint()..color = const Color(0xFF1E293B));
-        canvas.drawOval(const Rect.fromLTWH(-13, -4, 26, 8), Paint()..color = const Color(0xFF334155));
-        // Conning tower
+        _line
+          ..color = _ca(const Color(0xFF7DD3FC).withValues(alpha: acting ? 0.5 : 0.2))
+          ..strokeWidth = 3;
+        canvas.drawLine(const Offset(-20, 0), const Offset(-12, 0), _line);
+        _fill.color = _ca(const Color(0xFF1E293B));
+        canvas.drawOval(const Rect.fromLTWH(-16, -5.5, 32, 11), _fill);
+        _fill.color = _ca(const Color(0xFF334155));
+        canvas.drawOval(const Rect.fromLTWH(-13, -4, 26, 8), _fill);
+        _fill.color = _ca(team);
         canvas.drawRRect(
           RRect.fromRectAndRadius(const Rect.fromLTWH(-5, -2.8, 10, 5.6), const Radius.circular(2.5)),
-          Paint()..color = team,
+          _fill,
         );
-        // Periscope glint
-        canvas.drawCircle(const Offset(1, 0), 1.6, Paint()..color = const Color(0xFF38BDF8));
+        _fill.color = _ca(const Color(0xFF38BDF8));
+        canvas.drawCircle(const Offset(1, 0), 1.6, _fill);
         canvas.restore();
         break;
     }
@@ -1581,8 +1498,10 @@ class RtsPainter extends CustomPainter {
     // Pending prompt alert icon
     if (u.hasPendingPrompt) {
       final abob = math.sin(sim.worldTime * 6 + u.seed) * 2.5;
-      canvas.drawCircle(Offset(0, -u.radius - 11 + abob), 6, Paint()..color = const Color(0xFFFBBF24));
-      canvas.drawRect(Rect.fromLTWH(-1.2, -u.radius - 14.5 + abob, 2.4, 4.5), Paint()..color = Colors.black);
+      _fill.color = _ca(const Color(0xFFFBBF24));
+      canvas.drawCircle(Offset(0, -u.radius - 11 + abob), 6, _fill);
+      _fill.color = _ca(Colors.black);
+      canvas.drawRect(Rect.fromLTWH(-1.2, -u.radius - 14.5 + abob, 2.4, 4.5), _fill);
     }
 
     // Selection brackets
@@ -1592,37 +1511,25 @@ class RtsPainter extends CustomPainter {
 
     // Subtle retreating indicator ring for units leaving the map edge
     if (u.isRetreating) {
-      canvas.drawCircle(
-        Offset.zero,
-        u.radius + 5.0,
-        Paint()
-          ..color = const Color(0xFF94A3B8).withValues(alpha: 0.65)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.4,
-      );
+      _stroke
+        ..color = _ca(const Color(0xFF94A3B8).withValues(alpha: 0.65))
+        ..strokeWidth = 1.4;
+      canvas.drawCircle(Offset.zero, u.radius + 5.0, _stroke);
     }
 
     // Distinct crimson hazard halo for hostile enemy units & critical HP ring
     if (u.isEnemy) {
       final ep = 0.45 + 0.45 * math.sin(sim.worldTime * 5.8 + u.seed);
-      canvas.drawCircle(
-        Offset.zero,
-        u.radius + 4.5,
-        Paint()
-          ..color = const Color(0xFFF43F5E).withValues(alpha: ep * 0.72)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.6,
-      );
+      _stroke
+        ..color = _ca(const Color(0xFFF43F5E).withValues(alpha: ep * 0.72))
+        ..strokeWidth = 1.6;
+      canvas.drawCircle(Offset.zero, u.radius + 4.5, _stroke);
     } else if (u.lifecycle == RtsEntityLifecycle.critical) {
       final cp = 0.35 + 0.55 * math.sin(sim.worldTime * 8.0 + u.seed);
-      canvas.drawCircle(
-        Offset.zero,
-        u.radius + 3.5,
-        Paint()
-          ..color = const Color(0xFFEF4444).withValues(alpha: cp)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.5,
-      );
+      _stroke
+        ..color = _ca(const Color(0xFFEF4444).withValues(alpha: cp))
+        ..strokeWidth = 1.5;
+      canvas.drawCircle(Offset.zero, u.radius + 3.5, _stroke);
     }
 
     // Unit shield + HP bar (shown when selected, damaged, enemy, active, or Harvester)
@@ -1678,24 +1585,26 @@ class RtsPainter extends CustomPainter {
         );
         final bx = u.radius + 3.0;
         final by = -u.radius * 0.5;
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(bx - 2, by - 2, tp.width + 4, tp.height + 3),
-            const Radius.circular(3.5),
-          ),
-          Paint()..color = const Color(0xFF1F1605).withValues(alpha: 0.90),
-        );
-        tp.paint(canvas, Offset(bx, by));
+        if (tp != null) {
+          _fill.color = _ca(const Color(0xFF1F1605).withValues(alpha: 0.90));
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromLTWH(bx - 2, by - 2, tp.width + 4, tp.height + 3),
+              const Radius.circular(3.5),
+            ),
+            _fill,
+          );
+          tp.paint(canvas, Offset(bx, by));
+        }
       } else {
-        final chevPaint = Paint()
-          ..color = const Color(0xFFFDE047)
-          ..strokeWidth = 1.4
-          ..style = PaintingStyle.stroke;
+        _stroke
+          ..color = _ca(const Color(0xFFFDE047))
+          ..strokeWidth = 1.4;
         for (var c = 0; c < u.stats.rank; c++) {
           final cx = u.radius + 5;
           final cy = -6 + c * 4.5;
-          canvas.drawLine(Offset(cx - 2.5, cy + 1.5), Offset(cx, cy - 1), chevPaint);
-          canvas.drawLine(Offset(cx, cy - 1), Offset(cx + 2.5, cy + 1.5), chevPaint);
+          canvas.drawLine(Offset(cx - 2.5, cy + 1.5), Offset(cx, cy - 1), _stroke);
+          canvas.drawLine(Offset(cx, cy - 1), Offset(cx + 2.5, cy + 1.5), _stroke);
         }
       }
     }
@@ -1709,65 +1618,46 @@ class RtsPainter extends CustomPainter {
   }
 
   void _drawProjectiles(Canvas canvas) {
-    for (final p in sim.projectiles) {
+    final projs = sim.projectiles;
+    for (var i = 0; i < projs.length; i++) {
+      final p = projs[i];
       final t = p.progress.clamp(0.0, 1.0);
       final arc = math.sin(t * math.pi) * p.arcHeight;
       switch (p.kind) {
         case RtsProjectileKind.laserWeld:
         case RtsProjectileKind.reconPing:
-          canvas.drawLine(
-            Offset(p.startX, p.startY),
-            Offset(p.tx, p.ty),
-            Paint()
-              ..color = p.color.withValues(alpha: (1 - t) * 0.85)
-              ..strokeWidth = p.kind == RtsProjectileKind.laserWeld ? 2.4 : 1.6,
-          );
+          _line
+            ..color = p.color.withValues(alpha: (1 - t) * 0.85)
+            ..strokeWidth = p.kind == RtsProjectileKind.laserWeld ? 2.4 : 1.6;
+          canvas.drawLine(Offset(p.startX, p.startY), Offset(p.tx, p.ty), _line);
           break;
         case RtsProjectileKind.tracer:
           final prevT = (t - 0.14).clamp(0.0, 1.0);
           final px = p.startX + (p.tx - p.startX) * prevT;
           final py = p.startY + (p.ty - p.startY) * prevT;
-          canvas.drawLine(
-            Offset(px, py),
-            Offset(p.x, p.y),
-            Paint()
-              ..color = p.color
-              ..strokeWidth = 2.6
-              ..strokeCap = StrokeCap.round,
-          );
+          _line
+            ..color = p.color
+            ..strokeWidth = 2.6;
+          canvas.drawLine(Offset(px, py), Offset(p.x, p.y), _line);
           break;
         case RtsProjectileKind.shell:
         case RtsProjectileKind.rocket:
         case RtsProjectileKind.samMissile:
-          // Ground shadow beneath arcing shell / missile!
-          canvas.drawCircle(
-            Offset(p.x, p.y),
-            3.2,
-            Paint()..color = Colors.black.withValues(alpha: 0.35),
-          );
+          _fill.color = Colors.black.withValues(alpha: 0.35);
+          canvas.drawCircle(Offset(p.x, p.y), 3.2, _fill);
           if (p.kind == RtsProjectileKind.rocket || p.kind == RtsProjectileKind.samMissile) {
             final tailT = (t - 0.10).clamp(0.0, 1.0);
             final tx = p.startX + (p.tx - p.startX) * tailT;
             final ty = p.startY + (p.ty - p.startY) * tailT - math.sin(tailT * math.pi) * p.arcHeight;
-            canvas.drawLine(
-              Offset(tx, ty),
-              Offset(p.x, p.y - arc),
-              Paint()
-                ..color = const Color(0xFFFB923C).withValues(alpha: 0.82)
-                ..strokeWidth = 3.0
-                ..strokeCap = StrokeCap.round,
-            );
+            _line
+              ..color = const Color(0xFFFB923C).withValues(alpha: 0.82)
+              ..strokeWidth = 3.0;
+            canvas.drawLine(Offset(tx, ty), Offset(p.x, p.y - arc), _line);
           }
-          canvas.drawCircle(
-            Offset(p.x, p.y - arc),
-            p.kind == RtsProjectileKind.shell ? 4.2 : 3.4,
-            Paint()..color = p.color,
-          );
-          canvas.drawCircle(
-            Offset(p.x, p.y - arc),
-            2.0,
-            Paint()..color = Colors.white,
-          );
+          _fill.color = p.color;
+          canvas.drawCircle(Offset(p.x, p.y - arc), p.kind == RtsProjectileKind.shell ? 4.2 : 3.4, _fill);
+          _fill.color = Colors.white;
+          canvas.drawCircle(Offset(p.x, p.y - arc), 2.0, _fill);
           break;
       }
     }
@@ -1803,18 +1693,16 @@ class RtsPainter extends CustomPainter {
     for (final ft in sim.aliveFloatTexts) {
       final t = (ft.age / ft.life).clamp(0.0, 1.0);
       final alpha = (1.0 - t).clamp(0.0, 1.0);
-      // Quantize alpha into 5 buckets (0.2..1.0) so ZERO offscreen saveLayer
-      // targets and ZERO per-frame TextPainter allocations ever happen!
-      final bucket = (alpha * 5).ceil().clamp(1, 5);
-      final qa = bucket / 5.0;
+      // Quantize alpha into 3 buckets & zero-blur crisp shadow offset (no GPU blur pass!).
+      final bucket = (alpha * 3).ceil().clamp(1, 3);
+      final qa = bucket / 3.0;
       final key = Object.hash(ft.text, ft.color.toARGB32(), bucket);
-      var tp = _floatTextCache[key];
-      if (tp == null) {
-        if (_floatTextCache.length > 96) {
-          for (final p in _floatTextCache.values) {
-            p.dispose();
-          }
-          _floatTextCache.clear();
+      var tp = _floatTextCache.remove(key);
+      if (tp != null) {
+        _floatTextCache[key] = tp; // true O(1) LRU bump
+      } else {
+        if (_floatTextCache.length >= _maxFloatTextCache) {
+          _floatTextCache.remove(_floatTextCache.keys.first)?.dispose();
         }
         tp = TextPainter(
           text: TextSpan(
@@ -1825,8 +1713,8 @@ class RtsPainter extends CustomPainter {
               fontWeight: FontWeight.w800,
               shadows: [
                 Shadow(
-                  color: Colors.black.withValues(alpha: qa * 0.9),
-                  blurRadius: 3,
+                  color: Colors.black.withValues(alpha: qa * 0.92),
+                  offset: const Offset(0.8, 1.0),
                 ),
               ],
             ),
@@ -1839,15 +1727,24 @@ class RtsPainter extends CustomPainter {
     }
   }
 
-  TextPainter _cachedPainter(int key, TextSpan span) {
-    final existing = labelCache[key];
-    if (existing != null) return existing;
-    if (labelCache.length > 260) {
-      for (final p in labelCache.values) {
-        p.dispose();
-      }
-      labelCache.clear();
+  TextPainter? _cachedPainter(
+    int key,
+    TextSpan span, {
+    bool allowShapeBudgetBypass = true,
+  }) {
+    final existing = labelCache.remove(key);
+    if (existing != null) {
+      labelCache[key] = existing; // true O(1) LRU promote (zero full-cache wipe!)
+      return existing;
     }
+    if (!allowShapeBudgetBypass &&
+        _labelShapesThisFrame >= _maxNewLabelShapesPerFrame) {
+      return null;
+    }
+    if (labelCache.length >= _maxLabelCache) {
+      labelCache.remove(labelCache.keys.first)?.dispose();
+    }
+    _labelShapesThisFrame++;
     final tp = TextPainter(
       text: span,
       textDirection: TextDirection.ltr,
@@ -1868,18 +1765,15 @@ class RtsPainter extends CustomPainter {
         ),
       ),
     );
+    if (tp == null) return;
     final rect = Rect.fromLTWH(origin.dx, origin.dy, tp.width + 5, tp.height + 2);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(rect, const Radius.circular(3)),
-      Paint()..color = const Color(0xFF0F172A).withValues(alpha: 0.9),
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(rect, const Radius.circular(3)),
-      Paint()
-        ..color = const Color(0xFFF59E0B).withValues(alpha: 0.85)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.8,
-    );
+    final rr = RRect.fromRectAndRadius(rect, const Radius.circular(3));
+    _fill.color = _ca(const Color(0xFF0F172A).withValues(alpha: 0.9));
+    canvas.drawRRect(rr, _fill);
+    _stroke
+      ..color = _ca(const Color(0xFFF59E0B).withValues(alpha: 0.85))
+      ..strokeWidth = 0.8;
+    canvas.drawRRect(rr, _stroke);
     tp.paint(canvas, Offset(rect.left + 2.5, rect.top + 1));
   }
 
@@ -1907,13 +1801,7 @@ class RtsPainter extends CustomPainter {
       final e = visible[i];
       if (e.isDying || !sim.isEntityVisible(e)) continue;
       final isExp = _isExplicitlySelected(e.id);
-      final inSquad = hasSquadSpotlight &&
-          isEntityInAnySquad(
-            e,
-            selectedSquadKeys,
-            selectedEntityId: selectedEntityId,
-            multiSelectedIds: multiSelectedIds,
-          );
+      final inSquad = hasSquadSpotlight && _inSquadIdScratch.contains(e.id);
       if (isExp ||
           inSquad ||
           (densityAll
@@ -1927,18 +1815,8 @@ class RtsPainter extends CustomPainter {
       final bExp = _isExplicitlySelected(b.id);
       if (aExp != bExp) return aExp ? -1 : 1;
       if (hasSquadSpotlight) {
-        final aIn = isEntityInAnySquad(
-          a,
-          selectedSquadKeys,
-          selectedEntityId: selectedEntityId,
-          multiSelectedIds: multiSelectedIds,
-        );
-        final bIn = isEntityInAnySquad(
-          b,
-          selectedSquadKeys,
-          selectedEntityId: selectedEntityId,
-          multiSelectedIds: multiSelectedIds,
-        );
+        final aIn = _inSquadIdScratch.contains(a.id);
+        final bIn = _inSquadIdScratch.contains(b.id);
         if (aIn != bIn) return aIn ? -1 : 1;
       }
       return b.labelPriority.compareTo(a.labelPriority);
@@ -1952,13 +1830,7 @@ class RtsPainter extends CustomPainter {
     for (var i = 0; i < _labelCandScratch.length; i++) {
       final e = _labelCandScratch[i];
       final isSel = _isExplicitlySelected(e.id);
-      final inSquad = hasSquadSpotlight &&
-          isEntityInAnySquad(
-            e,
-            selectedSquadKeys,
-            selectedEntityId: selectedEntityId,
-            multiSelectedIds: multiSelectedIds,
-          );
+      final inSquad = hasSquadSpotlight && _inSquadIdScratch.contains(e.id);
       if (_placedScratch.length >= maxLabels && !isSel && !inSquad) break;
       final dimMul = hasSquadSpotlight && !inSquad ? 0.42 : 1.0;
       final baseLabelAlpha = isSel
@@ -1980,8 +1852,9 @@ class RtsPainter extends CustomPainter {
       final displayText = showPhasePrefix
           ? '[${phaseInfo.phase.shortLabel}] $rawText'
           : '$rawText$monOwnerTag';
-      final alphaBucket = (isSel || inSquad) ? 5 : (baseLabelAlpha * 5).ceil().clamp(1, 5);
-      final qa = alphaBucket / 5.0;
+      // 3 coarse alpha buckets instead of 5 cuts duplicate Chinese glyph shaping by 40%!
+      final alphaBucket = (isSel || inSquad) ? 3 : (baseLabelAlpha * 3).ceil().clamp(1, 3);
+      final qa = alphaBucket / 3.0;
       final key = Object.hash(
         displayText,
         isSel,
@@ -2006,7 +1879,9 @@ class RtsPainter extends CustomPainter {
             fontWeight: e.isBuilding || isSel || inSquad ? FontWeight.w800 : FontWeight.w600,
           ),
         ),
+        allowShapeBudgetBypass: isSel || inSquad,
       );
+      if (tp == null) continue;
 
       final padX = 5.0;
       final padY = 2.0;
@@ -2057,26 +1932,17 @@ class RtsPainter extends CustomPainter {
   void _drawReplayBeatRing(Canvas canvas, RtsEntity e) {
     final pulse = 0.5 + 0.5 * math.sin(sim.worldTime * 7.5);
     final r = e.radius + 9 + pulse * 8;
-    canvas.drawCircle(
-      e.position,
-      r,
-      Paint()
-        ..color = const Color(0xFFFDE047).withValues(alpha: 0.22 + pulse * 0.14)
-        ..style = PaintingStyle.fill,
-    );
-    canvas.drawCircle(
-      e.position,
-      r,
-      Paint()
-        ..color = const Color(0xFFFDE047).withValues(alpha: 0.85)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.4,
-    );
+    _fill.color = const Color(0xFFFDE047).withValues(alpha: 0.22 + pulse * 0.14);
+    canvas.drawCircle(e.position, r, _fill);
+    _stroke
+      ..color = const Color(0xFFFDE047).withValues(alpha: 0.85)
+      ..strokeWidth = 2.4;
+    canvas.drawCircle(e.position, r, _stroke);
   }
 
   void _drawSelectionBrackets(Canvas canvas, double r, Color color) {
     _stroke
-      ..color = color
+      ..color = _ca(color)
       ..strokeWidth = 2.2;
     final len = math.max(6.0, r * 0.34);
     // 4 classic Red Alert corner brackets
@@ -2106,9 +1972,9 @@ class RtsPainter extends CustomPainter {
             ? const Color(0xFF4ADE80)
             : (clamped > 0.3 ? const Color(0xFFFBBF24) : const Color(0xFFEF4444)));
     final bg = Rect.fromLTWH(-width * 0.5, yOffset, width, height);
-    _fill.color = Colors.black.withValues(alpha: 0.72);
+    _fill.color = _ca(Colors.black.withValues(alpha: 0.72));
     canvas.drawRect(bg, _fill);
-    _fill.color = col;
+    _fill.color = _ca(col);
     canvas.drawRect(Rect.fromLTWH(-width * 0.5, yOffset, width * clamped, height), _fill);
   }
 
@@ -2119,14 +1985,18 @@ class RtsPainter extends CustomPainter {
     final dir = diff / len;
     const dash = 8.0;
     const gap = 6.0;
-    _line
-      ..color = color
-      ..strokeWidth = width;
+    _dashPath.reset();
     for (var d = 0.0; d < len; d += dash + gap) {
       final p1 = a + dir * d;
       final p2 = a + dir * math.min(len, d + dash);
-      canvas.drawLine(p1, p2, _line);
+      _dashPath
+        ..moveTo(p1.dx, p1.dy)
+        ..lineTo(p2.dx, p2.dy);
     }
+    _line
+      ..color = color
+      ..strokeWidth = width;
+    canvas.drawPath(_dashPath, _line);
   }
 
   void _drawSelectionBox(
@@ -2200,17 +2070,19 @@ class RtsPainter extends CustomPainter {
           ),
         ),
       );
-      final padX = 6.0 * invZoom;
-      final padY = 2.5 * invZoom;
-      final br = Rect.fromLTWH(
-        rect.left,
-        rect.top - tp.height - padY * 2 - 4.0 * invZoom,
-        tp.width + padX * 2,
-        tp.height + padY * 2,
-      );
-      _fill.color = const Color(0xFF064E3B).withValues(alpha: 0.92);
-      canvas.drawRRect(RRect.fromRectAndRadius(br, Radius.circular(4 * invZoom)), _fill);
-      tp.paint(canvas, Offset(br.left + padX, br.top + padY));
+      if (tp != null) {
+        final padX = 6.0 * invZoom;
+        final padY = 2.5 * invZoom;
+        final br = Rect.fromLTWH(
+          rect.left,
+          rect.top - tp.height - padY * 2 - 4.0 * invZoom,
+          tp.width + padX * 2,
+          tp.height + padY * 2,
+        );
+        _fill.color = const Color(0xFF064E3B).withValues(alpha: 0.92);
+        canvas.drawRRect(RRect.fromRectAndRadius(br, Radius.circular(4 * invZoom)), _fill);
+        tp.paint(canvas, Offset(br.left + padX, br.top + padY));
+      }
     }
   }
 

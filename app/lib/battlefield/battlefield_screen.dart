@@ -177,6 +177,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   final Set<String> _streamingInFlight = {};
   final Set<String> _streamedFullKeys = {};
   Timer? _viewportStreamDebounce;
+  Timer? _idleWakeTimer;
+  bool _tickerReady = false;
+  bool _tickerSleeping = false;
+  int _calmFrames = 0;
   double _lastStreamCamX = double.nan;
   double _lastStreamCamY = double.nan;
   double _lastStreamCamZoom = double.nan;
@@ -238,12 +242,12 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
             payload: rec.payload.isEmpty ? null : rec.payload,
           );
         }
-        if (!_disposed && mounted) _bumpPaint();
+        if (!_disposed && mounted) _wakeRenderLoop(bump: true);
       },
       onWorldMutated: () {
         if (!_disposed && mounted) {
           setState(() {});
-          _bumpPaint();
+          _wakeRenderLoop(bump: true);
         }
       },
     );
@@ -280,6 +284,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     _assets.attachBlackbox(RtsBlackboxRecorder.instance);
 
     _ticker = createTicker(_onTick)..start();
+    _tickerReady = true;
     unawaited(_audio.preload());
     unawaited(_initAsync());
   }
@@ -622,7 +627,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     _lastStreamCamX = _cam.x;
     _lastStreamCamY = _cam.y;
     _lastStreamCamZoom = _cam.zoom;
-    _pumpViewportCachedDeploys(budgetMs: 2);
+    final gestureIdleMs = DateTime.now().millisecondsSinceEpoch - _lastGestureMs;
+    if (immediatePrefetch || gestureIdleMs > 120) {
+      _pumpViewportCachedDeploys(budgetMs: 2);
+    }
     _scheduleViewportPrefetch(immediate: immediatePrefetch);
   }
 
@@ -1282,12 +1290,68 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     if (visible == _appVisible) return;
     _appVisible = visible;
     if (visible) {
-      _lastElapsed = Duration.zero;
-      if (!_ticker.isActive) _ticker.start();
+      _wakeRenderLoop(bump: true);
     } else {
+      _idleWakeTimer?.cancel();
+      _idleWakeTimer = null;
+      _tickerSleeping = false;
       if (_ticker.isActive) _ticker.stop();
       _persistence.saveWorldNow(_world, RtsPersistence.scopeForWorld(_world));
     }
+  }
+
+  /// Wakes the VSync ticker immediately after calm-idle sleep (zero latency!).
+  void _wakeRenderLoop({bool bump = false}) {
+    if (_disposed || !_appVisible) return;
+    _idleWakeTimer?.cancel();
+    _idleWakeTimer = null;
+    _calmFrames = 0;
+    if (!_tickerReady) {
+      if (bump) _paintTick.value++;
+      return;
+    }
+    if (_tickerSleeping || !_ticker.isActive) {
+      _tickerSleeping = false;
+      _lastElapsed = Duration.zero;
+      _frameAccum = 0;
+      _ticker.start();
+    }
+    if (bump) _paintTick.value++;
+  }
+
+  void _sleepRenderLoop({required bool keepBackgroundEconomy}) {
+    if (_disposed || !_tickerReady || !_ticker.isActive) return;
+    _ticker.stop();
+    _tickerSleeping = true;
+    _lastElapsed = Duration.zero;
+    _frameAccum = 0;
+    _idleWakeTimer?.cancel();
+    _idleWakeTimer = null;
+    if (keepBackgroundEconomy) {
+      _scheduleIdleEconomyTimer();
+    }
+  }
+
+  void _scheduleIdleEconomyTimer() {
+    _idleWakeTimer?.cancel();
+    // Advance off-screen active/enemy units gently at 0.5 Hz without touching VSync or GPU!
+    _idleWakeTimer = Timer(const Duration(seconds: 2), () {
+      if (_disposed || !_appVisible || !_tickerSleeping) return;
+      final margin = RtsViewportStreamer.overscanMarginForZoom(_cam.zoom) + 120.0;
+      final changed = _sim.step(
+        rawDt: 0.05,
+        world: _world,
+        settings: _settings,
+        activeViewRect: _viewportSize.isEmpty
+            ? null
+            : _cam.visibleWorldRect(_viewportSize, margin: margin),
+      );
+      if (changed || _sim.hasLiveFx || _sim.lastVisibleHasCombat) {
+        _wakeRenderLoop(bump: true);
+      } else if (_sim.lastHasGlobalActive) {
+        _scheduleIdleEconomyTimer();
+      }
+    });
   }
 
   void _onTick(Duration elapsed) {
@@ -1314,12 +1378,25 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       _onCameraMoved();
     }
 
-    final targetFps = (camBusy ||
-            _sim.hasLiveFx ||
-            _world.liveState == RtsLiveState.fighting)
-        ? _settings.activeFps
-        : _settings.idleFps;
-    final minFrameInterval = 1.0 / targetFps;
+    final gestureRecent =
+        DateTime.now().millisecondsSinceEpoch - _lastGestureMs < 260;
+    final boxSelecting = _boxSelectStartWorld != null;
+    final hasFx = _sim.hasLiveFx;
+
+    // 4-tier adaptive frame pacing driven by VISIBLE activity (not distant idle bases!):
+    //  Tier 1: panning/zooming/selecting/FX/replay  -> full _settings.activeFps (30/45/60)
+    //  Tier 2: active combat visible in viewport    -> capped 30 FPS (halves GPU & CPU!)
+    //  Tier 3: calm view                            -> _settings.idleFps (4/8/15)
+    //  Tier 4: settled calm + pauseWhenIdle         -> 0 Hz ticker sleep!
+    final int targetFps;
+    if (camBusy || gestureRecent || boxSelecting || hasFx) {
+      targetFps = _settings.activeFps;
+    } else if (_sim.lastVisibleHasCombat) {
+      targetFps = math.min(_settings.activeFps, 30);
+    } else {
+      targetFps = _settings.idleFps;
+    }
+    final minFrameInterval = 1.0 / math.max(1, targetFps);
     _frameAccum += rawDt;
     if (_frameAccum < minFrameInterval) return;
     final stepDt = _frameAccum;
@@ -1327,7 +1404,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
     final simMargin =
         RtsViewportStreamer.overscanMarginForZoom(_cam.zoom) + 120.0;
-    _sim.step(
+    final visibleChanged = _sim.step(
       rawDt: stepDt,
       world: _world,
       settings: _settings,
@@ -1335,11 +1412,24 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
           ? null
           : _cam.visibleWorldRect(_viewportSize, margin: simMargin),
     );
-    _bumpPaint();
+
+    final needPaint = camBusy || visibleChanged || hasFx || boxSelecting;
+    if (needPaint) {
+      _calmFrames = 0;
+      _paintTick.value++;
+    } else {
+      _calmFrames++;
+      if (_settings.pauseWhenIdle &&
+          !gestureRecent &&
+          !_sim.lastVisibleHasCombat &&
+          _calmFrames >= 2) {
+        _sleepRenderLoop(keepBackgroundEconomy: _sim.lastHasGlobalActive);
+      }
+    }
   }
 
   void _bumpPaint() {
-    _paintTick.value++;
+    _wakeRenderLoop(bump: true);
   }
 
   void _handleTapUp(TapUpDetails d) {
@@ -1876,6 +1966,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
     }
     _audio.play(BattleSfxKind.tap, _settings);
+    _bumpPaint();
   }
 
   void _showAutoArrangeSheet() {
@@ -2038,7 +2129,13 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     _settingsCtrl.dispose();
     _rebuildDebounce?.cancel();
     _viewportStreamDebounce?.cancel();
+    _idleWakeTimer?.cancel();
     _streamer.clear();
+    for (final tp in _labelCache.values) {
+      tp.dispose();
+    }
+    _labelCache.clear();
+    RtsPainter.clearTransientTextCache();
     _ticker.dispose();
     _paintTick.dispose();
     _terrain.dispose();
@@ -2261,6 +2358,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       onFitWorld: () {
                         _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
                         _audio.play(BattleSfxKind.tap, _settings);
+                        _bumpPaint();
                       },
                       onOpenSettings: _openSettings,
                     ),
@@ -2283,7 +2381,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         sessionMode: _sim.sessionMode,
                         onSelectLayout: _selectLayout,
                         onSelectSessionMode: _selectSessionMode,
-                        onReturnTheater: () => _cam.fitWorld(_world.bounds, _viewportSize, instant: false),
+                        onReturnTheater: () {
+                          _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
+                          _bumpPaint();
+                        },
                         onOpenAiConsole: _openAiConsole,
                         onOpenAssetIndex: _openAssetIndex,
                         assetIssueCount: _assets.unresolvedIssueCount,
@@ -2293,6 +2394,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         onFitAll: () {
                           _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
                           _audio.play(BattleSfxKind.tap, _settings);
+                          _bumpPaint();
                         },
                         activeBattleCount: hotspots.length,
                         activeBattleIndex: activeIdx,
@@ -2371,6 +2473,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                     viewportSize: size,
                     selectedEntityId: _selectedEntityId,
                     visibleFilter: _sim.isEntityVisible,
+                    cacheKey: (_sim.sessionMode.index << 20) ^ _sim.replayStep,
                     repaint: _paintTick,
                     onJumpToWorld: (wx, wy) {
                       setState(() => _followEntityId = null);

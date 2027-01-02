@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'battlefield_camera.dart';
 import 'battlefield_models.dart';
@@ -385,6 +386,7 @@ class RtsMinimapWidget extends StatelessWidget {
     required this.onJumpToWorld,
     required this.repaint,
     this.visibleFilter,
+    this.cacheKey = 0,
     this.width = 116,
     this.height = 78,
   });
@@ -396,6 +398,7 @@ class RtsMinimapWidget extends StatelessWidget {
   final void Function(double wx, double wy) onJumpToWorld;
   final Listenable repaint;
   final bool Function(RtsEntity e)? visibleFilter;
+  final int cacheKey;
   final double width;
   final double height;
 
@@ -434,6 +437,7 @@ class RtsMinimapWidget extends StatelessWidget {
             viewportSize: viewportSize,
             selectedEntityId: selectedEntityId,
             visibleFilter: visibleFilter,
+            cacheKey: cacheKey,
             repaint: repaint,
           ),
         ),
@@ -449,6 +453,7 @@ class _RtsMinimapPainter extends CustomPainter {
     required this.viewportSize,
     required this.selectedEntityId,
     this.visibleFilter,
+    this.cacheKey = 0,
     required Listenable repaint,
   }) : super(repaint: repaint);
 
@@ -457,79 +462,177 @@ class _RtsMinimapPainter extends CustomPainter {
   final Size viewportSize;
   final String? selectedEntityId;
   final bool Function(RtsEntity e)? visibleFilter;
+  final int cacheKey;
+
+  // Reusable zero-allocation paints & batched point buffers (turns 3,800+
+  // drawCircle calls + Paint allocations into ~5 batched GPU point calls!).
+  static final Paint _mmFill = Paint()..style = PaintingStyle.fill;
+  static final Paint _mmStroke = Paint()..style = PaintingStyle.stroke;
+  static final Paint _mmPts = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeCap = StrokeCap.round;
+
+  static int _lastCacheWorldHash = 0;
+  static int _lastCacheKey = 0;
+  static String? _lastCacheSelId;
+  static Size _lastCacheSize = Size.zero;
+  static int _lastBuildMs = 0;
+  static final List<Offset> _resPts = [];
+  static final List<Offset> _allyIdlePts = [];
+  static final List<Offset> _allyActivePts = [];
+  static final List<Offset> _allyPromptPts = [];
+  static final List<Offset> _enemyPts = [];
+  static final List<Offset> _selPts = [];
 
   @override
   void paint(Canvas canvas, Size size) {
     final b = world.bounds;
     final sx = size.width / math.max(1.0, b.width);
     final sy = size.height / math.max(1.0, b.height);
-    Offset map(double wx, double wy) => Offset((wx - b.left) * sx, (wy - b.top) * sy);
 
     // Subtle radar grid
-    final gp = Paint()
+    _mmStroke
       ..color = const Color(0xFF22C55E).withValues(alpha: 0.14)
       ..strokeWidth = 0.8;
-    canvas.drawLine(Offset(size.width * 0.5, 0), Offset(size.width * 0.5, size.height), gp);
-    canvas.drawLine(Offset(0, size.height * 0.5), Offset(size.width, size.height * 0.5), gp);
+    canvas.drawLine(
+      Offset(size.width * 0.5, 0),
+      Offset(size.width * 0.5, size.height),
+      _mmStroke,
+    );
+    canvas.drawLine(
+      Offset(0, size.height * 0.5),
+      Offset(size.width, size.height * 0.5),
+      _mmStroke,
+    );
 
     // Base concrete pads
-    for (final pad in world.basePads) {
+    _mmFill.color = const Color(0xFF64748B).withValues(alpha: 0.48);
+    for (var i = 0; i < world.basePads.length; i++) {
+      final pad = world.basePads[i].rect;
       canvas.drawRect(
         Rect.fromLTRB(
-          (pad.rect.left - b.left) * sx,
-          (pad.rect.top - b.top) * sy,
-          (pad.rect.right - b.left) * sx,
-          (pad.rect.bottom - b.top) * sy,
+          (pad.left - b.left) * sx,
+          (pad.top - b.top) * sy,
+          (pad.right - b.left) * sx,
+          (pad.bottom - b.top) * sy,
         ),
-        Paint()..color = const Color(0xFF64748B).withValues(alpha: 0.48),
+        _mmFill,
       );
     }
 
     // Water bodies
-    for (final w in world.waterBodies) {
-      final c = map(w.center.dx, w.center.dy);
+    _mmFill.color = const Color(0xFF0EA5E9).withValues(alpha: 0.35);
+    for (var i = 0; i < world.waterBodies.length; i++) {
+      final w = world.waterBodies[i];
       canvas.drawOval(
-        Rect.fromCenter(center: c, width: w.rx * 2 * sx, height: w.ry * 2 * sy),
-        Paint()..color = const Color(0xFF0EA5E9).withValues(alpha: 0.35),
+        Rect.fromCenter(
+          center: Offset((w.center.dx - b.left) * sx, (w.center.dy - b.top) * sy),
+          width: w.rx * 2 * sx,
+          height: w.ry * 2 * sy,
+        ),
+        _mmFill,
       );
     }
 
-    // Resources (ore/gem/intel/site)
-    for (final r in world.resources) {
-      if (visibleFilter != null && !visibleFilter!(r)) continue;
-      canvas.drawCircle(map(r.x, r.y), 2.0, Paint()..color = r.teamColor);
+    // Rebuild batched unit/resource points at most ~6.5 Hz (camera box stays live at 60 FPS!).
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final worldSig = identityHashCode(world) ^ (world.units.length << 4) ^ (world.buildings.length << 12);
+    final needRebuild = worldSig != _lastCacheWorldHash ||
+        cacheKey != _lastCacheKey ||
+        selectedEntityId != _lastCacheSelId ||
+        size != _lastCacheSize ||
+        nowMs - _lastBuildMs >= 150;
+    if (needRebuild) {
+      _lastCacheWorldHash = worldSig;
+      _lastCacheKey = cacheKey;
+      _lastCacheSelId = selectedEntityId;
+      _lastCacheSize = size;
+      _lastBuildMs = nowMs;
+
+      _resPts.clear();
+      _allyIdlePts.clear();
+      _allyActivePts.clear();
+      _allyPromptPts.clear();
+      _enemyPts.clear();
+      _selPts.clear();
+
+      for (var i = 0; i < world.resources.length; i++) {
+        final r = world.resources[i];
+        if (visibleFilter != null && !visibleFilter!(r)) continue;
+        _resPts.add(Offset((r.x - b.left) * sx, (r.y - b.top) * sy));
+      }
+      for (var i = 0; i < world.units.length; i++) {
+        final u = world.units[i];
+        if (visibleFilter != null && !visibleFilter!(u)) continue;
+        final pt = Offset((u.x - b.left) * sx, (u.y - b.top) * sy);
+        if (u.id == selectedEntityId) {
+          _selPts.add(pt);
+        } else if (u.isEnemy) {
+          _enemyPts.add(pt);
+        } else if (u.hasPendingPrompt) {
+          _allyPromptPts.add(pt);
+        } else if (u.active) {
+          _allyActivePts.add(pt);
+        } else {
+          _allyIdlePts.add(pt);
+        }
+      }
     }
 
-    // Buildings
-    for (final bld in world.buildings) {
+    if (_resPts.isNotEmpty) {
+      _mmPts
+        ..color = const Color(0xFF38BDF8).withValues(alpha: 0.72)
+        ..strokeWidth = 2.6;
+      canvas.drawPoints(ui.PointMode.points, _resPts, _mmPts);
+    }
+
+    // Buildings (typically dozens, zero allocations)
+    for (var i = 0; i < world.buildings.length; i++) {
+      final bld = world.buildings[i];
       if (visibleFilter != null && !visibleFilter!(bld)) continue;
-      final c = map(bld.x, bld.y);
+      final cx = (bld.x - b.left) * sx;
+      final cy = (bld.y - b.top) * sy;
+      final d = bld.isEnemy ? 5.0 : 4.0;
+      _mmFill.color =
+          bld.isEnemy ? const Color(0xFFF43F5E) : const Color(0xFFFDE047);
       canvas.drawRect(
-        Rect.fromCenter(center: c, width: bld.isEnemy ? 5.0 : 4.0, height: bld.isEnemy ? 5.0 : 4.0),
-        Paint()..color = bld.isEnemy ? const Color(0xFFF43F5E) : const Color(0xFFFDE047),
+        Rect.fromCenter(center: Offset(cx, cy), width: d, height: d),
+        _mmFill,
       );
     }
 
-    // Moving units
-    for (final u in world.units) {
-      if (visibleFilter != null && !visibleFilter!(u)) continue;
-      final c = map(u.x, u.y);
-      final isSel = u.id == selectedEntityId;
-      canvas.drawCircle(
-        c,
-        isSel ? 2.6 : (u.isEnemy ? 2.4 : 1.5),
-        Paint()
-          ..color = isSel
-              ? Colors.white
-              : (u.isEnemy
-                  ? const Color(0xFFF43F5E)
-                  : (u.hasPendingPrompt
-                      ? const Color(0xFFFBBF24)
-                      : (u.active ? const Color(0xFF4ADE80) : u.teamColor))),
-      );
+    if (_allyIdlePts.isNotEmpty) {
+      _mmPts
+        ..color = const Color(0xFF64748B)
+        ..strokeWidth = 2.4;
+      canvas.drawPoints(ui.PointMode.points, _allyIdlePts, _mmPts);
+    }
+    if (_allyActivePts.isNotEmpty) {
+      _mmPts
+        ..color = const Color(0xFF4ADE80)
+        ..strokeWidth = 3.0;
+      canvas.drawPoints(ui.PointMode.points, _allyActivePts, _mmPts);
+    }
+    if (_allyPromptPts.isNotEmpty) {
+      _mmPts
+        ..color = const Color(0xFFFBBF24)
+        ..strokeWidth = 3.4;
+      canvas.drawPoints(ui.PointMode.points, _allyPromptPts, _mmPts);
+    }
+    if (_enemyPts.isNotEmpty) {
+      _mmPts
+        ..color = const Color(0xFFF43F5E)
+        ..strokeWidth = 4.2;
+      canvas.drawPoints(ui.PointMode.points, _enemyPts, _mmPts);
+    }
+    if (_selPts.isNotEmpty) {
+      _mmPts
+        ..color = Colors.white
+        ..strokeWidth = 5.0;
+      canvas.drawPoints(ui.PointMode.points, _selPts, _mmPts);
     }
 
-    // Camera viewport box
+    // Camera viewport box (always crisp and real-time at full gesture FPS!)
     final vr = camera.visibleWorldRect(viewportSize, margin: 0);
     final camRect = Rect.fromLTRB(
       ((vr.left - b.left) * sx).clamp(0.0, size.width),
@@ -537,13 +640,10 @@ class _RtsMinimapPainter extends CustomPainter {
       ((vr.right - b.left) * sx).clamp(0.0, size.width),
       ((vr.bottom - b.top) * sy).clamp(0.0, size.height),
     );
-    canvas.drawRect(
-      camRect,
-      Paint()
-        ..color = Colors.white.withValues(alpha: 0.85)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2,
-    );
+    _mmStroke
+      ..color = Colors.white.withValues(alpha: 0.88)
+      ..strokeWidth = 1.2;
+    canvas.drawRect(camRect, _mmStroke);
   }
 
   @override
