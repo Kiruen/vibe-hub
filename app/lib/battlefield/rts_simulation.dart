@@ -179,7 +179,13 @@ class RtsSimulation {
     _spatialRefreshTimer = 0;
   }
 
-  void issueMoveOrder(RtsEntity unit, double tx, double ty, Rect bounds) {
+  void issueMoveOrder(
+    RtsEntity unit,
+    double tx,
+    double ty,
+    Rect bounds, {
+    RtsWorld? world,
+  }) {
     if (!unit.isUnit) return;
     final gx = tx.clamp(bounds.left + 28, bounds.right - 28);
     final gy = ty.clamp(bounds.top + 28, bounds.bottom - 28);
@@ -196,13 +202,74 @@ class RtsSimulation {
       color: const Color(0xFF4ADE80),
       isAttack: false,
     ));
-    _spawnFloat(unit.x, unit.y - 20, '收到！机动', const Color(0xFF86EFAC));
+
+    var followerCount = 0;
+    if (world != null && unit.id.startsWith('army:')) {
+      final armyKey = unit.id.substring('army:'.length);
+      final prefix = 'inl:$armyKey:';
+      final followers = world.units
+          .where((m) =>
+              !m.isEnemy &&
+              !m.isDying &&
+              m.id != unit.id &&
+              (m.id.startsWith(prefix) || m.armyRef?.key == armyKey))
+          .toList()
+        ..sort((a, b) => a.id.compareTo(b.id));
+      for (var i = 0; i < followers.length; i++) {
+        final m = followers[i];
+        final slot = _convoySlotOffset(i);
+        final fx = (gx + slot.dx).clamp(bounds.left + 28, bounds.right - 28);
+        final fy = (gy + slot.dy).clamp(bounds.top + 28, bounds.bottom - 28);
+        m.order = RtsOrderKind.move;
+        m.goalX = fx;
+        m.goalY = fy;
+        m.patrolCenterX = fx;
+        m.patrolCenterY = fy;
+        m.targetEntityId = null;
+        m.isPlayerOrdered = true;
+        followerCount++;
+      }
+    }
+
+    if (followerCount > 0) {
+      _spawnFloat(
+        unit.x,
+        unit.y - 20,
+        '全队机动！(共${followerCount + 1}单元)',
+        const Color(0xFF86EFAC),
+      );
+    } else {
+      _spawnFloat(unit.x, unit.y - 20, '收到！机动', const Color(0xFF86EFAC));
+    }
   }
 
-  void issueTargetOrder(RtsEntity unit, RtsEntity target) {
+  /// Concentric zero-pileup formation offsets around a moving command vehicle.
+  static Offset _convoySlotOffset(int index) {
+    // Ring 0: 6 slots @ 56px, Ring 1: 12 slots @ 96px, Ring 2+: +40px per ring.
+    var remaining = index;
+    var ring = 0;
+    while (true) {
+      final cap = 6 * (ring + 1);
+      if (remaining < cap) {
+        final radius = 56.0 + ring * 40.0;
+        final angleOffset = (ring.isOdd ? math.pi / cap : 0.0) - math.pi * 0.5;
+        final angle = angleOffset + (remaining * 2 * math.pi) / cap;
+        return Offset(math.cos(angle) * radius, math.sin(angle) * radius);
+      }
+      remaining -= cap;
+      ring++;
+    }
+  }
+
+  void issueTargetOrder(
+    RtsEntity unit,
+    RtsEntity target, {
+    RtsWorld? world,
+  }) {
     if (!unit.isUnit) return;
     unit.targetEntityId = target.id;
     unit.isPlayerOrdered = true;
+    final isHostile = target.isEnemy || target.resourceKind == RtsResourceKind.hostileTarget;
     if (unit.unitKind == RtsUnitKind.harvester && target.isResource) {
       unit.order = RtsOrderKind.harvest;
       pulses.add(RtsGroundPulse(x: target.x, y: target.y, color: const Color(0xFFFBBF24)));
@@ -227,6 +294,49 @@ class RtsSimulation {
         isAttack: true,
       ));
       _spawnFloat(unit.x, unit.y - 20, '锁定目标', const Color(0xFFFCA5A5));
+    }
+
+    // Command vehicle target order rallies its attached allied squad too!
+    if (world != null && unit.id.startsWith('army:')) {
+      final armyKey = unit.id.substring('army:'.length);
+      final prefix = 'inl:$armyKey:';
+      final followers = world.units
+          .where((m) =>
+              !m.isEnemy &&
+              !m.isDying &&
+              m.id != unit.id &&
+              (m.id.startsWith(prefix) || m.armyRef?.key == armyKey))
+          .toList()
+        ..sort((a, b) => a.id.compareTo(b.id));
+      for (var i = 0; i < followers.length; i++) {
+        final m = followers[i];
+        if (isHostile && m.stats.attack > 0) {
+          m.order = RtsOrderKind.attack;
+          m.targetEntityId = target.id;
+          m.isPlayerOrdered = true;
+        } else if (target.isResource && m.unitKind == RtsUnitKind.harvester) {
+          m.order = RtsOrderKind.harvest;
+          m.targetEntityId = target.id;
+          m.isPlayerOrdered = true;
+        } else if (m.unitKind == RtsUnitKind.drone && isHostile) {
+          m.order = RtsOrderKind.recon;
+          m.targetEntityId = target.id;
+          m.patrolCenterX = target.x;
+          m.patrolCenterY = target.y;
+          m.isPlayerOrdered = true;
+        } else {
+          final slot = _convoySlotOffset(i);
+          final fx = (target.x + slot.dx).clamp(world.bounds.left + 28, world.bounds.right - 28);
+          final fy = (target.y + slot.dy).clamp(world.bounds.top + 28, world.bounds.bottom - 28);
+          m.order = RtsOrderKind.move;
+          m.goalX = fx;
+          m.goalY = fy;
+          m.patrolCenterX = fx;
+          m.patrolCenterY = fy;
+          m.targetEntityId = null;
+          m.isPlayerOrdered = true;
+        }
+      }
     }
   }
 

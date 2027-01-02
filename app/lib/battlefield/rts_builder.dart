@@ -1834,11 +1834,11 @@ class RtsBuilder {
       (armyByKey[army.townId] ??= <BattleArmy>[]).add(army);
     }
 
-    const hostGap = 1080.0;
-    const sectorGapX = 290.0;
-    const sectorGapY = 260.0;
-    const unitStepX = 210.0;
-    const unitStepY = 165.0;
+    const hostGap = 1220.0;
+    const sectorGapX = 340.0;
+    const sectorGapY = 310.0;
+    const unitStepX = 248.0;
+    const unitStepY = 196.0;
 
     var hostCursorX = 260.0;
     var maxWorldY = 1400.0;
@@ -2811,7 +2811,7 @@ class RtsBuilder {
     final spreadAngle = ((army.seed % 360) * math.pi) / 180.0;
     final anchorX = baseX + math.cos(spreadAngle) * (effectiveCompact ? 12.0 : 20.0);
     final anchorY = baseY + math.sin(spreadAngle) * (effectiveCompact ? 10.0 : 16.0);
-    final localScale = effectiveCompact ? 0.36 : 0.58;
+    final localScale = effectiveCompact ? 0.41 : 0.64;
 
     // Center skirmish around its own tactical midpoint so deployed squads stay
     // neatly inside each conversation's dedicated cell without spilling onto neighbors.

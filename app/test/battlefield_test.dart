@@ -2432,4 +2432,94 @@ void main() {
     final escorts = skirmish.units.where((u) => u.id.startsWith('enemy:escort-')).toList();
     expect(escorts, isEmpty);
   });
+
+  test('Moving an idle command vehicle rallies all attached allied squadmates in non-overlapping rings', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = snap.armies.first;
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+
+    final mcv = world.entityById('army:${army.key}')!;
+    mcv.isLiveActive = false;
+    mcv.isCompleted = true;
+
+    final members = <RtsEntity>[];
+    for (var i = 0; i < 8; i++) {
+      final m = RtsEntity(
+        id: 'inl:${army.key}:op-$i',
+        canonicalKey: 'inl:${army.key}:op-$i',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: RtsUnitKind.infantry,
+        label: '小队员$i',
+        subtitle: '',
+        detail: '',
+        x: mcv.x + i * 18,
+        y: mcv.y,
+        radius: 12,
+        teamColor: const Color(0xFF4ADE80),
+        armyRef: army,
+        isLiveActive: false,
+        isCompleted: true,
+        stats: RtsStats(hp: 100, maxHp: 100, speed: 90),
+      );
+      members.add(m);
+      world.addEntity(m);
+    }
+
+    // Add an enemy escort that MUST NOT follow the command vehicle!
+    final enemy = RtsEntity(
+      id: 'inl:${army.key}:enemy:escort-0',
+      canonicalKey: 'inl:${army.key}:enemy:escort:${army.key}:0',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.enemy,
+      unitKind: RtsUnitKind.drone,
+      label: '敌方护卫',
+      subtitle: '',
+      detail: '',
+      x: mcv.x + 200,
+      y: mcv.y,
+      radius: 12,
+      teamColor: const Color(0xFFEF4444),
+      armyRef: army,
+      isLiveActive: false,
+      isCompleted: true,
+      stats: RtsStats(hp: 100, maxHp: 100, speed: 80),
+    );
+    world.addEntity(enemy);
+
+    const destX = 900.0;
+    const destY = 700.0;
+    sim.issueMoveOrder(mcv, destX, destY, world.bounds, world: world);
+
+    // Every allied member gets a unique concentric goal slot around (destX, destY)
+    expect(mcv.order, RtsOrderKind.move);
+    expect(enemy.order, isNot(RtsOrderKind.move));
+    for (var i = 0; i < members.length; i++) {
+      final a = members[i];
+      expect(a.order, RtsOrderKind.move);
+      expect(a.isPlayerOrdered, isTrue);
+      expect(sim.isEntityActing(a, world), isTrue);
+      final distToMcvGoal = (Offset(a.goalX!, a.goalY!) - const Offset(destX, destY)).distance;
+      expect(distToMcvGoal, greaterThanOrEqualTo(50.0));
+      for (var j = i + 1; j < members.length; j++) {
+        final b = members[j];
+        final sep = (Offset(a.goalX!, a.goalY!) - Offset(b.goalX!, b.goalY!)).distance;
+        expect(sep, greaterThanOrEqualTo(28.0));
+      }
+    }
+
+    // Step simulation briefly and confirm idle squadmates actually march toward the destination
+    final startDist = (members.first.position - const Offset(destX, destY)).distance;
+    for (var i = 0; i < 15; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    final endDist = (members.first.position - const Offset(destX, destY)).distance;
+    expect(endDist, lessThan(startDist));
+  });
 }

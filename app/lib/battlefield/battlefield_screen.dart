@@ -834,7 +834,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
         return;
       }
       if (hit != null && hit.id != selected.id) {
-        _sim.issueTargetOrder(selected, hit);
+        _sim.issueTargetOrder(selected, hit, world: _world);
         _sim.spawnEffectRing(
           hit.x,
           hit.y,
@@ -852,7 +852,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
           source: 'ui',
         );
       } else {
-        _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds);
+        _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds, world: _world);
         _api.recordEvent(
           verb: 'move_unit',
           summary: '调度「${selected.label}」至 (${worldPt.dx.round()}, ${worldPt.dy.round()})（持续机动）',
@@ -924,7 +924,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     if (_commandMode && selected != null && selected.isUnit) {
       HapticFeedback.mediumImpact();
       if (hit != null && hit.id != selected.id) {
-        _sim.issueTargetOrder(selected, hit);
+        _sim.issueTargetOrder(selected, hit, world: _world);
         _api.recordEvent(
           verb: 'target_order',
           summary: '「${selected.label}」锁定「${hit.label}」（持续机动）',
@@ -932,7 +932,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
           source: 'ui',
         );
       } else {
-        _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds);
+        _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds, world: _world);
         _api.recordEvent(
           verb: 'move_unit',
           summary: '调度「${selected.label}」至 (${worldPt.dx.round()}, ${worldPt.dy.round()})（持续机动）',
@@ -1041,7 +1041,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         maxDist: 2000,
                       );
                       if (defender != null) {
-                        _sim.issueTargetOrder(defender, hit);
+                        _sim.issueTargetOrder(defender, hit, world: _world);
                         _audio.play(BattleSfxKind.orderMove, _settings);
                         setState(() {
                           _selectedEntityId = defender.id;
@@ -1076,7 +1076,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         maxDist: 2200,
                       );
                       if (worker != null) {
-                        _sim.issueTargetOrder(worker, hit);
+                        _sim.issueTargetOrder(worker, hit, world: _world);
                         _audio.play(BattleSfxKind.orderMove, _settings);
                         setState(() => _selectedEntityId = worker.id);
                         _bumpPaint();

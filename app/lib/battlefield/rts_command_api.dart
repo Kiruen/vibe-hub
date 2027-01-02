@@ -438,7 +438,7 @@ class RtsCommandApi {
         }
         final tx = numOr('x', unit.x + 120);
         final ty = numOr('y', unit.y);
-        sim.issueMoveOrder(unit, tx, ty, world.bounds);
+        sim.issueMoveOrder(unit, tx, ty, world.bounds, world: world);
         return finish(
           true,
           '调度「${unit.label}」机动至 (${tx.round()}, ${ty.round()})',
