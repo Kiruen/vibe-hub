@@ -26,6 +26,7 @@ import '../widgets/connection_sheet.dart';
 import '../widgets/meta_sheets.dart';
 import '../widgets/rich_markdown.dart';
 import '../widgets/update_dialog.dart';
+import '../battlefield/battlefield_screen.dart';
 import 'chat_screen.dart';
 import 'home_thread_groups.dart';
 import '../services/active_thread_runs.dart';
@@ -551,6 +552,20 @@ class _HomeScreenState extends State<HomeScreen> {
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => ConnectionSheet(client: widget.client),
+    );
+  }
+
+  void _openBattlefield() {
+    HapticFeedback.lightImpact();
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => BattlefieldScreen(
+          client: widget.client,
+          favoriteKeys: _favThreadKeys,
+          draftKeys: _draftThreadKeys,
+          noteKeys: _noteThreadKeys,
+        ),
+      ),
     );
   }
 
@@ -1631,6 +1646,15 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  IconButton(
+                    tooltip: '像素战场',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _openBattlefield,
+                    icon: const Icon(Icons.fort_rounded,
+                        color: Color(0xFFF6C94E), size: 22),
+                  ),
                   IconButton(
                     tooltip: 'Jarvis',
                     onPressed: _openJarvis,
