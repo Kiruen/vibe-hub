@@ -432,6 +432,13 @@ class ChatItem {
 
   bool get isStreaming => status == 'streaming';
 
+  /// True for live/background items across Codex (`streaming`) and T3 (`inProgress`/`running`/`waiting`).
+  bool get isRunning =>
+      status == 'streaming' ||
+      status == 'inProgress' ||
+      status == 'running' ||
+      status == 'waiting';
+
   ChatItem copyWith({
     String? id,
     String? text,

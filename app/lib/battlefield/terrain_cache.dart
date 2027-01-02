@@ -4,11 +4,11 @@ import 'package:flutter/material.dart';
 import 'battlefield_models.dart';
 import 'pixel_atlas.dart';
 
-/// Pre-baked static terrain image cache (`PictureRecorder` -> `ui.Image`).
+/// Pre-baked Modern Warfare tactical terrain cache (`PictureRecorder` -> `ui.Image`).
 ///
-/// Rendering islands, beaches, biome dither, stone plazas, dirt roads, and
-/// perimeter props once into a single GPU bitmap cuts per-frame terrain work
-/// from thousands of draw ops down to ONE `drawImageRect` blit.
+/// Replaces medieval grass checkerboards with military topographic grids,
+/// armored concrete HQ base pads (`bayRect`), asphalt supply roads, perimeter
+/// fences, and static military props baked into ONE GPU bitmap.
 class TerrainCache {
   ui.Image? _image;
   int _signature = 0;
@@ -27,7 +27,6 @@ class TerrainCache {
     _signature = 0;
   }
 
-  /// Ensure the baked terrain matches [world] and [quality]/[einkFriendly].
   Future<void> ensureBuilt({
     required BattleWorldSnapshot world,
     required PixelAtlas atlas,
@@ -42,13 +41,15 @@ class TerrainCache {
     if (isValidFor(sig)) return;
 
     final bounds = world.worldBounds;
-    // Cap bitmap dimensions so even huge workspaces stay well under GPU limits.
-    final maxDim = einkFriendly ? 1280.0 : (quality == BattleQuality.eco ? 1400.0 : 2048.0);
-    final rawScale = quality.terrainScale;
-    final fitScale = math.min(
-      rawScale,
-      maxDim / math.max(1.0, math.max(bounds.width, bounds.height)),
-    ).clamp(0.35, 1.0);
+    final maxDim = einkFriendly
+        ? 1280.0
+        : (quality == BattleQuality.eco ? 1400.0 : 2048.0);
+    final fitScale = math
+        .min(
+          quality.terrainScale,
+          maxDim / math.max(1.0, math.max(bounds.width, bounds.height)),
+        )
+        .clamp(0.32, 1.0);
 
     final pixelW = math.max(64, (bounds.width * fitScale).ceil());
     final pixelH = math.max(64, (bounds.height * fitScale).ceil());
@@ -63,30 +64,28 @@ class TerrainCache {
       ..isAntiAlias = false;
 
     for (final island in world.islands) {
-      _drawIslandBase(canvas, island, einkFriendly: einkFriendly);
+      _drawSectorBase(canvas, island, einkFriendly: einkFriendly);
     }
 
-    // Draw cobblestone plazas & connecting dirt paths inside each island.
+    // Asphalt highways linking Army Group bases & concrete bay pads.
     for (final island in world.islands) {
-      final towns =
-          world.towns.where((t) => t.islandId == island.id).toList();
-      _drawTownRoads(canvas, towns, einkFriendly: einkFriendly);
+      final towns = world.towns.where((t) => t.islandId == island.id).toList();
+      _drawBaseHighways(canvas, towns, einkFriendly: einkFriendly);
       for (final town in towns) {
-        _drawTownPlaza(canvas, town, einkFriendly: einkFriendly);
+        _drawArmyGroupBay(canvas, town, einkFriendly: einkFriendly);
       }
     }
 
-    // Draw baked decorative props (trees, flowers, rocks, lighthouse, dock).
+    // Bake static modern-warfare props (radar towers, sandbags, pine trees, piers).
     final transforms = <RSTransform>[];
     final srcRects = <Rect>[];
     for (final island in world.islands) {
       for (final deco in island.decos) {
         final sid = _decoSprite(deco.kind);
         final sr = atlas.rectOf(sid);
-        final s = deco.scale * 1.45;
         transforms.add(RSTransform.fromComponents(
           rotation: 0,
-          scale: s,
+          scale: deco.scale * 1.4,
           anchorX: sr.width * 0.5,
           anchorY: sr.height * 0.85,
           translateX: deco.x,
@@ -107,15 +106,15 @@ class TerrainCache {
       );
     }
 
-    // Tiny glowing beacon ring around lighthouses.
+    // Subtle radar beacon glow on host command towers.
     if (!einkFriendly) {
       for (final island in world.islands) {
         for (final deco in island.decos) {
-          if (deco.kind == DecoKind.lighthouse && deco.tint != null) {
+          if (deco.kind == DecoKind.radarTower && deco.tint != null) {
             final glow = Paint()
               ..color = deco.tint!.withValues(alpha: 0.25)
               ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12);
-            canvas.drawCircle(Offset(deco.x, deco.y - 26), 18, glow);
+            canvas.drawCircle(Offset(deco.x, deco.y - 22), 18, glow);
           }
         }
       }
@@ -134,217 +133,218 @@ class TerrainCache {
 
   static SpriteId _decoSprite(DecoKind kind) {
     return switch (kind) {
-      DecoKind.oakTree => SpriteId.oakTree,
       DecoKind.pineTree => SpriteId.pineTree,
-      DecoKind.autumnTree => SpriteId.autumnTree,
-      DecoKind.flower => SpriteId.flower,
-      DecoKind.bush => SpriteId.bush,
-      DecoKind.rock => SpriteId.rock,
-      DecoKind.signpost => SpriteId.signpost,
-      DecoKind.lighthouse => SpriteId.lighthouse,
-      DecoKind.dock => SpriteId.dock,
-      DecoKind.windmill => SpriteId.windmill,
-      DecoKind.fence => SpriteId.signpost,
-      DecoKind.pond => SpriteId.bush,
+      DecoKind.scrub => SpriteId.scrub,
+      DecoKind.radarTower => SpriteId.radarTower,
+      DecoKind.helipad => SpriteId.helipad,
+      DecoKind.sandbag => SpriteId.sandbag,
+      DecoKind.watchtower => SpriteId.watchtower,
+      DecoKind.ammoCrate => SpriteId.ammoCrate,
+      DecoKind.fuelTank => SpriteId.fuelTank,
+      DecoKind.bunkerSmall => SpriteId.bunkerSmall,
+      DecoKind.crater => SpriteId.crater,
+      DecoKind.dockPier => SpriteId.dockPier,
+      DecoKind.barricade => SpriteId.barricade,
     };
   }
 
-  static (Color grass, Color grassAlt, Color cliff, Color sand, Color shelf)
+  static (Color ground, Color grid, Color wall, Color shore, Color shelf)
       _palette(BiomeType biome, bool eink) {
     if (eink) {
       return (
         const Color(0xFFE5E7EB),
-        const Color(0xFFD1D5DB),
+        const Color(0xFF9CA3AF),
         const Color(0xFF4B5563),
         const Color(0xFFF3F4F6),
-        const Color(0xFF9CA3AF),
+        const Color(0xFFCBD5E1),
       );
     }
     return switch (biome) {
-      BiomeType.meadow => (
-        const Color(0xFF6BA84F),
-        const Color(0xFF5D9744),
-        const Color(0xFF8B5E3C),
-        const Color(0xFFEAD29A),
-        const Color(0xFF3E98B3),
+      BiomeType.oliveBase => (
+        const Color(0xFF2F3E34),
+        const Color(0x1E9FE2B2),
+        const Color(0xFF1F2A24),
+        const Color(0xFF4E5E52),
+        const Color(0xFF1C3A4A),
       ),
-      BiomeType.harvest => (
-        const Color(0xFFA7B54D),
-        const Color(0xFF93A140),
-        const Color(0xFF8C5B33),
-        const Color(0xFFF0D594),
-        const Color(0xFF4395AD),
+      BiomeType.desertOps => (
+        const Color(0xFF4B4232),
+        const Color(0x1EF5D08A),
+        const Color(0xFF2E271E),
+        const Color(0xFF6B5D45),
+        const Color(0xFF1B3646),
       ),
-      BiomeType.autumn => (
-        const Color(0xFF9C8446),
-        const Color(0xFF887139),
-        const Color(0xFF6E4730),
-        const Color(0xFFE2C38C),
-        const Color(0xFF3F7E9B),
+      BiomeType.urbanGrid => (
+        const Color(0xFF2D3540),
+        const Color(0x1E7DD3FC),
+        const Color(0xFF1B2129),
+        const Color(0xFF475569),
+        const Color(0xFF162F40),
       ),
-      BiomeType.highland => (
-        const Color(0xFF5D9676),
-        const Color(0xFF4F8266),
-        const Color(0xFF606875),
-        const Color(0xFFD9C9A3),
-        const Color(0xFF357B96),
+      BiomeType.alpineRadar => (
+        const Color(0xFF313F47),
+        const Color(0x1E93C5FD),
+        const Color(0xFF1E272E),
+        const Color(0xFF4F626E),
+        const Color(0xFF153243),
       ),
-      BiomeType.wetland => (
-        const Color(0xFF4E8F7C),
-        const Color(0xFF417B6A),
-        const Color(0xFF57504A),
-        const Color(0xFFCEBE96),
-        const Color(0xFF2D7689),
+      BiomeType.coastalPort => (
+        const Color(0xFF293B3F),
+        const Color(0x1E5EEAD4),
+        const Color(0xFF19262A),
+        const Color(0xFF456066),
+        const Color(0xFF123644),
       ),
-      BiomeType.frost => (
-        const Color(0xFF7B8E9D),
-        const Color(0xFF6C7F8E),
-        const Color(0xFF4A5563),
-        const Color(0xFFCBD5E1),
-        const Color(0xFF38536B),
+      BiomeType.frozenReserve => (
+        const Color(0xFF2C3440),
+        const Color(0x1694A3B8),
+        const Color(0xFF191F27),
+        const Color(0xFF475569),
+        const Color(0xFF14212E),
       ),
     };
   }
 
-  void _drawIslandBase(
+  void _drawSectorBase(
     Canvas canvas,
     BattleIsland island, {
     required bool einkFriendly,
   }) {
     final r = island.bounds;
-    final (grass, grassAlt, cliff, sand, shelf) =
+    final (ground, grid, wall, shore, shelf) =
         _palette(island.biome, einkFriendly);
 
-    // 1. Shallow turquoise water shelf
-    final shelfRect = r.inflate(26);
+    // Coastal defense perimeter shelf
     canvas.drawRRect(
-      RRect.fromRectAndRadius(shelfRect, const Radius.circular(56)),
-      Paint()..color = shelf.withValues(alpha: einkFriendly ? 0.35 : 0.6),
+      RRect.fromRectAndRadius(r.inflate(20), const Radius.circular(18)),
+      Paint()..color = shelf.withValues(alpha: einkFriendly ? 0.35 : 0.72),
     );
 
-    // 2. Cliff side wall (gives cozy Stardew 2.5D thickness!)
-    final cliffRect = Rect.fromLTWH(r.left - 4, r.top + 8, r.width + 8, r.height + 10);
+    // Elevated seawall bevel
+    final wallRect =
+        Rect.fromLTWH(r.left - 3, r.top + 6, r.width + 6, r.height + 8);
     canvas.drawRRect(
-      RRect.fromRectAndRadius(cliffRect, const Radius.circular(38)),
-      Paint()..color = cliff,
+      RRect.fromRectAndRadius(wallRect, const Radius.circular(12)),
+      Paint()..color = wall,
     );
 
-    // 3. Sandy shoreline border
+    // Concrete retaining rim
     canvas.drawRRect(
-      RRect.fromRectAndRadius(r.inflate(6), const Radius.circular(38)),
-      Paint()..color = sand,
+      RRect.fromRectAndRadius(r.inflate(4), const Radius.circular(12)),
+      Paint()..color = shore,
     );
 
-    // 4. Main grass turf
-    final grassRR = RRect.fromRectAndRadius(r, const Radius.circular(32));
-    canvas.drawRRect(grassRR, Paint()..color = grass);
+    // Main tactical theater ground
+    final baseRR = RRect.fromRectAndRadius(r, const Radius.circular(10));
+    canvas.drawRRect(baseRR, Paint()..color = ground);
 
-    // 5. Crisp pixel border outline
-    canvas.drawRRect(
-      grassRR,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 3
-        ..color = einkFriendly
-            ? const Color(0xFF111827)
-            : island.accent.withValues(alpha: island.online ? 0.55 : 0.3),
-    );
-
-    // 6. Subtle checkerboard pixel turf dither inside island bounds.
+    // Topographic grid lines inside theater sector (NO medieval checkerboard!)
     canvas.save();
-    canvas.clipRRect(grassRR);
-    final tilePaint = Paint()..color = grassAlt;
-    const tile = 28.0;
-    var row = 0;
-    for (var y = r.top; y < r.bottom; y += tile) {
-      var col = 0;
-      for (var x = r.left; x < r.right; x += tile) {
-        if ((row + col).isEven) {
-          canvas.drawRect(Rect.fromLTWH(x, y, tile, tile), tilePaint);
-        }
-        col++;
-      }
-      row++;
+    canvas.clipRRect(baseRR);
+    final gridPaint = Paint()
+      ..color = grid
+      ..strokeWidth = 1.0;
+    const step = 48.0;
+    for (var x = r.left; x < r.right; x += step) {
+      canvas.drawLine(Offset(x, r.top), Offset(x, r.bottom), gridPaint);
+    }
+    for (var y = r.top; y < r.bottom; y += step) {
+      canvas.drawLine(Offset(r.left, y), Offset(r.right, y), gridPaint);
     }
     canvas.restore();
+
+    // Accent border outline
+    canvas.drawRRect(
+      baseRR,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.4
+        ..color = einkFriendly
+            ? const Color(0xFF111827)
+            : island.accent.withValues(alpha: island.online ? 0.75 : 0.35),
+    );
   }
 
-  void _drawTownRoads(
+  void _drawBaseHighways(
     Canvas canvas,
     List<BattleTown> towns, {
     required bool einkFriendly,
   }) {
     if (towns.length < 2) return;
-    final roadBorder = Paint()
-      ..color = einkFriendly ? const Color(0xFF6B7280) : const Color(0xFF9E7B4F)
+    final roadBase = Paint()
+      ..color = einkFriendly ? const Color(0xFF9CA3AF) : const Color(0xFF1D232A)
       ..strokeWidth = 14
-      ..strokeCap = StrokeCap.round
+      ..strokeCap = StrokeCap.square
       ..style = PaintingStyle.stroke;
-    final roadFill = Paint()
-      ..color = einkFriendly ? const Color(0xFFF3F4F6) : const Color(0xFFD8B888)
-      ..strokeWidth = 9
-      ..strokeCap = StrokeCap.round
+    final roadDash = Paint()
+      ..color = einkFriendly ? const Color(0xFF374151) : const Color(0x66FACC15)
+      ..strokeWidth = 1.5
+      ..strokeCap = StrokeCap.square
       ..style = PaintingStyle.stroke;
 
-    // Simple chain/MST-like road connecting nearby towns sequentially.
     for (var i = 0; i < towns.length - 1; i++) {
       final a = Offset(towns[i].x, towns[i].y);
       final b = Offset(towns[i + 1].x, towns[i + 1].y);
-      canvas.drawLine(a, b, roadBorder);
-      canvas.drawLine(a, b, roadFill);
+      canvas.drawLine(a, b, roadBase);
+      final d = (b - a).distance;
+      if (d < 4) continue;
+      final dir = (b - a) / d;
+      for (var t = 12.0; t < d - 12.0; t += 24.0) {
+        canvas.drawLine(a + dir * t, a + dir * math.min(d, t + 10.0), roadDash);
+      }
     }
   }
 
-  void _drawTownPlaza(
+  void _drawArmyGroupBay(
     Canvas canvas,
     BattleTown town, {
     required bool einkFriendly,
   }) {
-    final center = Offset(town.x, town.y);
+    final rect = town.bayRect;
+    final rr = RRect.fromRectAndRadius(rect, const Radius.circular(8));
 
-    // Subtle territory border ring around the town's camp zone.
-    final ringPaint = Paint()
-      ..color = einkFriendly
-          ? const Color(0xFF374151).withValues(alpha: 0.35)
-          : town.accent.withValues(alpha: 0.16)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.0;
-    canvas.drawOval(
-      Rect.fromCenter(
-        center: center,
-        width: town.radius * 1.92,
-        height: town.radius * 1.72,
-      ),
-      ringPaint,
-    );
-
-    // Warm sandy dirt courtyard under armies.
-    canvas.drawOval(
-      Rect.fromCenter(
-        center: center,
-        width: town.radius * 1.48,
-        height: town.radius * 1.32,
-      ),
-      Paint()
-        ..color = einkFriendly
-            ? const Color(0xFFF9FAFB).withValues(alpha: 0.7)
-            : const Color(0xFFCBB082).withValues(alpha: 0.34),
-    );
-
-    // Cobblestone center plaza directly beneath the citadel.
-    canvas.drawOval(
-      Rect.fromCenter(center: center, width: 92, height: 76),
-      Paint()
-        ..color = einkFriendly
-            ? const Color(0xFF9CA3AF)
-            : const Color(0xFF8C7A65).withValues(alpha: 0.65),
-    );
-    canvas.drawOval(
-      Rect.fromCenter(center: center, width: 82, height: 66),
+    // Concrete military base apron
+    canvas.drawRRect(
+      rr,
       Paint()
         ..color = einkFriendly
             ? const Color(0xFFF3F4F6)
-            : const Color(0xFFC9C0AE),
+            : const Color(0xFF1E252D).withValues(alpha: 0.72),
+    );
+    // Subtle corner border
+    canvas.drawRRect(
+      rr,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = town.pinned ? 2.2 : 1.3
+        ..color = einkFriendly
+            ? const Color(0xFF111827)
+            : (town.pinned
+                ? const Color(0xFFFACC15).withValues(alpha: 0.75)
+                : town.accent.withValues(alpha: 0.42)),
+    );
+
+    // Concrete command pad under the HQ bunker
+    final pad = Rect.fromCenter(
+      center: Offset(town.x, town.y),
+      width: 68,
+      height: 46,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(pad, const Radius.circular(5)),
+      Paint()
+        ..color = einkFriendly
+            ? const Color(0xFFD1D5DB)
+            : const Color(0xFF334155).withValues(alpha: 0.9),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(pad, const Radius.circular(5)),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0
+        ..color = einkFriendly
+            ? const Color(0xFF111827)
+            : const Color(0x5594A3B8),
     );
   }
 }

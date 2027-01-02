@@ -6,6 +6,7 @@ import '../models/meta_models.dart';
 import '../services/active_thread_runs.dart';
 import '../services/codex_client.dart';
 import '../services/thread_ai_categories.dart';
+import 'battlefield_artifacts.dart';
 import 'battlefield_models.dart';
 
 /// Deterministic FNV-1a 32-bit string hash for stable world placement.
@@ -102,6 +103,23 @@ class BattlefieldInput {
   }
 }
 
+/// Canonical deduplication result folding bound native threads (e.g. Codex)
+/// into their owning T3 command conversation so each logical conversation
+/// counts strictly ONCE.
+class CanonicalThreadIndex {
+  CanonicalThreadIndex({
+    required this.absorbedNativeKeys,
+    required this.aliasToOwnerKey,
+    required this.ownerToChildren,
+  });
+
+  final Set<String> absorbedNativeKeys;
+  final Map<String, String> aliasToOwnerKey;
+  final Map<String, List<CodexThread>> ownerToChildren;
+
+  int get deduplicatedCount => absorbedNativeKeys.length;
+}
+
 class _DraftArmy {
   _DraftArmy({
     required this.thread,
@@ -132,6 +150,7 @@ class _DraftArmy {
     required this.hasNote,
     required this.isFavorite,
     required this.snap,
+    required this.boundChildren,
     required this.satellites,
     required this.updatedAtMs,
     required this.recencyScore,
@@ -166,6 +185,7 @@ class _DraftArmy {
   final bool hasNote;
   final bool isFavorite;
   final ThreadSnapshotData? snap;
+  final List<CodexThread> boundChildren;
   final List<BattleSatellite> satellites;
   final int updatedAtMs;
   final double recencyScore;
@@ -225,31 +245,89 @@ class _TownBucket {
 }
 
 /// Pure deterministic compiler transforming VibeHub domain state into a
-/// pixel-grid battlefield snapshot. Performs zero RPC calls.
+/// spacious Modern Warfare pixel-grid battlefield snapshot.
 class BattlefieldMapper {
   static int _millis(int ts) => ts > 1000000000000 ? ts : ts * 1000;
 
   static BiomeType _biomeForKey(String key, {bool offline = false}) {
-    if (offline) return BiomeType.frost;
+    if (offline) return BiomeType.frozenReserve;
     const pool = [
-      BiomeType.meadow,
-      BiomeType.autumn,
-      BiomeType.harvest,
-      BiomeType.highland,
-      BiomeType.wetland,
+      BiomeType.oliveBase,
+      BiomeType.urbanGrid,
+      BiomeType.desertOps,
+      BiomeType.alpineRadar,
+      BiomeType.coastalPort,
     ];
     final lower = key.toLowerCase();
-    if (lower.contains('126') || lower.contains('siubtc')) return BiomeType.meadow;
-    if (lower.contains('168') || lower.contains('kiruen')) return BiomeType.autumn;
+    if (lower.contains('126') || lower.contains('siubtc')) {
+      return BiomeType.oliveBase;
+    }
+    if (lower.contains('168') || lower.contains('kiruen')) {
+      return BiomeType.urbanGrid;
+    }
     return pool[stableHash32(key) % pool.length];
   }
 
   static String _shortTitle(String raw, [int maxRunes = 14]) {
     final trimmed = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
-    if (trimmed.isEmpty) return '无名军团';
+    if (trimmed.isEmpty) return '未命名单位';
     final runes = trimmed.runes;
     if (runes.length <= maxRunes) return trimmed;
     return '${String.fromCharCodes(runes.take(maxRunes - 1))}…';
+  }
+
+  /// Build canonical deduplication mapping so bound Codex/native threads and
+  /// their owning T3 thread ALWAYS count as a single conversation legion.
+  ///
+  /// When multiple T3 threads reference the same native thread (e.g. a fork
+  /// plus the original), selects a single deterministic primary owner:
+  /// non-archived > active > most recently updated > lexical ID.
+  static CanonicalThreadIndex canonicalizeThreads(List<CodexThread> allThreads) {
+    final nativeByKey = <String, CodexThread>{
+      for (final t in allThreads) '${t.hostId}::${t.id}': t,
+    };
+
+    // Collect every candidate T3 owner for each native key.
+    final candidatesByNative = <String, List<CodexThread>>{};
+    for (final t in allThreads) {
+      if (!t.id.startsWith('t3:') || t.nativeThreadIds.isEmpty) continue;
+      for (final nid in t.nativeThreadIds.toSet()) {
+        if (nid.isEmpty || nid == t.id || nid.startsWith('t3:')) continue;
+        final nk = '${t.hostId}::$nid';
+        if (!nativeByKey.containsKey(nk)) continue;
+        (candidatesByNative[nk] ??= <CodexThread>[]).add(t);
+      }
+    }
+
+    int ownerRank(CodexThread a, CodexThread b) {
+      if (a.isArchived != b.isArchived) return a.isArchived ? 1 : -1;
+      if (a.isActive != b.isActive) return a.isActive ? -1 : 1;
+      final uc = _millis(b.updatedAt).compareTo(_millis(a.updatedAt));
+      if (uc != 0) return uc;
+      return a.id.compareTo(b.id);
+    }
+
+    final absorbedNativeKeys = <String>{};
+    final aliasToOwnerKey = <String, String>{};
+    final ownerToChildren = <String, List<CodexThread>>{};
+
+    candidatesByNative.forEach((nk, owners) {
+      owners.sort(ownerRank);
+      final primary = owners.first;
+      // Never hide a live native thread solely under an archived T3 shell.
+      final native = nativeByKey[nk]!;
+      if (primary.isArchived && !native.isArchived) return;
+      final ownerKey = '${primary.hostId}::${primary.id}';
+      absorbedNativeKeys.add(nk);
+      aliasToOwnerKey[nk] = ownerKey;
+      (ownerToChildren[ownerKey] ??= <CodexThread>[]).add(native);
+    });
+
+    return CanonicalThreadIndex(
+      absorbedNativeKeys: absorbedNativeKeys,
+      aliasToOwnerKey: aliasToOwnerKey,
+      ownerToChildren: ownerToChildren,
+    );
   }
 
   static BattleWorldSnapshot build(
@@ -263,8 +341,7 @@ class BattlefieldMapper {
   }) {
     final clock = now ?? DateTime.now();
     final nowMs = clock.millisecondsSinceEpoch;
-    final hosts = input.hosts.toList()
-      ..sort((a, b) => a.id.compareTo(b.id));
+    final hosts = input.hosts.toList()..sort((a, b) => a.id.compareTo(b.id));
 
     final allThreads = <CodexThread>[];
     final projectByKey = <String, CodexProject>{};
@@ -282,55 +359,22 @@ class BattlefieldMapper {
       isHostAvailable: input.isHostAvailable,
     );
 
-    // Build native thread ownership map for T3 satellite grouping.
-    final nativeByKey = <String, CodexThread>{
-      for (final t in allThreads) '${t.hostId}::${t.id}': t,
-    };
-    final ownedNativeKeys = <String>{};
-    final t3Children = <String, List<CodexThread>>{};
-    if (groupT3Satellites) {
-      final ownerCounts = <String, int>{};
-      for (final t in allThreads) {
-        if (!t.id.startsWith('t3:') || t.isArchived || t.nativeThreadIds.isEmpty) {
-          continue;
-        }
-        for (final nid in t.nativeThreadIds.toSet()) {
-          if (nid.isEmpty || nid == t.id) continue;
-          final nk = '${t.hostId}::$nid';
-          ownerCounts[nk] = (ownerCounts[nk] ?? 0) + 1;
-        }
-      }
-      for (final t in allThreads) {
-        if (!t.id.startsWith('t3:') || t.isArchived || t.nativeThreadIds.isEmpty) {
-          continue;
-        }
-        final children = <CodexThread>[];
-        for (final nid in t.nativeThreadIds.toSet()) {
-          if (nid.isEmpty || nid == t.id) continue;
-          final nk = '${t.hostId}::$nid';
-          if (ownerCounts[nk] == 1 && nativeByKey.containsKey(nk)) {
-            ownedNativeKeys.add(nk);
-            children.add(nativeByKey[nk]!);
-          }
-        }
-        if (children.isNotEmpty) {
-          t3Children['${t.hostId}::${t.id}'] = children;
-        }
-      }
-    }
+    // STRICT deduplication: ALWAYS merge bound native Codex threads into their
+    // canonical owning T3 thread so they only count as ONE conversation!
+    final canon = canonicalizeThreads(allThreads);
 
     final allTagsSet = <String>{};
     final draftArmies = <_DraftArmy>[];
 
     for (final thread in allThreads) {
       final key = '${thread.hostId}::${thread.id}';
-      // Hide wrapped native threads when grouped under their T3 commander.
-      if (groupT3Satellites && ownedNativeKeys.contains(key)) continue;
+      if (canon.absorbedNativeKeys.contains(key)) continue;
 
       final meta = input.threadMeta(thread.hostId, thread.id);
       if (!showHidden && meta.hidden) continue;
       if (!showArchived && thread.isArchived) continue;
 
+      final boundChildren = canon.ownerToChildren[key] ?? const <CodexThread>[];
       final localKey = '${thread.hostId}_${thread.id}';
       final host = hostById[thread.hostId];
       final hostLabel = input.hostShortLabel(thread.hostId);
@@ -347,7 +391,7 @@ class BattlefieldMapper {
           ? projMeta.alias!.trim()
           : (project?.name.trim().isNotEmpty == true
               ? project!.name.trim()
-              : '未归类营地');
+              : '直属驻地');
       final projectPinned = projMeta.pinned ?? project?.pinned ?? false;
       final projectHasNote = projMeta.note?.trim().isNotEmpty ?? false;
 
@@ -358,8 +402,31 @@ class BattlefieldMapper {
       );
       final unitClass = UnitClass.fromHarnessId(spec.id);
       final snap = input.getCachedSnapshot(thread.hostId, thread.id);
-      final hasPendingPrompt = snap?.prompts.isNotEmpty ?? false;
-      final running = runs.isRunning(thread);
+
+      // Fold bound native child state so deduplication never hides live status/unread/prompts.
+      final anyChildRunning = boundChildren.any(runs.isRunning);
+      final anyChildUnread = boundChildren.any(input.isThreadUnread);
+      final anyChildPinned = boundChildren.any((c) {
+        final cm = input.threadMeta(c.hostId, c.id);
+        return cm.pinned ?? c.pinned;
+      });
+      final anyChildDraft = boundChildren.any(
+        (c) => input.draftKeys.contains('${c.hostId}_${c.id}'),
+      );
+      final anyChildNote = boundChildren.any((c) {
+        final cm = input.threadMeta(c.hostId, c.id);
+        return input.noteKeys.contains('${c.hostId}_${c.id}') ||
+            (cm.note?.trim().isNotEmpty ?? false);
+      });
+      final anyChildFav = boundChildren.any(
+        (c) => input.favoriteKeys.contains('${c.hostId}_${c.id}'),
+      );
+      final anyChildPrompt = boundChildren.any(
+        (c) => input.getCachedSnapshot(c.hostId, c.id)?.prompts.isNotEmpty ?? false,
+      );
+      final hasPendingPrompt =
+          (snap?.prompts.isNotEmpty ?? false) || anyChildPrompt;
+      final running = runs.isRunning(thread) || anyChildRunning;
 
       final stance = thread.isArchived
           ? ArmyStance.archived
@@ -375,41 +442,45 @@ class BattlefieldMapper {
                               ? ArmyStance.stopped
                               : ArmyStance.camping;
 
-      final updatedMs = _millis(thread.updatedAt);
+      var updatedMs = _millis(thread.updatedAt);
+      for (final c in boundChildren) {
+        updatedMs = math.max(updatedMs, _millis(c.updatedAt));
+      }
       final ageHours = math.max(0.0, (nowMs - updatedMs) / 3600000.0);
-      final recencyScore =
-          (1.0 / (1.0 + ageHours / 24.0)).clamp(0.0, 1.0);
+      final recencyScore = (1.0 / (1.0 + ageHours / 24.0)).clamp(0.0, 1.0);
 
       for (final tag in meta.tags) {
         if (tag.isNotEmpty) allTagsSet.add(tag);
       }
 
-      // Build satellite squads for T3 commanders.
-      final childThreads = t3Children[key] ?? const [];
+      // Escort satellites visually indicate bound native Codex sub-threads
+      // without double-counting them as separate legions.
       final satellites = <BattleSatellite>[];
-      for (var i = 0; i < childThreads.length && i < 6; i++) {
-        final ct = childThreads[i];
-        final cSpec = HarnessRegistry.classifyThread(
-          threadId: ct.id,
-          provider: ct.provider,
-          cwd: ct.cwd,
-        );
-        satellites.add(BattleSatellite(
-          threadId: ct.id,
-          label: _shortTitle(ct.title, 10),
-          unitClass: UnitClass.fromHarnessId(cSpec.id),
-          active: runs.isRunning(ct),
-          orbitAngle: (i / math.max(1, math.min(6, childThreads.length))) *
-              math.pi *
-              2,
-          orbitRadius: 22.0 + (i.isEven ? 0.0 : 4.0),
-        ));
+      if (groupT3Satellites) {
+        for (var i = 0; i < boundChildren.length && i < 6; i++) {
+          final ct = boundChildren[i];
+          final cSpec = HarnessRegistry.classifyThread(
+            threadId: ct.id,
+            provider: ct.provider,
+            cwd: ct.cwd,
+          );
+          satellites.add(BattleSatellite(
+            threadId: ct.id,
+            label: _shortTitle(ct.title, 10),
+            unitClass: UnitClass.fromHarnessId(cSpec.id),
+            active: runs.isRunning(ct),
+            orbitAngle:
+                (i / math.max(1, math.min(6, boundChildren.length))) *
+                    math.pi *
+                    2,
+            orbitRadius: 24.0 + (i.isEven ? 0.0 : 4.0),
+          ));
+        }
       }
 
       final segs = aiCategorySegments(meta.aiCategory);
-      final pinned = meta.pinned ?? thread.pinned;
+      final pinned = (meta.pinned ?? thread.pinned) || anyChildPinned;
 
-      // Determine territorial grouping based on layoutMode.
       late final String islandId;
       late final String islandLabel;
       late final BiomeType islandBiome;
@@ -446,8 +517,9 @@ class BattlefieldMapper {
               : islandBiome;
 
         case BattleLayoutMode.aiCategory:
-          final top = segs.isNotEmpty ? segs.first : '荒野未分类';
-          final sub = segs.length > 1 ? segs[1] : (segs.isNotEmpty ? '主营' : '散兵');
+          final top = segs.isNotEmpty ? segs.first : '未分类战区';
+          final sub =
+              segs.length > 1 ? segs[1] : (segs.isNotEmpty ? '主力营' : '预备役');
           islandId = 'ai:$top';
           islandLabel = _shortTitle(top, 12);
           islandAccent = Color.fromARGB(
@@ -456,9 +528,8 @@ class BattlefieldMapper {
             120 + (stableHash32('$top:g') % 110),
             90 + (stableHash32('$top:b') % 140),
           );
-          islandBiome = segs.isNotEmpty
-              ? _biomeForKey(top)
-              : BiomeType.wetland;
+          islandBiome =
+              segs.isNotEmpty ? _biomeForKey(top) : BiomeType.coastalPort;
           islandOnline = true;
           islandTransport = 'mixed';
           townId = 'ai:$top/$sub';
@@ -471,17 +542,17 @@ class BattlefieldMapper {
           islandLabel = '${unitClass.className} · ${unitClass.harnessLabel}';
           islandAccent = unitClass.color;
           islandBiome = switch (unitClass) {
-            UnitClass.knight => BiomeType.meadow,
-            UnitClass.airship => BiomeType.highland,
-            UnitClass.strategist => BiomeType.autumn,
-            UnitClass.scholar => BiomeType.wetland,
-            UnitClass.astrologer => BiomeType.harvest,
-            UnitClass.ranger => BiomeType.meadow,
+            UnitClass.tank => BiomeType.oliveBase,
+            UnitClass.chopper => BiomeType.alpineRadar,
+            UnitClass.commandVec => BiomeType.urbanGrid,
+            UnitClass.drone => BiomeType.coastalPort,
+            UnitClass.samRadar => BiomeType.desertOps,
+            UnitClass.specOps => BiomeType.oliveBase,
           };
           islandOnline = true;
           islandTransport = 'mixed';
           townId = 'harness:${spec.id}:$hostLabel';
-          townLabel = '$hostLabel 分部';
+          townLabel = '$hostLabel 编队';
           townHostId = thread.hostId;
           townBiome = islandBiome;
 
@@ -490,27 +561,27 @@ class BattlefieldMapper {
             islandId = 'status:front';
             islandLabel = '激战前线';
             islandAccent = const Color(0xFFEF4444);
-            islandBiome = BiomeType.autumn;
+            islandBiome = BiomeType.desertOps;
           } else if (pinned) {
             islandId = 'status:royal';
-            islandLabel = '御林要塞';
-            islandAccent = const Color(0xFFFBBF24);
-            islandBiome = BiomeType.harvest;
+            islandLabel = '主力指挥部';
+            islandAccent = const Color(0xFFFACC15);
+            islandBiome = BiomeType.urbanGrid;
           } else if (stance == ArmyStance.offline ||
               stance == ArmyStance.paused ||
               stance == ArmyStance.stopped ||
               stance == ArmyStance.archived) {
             islandId = 'status:fog';
-            islandLabel = '休整迷雾';
+            islandLabel = '预备封存区';
             islandAccent = const Color(0xFF94A3B8);
-            islandBiome = BiomeType.frost;
+            islandBiome = BiomeType.frozenReserve;
             islandOnline = false;
             islandTransport = 'offline';
           } else {
             islandId = 'status:camp';
-            islandLabel = '大本营';
+            islandLabel = '待命基地';
             islandAccent = const Color(0xFF34D399);
-            islandBiome = BiomeType.meadow;
+            islandBiome = BiomeType.oliveBase;
           }
           islandOnline = islandId != 'status:fog';
           islandTransport = islandId == 'status:fog' ? 'offline' : 'mixed';
@@ -542,13 +613,15 @@ class BattlefieldMapper {
         townProjectId: townProjectId,
         townSubtitle: townSubtitle,
         townBiome: townBiome,
-        unread: input.isThreadUnread(thread),
+        unread: input.isThreadUnread(thread) || anyChildUnread,
         pinned: pinned,
-        hasDraft: input.draftKeys.contains(localKey),
+        hasDraft: input.draftKeys.contains(localKey) || anyChildDraft,
         hasNote: input.noteKeys.contains(localKey) ||
-            (meta.note?.trim().isNotEmpty ?? false),
-        isFavorite: input.favoriteKeys.contains(localKey),
+            (meta.note?.trim().isNotEmpty ?? false) ||
+            anyChildNote,
+        isFavorite: input.favoriteKeys.contains(localKey) || anyChildFav,
         snap: snap,
+        boundChildren: boundChildren,
         satellites: satellites,
         updatedAtMs: updatedMs,
         recencyScore: recencyScore,
@@ -556,9 +629,8 @@ class BattlefieldMapper {
       ));
     }
 
-    // Group into islands -> towns -> armies.
+    // Group into theater sectors -> Army Group concrete bays -> Legions.
     final islandMap = <String, _IslandBucket>{};
-    // Ensure online hosts appear even with 0 visible threads in project mode.
     if (layoutMode == BattleLayoutMode.project) {
       for (final h in hosts) {
         final id = 'host:${h.id}';
@@ -609,7 +681,6 @@ class BattlefieldMapper {
       town.armies.add(da);
     }
 
-    // Deterministic ordering of islands & towns.
     final orderedIslands = islandMap.values.toList()
       ..sort((a, b) {
         if (layoutMode == BattleLayoutMode.status) {
@@ -622,25 +693,22 @@ class BattlefieldMapper {
           final c = (rank[a.id] ?? 9).compareTo(rank[b.id] ?? 9);
           if (c != 0) return c;
         }
-        final aCount = a.towns.values.fold<int>(0, (s, t) => s + t.armies.length);
-        final bCount = b.towns.values.fold<int>(0, (s, t) => s + t.armies.length);
+        final aCount =
+            a.towns.values.fold<int>(0, (s, t) => s + t.armies.length);
+        final bCount =
+            b.towns.values.fold<int>(0, (s, t) => s + t.armies.length);
         if (aCount != bCount) return bCount.compareTo(aCount);
         return a.id.compareTo(b.id);
       });
 
-    // Layout islands in a balanced grid with generous ocean channels.
     final finalIslands = <BattleIsland>[];
     final finalTowns = <BattleTown>[];
     final finalArmies = <BattleArmy>[];
 
     final islandSizes = <String, Size>{};
-    final townLayouts = <String, List<({
-      _TownBucket bucket,
-      double cx,
-      double cy,
-      double radius,
-    })>>{};
+    final townLayouts = <String, List<_PlacedBay>>{};
 
+    // Compute clean, spacious rectangular bay grids — ZERO phyllotaxis pileups!
     for (final isl in orderedIslands) {
       final towns = isl.towns.values.toList()
         ..sort((a, b) {
@@ -657,71 +725,54 @@ class BattlefieldMapper {
         continue;
       }
 
-      // Compute each town's footprint based on its army count.
-      final radii = towns.map((t) {
-        final n = t.armies.length;
-        // Pack armies in concentric rings around town center.
-        final rings = math.sqrt(math.max(1, n) / 2.2);
-        return (86.0 + rings * 54.0).clamp(112.0, 290.0);
-      }).toList();
+      final bayMetrics = towns.map(_measureBay).toList();
+      final cols = math.max(1, math.min(3, math.sqrt(towns.length * 1.25).ceil()));
+      const pad = 54.0;
+      const gapX = 46.0;
+      const gapY = 44.0;
 
-      final cols = math.max(1, math.min(4, math.sqrt(towns.length * 1.35).ceil()));
-      final placed = <({
-        _TownBucket bucket,
-        double cx,
-        double cy,
-        double radius,
-      })>[];
-
-      const pad = 64.0;
-      const townGap = 48.0;
-      var cursorY = pad + 44.0; // leave header band for island banner/lighthouse
+      final placed = <_PlacedBay>[];
+      var cursorY = pad + 44.0;
       var maxWidth = 0.0;
       var i = 0;
+
       while (i < towns.length) {
         final end = math.min(towns.length, i + cols);
-        var rowHeight = 0.0;
-        var rowWidth = pad;
+        var rowH = 0.0;
+        var rowW = pad;
         for (var j = i; j < end; j++) {
-          rowHeight = math.max(rowHeight, radii[j] * 2);
-          rowWidth += radii[j] * 2 + (j > i ? townGap : 0);
+          rowH = math.max(rowH, bayMetrics[j].height);
+          rowW += bayMetrics[j].width + (j > i ? gapX : 0);
         }
-        rowWidth += pad;
-        maxWidth = math.max(maxWidth, rowWidth);
+        rowW += pad;
+        maxWidth = math.max(maxWidth, rowW);
 
         var cursorX = pad;
-        final rowCy = cursorY + rowHeight * 0.5;
         for (var j = i; j < end; j++) {
-          final r = radii[j];
-          final cx = cursorX + r;
-          final rng = _Mulberry32(stableHash32(towns[j].id));
-          final jitterY = (rng.nextDouble() - 0.5) * 18.0;
-          placed.add((
-            bucket: towns[j],
-            cx: cx,
-            cy: rowCy + jitterY,
-            radius: r,
-          ));
-          cursorX += r * 2 + townGap;
+          final m = bayMetrics[j];
+          final rect = Rect.fromLTWH(cursorX, cursorY, m.width, m.height);
+          placed.add(_PlacedBay(bucket: towns[j], localRect: rect, metrics: m));
+          cursorX += m.width + gapX;
         }
-        cursorY += rowHeight + townGap * 0.85;
+        cursorY += rowH + gapY;
         i = end;
       }
 
-      final totalW = math.max(380.0, maxWidth);
-      final totalH = math.max(280.0, cursorY + pad - townGap * 0.35);
-      islandSizes[isl.id] = Size(totalW, totalH);
+      islandSizes[isl.id] = Size(
+        math.max(420.0, maxWidth),
+        math.max(300.0, cursorY + pad - gapY * 0.4),
+      );
       townLayouts[isl.id] = placed;
     }
 
-    // Place islands across the ocean.
+    // Place theater sectors across tactical sea with generous channels.
     final islandCols = orderedIslands.length <= 2
         ? math.max(1, orderedIslands.length)
         : orderedIslands.length <= 4
             ? 2
             : 3;
-    const oceanGapX = 140.0;
-    const oceanGapY = 128.0;
+    const seaGapX = 136.0;
+    const seaGapY = 128.0;
     var islY = 80.0;
     var worldMinX = 0.0;
     var worldMinY = 0.0;
@@ -733,17 +784,11 @@ class BattlefieldMapper {
     while (idx < orderedIslands.length) {
       final end = math.min(orderedIslands.length, idx + islandCols);
       var rowH = 0.0;
-      var totalRowW = 0.0;
       for (var j = idx; j < end; j++) {
-        final sz = islandSizes[orderedIslands[j].id]!;
-        rowH = math.max(rowH, sz.height);
-        totalRowW += sz.width + (j > idx ? oceanGapX : 0);
+        rowH = math.max(rowH, islandSizes[orderedIslands[j].id]!.height);
       }
 
       var islX = 80.0;
-      if (idx == 0) {
-        worldMaxX = math.max(worldMaxX, islX + totalRowW + 80.0);
-      }
       for (var j = idx; j < end; j++) {
         final isl = orderedIslands[j];
         final sz = islandSizes[isl.id]!;
@@ -766,49 +811,65 @@ class BattlefieldMapper {
           worldMaxY = math.max(worldMaxY, rect.bottom + 120);
         }
 
-        final decos = _generateIslandDecos(isl, rect, townLayouts[isl.id]!);
+        final bays = townLayouts[isl.id]!;
+        final decos = _generateSectorDecos(isl, rect, bays);
         var islArmyCount = 0;
         var islActiveCount = 0;
 
-        for (final tl in townLayouts[isl.id]!) {
-          final tb = tl.bucket;
-          final tx = rect.left + tl.cx;
-          final ty = rect.top + tl.cy;
+        for (final bay in bays) {
+          final tb = bay.bucket;
+          final worldBay = bay.localRect.shift(Offset(rect.left, rect.top));
+          final hqX = worldBay.center.dx;
+          final hqY = worldBay.top + 40.0;
 
-          // Sort armies: fighting/waiting innermost, pinned next, then recent.
           final sortedArmies = List<_DraftArmy>.from(tb.armies)
             ..sort((a, b) {
-              int rank(_DraftArmy d) => d.stance == ArmyStance.fighting ||
-                      d.stance == ArmyStance.waiting
-                  ? 0
-                  : d.pinned
-                      ? 1
-                      : 2;
+              int rank(_DraftArmy d) =>
+                  d.stance == ArmyStance.fighting ||
+                          d.stance == ArmyStance.waiting
+                      ? 0
+                      : d.pinned
+                          ? 1
+                          : d.unread
+                              ? 2
+                              : 3;
               final rc = rank(a).compareTo(rank(b));
               if (rc != 0) return rc;
               final uc = b.updatedAtMs.compareTo(a.updatedAtMs);
               return uc != 0 ? uc : a.key.compareTo(b.key);
             });
 
+          final m = bay.metrics;
+          final frontCount = math.min(sortedArmies.length, m.frontCap);
           var townUnread = 0;
           var townActive = 0;
           var townScheduled = 0;
 
-          // Place armies in golden-angle phyllotaxis rings outside the citadel walls.
-          final maxArmyR = tl.radius - 26.0;
           for (var ai = 0; ai < sortedArmies.length; ai++) {
             final da = sortedArmies[ai];
-            final ringT = sortedArmies.length <= 1
-                ? 0.0
-                : math.sqrt((ai + 0.65) / sortedArmies.length);
-            final dist = (58.0 + ringT * math.max(16.0, maxArmyR - 58.0))
-                .clamp(56.0, math.max(58.0, maxArmyR));
-            final angle = ai * 2.399963229728653 + // golden angle
-                ((da.seed % 100) / 100.0) * 0.22;
-            final ax = tx + math.cos(angle) * dist;
-            final ay = ty + math.sin(angle) * dist * 0.88; // slight 2.5D top-down squash
+            final isReserve = ai >= frontCount;
+            late final double ax;
+            late final double ay;
 
-            // Compute cached combat metrics (0 network calls).
+            if (!isReserve) {
+              final col = ai % m.frontCols;
+              final row = ai ~/ m.frontCols;
+              final rowItems = math.min(m.frontCols, frontCount - row * m.frontCols);
+              final rowW = (rowItems - 1) * _frontStepX;
+              ax = worldBay.center.dx - rowW * 0.5 + col * _frontStepX;
+              ay = worldBay.top + _frontStartY + row * _frontStepY;
+            } else {
+              final ri = ai - frontCount;
+              final col = ri % m.reserveCols;
+              final row = ri ~/ m.reserveCols;
+              final resTotal = sortedArmies.length - frontCount;
+              final rowItems = math.min(m.reserveCols, resTotal - row * m.reserveCols);
+              final rowW = (rowItems - 1) * _reserveStepX;
+              ax = worldBay.center.dx - rowW * 0.5 + col * _reserveStepX;
+              ay = worldBay.top + m.reserveStartY + row * _reserveStepY;
+            }
+
+            // Compute cached combat metrics & artifact counts (0 RPC calls).
             var turns = 0;
             var tools = 0;
             var reasonings = 0;
@@ -816,16 +877,37 @@ class BattlefieldMapper {
             var diffDel = 0;
             var ctxPct = 0;
             var schedCount = 0;
-            if (da.snap != null) {
-              ctxPct = da.snap!.contextUsage?.percent ?? 0;
-              schedCount = da.snap!.scheduledTasks.length;
-              for (final item in da.snap!.items) {
-                if (item.kind == 'user') turns++;
-                if (item.kind == 'tool' || item.kind == 'plan') tools++;
-                if (item.kind == 'reasoning') reasonings++;
-                for (final ch in item.changes) {
-                  diffAdd += ch.additions;
-                  diffDel += ch.deletions;
+            final childSnaps = da.boundChildren
+                .map((c) => input.getCachedSnapshot(c.hostId, c.id))
+                .whereType<ThreadSnapshotData>();
+            final mergedSnaps = <ThreadSnapshotData>[
+              if (da.snap != null) da.snap!,
+              ...childSnaps,
+            ];
+            final mergedSnap = mergedSnaps.firstOrNull;
+            final artifactSummary =
+                BattlefieldArtifacts.summarizeMerged(mergedSnaps);
+            if (mergedSnaps.isNotEmpty) {
+              ctxPct = mergedSnap?.contextUsage?.percent ?? 0;
+              schedCount = mergedSnaps.fold<int>(
+                0,
+                (s, sn) => s + sn.scheduledTasks.length,
+              );
+              final seenIds = <String>{};
+              for (final sn in mergedSnaps) {
+                for (final item in sn.items) {
+                  if (!seenIds.add(item.id)) continue;
+                  if (item.kind == 'user') turns++;
+                  if (item.kind == 'tool' ||
+                      item.kind == 'plan' ||
+                      item.kind == 'subagent') {
+                    tools++;
+                  }
+                  if (item.kind == 'reasoning') reasonings++;
+                  for (final ch in item.changes) {
+                    diffAdd += ch.additions;
+                    diffDel += ch.deletions;
+                  }
                 }
               }
             }
@@ -843,7 +925,9 @@ class BattlefieldMapper {
             final powerLevel = (1 + powerScore).clamp(1, 4);
 
             final forkParentKey = da.thread.forkedFrom != null
-                ? '${da.thread.hostId}::${da.thread.forkedFrom!.threadId}'
+                ? canon.aliasToOwnerKey[
+                        '${da.thread.hostId}::${da.thread.forkedFrom!.threadId}'] ??
+                    '${da.thread.hostId}::${da.thread.forkedFrom!.threadId}'
                 : null;
 
             finalArmies.add(BattleArmy(
@@ -887,6 +971,8 @@ class BattlefieldMapper {
               forkParentKey: forkParentKey,
               satellites: da.satellites,
               seed: da.seed,
+              isReserve: isReserve,
+              artifactSummary: artifactSummary,
             ));
           }
 
@@ -897,9 +983,10 @@ class BattlefieldMapper {
             id: tb.id,
             islandId: isl.id,
             label: tb.label,
-            x: tx,
-            y: ty,
-            radius: tl.radius,
+            x: hqX,
+            y: hqY,
+            radius: math.max(worldBay.width, worldBay.height) * 0.5,
+            bayRect: worldBay,
             accent: tb.accent,
             pinned: tb.pinned,
             hasNote: tb.hasNote,
@@ -930,13 +1017,13 @@ class BattlefieldMapper {
           subtitle: isl.subtitle,
         ));
 
-        islX += sz.width + oceanGapX;
+        islX += sz.width + seaGapX;
       }
-      islY += rowH + oceanGapY;
+      islY += rowH + seaGapY;
       idx = end;
     }
 
-    // Connect forked armies with supply trails.
+    // Connect forked armies with command/supply lines.
     final armyByKey = <String, BattleArmy>{
       for (final a in finalArmies) a.key: a,
     };
@@ -945,7 +1032,7 @@ class BattlefieldMapper {
       final parentKey = a.forkParentKey;
       if (parentKey == null) continue;
       final parent = armyByKey[parentKey];
-      if (parent == null) continue;
+      if (parent == null || parent.key == a.key) continue;
       supplyLines.add(BattleSupplyLine(
         fromKey: parent.key,
         toKey: a.key,
@@ -962,21 +1049,33 @@ class BattlefieldMapper {
       onlineIslands: finalIslands.where((i) => i.online).length,
       towns: finalTowns.length,
       armies: finalArmies.length,
-      fighting: finalArmies.where((a) => a.stance == ArmyStance.fighting).length,
+      fighting:
+          finalArmies.where((a) => a.stance == ArmyStance.fighting).length,
       waiting: finalArmies.where((a) => a.stance == ArmyStance.waiting).length,
       unread: finalArmies.where((a) => a.unread).length,
       pinned: finalArmies.where((a) => a.pinned).length,
       satellites: finalArmies.fold<int>(0, (s, a) => s + a.satellites.length),
       supplyLines: supplyLines.length,
+      deduplicatedCount: canon.deduplicatedCount,
     );
 
     final terrainSig = Object.hash(
       layoutMode,
       Object.hashAll(finalIslands.map((i) => Object.hash(
-          i.id, i.bounds.left.round(), i.bounds.top.round(),
-          i.bounds.width.round(), i.bounds.height.round(), i.biome, i.online))),
+          i.id,
+          i.bounds.left.round(),
+          i.bounds.top.round(),
+          i.bounds.width.round(),
+          i.bounds.height.round(),
+          i.biome,
+          i.online))),
       Object.hashAll(finalTowns.map((t) => Object.hash(
-          t.id, t.x.round(), t.y.round(), t.radius.round(), t.pinned))),
+          t.id,
+          t.bayRect.left.round(),
+          t.bayRect.top.round(),
+          t.bayRect.width.round(),
+          t.bayRect.height.round(),
+          t.pinned))),
     );
 
     final allTags = allTagsSet.toList()..sort();
@@ -1001,28 +1100,74 @@ class BattlefieldMapper {
       allTags: allTags,
       allHosts: allHosts,
       terrainSignature: terrainSig,
+      aliasToCanonicalKey: canon.aliasToOwnerKey,
     );
   }
 
-  /// Scatter charming Stardew-style trees, flowers, rocks, lighthouse & dock
-  /// outside town footprints so the island feels alive and hand-crafted.
-  static List<BattleDeco> _generateIslandDecos(
+  // ---- Rectangular Base Bay Layout Constants (sized for multi-unit squads) ----
+  static const double _frontStepX = 98.0;
+  static const double _frontStepY = 74.0;
+  static const double _frontStartY = 112.0;
+  static const double _reserveStepX = 46.0;
+  static const double _reserveStepY = 38.0;
+
+  static _BayMetrics _measureBay(_TownBucket tb) {
+    final total = tb.armies.length;
+    final priorityCount = tb.armies
+        .where((d) =>
+            d.stance == ArmyStance.fighting ||
+            d.stance == ArmyStance.waiting ||
+            d.pinned ||
+            d.unread)
+        .length;
+    // Keep up to max(priority, 12) spacious frontline slots; overflow neatly into reserve grid.
+    final frontCap = math.min(total, math.max(priorityCount, 12).clamp(1, 24));
+    final reserveCount = math.max(0, total - frontCap);
+
+    final frontCols = frontCap <= 3
+        ? math.max(1, frontCap)
+        : (frontCap <= 8 ? math.min(4, frontCap) : math.min(6, math.sqrt(frontCap * 1.6).ceil()));
+    final frontRows = frontCap == 0 ? 0 : (frontCap / frontCols).ceil();
+
+    final reserveCols = reserveCount == 0
+        ? 0
+        : math.min(18, math.max(6, (math.sqrt(reserveCount * 2.1)).ceil()));
+    final reserveRows = reserveCount == 0 ? 0 : (reserveCount / reserveCols).ceil();
+
+    final frontW = frontCols <= 1 ? 144.0 : (frontCols - 1) * _frontStepX + 118.0;
+    final reserveW = reserveCols <= 1
+        ? 0.0
+        : (reserveCols - 1) * _reserveStepX + 78.0;
+    final width = math.max(236.0, math.max(frontW, reserveW) + 34.0);
+
+    final reserveStartY = _frontStartY + frontRows * _frontStepY + (reserveCount > 0 ? 18.0 : 0.0);
+    final height = reserveCount > 0
+        ? reserveStartY + (reserveRows - 1) * _reserveStepY + 46.0
+        : _frontStartY + math.max(1, frontRows) * _frontStepY + 26.0;
+
+    return _BayMetrics(
+      width: width,
+      height: height,
+      frontCap: frontCap,
+      frontCols: frontCols,
+      reserveCols: reserveCols,
+      reserveStartY: reserveStartY,
+    );
+  }
+
+  /// Scatter crisp Modern Warfare props outside concrete base bays.
+  static List<BattleDeco> _generateSectorDecos(
     _IslandBucket island,
     Rect rect,
-    List<({
-      _TownBucket bucket,
-      double cx,
-      double cy,
-      double radius,
-    })> towns,
+    List<_PlacedBay> bays,
   ) {
     final rng = _Mulberry32(stableHash32('deco:${island.id}'));
     final decos = <BattleDeco>[];
 
-    // Coastal lighthouse at top-left edge + wooden dock at bottom center.
+    // Command radar tower at sector top-left + naval pier at bottom edge.
     decos.add(BattleDeco(
-      kind: DecoKind.lighthouse,
-      x: rect.left + 42,
+      kind: DecoKind.radarTower,
+      x: rect.left + 36,
       y: rect.top + 38,
       scale: 1.15,
       tint: island.online
@@ -1032,57 +1177,79 @@ class BattlefieldMapper {
           : const Color(0xFF64748B),
     ));
     decos.add(BattleDeco(
-      kind: DecoKind.dock,
+      kind: DecoKind.dockPier,
       x: rect.center.dx,
       y: rect.bottom - 2,
-      scale: 1.0,
+      scale: 1.1,
     ));
 
-    // Perimeter trees & props avoiding town circles.
-    final density = ((rect.width * rect.height) / 14000).round().clamp(14, 72);
+    final density = ((rect.width * rect.height) / 20000).round().clamp(10, 48);
     for (var i = 0; i < density; i++) {
-      final lx = 26 + rng.nextDouble() * math.max(10, rect.width - 52);
-      final ly = 48 + rng.nextDouble() * math.max(10, rect.height - 76);
-      final wx = rect.left + lx;
-      final wy = rect.top + ly;
+      final lx = 24 + rng.nextDouble() * math.max(10, rect.width - 48);
+      final ly = 48 + rng.nextDouble() * math.max(10, rect.height - 72);
 
-      var insideTown = false;
-      for (final tl in towns) {
-        final dx = lx - tl.cx;
-        final dy = ly - tl.cy;
-        final clearR = tl.radius + 12;
-        if (dx * dx + dy * dy < clearR * clearR) {
-          insideTown = true;
+      var insideBay = false;
+      for (final b in bays) {
+        if (b.localRect.inflate(10).contains(Offset(lx, ly))) {
+          insideBay = true;
           break;
         }
       }
-      if (insideTown) continue;
+      if (insideBay) continue;
 
       final roll = rng.nextDouble();
-      final kind = roll < 0.34
-          ? (island.biome == BiomeType.autumn
-              ? DecoKind.autumnTree
-              : island.biome == BiomeType.highland ||
-                      island.biome == BiomeType.frost
-                  ? DecoKind.pineTree
-                  : DecoKind.oakTree)
-          : roll < 0.56
-              ? DecoKind.flower
-              : roll < 0.72
-                  ? DecoKind.bush
-                  : roll < 0.86
-                      ? DecoKind.rock
-                      : DecoKind.signpost;
+      final kind = roll < 0.25
+          ? DecoKind.pineTree
+          : roll < 0.42
+              ? DecoKind.sandbag
+              : roll < 0.56
+                  ? DecoKind.fuelTank
+                  : roll < 0.70
+                      ? DecoKind.watchtower
+                      : roll < 0.82
+                          ? DecoKind.barricade
+                          : roll < 0.92
+                              ? DecoKind.scrub
+                              : DecoKind.crater;
 
       decos.add(BattleDeco(
         kind: kind,
-        x: wx,
-        y: wy,
-        scale: 0.85 + rng.nextDouble() * 0.38,
+        x: rect.left + lx,
+        y: rect.top + ly,
+        scale: 0.85 + rng.nextDouble() * 0.28,
         seed: (rng.nextDouble() * 1000).round(),
       ));
     }
-
     return decos;
   }
+}
+
+class _BayMetrics {
+  const _BayMetrics({
+    required this.width,
+    required this.height,
+    required this.frontCap,
+    required this.frontCols,
+    required this.reserveCols,
+    required this.reserveStartY,
+  });
+
+  final double width;
+  final double height;
+  final int frontCap;
+  final int frontCols;
+  final int reserveCols;
+  final double reserveStartY;
+}
+
+class _PlacedBay {
+  const _PlacedBay({
+    required this.bucket,
+    required this.localRect,
+    required this.metrics,
+  });
+
+  final _TownBucket bucket;
+  final Rect localRect;
+  final _BayMetrics metrics;
 }

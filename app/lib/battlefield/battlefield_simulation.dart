@@ -255,44 +255,44 @@ class BattlefieldSimulation {
 
     final (label, color, sfx, burstCount) = switch (kind) {
       BattleEventKind.userOrder => (
-        labelOverride ?? '指令!',
-        const Color(0xFFFDE047),
+        labelOverride ?? '电令!',
+        const Color(0xFFFACC15),
         BattleSfxKind.horn,
         6,
       ),
       BattleEventKind.reasoning => (
-        labelOverride ?? '咏唱',
-        const Color(0xFFC4B5FD),
+        labelOverride ?? '雷达算',
+        const Color(0xFFC084FC),
         BattleSfxKind.magic,
         5,
       ),
       BattleEventKind.plan => (
-        labelOverride ?? '插旗',
-        const Color(0xFF7DD3FC),
+        labelOverride ?? '部署图',
+        const Color(0xFF38BDF8),
         BattleSfxKind.confirm,
         4,
       ),
       BattleEventKind.toolStrike => (
-        labelOverride ?? '交锋',
-        const Color(0xFFFB923C),
+        labelOverride ?? '开火!',
+        const Color(0xFFF97316),
         BattleSfxKind.sword,
         8,
       ),
       BattleEventKind.fileDiff => (
-        labelOverride ?? '筑城',
-        const Color(0xFF4ADE80),
+        labelOverride ?? '施工写',
+        const Color(0xFF34D399),
         BattleSfxKind.hammer,
         7,
       ),
       BattleEventKind.assistantReply => (
-        labelOverride ?? '回信',
+        labelOverride ?? '情报回',
         const Color(0xFF6EE7B7),
         BattleSfxKind.pigeon,
         4,
       ),
       BattleEventKind.promptAlert => (
-        labelOverride ?? '求援?',
-        const Color(0xFFFBBF24),
+        labelOverride ?? '待指令?',
+        const Color(0xFFF59E0B),
         BattleSfxKind.alert,
         8,
       ),
@@ -303,13 +303,13 @@ class BattlefieldSimulation {
         9,
       ),
       BattleEventKind.turnComplete => (
-        labelOverride ?? '凯旋!',
+        labelOverride ?? '达成!',
         const Color(0xFF34D399),
         BattleSfxKind.victory,
         10,
       ),
       BattleEventKind.error => (
-        labelOverride ?? '受创!',
+        labelOverride ?? '战损!',
         const Color(0xFFEF4444),
         BattleSfxKind.error,
         7,
@@ -386,7 +386,7 @@ class BattlefieldSimulation {
         return (BattleEventKind.turnStart, '出击!');
       }
       if (st == 'idle' || st == 'completed') {
-        return (BattleEventKind.turnComplete, '凯旋!');
+        return (BattleEventKind.turnComplete, '达成!');
       }
       return null;
     }
@@ -402,14 +402,14 @@ class BattlefieldSimulation {
     final item = ev['item'];
     if (item is Map) {
       final itemKind = (item['kind'] ?? item['type'] ?? '').toString().toLowerCase();
-      if (itemKind == 'user') return (BattleEventKind.userOrder, '指令');
-      if (itemKind == 'reasoning') return (BattleEventKind.reasoning, '思考');
-      if (itemKind == 'plan') return (BattleEventKind.plan, '规划');
-      if (itemKind == 'tool') return (BattleEventKind.toolStrike, '工具');
-      if (itemKind == 'assistant') return (BattleEventKind.assistantReply, '回复');
+      if (itemKind == 'user') return (BattleEventKind.userOrder, '电令');
+      if (itemKind == 'reasoning') return (BattleEventKind.reasoning, '雷达');
+      if (itemKind == 'plan') return (BattleEventKind.plan, '作战图');
+      if (itemKind == 'tool') return (BattleEventKind.toolStrike, '炮火');
+      if (itemKind == 'assistant') return (BattleEventKind.assistantReply, '回传');
       final changes = item['changes'];
       if (changes is List && changes.isNotEmpty) {
-        return (BattleEventKind.fileDiff, '+改动');
+        return (BattleEventKind.fileDiff, '施工');
       }
     }
     if (type.contains('item')) {

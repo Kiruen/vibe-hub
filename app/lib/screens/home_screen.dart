@@ -2330,6 +2330,32 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ),
+            const SizedBox(width: 4),
+            Tooltip(
+              message: '更多分组',
+              child: KeyedSubtree(
+                key: const ValueKey('group-tabs-more-button'),
+                child: _pill(
+                  selected: false,
+                  accentColor: const Color(0xFF818CF8),
+                  minWidth: 0,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  onTap: () => _showMoreGroupsSheet(sections, selected),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('更多'),
+                      Icon(
+                        Icons.expand_more_rounded,
+                        size: 13,
+                        color: Color(0xFFA1A1AA),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
             if (project != null) ...[
               const SizedBox(width: 2),
               _groupIconButton('在此项目新建对话', Icons.add_rounded,
@@ -2339,6 +2365,203 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
     );
+  }
+
+  void _selectGroupSection(
+    HomeThreadSection section,
+    HomeThreadSection selected,
+  ) {
+    final canDrillAi =
+        _dimension == HomeDimension.ai &&
+        section.hasAiChildren &&
+        section.aiPath.length > _aiDrillPath.length;
+    if (canDrillAi) {
+      HapticFeedback.selectionClick();
+      setState(() {
+        _aiDrillPath = section.aiPath;
+        _selectedGroups.remove(HomeDimension.ai);
+      });
+      _saveGroupView();
+      _resetThreadScroll();
+      return;
+    }
+    if (section.key == selected.key) return;
+    setState(() => _selectedGroups[_dimension] = section.key);
+    _saveGroupView();
+    _resetThreadScroll();
+  }
+
+  void _showMoreGroupsSheet(
+    List<HomeThreadSection> sections,
+    HomeThreadSection selected,
+  ) {
+    final searchCtrl = TextEditingController();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF141417),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final q = searchCtrl.text.trim().toLowerCase();
+          final filtered = q.isEmpty
+              ? sections
+              : sections
+                  .where((s) => s.title.toLowerCase().contains(q))
+                  .toList();
+          return DraggableScrollableSheet(
+            initialChildSize: sections.length > 10 ? 0.68 : 0.48,
+            minChildSize: 0.35,
+            maxChildSize: 0.9,
+            expand: false,
+            builder: (ctx, scrollCtrl) => SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 4,
+                        margin: const EdgeInsets.only(bottom: 10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF3F3F46),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '全部分组 (${sections.length})',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (sections.length > 8) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        height: 36,
+                        child: TextField(
+                          controller: searchCtrl,
+                          onChanged: (_) => setSheetState(() {}),
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 12.5),
+                          decoration: InputDecoration(
+                            hintText: '搜索分组名称…',
+                            hintStyle: const TextStyle(
+                                color: Color(0xFF71717A), fontSize: 12),
+                            prefixIcon: const Icon(Icons.search_rounded,
+                                size: 16, color: Color(0xFF71717A)),
+                            filled: true,
+                            fillColor: const Color(0xFF1F1F23),
+                            contentPadding:
+                                const EdgeInsets.symmetric(horizontal: 10),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide:
+                                  const BorderSide(color: Color(0xFF2E2E33)),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide:
+                                  const BorderSide(color: Color(0xFF2E2E33)),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: ListView.separated(
+                        controller: scrollCtrl,
+                        itemCount: filtered.length,
+                        separatorBuilder: (_, __) =>
+                            const Divider(height: 1, color: Color(0xFF242429)),
+                        itemBuilder: (_, index) {
+                          final section = filtered[index];
+                          final isSelected = section.key == selected.key;
+                          final hostId = section.hostId;
+                          final canDrillAi =
+                              _dimension == HomeDimension.ai &&
+                              section.hasAiChildren &&
+                              section.aiPath.length > _aiDrillPath.length;
+                          return ListTile(
+                            dense: true,
+                            contentPadding:
+                                const EdgeInsets.symmetric(horizontal: 6),
+                            title: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    section.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: isSelected
+                                          ? const Color(0xFFC7D2FE)
+                                          : Colors.white,
+                                      fontSize: 13.5,
+                                      fontWeight: isSelected
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                                if (hostId != null) ...[
+                                  const SizedBox(width: 6),
+                                  _microHostBadge(
+                                    widget.client.hostShortLabel(hostId),
+                                    widget.client.hostColor(hostId),
+                                    fontSize: 9,
+                                  ),
+                                ],
+                              ],
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '${section.threads.length}',
+                                  style: TextStyle(
+                                    color: section.unreadCount > 0
+                                        ? const Color(0xFFC7D2FE)
+                                        : const Color(0xFFA1A1AA),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                                if (isSelected) ...[
+                                  const SizedBox(width: 6),
+                                  const Icon(Icons.check_rounded,
+                                      size: 16, color: Color(0xFF818CF8)),
+                                ],
+                                if (canDrillAi) ...[
+                                  const SizedBox(width: 2),
+                                  const Icon(Icons.chevron_right_rounded,
+                                      size: 16, color: Color(0xFFA5B4FC)),
+                                ],
+                              ],
+                            ),
+                            onTap: () {
+                              Navigator.of(ctx).pop();
+                              _selectGroupSection(section, selected);
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    ).whenComplete(searchCtrl.dispose);
   }
 
   Widget _buildGroupTab(HomeThreadSection section, HomeThreadSection selected) {
@@ -2354,22 +2577,7 @@ class _HomeScreenState extends State<HomeScreen> {
       child: _pill(
         selected: section.key == selected.key,
         accentColor: const Color(0xFF818CF8),
-        onTap: () {
-          if (canDrillAi) {
-            HapticFeedback.selectionClick();
-            setState(() {
-              _aiDrillPath = section.aiPath;
-              _selectedGroups.remove(HomeDimension.ai);
-            });
-            _saveGroupView();
-            _resetThreadScroll();
-            return;
-          }
-          if (section.key == selected.key) return;
-          setState(() => _selectedGroups[_dimension] = section.key);
-          _saveGroupView();
-          _resetThreadScroll();
-        },
+        onTap: () => _selectGroupSection(section, selected),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [

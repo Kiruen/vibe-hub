@@ -131,8 +131,8 @@ class _BattlefieldSettingsBody extends StatelessWidget {
                         ),
                       ),
                       _SwitchRow(
-                        title: '战斗 / 工具声效',
-                        subtitle: '号角、挥剑、施法、铁砧筑城、信鸽',
+                        title: '战斗 / 操作声效',
+                        subtitle: '电令、炮火、雷达推演、施工写、情报回传',
                         value: s.sfxBattleEnabled,
                         onChanged: (v) =>
                             controller.update(s.copyWith(sfxBattleEnabled: v)),
@@ -145,8 +145,8 @@ class _BattlefieldSettingsBody extends StatelessWidget {
                             controller.update(s.copyWith(sfxUiEnabled: v)),
                       ),
                       _SwitchRow(
-                        title: '告警与凯旋提示音',
-                        subtitle: '待确认求援、回合完成与错误提示',
+                        title: '告警与达成提示音',
+                        subtitle: '待指令求援、任务达成与战损提示',
                         value: s.sfxAlertEnabled,
                         onChanged: (v) =>
                             controller.update(s.copyWith(sfxAlertEnabled: v)),
@@ -188,23 +188,23 @@ class _BattlefieldSettingsBody extends StatelessWidget {
                         runSpacing: 6,
                         children: [
                           _PreviewChip(
-                            label: '号角',
+                            label: '电令',
                             onTap: () => onPreviewSfx(BattleSfxKind.horn),
                           ),
                           _PreviewChip(
-                            label: '挥剑',
+                            label: '炮火',
                             onTap: () => onPreviewSfx(BattleSfxKind.sword),
                           ),
                           _PreviewChip(
-                            label: '施法',
+                            label: '雷达',
                             onTap: () => onPreviewSfx(BattleSfxKind.magic),
                           ),
                           _PreviewChip(
-                            label: '筑城',
+                            label: '施工',
                             onTap: () => onPreviewSfx(BattleSfxKind.hammer),
                           ),
                           _PreviewChip(
-                            label: '凯旋',
+                            label: '达成',
                             onTap: () => onPreviewSfx(BattleSfxKind.victory),
                           ),
                           _PreviewChip(

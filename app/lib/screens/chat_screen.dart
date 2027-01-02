@@ -2720,7 +2720,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _status = status as String;
           _activeSince = null;
           for (var i = 0; i < _items.length; i++) {
-            if (_items[i].isStreaming) {
+            if (_items[i].isRunning) {
               _items[i] = _items[i].copyWith(status: 'interrupted');
             }
           }
@@ -3571,7 +3571,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       final thinking = identical(item, latest) && _status == 'active' && _prompts.isEmpty;
       if (item.kind == 'reasoning' && !thinking) {
         if (item.text.trim().isEmpty) continue;
-        baseTimeline.add(item.isStreaming ? item.copyWith(status: 'completed') : item);
+        baseTimeline.add(item.isRunning ? item.copyWith(status: 'completed') : item);
       } else {
         baseTimeline.add(item);
       }
@@ -3618,7 +3618,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ? !_expandedFoldBlocks.contains(blockKey)
               : _collapsedFoldBlocks.contains(blockKey));
       final lastBlockItem = block.last;
-      final isBlockActive = block.any((b) => b.isStreaming) ||
+      final isBlockActive = block.any((b) => b.isRunning) ||
           (identical(lastBlockItem, latest) && _status == 'active');
       var minTs = 0;
       var maxTs = 0;
@@ -4347,7 +4347,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           (item.detail?.isNotEmpty ?? false) || item.changes.isNotEmpty;
       final customTitle = item.title?.trim() ?? '';
       final header = isReasoning
-          ? (item.isStreaming
+          ? (item.isRunning
               ? '正在思考…'
               : (customTitle.isNotEmpty ? customTitle : '思考过程'))
           : (customTitle.isNotEmpty ? customTitle : item.text);
@@ -4377,7 +4377,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               color: const Color(0xFF121214),
               borderRadius: BorderRadius.circular(compact ? 8 : 10),
               border: Border.all(
-                color: isReasoning && item.isStreaming
+                color: isReasoning && item.isRunning
                     ? const Color(0xFF3B82F6).withValues(alpha: 0.45)
                     : const Color(0xFF232327),
                 width: 0.8,
@@ -4388,7 +4388,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               children: [
                 Row(
                   children: [
-                    if (item.isStreaming)
+                    if (item.isRunning)
                       const CodexArcSpinner(size: 11.5, strokeWidth: 1.5)
                     else
                       Icon(
@@ -4442,8 +4442,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   const SizedBox(height: 4),
                   Text(
                     item.text.trim(),
-                    maxLines: (expanded || item.isStreaming) ? null : 2,
-                    overflow: (expanded || item.isStreaming)
+                    maxLines: (expanded || item.isRunning) ? null : 2,
+                    overflow: (expanded || item.isRunning)
                         ? TextOverflow.visible
                         : TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -6266,10 +6266,26 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final activeThreadScheduled = _scheduledTasks
         .where((t) => t.enabled && t.isThreadScoped)
         .toList();
-    if (_status != 'active' && activeThreadScheduled.isEmpty) {
+    final runningTools = <ChatItem>[];
+    bool hasStreamingReasoning = false;
+    bool hasStreamingAssistant = false;
+    for (int i = _items.length - 1; i >= 0; i--) {
+      final it = _items[i];
+      if (!it.isRunning) continue;
+      if (it.kind == 'tool' || it.kind == 'subagent') {
+        runningTools.add(it);
+      } else if (it.kind == 'reasoning') {
+        hasStreamingReasoning = true;
+      } else if (it.kind == 'assistant') {
+        hasStreamingAssistant = true;
+      }
+    }
+    if (_status != 'active' &&
+        runningTools.isEmpty &&
+        activeThreadScheduled.isEmpty) {
       return const SizedBox.shrink();
     }
-    if (_status != 'active') {
+    if (_status != 'active' && runningTools.isEmpty) {
       final first = activeThreadScheduled.first;
       final extra = activeThreadScheduled.length - 1;
       final now = DateTime.now();
@@ -6304,72 +6320,123 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ),
       );
     }
-    final runningTools = <ChatItem>[];
-    bool hasStreamingReasoning = false;
-    bool hasStreamingAssistant = false;
-    for (int i = _items.length - 1; i >= 0; i--) {
-      final it = _items[i];
-      if (!it.isStreaming) continue;
-      if (it.kind == 'tool') {
-        runningTools.add(it);
-      } else if (it.kind == 'reasoning') {
-        hasStreamingReasoning = true;
-      } else if (it.kind == 'assistant') {
-        hasStreamingAssistant = true;
+
+    String extractConcreteCommand(ChatItem it) {
+      final rawDetail = it.detail?.trim() ?? '';
+      if (rawDetail.isNotEmpty) {
+        final firstLine = rawDetail
+            .split(RegExp(r'\r?\n'))
+            .map((s) => s.trim())
+            .firstWhere((s) => s.isNotEmpty, orElse: () => '');
+        if (firstLine.startsWith(r'$ ')) {
+          return firstLine.substring(2).trim();
+        }
       }
-    }
-
-    String itemLabel(ChatItem it) {
       final t = it.title?.trim() ?? '';
-      if (t.isNotEmpty) return t;
+      if (t.isNotEmpty && t != 'command_execution' && t != 'dynamic_tool') {
+        return t;
+      }
       final tx = it.text.trim();
-      if (tx.isNotEmpty) return tx;
-      return '执行工具任务';
+      if (tx.isNotEmpty) return tx.replaceAll(RegExp(r'\s+'), ' ');
+      if (rawDetail.isNotEmpty) {
+        return rawDetail.replaceAll(RegExp(r'\s+'), ' ');
+      }
+      return it.kind == 'subagent' ? '子代理执行中' : '执行工具任务';
     }
 
-    String itemDetail(ChatItem it) {
-      final d = it.detail?.trim().replaceAll(RegExp(r'\s+'), ' ') ?? '';
-      return d;
+    int? startEpochMsFor(ChatItem? it) {
+      if (it != null && it.createdAt > 0) {
+        return it.createdAt > 1000000000000
+            ? it.createdAt
+            : it.createdAt * 1000;
+      }
+      return _activeSince?.millisecondsSinceEpoch;
     }
 
-    final lines = <({String text, ChatItem? item})>[];
+    final lines = <({
+      String text,
+      bool isCmd,
+      bool isSubagent,
+      int? startMs,
+    })>[];
     for (final t in runningTools.take(2)) {
-      final lbl = itemLabel(t);
-      final det = itemDetail(t);
+      final cmd = extractConcreteCommand(t);
+      final isSub = t.kind == 'subagent';
       lines.add((
-        text: det.isNotEmpty ? '$lbl · $det' : lbl,
-        item: t,
+        text: isSub ? '子代理 · $cmd' : cmd,
+        isCmd: !isSub,
+        isSubagent: isSub,
+        startMs: startEpochMsFor(t),
       ));
     }
     if (runningTools.length > 2) {
       lines.add((
-        text: '另有 ${runningTools.length - 2} 项任务运行中…',
-        item: runningTools.first,
+        text: '另有 ${runningTools.length - 2} 项后台任务运行中…',
+        isCmd: false,
+        isSubagent: false,
+        startMs: null,
       ));
     } else if (lines.isEmpty && hasStreamingReasoning) {
-      lines.add((text: '正在思考中…', item: null));
+      lines.add((
+        text: '正在思考中…',
+        isCmd: false,
+        isSubagent: false,
+        startMs: null,
+      ));
     } else if (lines.isEmpty && hasStreamingAssistant) {
-      lines.add((text: '正在生成回复…', item: null));
+      lines.add((
+        text: '正在生成回复…',
+        isCmd: false,
+        isSubagent: false,
+        startMs: null,
+      ));
     } else if (lines.isEmpty) {
-      lines.add((text: '等待后端响应…', item: null));
+      lines.add((
+        text: '等待后端响应…',
+        isCmd: false,
+        isSubagent: false,
+        startMs: null,
+      ));
     }
+
+    final primary = lines.first;
+    final hasCmd = primary.isCmd;
 
     return GestureDetector(
       onTap: _openRunningTasksSheet,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
         decoration: BoxDecoration(
           color: const Color(0xFF141720),
           borderRadius: BorderRadius.circular(13),
           border: Border.all(
-            color: const Color(0xFF2DD4BF).withValues(alpha: 0.28),
-            width: 0.7,
+            color: (primary.isSubagent
+                    ? const Color(0xFF818CF8)
+                    : const Color(0xFF2DD4BF))
+                .withValues(alpha: 0.34),
+            width: 0.75,
           ),
         ),
         child: Row(
           children: [
-            const CodexArcSpinner(size: 11, strokeWidth: 1.5),
-            const SizedBox(width: 6),
+            if (hasCmd)
+              const Padding(
+                padding: EdgeInsets.only(right: 5),
+                child: Text(
+                  '>_',
+                  style: TextStyle(
+                    color: Color(0xFF2DD4BF),
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              )
+            else
+              const Padding(
+                padding: EdgeInsets.only(right: 6),
+                child: CodexArcSpinner(size: 11, strokeWidth: 1.5),
+              ),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -6385,15 +6452,20 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         color: i == 0
                             ? const Color(0xFFE4E4E7)
                             : const Color(0xFFA1A1AA),
-                        fontSize: i == 0 ? 10.5 : 9.8,
-                        height: 1.15,
+                        fontSize: i == 0 ? 10.6 : 9.8,
+                        fontFamily: lines[i].isCmd ? 'monospace' : null,
+                        height: 1.2,
                       ),
                     ),
                   ],
                 ],
               ),
             ),
-            const SizedBox(width: 4),
+            if (primary.startMs != null) ...[
+              const SizedBox(width: 6),
+              _LiveElapsedBadge(startMs: primary.startMs!),
+            ],
+            const SizedBox(width: 5),
             const Icon(
               Icons.open_in_full_rounded,
               size: 12,
@@ -6523,8 +6595,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     ChatItem? latestAssistant;
     for (int i = _items.length - 1; i >= 0; i--) {
       final it = _items[i];
-      if (!isActive || !it.isStreaming) continue;
-      if (it.kind == 'tool') runningTools.add(it);
+      if (!it.isRunning) continue;
+      if (it.kind == 'tool' || it.kind == 'subagent') runningTools.add(it);
       if (latestReasoning == null &&
           it.kind == 'reasoning' &&
           !_isHandoffReasoning(it)) {
@@ -6538,7 +6610,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     int userMsgCnt = 0;
     int aiMsgCnt = 0;
     for (final it in _items) {
-      if (it.kind == 'tool' && !it.isStreaming) completedTools++;
+      if (it.kind == 'tool' && !it.isRunning) completedTools++;
       if (it.kind == 'user') userMsgCnt++;
       if (it.kind == 'assistant') aiMsgCnt++;
     }
@@ -8457,6 +8529,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
           ),
         if (_status == 'active' ||
+            _items.any((it) =>
+                it.isRunning && (it.kind == 'tool' || it.kind == 'subagent')) ||
             _scheduledTasks.any((t) => t.enabled && t.isThreadScoped) ||
             _items.any((it) => it.kind != 'user' && it.kind != 'assistant'))
           Padding(
@@ -8466,6 +8540,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 if (_items.any((it) => it.kind != 'user' && it.kind != 'assistant'))
                   _buildFoldNonTextButton(),
                 if (_status == 'active' ||
+                    _items.any((it) =>
+                        it.isRunning &&
+                        (it.kind == 'tool' || it.kind == 'subagent')) ||
                     _scheduledTasks.any((t) => t.enabled && t.isThreadScoped)) ...[
                   if (_items.any((it) => it.kind != 'user' && it.kind != 'assistant'))
                     const SizedBox(width: 6),
@@ -9285,4 +9362,56 @@ class _ContextRingPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ContextRingPainter oldDelegate) =>
       oldDelegate.ratio != ratio || oldDelegate.color != color;
+}
+
+class _LiveElapsedBadge extends StatefulWidget {
+  const _LiveElapsedBadge({required this.startMs});
+  final int startMs;
+
+  @override
+  State<_LiveElapsedBadge> createState() => _LiveElapsedBadgeState();
+}
+
+class _LiveElapsedBadgeState extends State<_LiveElapsedBadge> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  String _format() {
+    final sec = ((DateTime.now().millisecondsSinceEpoch - widget.startMs) / 1000)
+        .floor()
+        .clamp(0, 86400 * 30);
+    if (sec >= 3600) {
+      return '${sec ~/ 3600}h ${(sec % 3600) ~/ 60}m';
+    }
+    if (sec >= 60) {
+      return '${sec ~/ 60}m ${sec % 60}s';
+    }
+    return '${sec}s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      _format(),
+      style: const TextStyle(
+        color: Color(0xFF94A3B8),
+        fontSize: 10,
+        fontWeight: FontWeight.w600,
+        fontFeatures: [FontFeature.tabularFigures()],
+      ),
+    );
+  }
 }

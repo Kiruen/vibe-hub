@@ -3,8 +3,8 @@ import 'package:flutter/material.dart';
 import 'battlefield_camera.dart';
 import 'battlefield_models.dart';
 
-/// Interactive corner radar minimap showing islands, fighting units, and the
-/// current camera viewport rectangle.
+/// Interactive corner tactical radar minimap showing theater sectors, active
+/// units, and the current camera viewport rectangle.
 class BattlefieldMinimap extends StatelessWidget {
   const BattlefieldMinimap({
     super.key,
@@ -23,8 +23,8 @@ class BattlefieldMinimap extends StatelessWidget {
   final bool einkFriendly;
   final ValueChanged<Offset> onJumpWorld;
 
-  static const double _width = 128;
-  static const double _height = 88;
+  static const double _width = 116;
+  static const double _height = 74;
 
   Offset _toWorld(Offset local) {
     final b = world.worldBounds;
@@ -44,17 +44,17 @@ class BattlefieldMinimap extends StatelessWidget {
         decoration: BoxDecoration(
           color: einkFriendly
               ? const Color(0xFFFFFFFF)
-              : const Color(0xCC162B3A),
+              : const Color(0xDD0B1520),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
             color: einkFriendly
                 ? const Color(0xFF111827)
-                : const Color(0xFF8C6A4A),
-            width: 1.6,
+                : const Color(0xFF38BDF8).withValues(alpha: 0.55),
+            width: 1.4,
           ),
           boxShadow: const [
             BoxShadow(
-              color: Color(0x55000000),
+              color: Color(0x66000000),
               blurRadius: 8,
               offset: Offset(0, 3),
             ),
@@ -104,13 +104,13 @@ class _MinimapPainter extends CustomPainter {
         math.max(3, isl.bounds.height * sy),
       );
       canvas.drawRRect(
-        RRect.fromRectAndRadius(r, const Radius.circular(3)),
+        RRect.fromRectAndRadius(r, const Radius.circular(2)),
         Paint()
           ..color = einkFriendly
               ? const Color(0xFFD1D5DB)
               : (isl.online
-                  ? const Color(0xFF5D9744)
-                  : const Color(0xFF64748B)),
+                  ? const Color(0xFF335243)
+                  : const Color(0xFF334155)),
       );
     }
 
@@ -121,15 +121,15 @@ class _MinimapPainter extends CustomPainter {
       final c = einkFriendly
           ? const Color(0xFF111827)
           : (isSel
-              ? const Color(0xFFFDE047)
+              ? const Color(0xFFFACC15)
               : (a.isFighting
                   ? const Color(0xFFEF4444)
                   : (a.unread
                       ? const Color(0xFFFBBF24)
-                      : const Color(0xFFE2E8F0))));
+                      : const Color(0xFF94A3B8))));
       canvas.drawCircle(
         Offset(px, py),
-        isSel ? 2.6 : (a.isActiveVisual ? 2.0 : 1.2),
+        isSel ? 2.5 : (a.isActiveVisual ? 1.9 : 1.0),
         Paint()..color = c,
       );
     }
@@ -146,7 +146,7 @@ class _MinimapPainter extends CustomPainter {
       Paint()
         ..color = einkFriendly
             ? const Color(0xFF111827)
-            : const Color(0xFFFDE047)
+            : const Color(0xFFFACC15)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.2,
     );
@@ -156,7 +156,7 @@ class _MinimapPainter extends CustomPainter {
   bool shouldRepaint(covariant _MinimapPainter oldDelegate) => true;
 }
 
-/// Bottom tactical inspector sheet for a selected Army Corps.
+/// Bottom tactical inspector card for a selected legion.
 class BattlefieldArmyCard extends StatelessWidget {
   const BattlefieldArmyCard({
     super.key,
@@ -164,6 +164,7 @@ class BattlefieldArmyCard extends StatelessWidget {
     required this.recentLogs,
     required this.onClose,
     required this.onOpenChat,
+    required this.onOpenArena,
     required this.onFocusTown,
     required this.onSimulateSkirmish,
   });
@@ -172,6 +173,7 @@ class BattlefieldArmyCard extends StatelessWidget {
   final List<BattleLiveLog> recentLogs;
   final VoidCallback onClose;
   final VoidCallback onOpenChat;
+  final VoidCallback onOpenArena;
   final VoidCallback onFocusTown;
   final VoidCallback onSimulateSkirmish;
 
@@ -186,16 +188,17 @@ class BattlefieldArmyCard extends StatelessWidget {
       ArmyStance.archived => const Color(0xFF71717A),
       ArmyStance.camping => const Color(0xFF34D399),
     };
+    final art = army.artifactSummary;
 
     return Container(
-      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
       decoration: BoxDecoration(
-        color: const Color(0xEE1F1814),
+        color: const Color(0xF00F172A),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: army.unitClass.color.withValues(alpha: 0.7),
-          width: 1.4,
+          color: army.unitClass.color.withValues(alpha: 0.72),
+          width: 1.3,
         ),
         boxShadow: const [
           BoxShadow(
@@ -214,10 +217,10 @@ class BattlefieldArmyCard extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                 decoration: BoxDecoration(
-                  color: army.unitClass.color.withValues(alpha: 0.2),
+                  color: army.unitClass.color.withValues(alpha: 0.18),
                   borderRadius: BorderRadius.circular(6),
                   border: Border.all(
-                    color: army.unitClass.color.withValues(alpha: 0.6),
+                    color: army.unitClass.color.withValues(alpha: 0.58),
                   ),
                 ),
                 child: Text(
@@ -251,18 +254,18 @@ class BattlefieldArmyCard extends StatelessWidget {
                 constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
                 onPressed: onClose,
                 icon: const Icon(Icons.close_rounded,
-                    color: Color(0xFFA6907C), size: 18),
+                    color: Color(0xFF94A3B8), size: 18),
               ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 5),
           Text(
             army.rawTitle,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
-              color: Color(0xFFFEF3C7),
-              fontSize: 14.5,
+              color: Color(0xFFF1F5F9),
+              fontSize: 14,
               fontWeight: FontWeight.w700,
             ),
           ),
@@ -271,89 +274,112 @@ class BattlefieldArmyCard extends StatelessWidget {
             spacing: 8,
             runSpacing: 4,
             children: [
-              _MetaChip(label: '大陆 ${army.hostLabel}', color: army.hostColor),
-              _MetaChip(label: '集团军 ${army.projectLabel}'),
+              _MetaChip(label: '${army.hostLabel}战区', color: army.hostColor),
+              _MetaChip(label: '${army.projectLabel}集团军'),
               if (army.aiCategory != null && army.aiCategory!.isNotEmpty)
-                _MetaChip(label: '领地 ${army.aiCategory!}'),
-              for (final tag in army.tags.take(4))
-                _MetaChip(label: '#$tag', color: const Color(0xFFF6C94E)),
+                _MetaChip(label: '扇区 ${army.aiCategory!}'),
+              if (army.satellites.isNotEmpty)
+                _MetaChip(
+                  label: '已合并 ${army.satellites.length} 个原生子对话',
+                  color: const Color(0xFFA78BFA),
+                ),
+              for (final tag in army.tags.take(3))
+                _MetaChip(label: '#$tag', color: const Color(0xFFFACC15)),
             ],
           ),
           if (army.cachedTurns > 0 ||
               army.cachedTools > 0 ||
-              army.cachedDiffAdd > 0 ||
-              army.satellites.isNotEmpty) ...[
-            const SizedBox(height: 8),
+              art.readOps > 0 ||
+              art.writeOps > 0 ||
+              art.finalCount > 0) ...[
+            const SizedBox(height: 7),
             Wrap(
               spacing: 10,
               runSpacing: 4,
               children: [
-                if (army.cachedTurns > 0)
-                  _StatPill('回合', '${army.cachedTurns}', const Color(0xFF93C5FD)),
-                if (army.cachedTools > 0)
-                  _StatPill('行动', '${army.cachedTools}', const Color(0xFFFB923C)),
-                if (army.cachedReasonings > 0)
+                if (art.readOps > 0)
+                  _StatPill('读READ', '${art.readOps}', const Color(0xFF38BDF8)),
+                if (art.writeOps > 0)
                   _StatPill(
-                      '咏唱', '${army.cachedReasonings}', const Color(0xFFC4B5FD)),
+                      '写WRITE', '${art.writeOps}', const Color(0xFFFB923C)),
+                if (art.cmdOps > 0)
+                  _StatPill('令CMD', '${art.cmdOps}', const Color(0xFFF87171)),
+                if (art.intermediateCount > 0)
+                  _StatPill('中间', '${art.intermediateCount}',
+                      const Color(0xFFFBBF24)),
+                if (art.finalCount > 0)
+                  _StatPill('最终', '${art.finalCount}', const Color(0xFF34D399)),
                 if (army.cachedDiffAdd > 0 || army.cachedDiffDel > 0)
-                  _StatPill('代码', '+${army.cachedDiffAdd}/-${army.cachedDiffDel}',
-                      const Color(0xFF4ADE80)),
-                if (army.cachedContextPct > 0)
-                  _StatPill('上下文', '${army.cachedContextPct}%',
-                      const Color(0xFFFDE047)),
-                if (army.satellites.isNotEmpty)
-                  _StatPill('卫星队', '${army.satellites.length}',
-                      const Color(0xFFA78BFA)),
+                  _StatPill(
+                    '变更',
+                    '+${army.cachedDiffAdd}/-${army.cachedDiffDel}',
+                    const Color(0xFF4ADE80),
+                  ),
               ],
             ),
           ],
           if (recentLogs.isNotEmpty) ...[
-            const SizedBox(height: 6),
+            const SizedBox(height: 5),
             Text(
-              '最近战况：${recentLogs.take(3).map((e) => e.label).join(' · ')}',
+              '战况：${recentLogs.take(3).map((e) => e.label).join(' · ')}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Color(0xFFB5A08B), fontSize: 11),
+              style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
             ),
           ],
-          const SizedBox(height: 10),
+          const SizedBox(height: 9),
           Row(
             children: [
               Expanded(
                 child: FilledButton.icon(
                   style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFFF6C94E),
-                    foregroundColor: const Color(0xFF1D1714),
+                    backgroundColor: const Color(0xFF38BDF8),
+                    foregroundColor: const Color(0xFF0B1520),
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: onOpenArena,
+                  icon: const Icon(Icons.radar_rounded, size: 15),
+                  label: const Text(
+                    '单场激战',
+                    style: TextStyle(fontSize: 12.2, fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFFACC15),
+                    foregroundColor: const Color(0xFF0F172A),
                     padding: const EdgeInsets.symmetric(vertical: 8),
                     visualDensity: VisualDensity.compact,
                   ),
                   onPressed: onOpenChat,
-                  icon: const Icon(Icons.chat_bubble_rounded, size: 15),
+                  icon: const Icon(Icons.chat_bubble_rounded, size: 14),
                   label: const Text(
-                    '进入前线对话',
-                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                    '进入对话',
+                    style: TextStyle(fontSize: 12.2, fontWeight: FontWeight.w800),
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: const Color(0xFFFEF3C7),
-                  side: const BorderSide(color: Color(0xFF5A4638)),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              const SizedBox(width: 6),
+              IconButton.outlined(
+                tooltip: '定位集团军基地',
+                style: IconButton.styleFrom(
+                  foregroundColor: const Color(0xFFE2E8F0),
+                  side: const BorderSide(color: Color(0xFF334155)),
                   visualDensity: VisualDensity.compact,
                 ),
                 onPressed: onFocusTown,
-                icon: const Icon(Icons.fort_rounded, size: 15),
-                label: const Text('集团军', style: TextStyle(fontSize: 12)),
+                icon: const Icon(Icons.military_tech_rounded, size: 17),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
               IconButton.outlined(
-                tooltip: '演练特效与声效',
+                tooltip: '演练炮火与声效',
                 style: IconButton.styleFrom(
                   foregroundColor: const Color(0xFFFB923C),
-                  side: const BorderSide(color: Color(0xFF5A4638)),
+                  side: const BorderSide(color: Color(0xFF334155)),
                   visualDensity: VisualDensity.compact,
                 ),
                 onPressed: onSimulateSkirmish,
@@ -374,7 +400,7 @@ class _MetaChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = color ?? const Color(0xFFD6C2AE);
+    final c = color ?? const Color(0xFFCBD5E1);
     return Text(
       label,
       style: TextStyle(color: c, fontSize: 11, fontWeight: FontWeight.w500),
@@ -394,7 +420,7 @@ class _StatPill extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Text('$k ',
-            style: const TextStyle(color: Color(0xFFA6907C), fontSize: 10.5)),
+            style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5)),
         Text(
           v,
           style: TextStyle(

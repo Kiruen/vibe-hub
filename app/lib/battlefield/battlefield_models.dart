@@ -1,24 +1,34 @@
 import 'dart:math' as math;
 import 'dart:ui';
 
+/// Top-level rendering perspective inside the Battlefield screen.
+enum BattleViewMode {
+  globalTheater('全局战区', '总览所有主机战区、集团军与下级军团'),
+  arenaDiorama('单场激战', '放大单个对话的现代战争战术沙盘');
+
+  const BattleViewMode(this.label, this.subtitle);
+  final String label;
+  final String subtitle;
+}
+
 /// How conversations are organized into territorial formations on the map.
 enum BattleLayoutMode {
-  project('大陆 · 集团军', '按主机分岛，项目建集团军，对话为下级军团'),
-  aiCategory('AI 领地', '按 AI 分类树划分生态行省'),
-  harness('军种阵营', '按 Harness 六大军团方阵'),
-  status('战况态势', '按激战 / 置顶 / 待命 / 离线四线布阵');
+  project('战区 · 集团军', '按主机划战区，项目建集团军，对话为下级军团'),
+  aiCategory('情报领地', '按 AI 分类树划分作战扇区'),
+  harness('兵种编制', '按 Harness 六大现代兵种编队'),
+  status('战备态势', '按激战 / 置顶 / 待命 / 离线四线布阵');
 
   const BattleLayoutMode(this.label, this.subtitle);
   final String label;
   final String subtitle;
 }
 
-/// Atmospheric lighting preset inspired by Stardew Valley's day cycle.
+/// Atmospheric lighting preset inspired by modern tactical ops displays.
 enum BattleTimeOfDay {
   auto('随时间'),
-  morning('晨昼'),
-  dusk('黄昏'),
-  night('篝火夜');
+  morning('白昼'),
+  dusk('警戒'),
+  night('夜视');
 
   const BattleTimeOfDay(this.label);
   final String label;
@@ -63,29 +73,29 @@ enum BattleLabelDensity {
 
 /// Camera Level-of-Detail tier driven by zoom factor.
 enum BattleLod {
-  strategic, // zoomed out: islands, castles, banners, dot squads
-  tactical, // medium: full armies, labels, supply lines, campfires
-  closeup, // zoomed in: satellites, detailed soldier animations, badges
+  strategic,
+  tactical,
+  closeup,
 }
 
-/// Distinct visual biomes mapped to hosts, projects, or AI categories.
+/// Distinct modern-warfare terrain sectors mapped to hosts, projects, or realms.
 enum BiomeType {
-  meadow, // warm Stardew emerald grass
-  harvest, // golden wheat/farmland
-  autumn, // cozy amber/maple forest
-  highland, // cool pine/stone ridge
-  wetland, // teal moss/pond marsh
-  frost, // twilight slate/snow (offline / archive)
+  oliveBase, // olive drab tactical base
+  desertOps, // arid desert forward operating base
+  urbanGrid, // slate asphalt command district
+  alpineRadar, // cool highland radar site
+  coastalPort, // teal coastal naval/logistics port
+  frozenReserve, // cold twilight reserve / offline sector
 }
 
-/// Unit class mapped from Harness engine.
+/// Modern-warfare unit class mapped from Harness engine.
 enum UnitClass {
-  knight('骑士团', 'Codex', Color(0xFF3B82F6)),
-  airship('天青空骑', 'Antigravity', Color(0xFF0EA5E9)),
-  strategist('紫曜参谋', 'T3', Color(0xFFA78BFA)),
-  scholar('翡翠学者', 'ChatGPT', Color(0xFF10B981)),
-  astrologer('蔚蓝星师', 'Gemini', Color(0xFF60A5FA)),
-  ranger('翠林游侠', 'Gemini CLI', Color(0xFF34D399));
+  tank('主战坦克', 'Codex', Color(0xFF38BDF8)),
+  chopper('武装直升机', 'Antigravity', Color(0xFF22D3EE)),
+  commandVec('装甲指挥车', 'T3', Color(0xFFA78BFA)),
+  drone('侦察无人机', 'ChatGPT', Color(0xFF34D399)),
+  samRadar('防空雷达站', 'Gemini', Color(0xFF60A5FA)),
+  specOps('特种突击队', 'Gemini CLI', Color(0xFF4ADE80));
 
   const UnitClass(this.className, this.harnessLabel, this.color);
   final String className;
@@ -95,51 +105,266 @@ enum UnitClass {
   static UnitClass fromHarnessId(String id) {
     switch (id.toLowerCase()) {
       case 'antigravity':
-        return UnitClass.airship;
+        return UnitClass.chopper;
       case 't3':
-        return UnitClass.strategist;
+        return UnitClass.commandVec;
       case 'chatgpt':
-        return UnitClass.scholar;
+        return UnitClass.drone;
       case 'gemini':
-        return UnitClass.astrologer;
+        return UnitClass.samRadar;
       case 'gemini-cli':
-        return UnitClass.ranger;
+        return UnitClass.specOps;
       case 'codex':
       default:
-        return UnitClass.knight;
+        return UnitClass.tank;
     }
   }
 }
 
-/// Operational stance of a conversation army.
+/// Operational stance of a conversation legion.
 enum ArmyStance {
   fighting('激战中'),
-  waiting('待确认'),
+  waiting('待指令'),
   paused('已暂停'),
-  stopped('已收兵'),
+  stopped('已撤防'),
   offline('失联'),
-  camping('休整中'),
-  archived('退役营');
+  camping('待命中'),
+  archived('封存库');
 
   const ArmyStance(this.label);
   final String label;
 }
 
-/// Real-time battlefield event types synthesized from thread activity.
-enum BattleEventKind {
-  userOrder, // user prompt -> cavalry horn
-  reasoning, // thinking -> purple rune pulse
-  plan, // plan update -> pennant flag
-  toolStrike, // tool/command -> anvil spark & sword clash
-  fileDiff, // file changes -> hammer build +green/-red
-  assistantReply, // assistant output -> carrier pigeon & emerald wave
-  promptAlert, // interactive prompt -> golden flare
-  turnStart, // battle horn start
-  turnComplete, // victory chime
-  error, // red smoke warning
+/// Concrete tactical operation type synthesized from tool calls & turns.
+enum TacticalOpKind {
+  read('侦察·读', Color(0xFF38BDF8)),
+  write('施工·写', Color(0xFFFB923C)),
+  edit('改装·改', Color(0xFFF59E0B)),
+  command('炮火·令', Color(0xFFF87171)),
+  reasoning('雷达·算', Color(0xFFC084FC)),
+  plan('作战·图', Color(0xFF2DD4BF)),
+  subagent('空降·援', Color(0xFF818CF8)),
+  prompt('电令', Color(0xFFFDE047)),
+  error('战损', Color(0xFFEF4444));
+
+  const TacticalOpKind(this.label, this.color);
+  final String label;
+  final Color color;
 }
 
-/// Synthesized retro 8/16-bit SFX triggers.
+/// Whether a file/artifact produced during conversation is intermediate or final.
+enum ArtifactTier {
+  intermediate('中间产物', Color(0xFFFBBF24)),
+  finalProduct('最终产物', Color(0xFF34D399));
+
+  const ArtifactTier(this.label, this.color);
+  final String label;
+  final Color color;
+}
+
+/// Aggregated file/artifact node rendered inside the Single-Conversation Arena.
+class BattleArtifactNode {
+  const BattleArtifactNode({
+    required this.id,
+    required this.label,
+    required this.path,
+    required this.isRead,
+    required this.isWrite,
+    required this.tier,
+    required this.additions,
+    required this.deletions,
+    required this.hits,
+    required this.active,
+  });
+
+  final String id;
+  final String label;
+  final String path;
+  final bool isRead;
+  final bool isWrite;
+  final ArtifactTier tier;
+  final int additions;
+  final int deletions;
+  final int hits;
+  final bool active;
+}
+
+/// Active or recent combat action slot in the center frontline of an arena.
+class BattleOpSlot {
+  const BattleOpSlot({
+    required this.id,
+    required this.kind,
+    required this.label,
+    required this.detail,
+    required this.active,
+    required this.failed,
+    required this.x,
+    required this.y,
+    this.targetId,
+    this.additions = 0,
+    this.deletions = 0,
+  });
+
+  final String id;
+  final TacticalOpKind kind;
+  final String label;
+  final String detail;
+  final bool active;
+  final bool failed;
+  final double x;
+  final double y;
+  final String? targetId;
+  final int additions;
+  final int deletions;
+}
+
+/// Positioned artifact node inside a single-conversation Battle Arena.
+class BattleArenaArtifact {
+  const BattleArenaArtifact({
+    required this.node,
+    required this.zone, // 'read' | 'write' | 'intermediate' | 'final'
+    required this.x,
+    required this.y,
+  });
+
+  final BattleArtifactNode node;
+  final String zone;
+  final double x;
+  final double y;
+}
+
+/// Animated combat beam / supply link inside the Arena Diorama.
+class BattleArenaLink {
+  const BattleArenaLink({
+    required this.x1,
+    required this.y1,
+    required this.x2,
+    required this.y2,
+    required this.kind,
+    required this.active,
+    this.isFinal = false,
+  });
+
+  final double x1;
+  final double y1;
+  final double x2;
+  final double y2;
+  final TacticalOpKind kind;
+  final bool active;
+  final bool isFinal;
+}
+
+/// Compact summary counts of cached operations & artifacts on a conversation.
+class BattleArtifactSummary {
+  const BattleArtifactSummary({
+    this.readOps = 0,
+    this.writeOps = 0,
+    this.cmdOps = 0,
+    this.reasoningOps = 0,
+    this.intermediateCount = 0,
+    this.finalCount = 0,
+    this.activeBgCount = 0,
+  });
+
+  final int readOps;
+  final int writeOps;
+  final int cmdOps;
+  final int reasoningOps;
+  final int intermediateCount;
+  final int finalCount;
+  final int activeBgCount;
+}
+
+/// Full operation detail record for inspecting a sub-legion's concrete
+/// combat actions (commands, reads, writes, diffs, reasoning, subagents).
+class BattleOpDetail {
+  const BattleOpDetail({
+    required this.id,
+    required this.kind,
+    required this.label,
+    required this.command,
+    required this.detail,
+    required this.status,
+    required this.active,
+    required this.failed,
+    required this.additions,
+    required this.deletions,
+    required this.changedFiles,
+    required this.order,
+    this.fromChildLabel,
+  });
+
+  final String id;
+  final TacticalOpKind kind;
+  final String label;
+  final String command;
+  final String detail;
+  final String status;
+  final bool active;
+  final bool failed;
+  final int additions;
+  final int deletions;
+  final List<String> changedFiles;
+  final int order;
+  final String? fromChildLabel;
+}
+
+/// Complete single-conversation Modern Warfare Tactical Battle Arena diorama.
+class BattleArenaSnapshot {
+  const BattleArenaSnapshot({
+    required this.army,
+    required this.bounds,
+    required this.hqPos,
+    required this.radarPos,
+    required this.helipadPos,
+    required this.ops,
+    required this.artifacts,
+    required this.links,
+    required this.summary,
+    this.allOps = const [],
+    this.allArtifacts = const [],
+    this.sourceCount = 1,
+    this.hasRealData = false,
+  });
+
+  final BattleArmy army;
+  final Rect bounds;
+  final Offset hqPos;
+  final Offset radarPos;
+  final Offset helipadPos;
+  final List<BattleOpSlot> ops;
+  final List<BattleArenaArtifact> artifacts;
+  final List<BattleArenaLink> links;
+  final BattleArtifactSummary summary;
+
+  /// Uncapped recent concrete combat operations for the Arena detail inspector.
+  final List<BattleOpDetail> allOps;
+
+  /// Complete deduplicated intermediate & final artifacts for the inspector.
+  final List<BattleArtifactNode> allArtifacts;
+
+  /// Number of snapshots contributing (1 primary + merged native Codex children).
+  final int sourceCount;
+
+  /// Whether at least one real snapshot with items populated this diorama.
+  final bool hasRealData;
+}
+
+/// Real-time battlefield event types synthesized from thread activity.
+enum BattleEventKind {
+  userOrder, // user prompt -> radio command pulse
+  reasoning, // thinking -> purple radar sweep
+  plan, // plan update -> tactical waypoint
+  toolStrike, // command/tool -> artillery tracer & blast
+  fileDiff, // file write/edit -> welding beam +add/-del
+  assistantReply, // assistant output -> intel transmission
+  promptAlert, // interactive prompt -> amber flare
+  turnStart, // battle horn / scramble
+  turnComplete, // mission accomplished chime
+  error, // red damage warning
+}
+
+/// Synthesized retro 8/16-bit modern-tactical SFX triggers.
 enum BattleSfxKind {
   tap,
   confirm,
@@ -154,20 +379,20 @@ enum BattleSfxKind {
   error,
 }
 
-/// Static decorative prop baked into the terrain cache.
+/// Static modern-warfare decorative prop baked into the terrain cache.
 enum DecoKind {
-  oakTree,
   pineTree,
-  autumnTree,
-  flower,
-  bush,
-  rock,
-  fence,
-  lighthouse,
-  windmill,
-  dock,
-  signpost,
-  pond,
+  scrub,
+  radarTower,
+  helipad,
+  sandbag,
+  watchtower,
+  ammoCrate,
+  fuelTank,
+  bunkerSmall,
+  crater,
+  dockPier,
+  barricade,
 }
 
 class BattleDeco {
@@ -188,7 +413,7 @@ class BattleDeco {
   final int seed;
 }
 
-/// Island landmass representing a Host (or a top-level AI/Harness/Status realm).
+/// Theater landmass representing a Host (or AI/Harness/Status realm).
 class BattleIsland {
   const BattleIsland({
     required this.id,
@@ -221,7 +446,7 @@ class BattleIsland {
   final String? subtitle;
 }
 
-/// Citadel / town representing a Project (or sub-category / group camp).
+/// Army Group HQ base (rectangular concrete bay) representing a Project.
 class BattleTown {
   const BattleTown({
     required this.id,
@@ -230,6 +455,7 @@ class BattleTown {
     required this.x,
     required this.y,
     required this.radius,
+    required this.bayRect,
     required this.accent,
     required this.pinned,
     required this.hasNote,
@@ -240,7 +466,7 @@ class BattleTown {
     this.hostId,
     this.projectId,
     this.subtitle,
-    this.biome = BiomeType.meadow,
+    this.biome = BiomeType.oliveBase,
   });
 
   final String id;
@@ -249,6 +475,7 @@ class BattleTown {
   final double x;
   final double y;
   final double radius;
+  final Rect bayRect;
   final Color accent;
   final bool pinned;
   final bool hasNote;
@@ -262,7 +489,7 @@ class BattleTown {
   final BiomeType biome;
 }
 
-/// Satellite squad orbiting a T3 commander camp (represents wrapped native thread).
+/// Satellite escort squad orbiting a T3 command vehicle (wrapped native thread).
 class BattleSatellite {
   const BattleSatellite({
     required this.threadId,
@@ -281,7 +508,7 @@ class BattleSatellite {
   final double orbitRadius;
 }
 
-/// Conversation mapped to a pixel Army Corps camped near its Town.
+/// Conversation mapped to a modern-warfare legion stationed inside its HQ bay.
 class BattleArmy {
   const BattleArmy({
     required this.key,
@@ -322,6 +549,8 @@ class BattleArmy {
     required this.forkParentKey,
     required this.satellites,
     required this.seed,
+    this.isReserve = false,
+    this.artifactSummary = const BattleArtifactSummary(),
   });
 
   final String key; // hostId::threadId
@@ -351,7 +580,7 @@ class BattleArmy {
   final int updatedAtMs;
   final int? activeSinceSec;
   final double recencyScore; // 0..1 (1 = just updated)
-  final int powerLevel; // 1..4 visual formation rank
+  final int powerLevel; // 1..4 visual rank
   final int cachedTurns;
   final int cachedTools;
   final int cachedReasonings;
@@ -362,6 +591,8 @@ class BattleArmy {
   final String? forkParentKey;
   final List<BattleSatellite> satellites;
   final int seed;
+  final bool isReserve;
+  final BattleArtifactSummary artifactSummary;
 
   bool get isFighting => stance == ArmyStance.fighting;
   bool get isActiveVisual =>
@@ -369,7 +600,7 @@ class BattleArmy {
   Offset get position => Offset(x, y);
 }
 
-/// Supply / bloodline trail linking a forked army back to its parent army.
+/// Supply / command line linking a forked army back to its parent HQ.
 class BattleSupplyLine {
   const BattleSupplyLine({
     required this.fromKey,
@@ -403,6 +634,7 @@ class BattleStats {
     required this.pinned,
     required this.satellites,
     required this.supplyLines,
+    this.deduplicatedCount = 0,
   });
 
   final int islands;
@@ -415,6 +647,7 @@ class BattleStats {
   final int pinned;
   final int satellites;
   final int supplyLines;
+  final int deduplicatedCount;
 }
 
 /// Active filter selection for spotlighting armies.
@@ -545,7 +778,8 @@ class SpatialArmyGrid {
   /// Find nearest army index within [radius] of ([wx], [wy]).
   int? hitTest(List<BattleArmy> armies, double wx, double wy, double radius) {
     final r2 = radius * radius;
-    final candidates = queryRect(Rect.fromCircle(center: Offset(wx, wy), radius: radius));
+    final candidates =
+        queryRect(Rect.fromCircle(center: Offset(wx, wy), radius: radius));
     int? bestIdx;
     var bestD2 = r2;
     for (final idx in candidates) {
@@ -562,7 +796,7 @@ class SpatialArmyGrid {
   }
 }
 
-/// Complete immutable compiled snapshot of the 2D battlefield world.
+/// Complete immutable compiled snapshot of the 2D modern-warfare battlefield.
 class BattleWorldSnapshot {
   BattleWorldSnapshot({
     required this.version,
@@ -576,6 +810,7 @@ class BattleWorldSnapshot {
     required this.allTags,
     required this.allHosts,
     required this.terrainSignature,
+    this.aliasToCanonicalKey = const {},
   })  : armyIndexByKey = {
           for (var i = 0; i < armies.length; i++) armies[i].key: i,
         },
@@ -593,13 +828,33 @@ class BattleWorldSnapshot {
   final List<({String id, String label, Color color, bool online})> allHosts;
   final int terrainSignature;
 
+  /// Maps deduplicated bound native thread keys (`hostId::codexId`) back to
+  /// their owning canonical T3 legion key (`hostId::t3:...`).
+  final Map<String, String> aliasToCanonicalKey;
+
   final Map<String, int> armyIndexByKey;
   final SpatialArmyGrid spatialGrid;
 
   BattleArmy? armyByKey(String? key) {
     if (key == null) return null;
-    final idx = armyIndexByKey[key];
-    return idx != null ? armies[idx] : null;
+    final direct = armyIndexByKey[key];
+    if (direct != null) return armies[direct];
+    final canonical = aliasToCanonicalKey[key];
+    if (canonical != null) {
+      final idx = armyIndexByKey[canonical];
+      if (idx != null) return armies[idx];
+    }
+    return null;
+  }
+
+  /// Return deduplicated native child thread keys folded into [canonicalKey].
+  List<String> boundChildKeysOf(String canonicalKey) {
+    final out = <String>[];
+    aliasToCanonicalKey.forEach((alias, owner) {
+      if (owner == canonicalKey) out.add(alias);
+    });
+    out.sort();
+    return out;
   }
 
   double get fitScaleHint {

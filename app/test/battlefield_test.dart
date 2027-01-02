@@ -1,6 +1,9 @@
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vibe_hub/battlefield/battlefield_arena_sheet.dart';
+import 'package:vibe_hub/battlefield/battlefield_artifacts.dart';
 import 'package:vibe_hub/battlefield/battlefield_audio.dart';
 import 'package:vibe_hub/battlefield/battlefield_camera.dart';
 import 'package:vibe_hub/battlefield/battlefield_mapper.dart';
@@ -14,6 +17,7 @@ import 'package:vibe_hub/services/codex_client.dart';
 
 BattlefieldInput _sampleInput({
   Map<String, ThreadMeta> meta = const {},
+  ThreadSnapshotData? Function(String hostId, String threadId)? snapshotOf,
 }) {
   final t1 = CodexThread(
     id: 't3:cmd-1',
@@ -114,20 +118,23 @@ BattlefieldInput _sampleInput({
     hostMeta: (_) => null,
     isHostAvailable: (h) => h == 'h1',
     isThreadUnread: (t) => t.id == 'fork-1',
-    getCachedSnapshot: (_, __) => null,
+    getCachedSnapshot: snapshotOf ?? (_, __) => null,
     favoriteKeys: const {'h1_t3:cmd-1'},
     draftKeys: const {'h1_fork-1'},
     noteKeys: const {},
     hostShortLabel: (h) => h == 'h1' ? '126' : '168',
-    hostColor: (h) => h == 'h1' ? const Color(0xFF34D399) : const Color(0xFFA78BFA),
+    hostColor: (h) =>
+        h == 'h1' ? const Color(0xFF34D399) : const Color(0xFFA78BFA),
     transportKindForHost: (h) => h == 'h1' ? 'direct' : 'offline',
   );
 }
 
 void main() {
-  test('mapper groups T3 wrapped native threads as satellites and links forks', () {
+  test('mapper deduplicates bound T3/Codex pairs and maps modern unit classes',
+      () {
     final input = _sampleInput(meta: {
-      'h1::t3:cmd-1': const ThreadMeta(tags: ['backend', 'urgent'], aiCategory: '研发/支付'),
+      'h1::t3:cmd-1':
+          const ThreadMeta(tags: ['backend', 'urgent'], aiCategory: '研发/支付'),
       'h1::fork-1': const ThreadMeta(tags: ['perf'], aiCategory: '研发/压测'),
     });
 
@@ -140,28 +147,271 @@ void main() {
 
     expect(snap.islands.length, 2);
     expect(snap.stats.onlineIslands, 1);
-    // native-1 and native-2 are absorbed as satellites under t3:cmd-1.
+    // native-1 and native-2 are strictly folded into t3:cmd-1.
     expect(snap.armies.length, 3);
     expect(snap.stats.satellites, 2);
+    expect(snap.stats.deduplicatedCount, 2);
     expect(snap.supplyLines.length, 1);
     expect(snap.allTags, ['backend', 'perf', 'urgent']);
 
     final cmd = snap.armyByKey('h1::t3:cmd-1');
     expect(cmd, isNotNull);
-    expect(cmd!.unitClass, UnitClass.strategist);
+    expect(cmd!.unitClass, UnitClass.commandVec);
     expect(cmd.stance, ArmyStance.fighting);
     expect(cmd.isFavorite, isTrue);
+
+    // Alias lookup resolves native Codex thread back to canonical T3 legion.
+    expect(snap.armyByKey('h1::native-1')?.key, 'h1::t3:cmd-1');
+    expect(snap.armyByKey('h1::native-2')?.key, 'h1::t3:cmd-1');
+    expect(
+      snap.boundChildKeysOf('h1::t3:cmd-1'),
+      ['h1::native-1', 'h1::native-2'],
+    );
 
     final fork = snap.armyByKey('h1::fork-1');
     expect(fork, isNotNull);
     expect(fork!.hasDraft, isTrue);
     expect(fork.unread, isTrue);
-    expect(fork.unitClass, UnitClass.airship);
+    expect(fork.unitClass, UnitClass.chopper);
 
-    // Spatial hit-test finds the commander directly.
     final hitIdx = snap.spatialGrid.hitTest(snap.armies, cmd.x, cmd.y, 12);
     expect(hitIdx, isNotNull);
     expect(snap.armies[hitIdx!].key, cmd.key);
+  });
+
+  test('archived T3 shell never hides a live native Codex thread', () {
+    const liveNative = CodexThread(
+      id: 'codex-live',
+      hostId: 'h1',
+      title: '活着的原生任务',
+      preview: '',
+      cwd: '/repos/app',
+      projectId: 'p1',
+      pinned: false,
+      status: 'active',
+      updatedAt: 1735800100,
+      createdAt: 1735800000,
+      provider: 'codex',
+    );
+    const archivedShell = CodexThread(
+      id: 't3:old-shell',
+      nativeThreadIds: ['codex-live'],
+      hostId: 'h1',
+      title: '已归档外壳',
+      preview: '',
+      cwd: '/repos/app',
+      projectId: 'p1',
+      pinned: false,
+      status: 'archived',
+      updatedAt: 1735800050,
+      createdAt: 1735790000,
+      provider: 't3',
+    );
+    final canon = BattlefieldMapper.canonicalizeThreads(
+      [liveNative, archivedShell],
+    );
+    expect(canon.absorbedNativeKeys, isNot(contains('h1::codex-live')));
+  });
+
+  test('spacious bay layout separates 330+ threads without coordinate overlap',
+      () {
+    final threads = <String, CodexThread>{};
+    for (var i = 0; i < 330; i++) {
+      threads['t-$i'] = CodexThread(
+        id: 't-$i',
+        hostId: 'h1',
+        title: '作战单元 $i',
+        preview: '',
+        cwd: '/repos/capable',
+        projectId: 'p1',
+        pinned: i < 5,
+        status: i == 0 ? 'active' : 'idle',
+        updatedAt: 1735800000 - i * 60,
+        createdAt: 1735700000,
+        provider: 'codex',
+      );
+    }
+    final input = BattlefieldInput(
+      hosts: [
+        CodexHost(
+          id: 'h1',
+          name: 'Host-168',
+          online: true,
+          projects: const [
+            CodexProject(id: 'p1', name: 'Capable', path: '/repos/capable'),
+          ],
+          threads: threads,
+        ),
+      ],
+      threadMeta: (_, __) => const ThreadMeta(),
+      projectMeta: (_, __) => const ProjectMeta(),
+      hostMeta: (_) => null,
+      isHostAvailable: (_) => true,
+      isThreadUnread: (_) => false,
+      getCachedSnapshot: (_, __) => null,
+      favoriteKeys: const {},
+      draftKeys: const {},
+      noteKeys: const {},
+      hostShortLabel: (_) => '168',
+      hostColor: (_) => const Color(0xFFA78BFA),
+      transportKindForHost: (_) => 'direct',
+    );
+
+    final world = BattlefieldMapper.build(
+      input,
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    expect(world.armies.length, 330);
+    // Ensure distinct positions across all 330 armies (frontline + reserve).
+    for (var i = 0; i < world.armies.length; i++) {
+      for (var j = i + 1; j < world.armies.length; j++) {
+        final d = (world.armies[i].position - world.armies[j].position).distance;
+        expect(d, greaterThanOrEqualTo(30.0),
+            reason: 'armies $i and $j overlapped ($d)');
+      }
+    }
+  });
+
+  test('artifacts classifier distinguishes READ/WRITE/CMD and intermediate/final',
+      () {
+    const readItem = ChatItem(
+      id: 'i-read',
+      kind: 'tool',
+      title: 'read_file',
+      text: '读取代码',
+      detail: r'$ read_file C:\repos\app\lib\main.dart',
+      status: 'completed',
+    );
+    const writeItem = ChatItem(
+      id: 'i-write',
+      kind: 'tool',
+      title: 'edit_file',
+      text: '修改核心文件',
+      status: 'completed',
+      changes: [
+        FileDiffEntry(
+          path: r'C:\repos\app\lib\battlefield_screen.dart',
+          name: 'battlefield_screen.dart',
+          additions: 42,
+          deletions: 8,
+          diff: '',
+        ),
+        FileDiffEntry(
+          path: r'C:\repos\app\test\scratch_tmp.dart',
+          name: 'scratch_tmp.dart',
+          additions: 5,
+          deletions: 0,
+          diff: '',
+        ),
+      ],
+    );
+    const cmdItem = ChatItem(
+      id: 'i-cmd',
+      kind: 'tool',
+      title: 'command_execution',
+      text: 'pwsh build',
+      detail: r'$ pwsh -File scripts/build_apk.ps1',
+      status: 'inProgress',
+    );
+
+    expect(BattlefieldArtifacts.classifyItem(readItem), TacticalOpKind.read);
+    expect(BattlefieldArtifacts.classifyItem(writeItem), TacticalOpKind.edit);
+    expect(BattlefieldArtifacts.classifyItem(cmdItem), TacticalOpKind.command);
+    expect(cmdItem.isRunning, isTrue);
+    expect(readItem.isRunning, isFalse);
+
+    expect(
+      BattlefieldArtifacts.classifyArtifactTier('app/release/vibe-hub.apk'),
+      ArtifactTier.finalProduct,
+    );
+    expect(
+      BattlefieldArtifacts.classifyArtifactTier('app/lib/main.dart'),
+      ArtifactTier.finalProduct,
+    );
+    expect(
+      BattlefieldArtifacts.classifyArtifactTier('app/test/foo_test.dart'),
+      ArtifactTier.intermediate,
+    );
+    expect(
+      BattlefieldArtifacts.classifyArtifactTier('scratch/debug.log'),
+      ArtifactTier.intermediate,
+    );
+
+    final primarySnap = ThreadSnapshotData(
+      threadId: 't3:cmd-1',
+      hostId: 'h1',
+      title: '主指挥',
+      cwd: '/repos/pay',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: const [readItem, writeItem, cmdItem],
+    );
+    final childSnap = ThreadSnapshotData(
+      threadId: 'native-1',
+      hostId: 'h1',
+      title: '原生子任务',
+      cwd: '/repos/pay',
+      projectId: 'p1',
+      status: 'idle',
+      more: false,
+      before: null,
+      items: const [
+        ChatItem(
+          id: 'child-op-1',
+          kind: 'reasoning',
+          text: '排查支付重试策略',
+          status: 'completed',
+        ),
+      ],
+    );
+
+    final world = BattlefieldMapper.build(
+      _sampleInput(snapshotOf: (h, t) => t == 't3:cmd-1' ? primarySnap : null),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = world.armyByKey('h1::t3:cmd-1')!;
+    final arena = BattlefieldArtifacts.buildArena(
+      army: army,
+      snapshot: primarySnap,
+      childSnapshots: [(label: '原生子任务', snapshot: childSnap)],
+    );
+
+    expect(arena.hasRealData, isTrue);
+    expect(arena.sourceCount, 2);
+    expect(arena.allOps.length, 4);
+    expect(arena.allOps.first.active, isTrue);
+    expect(arena.allOps.first.command, contains('build_apk.ps1'));
+    expect(
+      arena.allOps.any((o) => o.fromChildLabel == '原生子任务'),
+      isTrue,
+    );
+    expect(arena.summary.readOps, 1);
+    expect(arena.summary.writeOps, 1);
+    expect(arena.summary.cmdOps, 1);
+    expect(arena.summary.reasoningOps, 1);
+    expect(arena.summary.finalCount, greaterThanOrEqualTo(1));
+    expect(arena.summary.intermediateCount, greaterThanOrEqualTo(1));
+  });
+
+  test('ChatItem.isRunning detects inProgress, running, waiting, streaming', () {
+    for (final s in ['streaming', 'inProgress', 'running', 'waiting']) {
+      expect(
+        ChatItem(id: s, kind: 'tool', text: 'x', status: s).isRunning,
+        isTrue,
+        reason: 'status=$s should be running',
+      );
+    }
+    for (final s in ['completed', 'failed', 'idle', '']) {
+      expect(
+        ChatItem(id: s, kind: 'tool', text: 'x', status: s).isRunning,
+        isFalse,
+        reason: 'status=$s should not be running',
+      );
+    }
   });
 
   test('mapper is deterministic and supports all four layout modes', () {
@@ -205,7 +455,6 @@ void main() {
     expect(sim.hasLiveFx, isTrue);
     expect(sim.liveLogs.length, 1);
 
-    // Advance past particle life -> FX cools down cleanly.
     for (var i = 0; i < 40; i++) {
       sim.step(rawDt: 0.05, world: world, settings: settings);
     }
@@ -234,7 +483,8 @@ void main() {
     expect((back - pt).distance, lessThan(0.01));
   });
 
-  test('settings serialize/deserialize safely and audio generates valid WAV', () {
+  test('settings serialize/deserialize safely and audio generates audible WAV',
+      () {
     const s = BattlefieldSettings(
       sfxEnabled: false,
       sfxVolume: 0.72,
@@ -258,6 +508,13 @@ void main() {
       expect(wav.length, greaterThan(44));
       expect(String.fromCharCodes(wav.sublist(0, 4)), 'RIFF');
       expect(String.fromCharCodes(wav.sublist(8, 12)), 'WAVE');
+      final bd = ByteData.sublistView(wav, 44);
+      var maxAmp = 0;
+      for (var i = 0; i + 1 < bd.lengthInBytes; i += 2) {
+        final v = bd.getInt16(i, Endian.little).abs();
+        if (v > maxAmp) maxAmp = v;
+      }
+      expect(maxAmp, greaterThan(1000), reason: '$kind WAV should be audible');
     }
   });
 
@@ -272,11 +529,11 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 50));
 
-    expect(find.text('像素战场'), findsOneWidget);
-    expect(find.text('大陆 · 集团军'), findsOneWidget);
-    expect(find.text('AI 领地'), findsOneWidget);
+    expect(find.text('现代战场'), findsOneWidget);
+    expect(find.text('战区 · 集团军'), findsOneWidget);
+    expect(find.text('情报领地'), findsOneWidget);
 
-    await tester.tap(find.text('AI 领地'));
+    await tester.tap(find.text('情报领地'));
     await tester.pump(const Duration(milliseconds: 50));
 
     await tester.tap(find.byTooltip('战场设置'));
@@ -294,7 +551,7 @@ void main() {
     expect(find.text('渲染引擎：自研零依赖 Flutter 微引擎'), findsOneWidget);
   });
 
-  testWidgets('BattlefieldScreen focuses target sub-legion when opened from chat',
+  testWidgets('BattlefieldScreen opens Arena Diorama & detailed combat sheet',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final client = CodexClient();
@@ -322,6 +579,40 @@ void main() {
         ),
       },
     );
+    client.decodeSnapshot('h1', 't1', {
+      'thread': {
+        'id': 't1',
+        'hostId': 'h1',
+        'title': '战场视图调试',
+        'cwd': '/repos/capable',
+        'status': 'active',
+        'items': [
+          {
+            'id': 'cmd-live',
+            'kind': 'tool',
+            'title': 'command_execution',
+            'text': 'build apk',
+            'detail': r'$ pwsh -File scripts/build_apk.ps1',
+            'status': 'inProgress',
+          },
+          {
+            'id': 'edit-1',
+            'kind': 'tool',
+            'title': 'edit_file',
+            'text': 'update painter',
+            'status': 'completed',
+            'changes': [
+              {
+                'path': 'app/lib/battlefield/battlefield_painter.dart',
+                'name': 'battlefield_painter.dart',
+                'additions': 120,
+                'deletions': 24,
+              }
+            ],
+          },
+        ],
+      },
+    });
 
     await tester.pumpWidget(
       MaterialApp(
@@ -333,8 +624,56 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 50));
 
-    expect(find.textContaining('下级军团 · 战场视图调试'), findsOneWidget);
-    expect(find.textContaining('Capable集团军'), findsOneWidget);
-    expect(find.text('全局视野'), findsOneWidget);
+    expect(find.text('战术沙盘'), findsOneWidget);
+    expect(find.textContaining('单场激战 · 战场视图调试'), findsOneWidget);
+    expect(find.text('战况明细'), findsOneWidget);
+    expect(find.text('全局战区'), findsOneWidget);
+
+    await tester.tap(find.text('战况明细'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(find.textContaining('战况明细 · 战场视图调试'), findsOneWidget);
+    expect(find.textContaining('scripts/build_apk.ps1'), findsOneWidget);
+    expect(find.text('运行中'), findsOneWidget);
+
+    final finalTab = find.descendant(
+      of: find.byType(ChoiceChip),
+      matching: find.textContaining('最终产物'),
+    );
+    await tester.ensureVisible(finalTab);
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(finalTab);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(
+      find.text('app/lib/battlefield/battlefield_painter.dart'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('BattlefieldArenaSheetContent exposes onOpenChat callback',
+      (tester) async {
+    var opened = false;
+    final world = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final arena = BattlefieldArtifacts.buildArena(
+      army: world.armies.first,
+      snapshot: null,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BattlefieldArenaSheetContent(
+            arena: arena,
+            onOpenChat: () => opened = true,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('进入对话'));
+    expect(opened, isTrue);
   });
 }
