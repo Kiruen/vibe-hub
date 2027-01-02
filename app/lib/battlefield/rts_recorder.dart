@@ -72,17 +72,18 @@ class RtsBlackboxEntry {
   }
 }
 
-/// Persistent, bounded, ultra-lightweight **Background Battle Blackbox Recorder**.
+/// Persistent, **unbounded full-archive** **Background Battle Blackbox Recorder**.
 ///
-/// Runs globally from app startup (default **ON**), capturing thread events,
-/// battle state transitions, errors, and Red Alert API/AI commands into a
-/// rolling JSONL log file even when the user is **NOT** inside
-/// `BattlefieldScreen`.
+/// Runs globally from app startup (default **ON**), capturing every thread
+/// event, command, diff summary, error, and Red Alert API/AI directive into
+/// daily append-only JSONL archive files (`blackbox_YYYY-MM-DD.jsonl`) with
+/// **zero size or line limits** while keeping only a compact in-memory ring
+/// for zero-bloat UI inspection.
 class RtsBlackboxRecorder extends ChangeNotifier {
   RtsBlackboxRecorder({
-    this.maxMemoryEntries = 300,
-    this.maxDiskLines = 3000,
-    this.maxDiskBytes = 1024 * 1024, // 1 MB hard cap
+    this.maxMemoryEntries = 400,
+    this.maxDiskLines,
+    this.maxDiskBytes,
     this.flushBatchSize = 20,
     this.flushDelay = const Duration(milliseconds: 1200),
   });
@@ -91,8 +92,10 @@ class RtsBlackboxRecorder extends ChangeNotifier {
   static final RtsBlackboxRecorder instance = RtsBlackboxRecorder();
 
   final int maxMemoryEntries;
-  final int maxDiskLines;
-  final int maxDiskBytes;
+
+  /// Optional legacy caps. `null` (the default) means **unlimited archival**.
+  final int? maxDiskLines;
+  final int? maxDiskBytes;
   final int flushBatchSize;
   final Duration flushDelay;
 
@@ -103,6 +106,9 @@ class RtsBlackboxRecorder extends ChangeNotifier {
   bool _initialized = false;
   int _seq = 1;
   int _diskBytesCache = 0;
+  int _archiveFileCount = 0;
+  int _totalRecordedCount = 0;
+  Directory? _logDir;
   File? _logFile;
   Timer? _flushTimer;
   Future<void>? _flushInFlight;
@@ -113,8 +119,26 @@ class RtsBlackboxRecorder extends ChangeNotifier {
   bool get initialized => _initialized;
   bool get isAttached => _attachedClient != null;
   int get entryCount => _ring.length;
+  int get totalRecordedCount => _totalRecordedCount;
+  int get archiveFileCount => _archiveFileCount;
   int get diskBytes => _diskBytesCache;
+  bool get isUnlimitedArchive => maxDiskBytes == null && maxDiskLines == null;
   String get logFilePath => _logFile?.path ?? '';
+
+  static String _dayStamp(DateTime dt) {
+    final y = dt.year.toString().padLeft(4, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
+  }
+
+  File? _resolveTodayFile() {
+    final dir = _logDir;
+    if (dir == null) return _logFile;
+    final target = File('${dir.path}/blackbox_${_dayStamp(DateTime.now())}.jsonl');
+    _logFile = target;
+    return target;
+  }
 
   /// Initializes storage & loads persisted toggle state (default `true`).
   /// Safe to call repeatedly.
@@ -135,9 +159,9 @@ class RtsBlackboxRecorder extends ChangeNotifier {
         if (!await dir.exists()) {
           await dir.create(recursive: true);
         }
-        final file = File('${dir.path}/blackbox.jsonl');
-        _logFile = file;
-        await _loadTailFromDisk(file);
+        _logDir = dir;
+        _resolveTodayFile();
+        await _scanArchiveAndLoadTail(dir);
       } catch (e) {
         debugPrint('RtsBlackboxRecorder init warning: $e');
       }
@@ -147,21 +171,41 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     record(
       source: 'sys',
       verb: 'recorder_ready',
-      summary: _enabled ? '后台战斗黑匣子已就绪（默认开启）' : '后台战斗黑匣子已就绪（当前已暂停）',
+      summary: _enabled
+          ? '后台战斗黑匣子已就绪（完整存档 · 无上限）'
+          : '后台战斗黑匣子已就绪（当前已暂停）',
       bypassEnabled: true,
     );
     notifyListeners();
   }
 
-  Future<void> _loadTailFromDisk(File file) async {
-    if (!await file.exists()) {
-      _diskBytesCache = 0;
-      return;
+  Future<List<File>> _listArchiveFiles(Directory dir) async {
+    final files = <File>[];
+    if (!await dir.exists()) return files;
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is File && entity.path.endsWith('.jsonl')) {
+        files.add(entity);
+      }
     }
+    files.sort((a, b) => a.path.compareTo(b.path));
+    return files;
+  }
+
+  Future<void> _scanArchiveAndLoadTail(Directory dir) async {
     try {
-      final len = await file.length();
-      _diskBytesCache = len;
-      final content = await file.readAsString();
+      final files = await _listArchiveFiles(dir);
+      _archiveFileCount = files.length;
+      var totalBytes = 0;
+      for (final f in files) {
+        totalBytes += await f.length();
+      }
+      _diskBytesCache = totalBytes;
+      if (files.isEmpty) return;
+
+      // Only load the tail of the most recent archive segment into RAM so
+      // startup stays instantaneous even after months of unbounded archival!
+      final latest = files.last;
+      final content = await _readTailString(latest, maxBytes: 256 * 1024);
       final lines = const LineSplitter().convert(content);
       final start = lines.length > maxMemoryEntries
           ? lines.length - maxMemoryEntries
@@ -180,7 +224,23 @@ class RtsBlackboxRecorder extends ChangeNotifier {
         } catch (_) {}
       }
       _seq = maxSeq + 1;
+      _totalRecordedCount = maxSeq;
     } catch (_) {}
+  }
+
+  Future<String> _readTailString(File file, {required int maxBytes}) async {
+    final len = await file.length();
+    if (len <= maxBytes) return file.readAsString();
+    final raf = await file.open();
+    try {
+      await raf.setPosition(len - maxBytes);
+      final bytes = await raf.read(maxBytes);
+      final text = utf8.decode(bytes, allowMalformed: true);
+      final firstNl = text.indexOf('\n');
+      return firstNl >= 0 ? text.substring(firstNl + 1) : text;
+    } finally {
+      await raf.close();
+    }
   }
 
   /// Attaches globally to [CodexClient] so events are recorded even when
@@ -224,29 +284,39 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     if (item is Map) {
       final itemKind = item['kind']?.toString() ?? 'item';
       final itemStatus = item['status']?.toString() ?? '';
-      final rawTitle = (item['title'] ?? item['command'] ?? item['name'] ?? '')
+      final fullTitle = (item['title'] ?? item['command'] ?? item['name'] ?? '')
           .toString()
           .replaceAll(RegExp(r'\s+'), ' ')
           .trim();
-      final shortTitle = rawTitle.length > 72
-          ? '${rawTitle.substring(0, 72)}…'
-          : rawTitle;
-      summary = shortTitle.isEmpty
+      final detailText = item['detail']?.toString().trim() ?? '';
+      summary = fullTitle.isEmpty
           ? '$rawKind · $itemKind${itemStatus.isNotEmpty ? " ($itemStatus)" : ""}'
-          : '$rawKind · $itemKind · $shortTitle';
+          : '$rawKind · $itemKind · $fullTitle';
       ok = itemStatus != 'failed' && itemStatus != 'error';
       payload = {
         'itemKind': itemKind,
         if (itemStatus.isNotEmpty) 'status': itemStatus,
+        if (detailText.isNotEmpty) 'detail': detailText,
+        if (item['changes'] is List && (item['changes'] as List).isNotEmpty)
+          'changes': (item['changes'] as List)
+              .whereType<Map>()
+              .map((c) => {
+                    'path': c['path']?.toString() ?? '',
+                    if (c['additions'] != null) 'add': c['additions'],
+                    if (c['deletions'] != null) 'del': c['deletions'],
+                  })
+              .toList(),
       };
     } else {
       final errText = ev['error']?.toString() ?? ev['message']?.toString() ?? '';
       if (rawKind.contains('error')) {
         ok = false;
-        final shortErr = errText.length > 80 ? '${errText.substring(0, 80)}…' : errText;
-        summary = shortErr.isEmpty ? rawKind : '$rawKind: $shortErr';
+        summary = errText.isEmpty ? rawKind : '$rawKind: $errText';
       } else {
         summary = rawKind;
+      }
+      if (ev.isNotEmpty) {
+        payload = Map<String, dynamic>.from(ev);
       }
     }
 
@@ -323,11 +393,12 @@ class RtsBlackboxRecorder extends ChangeNotifier {
       entityId: entityId,
       payload: payload,
     );
+    _totalRecordedCount++;
     _ring.addFirst(entry);
     while (_ring.length > maxMemoryEntries) {
       _ring.removeLast();
     }
-    if (_logFile != null) {
+    if (_logDir != null || _logFile != null) {
       _dirty.add(entry);
       if (_dirty.length >= flushBatchSize) {
         unawaited(flushNow());
@@ -347,14 +418,14 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     return _ring.take(limit).toList();
   }
 
-  /// Forces any queued entries to be flushed to disk and trimmed if over cap.
+  /// Forces any queued entries to be appended to the active archive file.
   Future<void> flushNow() async {
     _flushTimer?.cancel();
     _flushTimer = null;
     if (_flushInFlight != null) {
       await _flushInFlight;
     }
-    final file = _logFile;
+    final file = _resolveTodayFile();
     if (file == null || _dirty.isEmpty) return;
 
     final batch = List<RtsBlackboxEntry>.of(_dirty);
@@ -371,14 +442,20 @@ class RtsBlackboxRecorder extends ChangeNotifier {
 
   Future<void> _writeAndTrim(File file, List<RtsBlackboxEntry> batch) async {
     try {
+      final existed = await file.exists();
+      final prevLen = existed ? await file.length() : 0;
       final buf = StringBuffer();
       for (final e in batch) {
         buf.writeln(jsonEncode(e.toJson()));
       }
       await file.writeAsString(buf.toString(), mode: FileMode.append, flush: true);
-      final len = await file.length();
-      _diskBytesCache = len;
-      if (len > maxDiskBytes) {
+      final newLen = await file.length();
+      _diskBytesCache += (newLen - prevLen);
+      if (!existed) {
+        _archiveFileCount++;
+      }
+      // Only trim if caller explicitly opted into legacy caps; default is UNLIMITED archive.
+      if (maxDiskBytes != null && newLen > maxDiskBytes!) {
         await _trimFile(file);
       }
     } catch (e) {
@@ -387,24 +464,35 @@ class RtsBlackboxRecorder extends ChangeNotifier {
   }
 
   Future<void> _trimFile(File file) async {
+    final capLines = maxDiskLines;
+    if (capLines == null) return;
     try {
+      final before = await file.length();
       final lines = const LineSplitter().convert(await file.readAsString());
-      final keepLines = (maxDiskLines * 0.6).round().clamp(100, maxDiskLines);
+      final keepLines = (capLines * 0.6).round().clamp(100, capLines);
       if (lines.length <= keepLines) return;
       final trimmed = lines.sublist(lines.length - keepLines);
       final out = '${trimmed.join('\n')}\n';
       await file.writeAsString(out, flush: true);
-      _diskBytesCache = await file.length();
+      final after = await file.length();
+      _diskBytesCache = (_diskBytesCache - before + after).clamp(0, 1 << 62);
     } catch (_) {}
   }
 
-  /// Exports the full rolling JSONL log text (flushes pending writes first).
+  /// Exports the complete multi-volume archived JSONL log chronologically.
   Future<String> exportJsonl() async {
     await flushNow();
-    final file = _logFile;
-    if (file != null && await file.exists()) {
+    final dir = _logDir;
+    if (dir != null) {
       try {
-        return await file.readAsString();
+        final files = await _listArchiveFiles(dir);
+        if (files.isNotEmpty) {
+          final buf = StringBuffer();
+          for (final f in files) {
+            buf.write(await f.readAsString());
+          }
+          return buf.toString();
+        }
       } catch (_) {}
     }
     final buf = StringBuffer();
@@ -414,19 +502,24 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     return buf.toString();
   }
 
-  /// Clears both memory ring buffer and rolling disk file.
+  /// Clears memory ring buffer and ALL archived JSONL files on disk.
   Future<void> clear() async {
     _flushTimer?.cancel();
     _flushTimer = null;
     _dirty.clear();
     _ring.clear();
-    final file = _logFile;
-    if (file != null && await file.exists()) {
+    _totalRecordedCount = 0;
+    final dir = _logDir;
+    if (dir != null && await dir.exists()) {
       try {
-        await file.writeAsString('', flush: true);
+        final files = await _listArchiveFiles(dir);
+        for (final f in files) {
+          await f.delete();
+        }
       } catch (_) {}
     }
     _diskBytesCache = 0;
+    _archiveFileCount = 0;
     notifyListeners();
   }
 

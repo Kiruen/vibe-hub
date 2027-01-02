@@ -2162,12 +2162,18 @@ class RtsBuilder {
       failedCount: failedCount,
     );
 
-    // Pre-deploy any already-cached conversation snapshots inline!
+    // Pre-deploy any already-cached conversation snapshots inline (compact for speed)!
     if (loadedSnapshots != null) {
       for (final army in snapshot.armies) {
         final snap = loadedSnapshots[army.key];
         if (snap != null && snap.items.isNotEmpty) {
-          deployConversationOps(world, army, snap);
+          deployConversationOps(
+            world,
+            army,
+            snap,
+            compactHistorical: true,
+            updateFocus: false,
+          );
         }
       }
     }
@@ -2223,15 +2229,17 @@ class RtsBuilder {
     ThreadSnapshotData snapshot, {
     List<({String label, ThreadSnapshotData snapshot})> childSnapshots =
         const [],
+    bool compactHistorical = false,
+    bool updateFocus = true,
   }) {
     final prefix = 'inl:${army.key}:';
-    // Remove previous inline deployment for this exact conversation (strict 1:1!)
+    // Remove previous inline deployment for this exact conversation (strict 1:1, batched!)
     final staleIds = world.allEntities
         .where((e) => e.id.startsWith(prefix))
         .map((e) => e.id)
         .toList();
     for (final id in staleIds) {
-      world.removeEntity(id);
+      world.removeEntity(id, rebuild: false);
     }
 
     final skirmish = buildSkirmish(
@@ -2240,22 +2248,51 @@ class RtsBuilder {
       childSnapshots: childSnapshots,
     );
 
-    // Find anchor beside the conversation's project HQ or its own unit
+    // Anchor around the conversation's OWN unit position so multiple expanded
+    // conversations spread naturally into distinct local battlefields instead of
+    // piling onto the same HQ offset!
     final hq = world.entityById('hq:${army.townId}');
     final selfUnit = world.entityById('army:${army.key}');
-    final anchorX = (hq != null ? hq.x + 340.0 : (selfUnit?.x ?? world.bounds.center.dx) + 120.0);
-    final anchorY = (hq != null ? hq.y - 160.0 : (selfUnit?.y ?? world.bounds.center.dy) - 80.0);
+    final baseX = selfUnit?.x ?? (hq != null ? hq.x + 280.0 : world.bounds.center.dx);
+    final baseY = selfUnit?.y ?? (hq != null ? hq.y - 120.0 : world.bounds.center.dy);
+    final spreadAngle = ((army.seed % 360) * math.pi) / 180.0;
+    final anchorX = baseX + math.cos(spreadAngle) * (compactHistorical ? 54.0 : 96.0);
+    final anchorY = baseY + math.sin(spreadAngle) * (compactHistorical ? 42.0 : 72.0);
+    final localScale = compactHistorical ? 0.42 : 0.72;
 
     // Translate skirmish's op units & resource nodes neatly into the inline zone
     const srcOriginX = 680.0;
     const srcOriginY = 440.0;
+
+    // Keep background/historical expansions snappy by capping low-priority nodes
+    // while ALWAYS keeping full detail when focused (`compactHistorical == false`).
+    final resPool = compactHistorical && skirmish.resources.length > 6
+        ? (List<RtsEntity>.of(skirmish.resources)
+          ..sort((a, b) {
+            final sa = (a.isFailed ? 100 : 0) + (a.isFinal ? 60 : 0) + (a.isLiveActive ? 40 : 0) + a.stackCount * 5;
+            final sb = (b.isFailed ? 100 : 0) + (b.isFinal ? 60 : 0) + (b.isLiveActive ? 40 : 0) + b.stackCount * 5;
+            return sb.compareTo(sa);
+          }))
+            .take(6)
+            .toList()
+        : skirmish.resources;
+    final unitPool = compactHistorical && skirmish.units.length > 8
+        ? (List<RtsEntity>.of(skirmish.units)
+          ..sort((a, b) {
+            final sa = (a.isLiveActive ? 100 : 0) + (a.isFailed ? 80 : 0) + a.stackCount * 10 + a.stats.rank * 8;
+            final sb = (b.isLiveActive ? 100 : 0) + (b.isFailed ? 80 : 0) + b.stackCount * 10 + b.stats.rank * 8;
+            return sb.compareTo(sa);
+          }))
+            .take(8)
+            .toList()
+        : skirmish.units;
 
     // Maps local skirmish resource IDs -> actual unified-world entity ID
     // (either a per-conversation inline node OR a global shared file nexus!).
     final resolvedResId = <String, String>{};
     var sharedMerged = 0;
 
-    for (final r in skirmish.resources) {
+    for (final r in resPool) {
       final globalKey = globalSharedFileKey(r);
       if (globalKey != null) {
         final existing = world.entityById(globalKey);
@@ -2269,179 +2306,196 @@ class RtsBuilder {
           final mergedDetail = alreadyMentioned
               ? existing.detail
               : '${existing.detail}\n• ${army.title} (${army.key})';
-          world.addEntity(RtsEntity(
-            id: existing.id,
-            canonicalKey: globalKey,
-            category: existing.category,
-            faction: existing.faction,
-            resourceKind: (r.isFinal || existing.isFinal)
-                ? RtsResourceKind.gemFinal
-                : existing.resourceKind,
-            label: existing.label,
-            subtitle: contested
-                ? '全局共享文件 · $nextCount 对话并发修改'
-                : '全局共享文件 · $nextCount 个对话关联',
-            detail: mergedDetail,
-            x: existing.x,
-            y: existing.y,
-            radius: (existing.radius + 1.5).clamp(24.0, 34.0),
-            teamColor: contested
-                ? const Color(0xFFF59E0B)
-                : (r.isFinal ? const Color(0xFF34D399) : existing.teamColor),
-            stats: RtsStats(
-              hp: math.max(existing.stats.hp, r.stats.hp),
-              maxHp: math.max(existing.stats.maxHp, r.stats.maxHp),
-              armor: existing.stats.armor,
-              cargo: existing.stats.cargo + r.stats.cargo,
-              maxCargo: existing.stats.maxCargo + r.stats.maxCargo,
-              additions: existing.stats.additions + r.stats.additions,
-              deletions: existing.stats.deletions + r.stats.deletions,
-              rank: (nextCount - 1).clamp(0, 3),
+          world.addEntity(
+            RtsEntity(
+              id: existing.id,
+              canonicalKey: globalKey,
+              category: existing.category,
+              faction: existing.faction,
+              resourceKind: (r.isFinal || existing.isFinal)
+                  ? RtsResourceKind.gemFinal
+                  : existing.resourceKind,
+              label: existing.label,
+              subtitle: contested
+                  ? '全局共享文件 · $nextCount 对话并发修改'
+                  : '全局共享文件 · $nextCount 个对话关联',
+              detail: mergedDetail,
+              x: existing.x,
+              y: existing.y,
+              radius: (existing.radius + 1.5).clamp(24.0, 34.0),
+              teamColor: contested
+                  ? const Color(0xFFF59E0B)
+                  : (r.isFinal ? const Color(0xFF34D399) : existing.teamColor),
+              stats: RtsStats(
+                hp: math.max(existing.stats.hp, r.stats.hp),
+                maxHp: math.max(existing.stats.maxHp, r.stats.maxHp),
+                armor: existing.stats.armor,
+                cargo: existing.stats.cargo + r.stats.cargo,
+                maxCargo: existing.stats.maxCargo + r.stats.maxCargo,
+                additions: existing.stats.additions + r.stats.additions,
+                deletions: existing.stats.deletions + r.stats.deletions,
+                rank: (nextCount - 1).clamp(0, 3),
+              ),
+              isLiveActive: nextActive,
+              isCompleted: existing.isCompleted && r.isCompleted,
+              isFailed: existing.isFailed || r.isFailed,
+              isFinal: existing.isFinal || r.isFinal,
+              stackCount: nextCount,
+              spawnOrder: math.min(existing.spawnOrder, r.spawnOrder),
+              showLabel: true,
+              labelPriority: contested ? 99 : 92,
+              armyRef: existing.armyRef ?? army,
+              seed: existing.seed,
             ),
-            isLiveActive: nextActive,
-            isCompleted: existing.isCompleted && r.isCompleted,
-            isFailed: existing.isFailed || r.isFailed,
-            isFinal: existing.isFinal || r.isFinal,
-            stackCount: nextCount,
-            spawnOrder: math.min(existing.spawnOrder, r.spawnOrder),
-            showLabel: true,
-            labelPriority: contested ? 99 : 92,
-            armyRef: existing.armyRef ?? army,
-            seed: existing.seed,
-          ));
+            rebuild: false,
+          );
           continue;
         }
         // First conversation referencing this file -> create the SINGLE global node!
-        final nx = (anchorX + (r.x - srcOriginX) * 0.72)
+        final nx = (anchorX + (r.x - srcOriginX) * localScale)
             .clamp(world.bounds.left + 48, world.bounds.right - 48);
-        final ny = (anchorY + (r.y - srcOriginY) * 0.72)
+        final ny = (anchorY + (r.y - srcOriginY) * localScale)
             .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
         resolvedResId[r.id] = globalKey;
-        world.addEntity(RtsEntity(
-          id: globalKey,
-          canonicalKey: globalKey,
+        world.addEntity(
+          RtsEntity(
+            id: globalKey,
+            canonicalKey: globalKey,
+            category: r.category,
+            faction: RtsFaction.neutral,
+            resourceKind: r.resourceKind,
+            label: r.label,
+            subtitle: '全局唯一文件 · 1 个对话关联',
+            detail: '跨对话全局共享文件节点：\n• ${army.title} (${army.key})',
+            x: nx,
+            y: ny,
+            radius: r.radius,
+            teamColor: r.teamColor,
+            stats: r.stats,
+            isLiveActive: r.isLiveActive,
+            isCompleted: r.isCompleted,
+            isFailed: r.isFailed,
+            isFinal: r.isFinal,
+            stackCount: 1,
+            spawnOrder: r.spawnOrder,
+            showLabel: !compactHistorical || r.isFinal || r.isFailed,
+            labelPriority: 90,
+            armyRef: army,
+            seed: r.seed,
+          ),
+          rebuild: false,
+        );
+        continue;
+      }
+
+      final nx = (anchorX + (r.x - srcOriginX) * localScale)
+          .clamp(world.bounds.left + 48, world.bounds.right - 48);
+      final ny = (anchorY + (r.y - srcOriginY) * localScale)
+          .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
+      final localId = '$prefix${r.id}';
+      resolvedResId[r.id] = localId;
+      world.addEntity(
+        RtsEntity(
+          id: localId,
+          canonicalKey: localId,
           category: r.category,
-          faction: RtsFaction.neutral,
+          faction: r.faction,
           resourceKind: r.resourceKind,
           label: r.label,
-          subtitle: '全局唯一文件 · 1 个对话关联',
-          detail: '跨对话全局共享文件节点：\n• ${army.title} (${army.key})',
+          subtitle: '${army.title} · ${r.subtitle}',
+          detail: r.detail,
           x: nx,
           y: ny,
-          radius: r.radius,
+          radius: compactHistorical ? r.radius * 0.88 : r.radius,
           teamColor: r.teamColor,
           stats: r.stats,
           isLiveActive: r.isLiveActive,
           isCompleted: r.isCompleted,
           isFailed: r.isFailed,
           isFinal: r.isFinal,
-          stackCount: 1,
+          stackCount: r.stackCount,
           spawnOrder: r.spawnOrder,
-          showLabel: true,
-          labelPriority: 90,
+          showLabel: !compactHistorical && r.showLabel,
+          labelPriority: compactHistorical ? 60 : r.labelPriority,
           armyRef: army,
           seed: r.seed,
-        ));
-        continue;
-      }
-
-      final nx = (anchorX + (r.x - srcOriginX) * 0.72)
-          .clamp(world.bounds.left + 48, world.bounds.right - 48);
-      final ny = (anchorY + (r.y - srcOriginY) * 0.72)
-          .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
-      final localId = '$prefix${r.id}';
-      resolvedResId[r.id] = localId;
-      world.addEntity(RtsEntity(
-        id: localId,
-        canonicalKey: localId,
-        category: r.category,
-        faction: r.faction,
-        resourceKind: r.resourceKind,
-        label: r.label,
-        subtitle: '${army.title} · ${r.subtitle}',
-        detail: r.detail,
-        x: nx,
-        y: ny,
-        radius: r.radius,
-        teamColor: r.teamColor,
-        stats: r.stats,
-        isLiveActive: r.isLiveActive,
-        isCompleted: r.isCompleted,
-        isFailed: r.isFailed,
-        isFinal: r.isFinal,
-        stackCount: r.stackCount,
-        spawnOrder: r.spawnOrder,
-        showLabel: r.showLabel,
-        labelPriority: r.labelPriority,
-        armyRef: army,
-        seed: r.seed,
-      ));
+        ),
+        rebuild: false,
+      );
     }
 
-    for (final u in skirmish.units) {
-      final nx = (anchorX + (u.x - srcOriginX) * 0.72)
+    for (final u in unitPool) {
+      final nx = (anchorX + (u.x - srcOriginX) * localScale)
           .clamp(world.bounds.left + 48, world.bounds.right - 48);
-      final ny = (anchorY + (u.y - srcOriginY) * 0.72)
+      final ny = (anchorY + (u.y - srcOriginY) * localScale)
           .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
       final mappedTarget = u.targetEntityId != null
           ? (resolvedResId[u.targetEntityId!] ?? '$prefix${u.targetEntityId}')
           : null;
-      world.addEntity(RtsEntity(
-        id: '$prefix${u.id}',
-        canonicalKey: '$prefix${u.canonicalKey}',
-        category: u.category,
-        faction: u.faction,
-        unitKind: u.unitKind,
-        label: u.label,
-        subtitle: '${army.title} · ${u.subtitle}',
-        detail: u.detail,
-        x: nx,
-        y: ny,
-        radius: u.radius,
-        teamColor: u.teamColor,
-        stats: u.stats,
-        heading: u.heading,
-        turretAngle: u.turretAngle,
-        order: u.order,
-        defaultOrder: u.defaultOrder,
-        homeEntityId: hq?.id ?? selfUnit?.id,
-        targetEntityId: mappedTarget,
-        patrolCenterX: nx,
-        patrolCenterY: ny,
-        patrolRadius: 56,
-        isLiveActive: u.isLiveActive,
-        isCompleted: u.isCompleted,
-        isFailed: u.isFailed,
-        stackCount: u.stackCount,
-        spawnOrder: u.spawnOrder,
-        showLabel: u.showLabel,
-        labelPriority: u.labelPriority,
-        armyRef: army,
-        squadSize: u.squadSize,
-        seed: u.seed,
-      ));
+      world.addEntity(
+        RtsEntity(
+          id: '$prefix${u.id}',
+          canonicalKey: '$prefix${u.canonicalKey}',
+          category: u.category,
+          faction: u.faction,
+          unitKind: u.unitKind,
+          label: u.label,
+          subtitle: '${army.title} · ${u.subtitle}',
+          detail: u.detail,
+          x: nx,
+          y: ny,
+          radius: compactHistorical ? u.radius * 0.88 : u.radius,
+          teamColor: u.teamColor,
+          stats: u.stats,
+          heading: u.heading,
+          turretAngle: u.turretAngle,
+          order: u.order,
+          defaultOrder: u.defaultOrder,
+          homeEntityId: hq?.id ?? selfUnit?.id,
+          targetEntityId: mappedTarget,
+          patrolCenterX: nx,
+          patrolCenterY: ny,
+          patrolRadius: compactHistorical ? 34 : 56,
+          isLiveActive: u.isLiveActive,
+          isCompleted: u.isCompleted,
+          isFailed: u.isFailed,
+          stackCount: u.stackCount,
+          spawnOrder: u.spawnOrder,
+          showLabel: !compactHistorical && u.showLabel,
+          labelPriority: compactHistorical ? 55 : u.labelPriority,
+          armyRef: army,
+          squadSize: u.squadSize,
+          deployProgress: compactHistorical ? 0.55 : 0.2,
+          seed: u.seed,
+        ),
+        rebuild: false,
+      );
     }
 
-    world.replayTimeline = [
-      for (final ev in skirmish.replayTimeline)
-        RtsReplayEvent(
-          step: ev.step,
-          entityId: resolvedResId[ev.entityId] ?? '$prefix${ev.entityId}',
-          label: ev.label,
-          kindLabel: ev.kindLabel,
-          accent: ev.accent,
-          isBuild: ev.isBuild,
-          failed: ev.failed,
-        ),
-    ];
-    world.arenaSnapshot = skirmish.arenaSnapshot;
-    world.focusArmy = army;
-    world.mergedOpCount = skirmish.mergedOpCount + sharedMerged;
+    if (updateFocus) {
+      world.replayTimeline = [
+        for (final ev in skirmish.replayTimeline)
+          RtsReplayEvent(
+            step: ev.step,
+            entityId: resolvedResId[ev.entityId] ?? '$prefix${ev.entityId}',
+            label: ev.label,
+            kindLabel: ev.kindLabel,
+            accent: ev.accent,
+            isBuild: ev.isBuild,
+            failed: ev.failed,
+          ),
+      ];
+      world.arenaSnapshot = skirmish.arenaSnapshot;
+      world.focusArmy = army;
+      world.mergedOpCount = skirmish.mergedOpCount + sharedMerged;
+    } else {
+      world.mergedOpCount += sharedMerged;
+    }
     world.rebuildSpatial();
 
     return Offset(
-      (anchorX + 120).clamp(world.bounds.left + 80, world.bounds.right - 80),
-      (anchorY + 80).clamp(world.bounds.top + 80, world.bounds.bottom - 80),
+      anchorX.clamp(world.bounds.left + 80, world.bounds.right - 80),
+      anchorY.clamp(world.bounds.top + 80, world.bounds.bottom - 80),
     );
   }
 }

@@ -365,6 +365,10 @@ class RtsPainter extends CustomPainter {
   void _drawBuilding(Canvas canvas, RtsEntity b, {required bool selected}) {
     canvas.save();
     canvas.translate(b.x, b.y);
+    final lifeScale = b.isDying
+        ? (b.deathTimer / 0.55).clamp(0.25, 1.0)
+        : (0.45 + 0.55 * b.deployProgress.clamp(0.0, 1.0));
+    if (lifeScale < 0.999) canvas.scale(lifeScale, lifeScale);
     final flash = b.hitFlash > 0.02;
     final team = flash ? Colors.white : b.teamColor;
     final r = b.radius;
@@ -603,13 +607,47 @@ class RtsPainter extends CustomPainter {
       _drawSelectionBrackets(canvas, r * 1.15, const Color(0xFF4ADE80));
     }
 
-    // Building HP bar & rank chevrons
+    // Enemy hazard ring or critical low-HP warning outline
+    if (b.isEnemy) {
+      final ep = 0.45 + 0.45 * math.sin(sim.worldTime * 5.2 + b.seed);
+      canvas.drawCircle(
+        Offset.zero,
+        r * 1.12,
+        Paint()
+          ..color = const Color(0xFFF43F5E).withValues(alpha: ep * 0.65)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.0,
+      );
+    } else if (b.lifecycle == RtsEntityLifecycle.critical) {
+      final cp = 0.35 + 0.55 * math.sin(sim.worldTime * 7.5 + b.seed);
+      canvas.drawCircle(
+        Offset.zero,
+        r * 1.08,
+        Paint()
+          ..color = const Color(0xFFEF4444).withValues(alpha: cp)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.8,
+      );
+    }
+
+    // Building shield & HP bar
+    if (b.stats.maxShield > 0 && b.stats.shield > 0) {
+      _drawHealthBar(
+        canvas,
+        yOffset: -r - 11,
+        width: math.max(32, r * 1.25),
+        ratio: b.stats.shieldRatio,
+        fillColor: const Color(0xFF38BDF8),
+        height: 2.4,
+        alwaysShow: true,
+      );
+    }
     _drawHealthBar(
       canvas,
       yOffset: -r - 7,
       width: math.max(32, r * 1.25),
       ratio: b.stats.hpRatio,
-      alwaysShow: selected || b.stats.hpRatio < 0.99 || b.isLiveActive,
+      alwaysShow: selected || b.isEnemy || b.stats.hpRatio < 0.99 || b.isLiveActive,
     );
 
     canvas.restore();
@@ -814,6 +852,10 @@ class RtsPainter extends CustomPainter {
   }) {
     canvas.save();
     canvas.translate(u.x, u.y);
+    final lifeScale = u.isDying
+        ? (u.deathTimer / 0.55).clamp(0.25, 1.0)
+        : (0.4 + 0.6 * u.deployProgress.clamp(0.0, 1.0));
+    if (lifeScale < 0.999) canvas.scale(lifeScale, lifeScale);
     final flash = u.hitFlash > 0.02;
     final team = flash ? Colors.white : u.teamColor;
     final acting = sim.isEntityActing(u, world);
@@ -1025,14 +1067,49 @@ class RtsPainter extends CustomPainter {
       _drawSelectionBrackets(canvas, u.radius + 5, const Color(0xFF4ADE80));
     }
 
-    // Unit HP bar (shown when selected, damaged, active, or Harvester)
-    if (!compact || selected || u.unread || u.hasPendingPrompt) {
+    // Distinct crimson hazard halo for hostile enemy units & critical HP ring
+    if (u.isEnemy) {
+      final ep = 0.45 + 0.45 * math.sin(sim.worldTime * 5.8 + u.seed);
+      canvas.drawCircle(
+        Offset.zero,
+        u.radius + 4.5,
+        Paint()
+          ..color = const Color(0xFFF43F5E).withValues(alpha: ep * 0.72)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6,
+      );
+    } else if (u.lifecycle == RtsEntityLifecycle.critical) {
+      final cp = 0.35 + 0.55 * math.sin(sim.worldTime * 8.0 + u.seed);
+      canvas.drawCircle(
+        Offset.zero,
+        u.radius + 3.5,
+        Paint()
+          ..color = const Color(0xFFEF4444).withValues(alpha: cp)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5,
+      );
+    }
+
+    // Unit shield + HP bar (shown when selected, damaged, enemy, active, or Harvester)
+    if (!compact || selected || u.isEnemy || u.unread || u.hasPendingPrompt) {
+      if (u.stats.maxShield > 0 && u.stats.shield > 0) {
+        _drawHealthBar(
+          canvas,
+          yOffset: -u.radius - 9.5,
+          width: math.max(18, u.radius * 1.4),
+          ratio: u.stats.shieldRatio,
+          fillColor: const Color(0xFF38BDF8),
+          height: 2.2,
+          alwaysShow: true,
+        );
+      }
       _drawHealthBar(
         canvas,
         yOffset: -u.radius - 6,
         width: math.max(18, u.radius * 1.4),
         ratio: u.stats.hpRatio,
-        alwaysShow: selected || u.active || u.stats.hpRatio < 0.99,
+        fillColor: u.isEnemy ? const Color(0xFFF43F5E) : null,
+        alwaysShow: selected || u.isEnemy || u.active || u.stats.hpRatio < 0.99,
       );
       if (u.unitKind == RtsUnitKind.harvester && u.stats.cargoRatio > 0.02) {
         _drawHealthBar(

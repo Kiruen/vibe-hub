@@ -68,6 +68,7 @@ class RtsSimulation {
   double _spatialRefreshTimer = 0;
   int _particleCursor = 0;
   int _textCursor = 0;
+  int _enemySpawnSeq = 0;
   int activeParticleCount = 0;
   int activeTextCount = 0;
 
@@ -101,7 +102,10 @@ class RtsSimulation {
 
   /// Strictly determines whether [e] should actually move/fire/mine right now.
   /// In LIVE mode, ended/idle conversations NEVER fake combat!
+  /// Hostile enemies and retreating units keep moving smoothly.
   bool isEntityActing(RtsEntity e, RtsWorld world) {
+    if (e.isDying) return false;
+    if (e.isEnemy || e.isRetreating) return true;
     if (e.isPlayerOrdered) return true;
     if (sessionMode == RtsSessionMode.replay) {
       if (!replayPlaying) return false;
@@ -299,6 +303,15 @@ class RtsSimulation {
     } else if (kind == BattleEventKind.error) {
       anchor.hitFlash = 0.4;
       _spawnBurst(anchor.x, anchor.y, const Color(0xFFEF4444), count: 12, speed: 60, settings: settings);
+      spawnEnemyUnit(
+        world,
+        kind: RtsUnitKind.drone,
+        x: anchor.x + _rng.range(95, 165) * (_rng.nextBool() ? 1 : -1),
+        y: anchor.y + _rng.range(-90, 90),
+        label: '异常突袭机',
+        ttlSeconds: 90,
+        settings: settings,
+      );
     }
 
     return switch (kind) {
@@ -313,6 +326,204 @@ class RtsSimulation {
       BattleEventKind.turnComplete => BattleSfxKind.victory,
       BattleEventKind.error => BattleSfxKind.error,
     };
+  }
+
+  Offset _nearestMapEdge(RtsWorld world, double x, double y) {
+    final b = world.bounds;
+    final dLeft = (x - b.left).abs();
+    final dRight = (b.right - x).abs();
+    final dTop = (y - b.top).abs();
+    final dBottom = (b.bottom - y).abs();
+    final minD = math.min(math.min(dLeft, dRight), math.min(dTop, dBottom));
+    if (minD == dLeft) return Offset(b.left + 20, y.clamp(b.top + 32, b.bottom - 32));
+    if (minD == dRight) return Offset(b.right - 20, y.clamp(b.top + 32, b.bottom - 32));
+    if (minD == dTop) return Offset(x.clamp(b.left + 32, b.right - 32), b.top + 20);
+    return Offset(x.clamp(b.left + 32, b.right - 32), b.bottom - 20);
+  }
+
+  /// Spawns a real hostile `RtsFaction.enemy` unit that marches/flies INBOUND
+  /// from the perimeter rather than popping directly beside your base.
+  RtsEntity spawnEnemyUnit(
+    RtsWorld world, {
+    required RtsUnitKind kind,
+    double? x,
+    double? y,
+    String? label,
+    double? ttlSeconds,
+    BattlefieldSettings? settings,
+  }) {
+    _enemySpawnSeq++;
+    final hq = world.buildings
+            .where((b) => !b.isEnemy && b.buildingKind == RtsBuildingKind.hqYard)
+            .firstOrNull ??
+        world.buildings.where((b) => !b.isEnemy).firstOrNull;
+    final rallyX = (x ?? ((hq?.x ?? world.bounds.center.dx) + 210))
+        .clamp(world.bounds.left + 44, world.bounds.right - 44);
+    final rallyY = (y ?? ((hq?.y ?? world.bounds.center.dy) + _rng.range(-120, 120)))
+        .clamp(world.bounds.top + 44, world.bounds.bottom - 44);
+    // Start further outward toward the nearest edge and roll/fly INBOUND smoothly!
+    final edge = _nearestMapEdge(world, rallyX, rallyY);
+    final dirX = edge.dx - rallyX;
+    final dirY = edge.dy - rallyY;
+    final dirLen = math.sqrt(dirX * dirX + dirY * dirY);
+    final entryDist = x == null ? math.min(dirLen, 360.0) : math.min(dirLen, 95.0);
+    final sx = dirLen > 1
+        ? (rallyX + (dirX / dirLen) * entryDist).clamp(world.bounds.left + 26, world.bounds.right - 26)
+        : rallyX;
+    final sy = dirLen > 1
+        ? (rallyY + (dirY / dirLen) * entryDist).clamp(world.bounds.top + 26, world.bounds.bottom - 26)
+        : rallyY;
+    final entryHeading = math.atan2(rallyY - sy, rallyX - sx);
+    final hp = switch (kind) {
+      RtsUnitKind.apocalypse || RtsUnitKind.destroyer => 360.0,
+      RtsUnitKind.tank || RtsUnitKind.artillery => 210.0,
+      RtsUnitKind.drone || RtsUnitKind.chopper => 115.0,
+      _ => 130.0,
+    };
+    final shield = switch (kind) {
+      RtsUnitKind.apocalypse => 80.0,
+      RtsUnitKind.drone => 30.0,
+      _ => 0.0,
+    };
+    final id = 'enemy:${kind.name}:$_enemySpawnSeq';
+    final ent = RtsEntity(
+      id: id,
+      canonicalKey: 'enemy:$id',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.enemy,
+      unitKind: kind,
+      label: label ?? '敌军${kind.label} #$_enemySpawnSeq',
+      subtitle: '敌对突袭单位 · 机动进场',
+      detail: '敌方突袭单位（从战区外缘机动进场，主动攻击我方建筑与部队，被摧毁后奖励经费与经验）。',
+      x: sx,
+      y: sy,
+      heading: entryHeading,
+      turretAngle: entryHeading,
+      radius: kind == RtsUnitKind.apocalypse ? 18 : 14,
+      teamColor: const Color(0xFFF43F5E),
+      order: RtsOrderKind.attack,
+      defaultOrder: RtsOrderKind.attack,
+      goalX: rallyX,
+      goalY: rallyY,
+      isLiveActive: true,
+      isCompleted: false,
+      showLabel: true,
+      labelPriority: 86,
+      seed: _enemySpawnSeq * 29,
+      ttlSeconds: ttlSeconds,
+      isEphemeral: ttlSeconds != null,
+      deployProgress: 0.15,
+      stats: RtsStats(
+        hp: hp,
+        maxHp: hp,
+        armor: kind == RtsUnitKind.apocalypse ? 22 : 10,
+        shield: shield,
+        maxShield: shield,
+        attack: kind == RtsUnitKind.apocalypse ? 34 : 18,
+        range: kind.isAir ? 175 : 160,
+        speed: kind.isAir ? 82 : 48,
+        fireRate: kind == RtsUnitKind.apocalypse ? 1.55 : 1.35,
+      ),
+    );
+    world.addEntity(ent);
+    if (settings != null) {
+      _spawnRing(sx, sy, const Color(0xFFF43F5E), size: 32, settings: settings);
+      if (settings.showFloatingText) {
+        _spawnFloat(sx, sy - 22, '警报！${ent.label} 进场', const Color(0xFFF43F5E));
+      }
+    }
+    return ent;
+  }
+
+  /// Applies real shield absorption, armor mitigation, crit roll, XP/rank-up,
+  /// bounty credits, and destruction cleanup.
+  void _applyCombatDamage(
+    RtsWorld world,
+    RtsEntity? shooter,
+    RtsEntity target,
+    double rawDamage,
+    BattlefieldSettings settings,
+  ) {
+    if (rawDamage <= 0 || target.stats.hp <= 0) return;
+    target.hitFlash = 0.34;
+
+    var remaining = rawDamage;
+    // 1. Shield absorbs first
+    if (target.stats.shield > 0) {
+      final absorbed = math.min(target.stats.shield, remaining);
+      target.stats.shield -= absorbed;
+      remaining -= absorbed;
+      if (settings.showFloatingText && absorbed >= 1) {
+        _spawnFloat(
+          target.x + _rng.range(-10, 10),
+          target.y - 28,
+          '-${absorbed.round()}盾',
+          const Color(0xFF38BDF8),
+        );
+      }
+    }
+    if (remaining <= 0) return;
+
+    // 2. Armor mitigation + crit chance
+    final isCrit = _rng.nextDouble() < 0.18;
+    final mitigated = math.max(3.0, remaining - target.stats.armor * 0.28);
+    final finalDmg = isCrit ? mitigated * 1.45 : mitigated;
+    target.stats.hp = math.max(0, target.stats.hp - finalDmg);
+
+    if (settings.showFloatingText) {
+      _spawnFloat(
+        target.x + _rng.range(-8, 8),
+        target.y - 18,
+        isCrit ? '暴击 -${finalDmg.round()}!' : '-${finalDmg.round()}',
+        isCrit ? const Color(0xFFFDE047) : const Color(0xFFFCA5A5),
+      );
+    }
+
+    // 3. Destruction & lifecycle termination
+    if (target.stats.hp <= 0) {
+      final protectAmbientHq = !target.isEnemy &&
+          target.buildingKind == RtsBuildingKind.hqYard &&
+          !target.id.startsWith('bld:api:');
+      if (protectAmbientHq) {
+        target.stats.hp = 1;
+        if (settings.showFloatingText) {
+          _spawnFloat(target.x, target.y - 28, '基地濒危!', const Color(0xFFEF4444));
+        }
+        return;
+      }
+      spawnExplosion(target.x, target.y, settings, text: '已摧毁！');
+      // Smooth 0.55s wreckage fade instead of instant frame pop-out!
+      target.deathTimer = 0.55;
+      target.vx = 0;
+      target.vy = 0;
+      target.isLiveActive = false;
+      target.isPlayerOrdered = false;
+      target.isRetreating = false;
+      onSfx?.call(BattleSfxKind.error);
+
+      if (target.isEnemy || target.resourceKind == RtsResourceKind.hostileTarget) {
+        final bounty = target.isBuilding ? 160 : 80;
+        world.credits += bounty;
+        if (settings.showFloatingText) {
+          _spawnFloat(target.x, target.y - 36, '+\$$bounty', const Color(0xFF4ADE80));
+        }
+      }
+
+      if (shooter != null && shooter.stats.hp > 0) {
+        final prevRank = shooter.stats.rank;
+        shooter.stats.kills += 1;
+        shooter.stats.gainXp(target.isBuilding ? 50 : 25);
+        if (shooter.stats.rank > prevRank && settings.showFloatingText) {
+          _spawnFloat(
+            shooter.x,
+            shooter.y - 30,
+            '★ 升星 ${shooter.stats.rank}!',
+            const Color(0xFFFDE047),
+          );
+          _spawnRing(shooter.x, shooter.y, const Color(0xFFFDE047), size: 32, settings: settings);
+        }
+      }
+    }
   }
 
   void _triggerReplayBeatFx(RtsWorld world, int step, BattlefieldSettings settings) {
@@ -387,18 +598,54 @@ class RtsSimulation {
       }
     }
 
-    // 1. Buildings: strictly mirror real state (NO fake turret fire during ceasefire!)
-    for (final b in world.buildings) {
+    // 1. Buildings: mirror real state, ramp deploy, tick death fade, emit damage smoke/fire, auto-defend
+    final buildingSnap = List<RtsEntity>.of(world.buildings);
+    for (final b in buildingSnap) {
       if (!isEntityVisible(b)) continue;
+      if (b.deployProgress < 1.0) {
+        b.deployProgress = math.min(1.0, b.deployProgress + dt * 1.8);
+      }
+      if (b.isDying) {
+        b.deathTimer -= dt;
+        b.smokeTimer += dt;
+        if (b.smokeTimer >= 0.14 && settings.showParticles) {
+          b.smokeTimer = 0;
+          _spawnSmoke(b.x + _rng.range(-10, 10), b.y - 8, settings, dark: true);
+        }
+        if (b.deathTimer <= 0) {
+          world.removeEntity(b.id);
+        }
+        continue;
+      }
+      if (b.stats.hp <= 0) continue;
       if (b.hitFlash > 0) b.hitFlash = math.max(0, b.hitFlash - dt * 2.4);
       if (b.recoil > 0) b.recoil = math.max(0, b.recoil - dt * 4.0);
 
-      // Damaged/failed buildings gently emit dark smoke even in ceasefire!
-      if ((b.isFailed || b.stats.hpRatio < 0.72) && settings.showParticles) {
+      // Gentle shield regeneration while out of combat
+      if (b.stats.maxShield > 0 && b.hitFlash <= 0 && b.stats.shield < b.stats.maxShield) {
+        b.stats.shield = math.min(b.stats.maxShield, b.stats.shield + dt * 2.5);
+      }
+
+      // Ephemeral TTL lifecycle expiration (smooth fade before removal)
+      if (b.ttlSeconds != null) {
+        b.ageSeconds += dt;
+        if (b.ageSeconds >= b.ttlSeconds!) {
+          spawnExplosion(b.x, b.y, settings, text: '生命周期到期');
+          b.deathTimer = 0.55;
+          continue;
+        }
+      }
+
+      // Damaged/critical buildings emit dark smoke (<50%) & fire sparks (<25%)
+      if ((b.isFailed || b.stats.hpRatio < 0.52) && settings.showParticles) {
         b.smokeTimer += dt;
-        if (b.smokeTimer >= 0.48) {
+        if (b.smokeTimer >= (b.stats.hpRatio < 0.25 ? 0.28 : 0.48)) {
           b.smokeTimer = 0;
           _spawnSmoke(b.x + _rng.range(-8, 8), b.y - 10, settings, dark: true);
+          if (b.stats.hpRatio < 0.25) {
+            _spawnBurst(b.x + _rng.range(-6, 6), b.y - 6, const Color(0xFFFB923C),
+                count: 2, speed: 28, settings: settings);
+          }
         }
       }
 
@@ -407,11 +654,27 @@ class RtsSimulation {
           final speed = isEntityActing(b, world) ? 2.4 : 0.28; // slow standby sweep when idle
           b.turretAngle = (b.turretAngle + dt * speed) % (math.pi * 2);
         }
-      } else if ((b.buildingKind == RtsBuildingKind.turret ||
-              b.buildingKind == RtsBuildingKind.samSite) &&
-          isEntityActing(b, world)) {
+      } else if (b.buildingKind == RtsBuildingKind.turret ||
+          b.buildingKind == RtsBuildingKind.samSite) {
         b.cooldown = math.max(0, b.cooldown - dt);
-        b.turretAngle += math.sin(worldTime * 0.8 + b.seed) * dt * 0.4;
+        final enemy = world.nearestMatching(
+          b.x,
+          b.y,
+          (e) =>
+              isEntityVisible(e) &&
+              e.stats.hp > 0 &&
+              (b.isEnemy ? !e.isEnemy && !e.isResource : e.isEnemy),
+          maxDist: b.stats.range > 0 ? b.stats.range : 255,
+        );
+        if (enemy != null) {
+          final aim = math.atan2(enemy.y - b.y, enemy.x - b.x);
+          b.turretAngle = _lerpAngle(b.turretAngle, aim, (dt * 7.0).clamp(0, 1));
+          if (b.cooldown <= 0 && (!world.isLowPower || b.isEnemy)) {
+            _fireWeapon(b, enemy, settings);
+          }
+        } else if (isEntityActing(b, world)) {
+          b.turretAngle += math.sin(worldTime * 0.8 + b.seed) * dt * 0.4;
+        }
       }
     }
 
@@ -422,20 +685,75 @@ class RtsSimulation {
       r.animPhase += dt;
     }
 
-    // 3. Units: strictly calm parked garrison during ceasefire; ONLY act when live/replaying/ordered!
+    // 3. Units: calm garrison in ceasefire; smooth deploy rollout, retreat-to-edge on TTL, wreckage fade on death
     final powerMult = world.isLowPower ? 0.72 : 1.0;
-    for (final u in world.units) {
+    final unitSnap = List<RtsEntity>.of(world.units);
+    for (final u in unitSnap) {
       if (!isEntityVisible(u)) continue;
+      if (u.deployProgress < 1.0) {
+        u.deployProgress = math.min(1.0, u.deployProgress + dt * 1.9);
+      }
+      if (u.isDying) {
+        u.deathTimer -= dt;
+        u.smokeTimer += dt;
+        if (u.smokeTimer >= 0.14 && settings.showParticles) {
+          u.smokeTimer = 0;
+          _spawnSmoke(u.x + _rng.range(-5, 5), u.y - 4, settings, dark: true);
+        }
+        if (u.deathTimer <= 0) {
+          world.removeEntity(u.id);
+        }
+        continue;
+      }
+      if (u.stats.hp <= 0) continue;
       if (u.hitFlash > 0) u.hitFlash = math.max(0, u.hitFlash - dt * 2.6);
       if (u.recoil > 0) u.recoil = math.max(0, u.recoil - dt * 4.2);
       if (u.cooldown > 0) u.cooldown = math.max(0, u.cooldown - dt * powerMult);
 
-      // Damaged/failed units gently emit smoke even while parked
-      if (u.isFailed && settings.showParticles) {
+      // Gentle shield regeneration while not under fire
+      if (u.stats.maxShield > 0 && u.hitFlash <= 0 && u.stats.shield < u.stats.maxShield) {
+        u.stats.shield = math.min(u.stats.maxShield, u.stats.shield + dt * 2.2);
+      }
+
+      // Ephemeral unit lifecycle expiry -> orderly RETREAT to nearest map edge (NO instant pop-out!)
+      if (u.ttlSeconds != null) {
+        u.ageSeconds += dt;
+        if (u.ageSeconds >= u.ttlSeconds! && !u.isRetreating) {
+          u.isRetreating = true;
+          u.retreatElapsed = 0;
+          final edge = _nearestMapEdge(world, u.x, u.y);
+          u.goalX = edge.dx;
+          u.goalY = edge.dy;
+          u.targetEntityId = null;
+          u.order = RtsOrderKind.move;
+          _spawnRing(u.x, u.y, const Color(0xFF94A3B8), size: 22, settings: settings);
+          if (settings.showFloatingText) {
+            _spawnFloat(u.x, u.y - 20, '撤离退场…', const Color(0xFFCBD5E1));
+          }
+        }
+      }
+
+      if (u.isRetreating) {
+        u.retreatElapsed += dt;
+        final gx = u.goalX ?? u.x;
+        final gy = u.goalY ?? u.y;
+        final dist = _steerToward(u, gx, gy, math.max(58.0, u.stats.speed * 1.15), dt, arriveRadius: 6);
+        if (dist <= 32 || u.retreatElapsed >= 8.0) {
+          u.deathTimer = 0.25;
+        }
+        continue;
+      }
+
+      // Damaged/critical/failed units emit smoke (<50%) & fire sparks (<25%)
+      if ((u.isFailed || u.stats.hpRatio < 0.50) && settings.showParticles) {
         u.smokeTimer += dt;
-        if (u.smokeTimer >= 0.55) {
+        if (u.smokeTimer >= (u.stats.hpRatio < 0.25 ? 0.30 : 0.55)) {
           u.smokeTimer = 0;
           _spawnSmoke(u.x + _rng.range(-4, 4), u.y - 6, settings, dark: true);
+          if (u.stats.hpRatio < 0.25) {
+            _spawnBurst(u.x, u.y - 4, const Color(0xFFFB923C),
+                count: 2, speed: 24, settings: settings);
+          }
         }
       }
 
@@ -562,13 +880,45 @@ class RtsSimulation {
 
       case RtsOrderKind.harvest:
         final node = world.entityById(u.targetEntityId);
-        if (node == null) return;
+        if (node == null || node.stats.hp <= 0) {
+          // Find next available ore/gem vein if previous vein was depleted
+          final nextNode = world.nearestMatching(
+            u.x,
+            u.y,
+            (e) =>
+                e.stats.hp > 0 &&
+                (e.resourceKind == RtsResourceKind.oreIntermediate ||
+                    e.resourceKind == RtsResourceKind.gemFinal),
+            maxDist: 1600,
+          );
+          if (nextNode != null) {
+            u.targetEntityId = nextNode.id;
+          } else if (u.stats.cargo > 0) {
+            u.order = RtsOrderKind.returnCargo;
+          }
+          return;
+        }
         final d = _steerToward(u, node.x, node.y, spd, dt, arriveRadius: node.radius + u.radius + 10);
         if (d <= node.radius + u.radius + 16) {
           u.vx = 0;
           u.vy = 0;
           u.heading = math.atan2(node.y - u.y, node.x - u.x);
-          u.stats.cargo = math.min(u.stats.maxCargo, u.stats.cargo + dt * 32);
+          final mined = dt * 32;
+          u.stats.cargo = math.min(u.stats.maxCargo, u.stats.cargo + mined);
+          // Drain real vein durability / cargo proportionally!
+          if (node.stats.maxCargo > 0) {
+            node.stats.cargo = math.max(0, node.stats.cargo - mined);
+            node.stats.hp = node.stats.maxHp * node.stats.cargoRatio;
+            if (node.stats.cargo <= 0) {
+              _spawnRing(node.x, node.y, const Color(0xFFFBBF24), size: 28, settings: settings);
+              if (settings.showFloatingText) {
+                _spawnFloat(node.x, node.y - 20, '矿脉采空', const Color(0xFFFDE047));
+              }
+              world.removeEntity(node.id);
+              u.order = RtsOrderKind.returnCargo;
+              return;
+            }
+          }
           if (u.stats.cargo >= u.stats.maxCargo * 0.98) {
             u.order = RtsOrderKind.returnCargo;
           }
@@ -616,6 +966,28 @@ class RtsSimulation {
               sourceId: u.id,
               targetId: site.id,
             ));
+            // Advance real buildProgress & HP durability!
+            if (site.stats.buildProgress < 1.0) {
+              final wasBuilding = site.stats.buildProgress < 0.99;
+              site.stats.buildProgress = math.min(1.0, site.stats.buildProgress + 0.12);
+              site.stats.hp = math.min(
+                site.stats.maxHp,
+                site.stats.hp + site.stats.maxHp * 0.14,
+              );
+              if (wasBuilding && site.stats.buildProgress >= 0.99) {
+                u.stats.gainXp(20);
+                onSfx?.call(BattleSfxKind.buildComplete);
+                _spawnRing(site.x, site.y, const Color(0xFF4ADE80), size: 34, settings: settings);
+                if (settings.showFloatingText) {
+                  _spawnFloat(site.x, site.y - 24, '建造完工！', const Color(0xFF4ADE80));
+                }
+              }
+            } else if (site.stats.hp < site.stats.maxHp) {
+              site.stats.hp = math.min(
+                site.stats.maxHp,
+                site.stats.hp + math.max(12.0, site.stats.maxHp * 0.1),
+              );
+            }
           }
         }
         return;
@@ -649,8 +1021,30 @@ class RtsSimulation {
         return;
 
       case RtsOrderKind.attack:
-        final target = world.entityById(u.targetEntityId);
-        if (target == null) return;
+        var target = world.entityById(u.targetEntityId);
+        // Auto-acquire hostile enemy or allied target when current target is missing/destroyed
+        if (target == null || target.stats.hp <= 0) {
+          if (u.isEnemy) {
+            target = world.nearestMatching(
+              u.x,
+              u.y,
+              (e) => !e.isEnemy && !e.isResource && e.stats.hp > 0 && isEntityVisible(e),
+              maxDist: 1400,
+            );
+          } else {
+            target = world.nearestMatching(
+              u.x,
+              u.y,
+              (e) =>
+                  (e.isEnemy || e.resourceKind == RtsResourceKind.hostileTarget) &&
+                  e.stats.hp > 0 &&
+                  isEntityVisible(e),
+              maxDist: math.max(240.0, u.stats.range * 1.4),
+            );
+          }
+          u.targetEntityId = target?.id;
+          if (target == null) return;
+        }
         final dist = (target.position - u.position).distance;
         final engageRange = math.max(58.0, u.stats.range * 0.85);
         if (dist > engageRange) {
@@ -715,16 +1109,20 @@ class RtsSimulation {
     shooter.cooldown = shooter.stats.fireRate * _rng.range(0.85, 1.25);
     shooter.recoil = 1.0;
 
-    final kind = switch (shooter.unitKind) {
-      RtsUnitKind.artillery => RtsProjectileKind.shell,
-      RtsUnitKind.destroyer => RtsProjectileKind.shell,
-      RtsUnitKind.submarine => RtsProjectileKind.rocket,
-      RtsUnitKind.samVehicle => RtsProjectileKind.samMissile,
-      RtsUnitKind.chopper => RtsProjectileKind.rocket,
-      RtsUnitKind.drone => RtsProjectileKind.reconPing,
-      RtsUnitKind.engineer => RtsProjectileKind.laserWeld,
-      _ => RtsProjectileKind.tracer,
-    };
+    final kind = shooter.buildingKind == RtsBuildingKind.samSite
+        ? RtsProjectileKind.samMissile
+        : shooter.buildingKind == RtsBuildingKind.turret
+            ? RtsProjectileKind.shell
+            : switch (shooter.unitKind) {
+                RtsUnitKind.artillery => RtsProjectileKind.shell,
+                RtsUnitKind.destroyer => RtsProjectileKind.shell,
+                RtsUnitKind.submarine => RtsProjectileKind.rocket,
+                RtsUnitKind.samVehicle => RtsProjectileKind.samMissile,
+                RtsUnitKind.chopper => RtsProjectileKind.rocket,
+                RtsUnitKind.drone => RtsProjectileKind.reconPing,
+                RtsUnitKind.engineer => RtsProjectileKind.laserWeld,
+                _ => RtsProjectileKind.tracer,
+              };
 
     final dist = (target.position - shooter.position).distance;
     final speed = switch (kind) {
@@ -744,13 +1142,15 @@ class RtsSimulation {
       tx: target.x + _rng.range(-8, 8),
       ty: target.y + _rng.range(-6, 6),
       speed: speed,
-      color: switch (kind) {
-        RtsProjectileKind.shell => const Color(0xFFFBBF24),
-        RtsProjectileKind.rocket || RtsProjectileKind.samMissile => const Color(0xFFF87171),
-        RtsProjectileKind.reconPing => const Color(0xFF38BDF8),
-        RtsProjectileKind.laserWeld => const Color(0xFFFB923C),
-        RtsProjectileKind.tracer => const Color(0xFFFEF08A),
-      },
+      color: shooter.isEnemy
+          ? const Color(0xFFF43F5E)
+          : switch (kind) {
+              RtsProjectileKind.shell => const Color(0xFFFBBF24),
+              RtsProjectileKind.rocket || RtsProjectileKind.samMissile => const Color(0xFFF87171),
+              RtsProjectileKind.reconPing => const Color(0xFF38BDF8),
+              RtsProjectileKind.laserWeld => const Color(0xFFFB923C),
+              RtsProjectileKind.tracer => const Color(0xFFFEF08A),
+            },
       damage: shooter.stats.attack.toDouble(),
       sourceId: shooter.id,
       targetId: target.id,
@@ -805,9 +1205,33 @@ class RtsSimulation {
         } else if (p.kind == RtsProjectileKind.tracer) {
           _spawnBurst(p.tx, p.ty, const Color(0xFFFEF08A), count: 3, speed: 30, settings: settings);
         }
+        final shooter = world.entityById(p.sourceId);
         final target = world.entityById(p.targetId);
         if (target != null && p.damage > 0) {
-          target.hitFlash = 0.28;
+          _applyCombatDamage(world, shooter, target, p.damage, settings);
+          // Hostile/failed bunkers return defensive crimson counter-fire when hit!
+          if (target.stats.hp > 0 &&
+              target.resourceKind == RtsResourceKind.hostileTarget &&
+              target.isFailed &&
+              shooter != null &&
+              !shooter.isEnemy &&
+              projectiles.length < 60 &&
+              _rng.nextDouble() < 0.45) {
+            projectiles.add(RtsProjectile(
+              kind: RtsProjectileKind.tracer,
+              x: target.x,
+              y: target.y,
+              startX: target.x,
+              startY: target.y,
+              tx: shooter.x + _rng.range(-6, 6),
+              ty: shooter.y + _rng.range(-6, 6),
+              speed: 2.6,
+              color: const Color(0xFFF43F5E),
+              damage: 14,
+              sourceId: target.id,
+              targetId: shooter.id,
+            ));
+          }
         }
         projectiles.removeAt(i);
       }

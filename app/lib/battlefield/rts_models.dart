@@ -124,7 +124,20 @@ enum RtsResourceKind {
 }
 
 /// Faction alignment on the open battlefield.
-enum RtsFaction { allied, objective, neutral }
+enum RtsFaction { allied, objective, neutral, enemy }
+
+/// Explicit entity lifecycle state derived from durability & build progress.
+enum RtsEntityLifecycle {
+  spawning('建造中', Color(0xFF38BDF8)),
+  active('服役中', Color(0xFF4ADE80)),
+  degraded('受损', Color(0xFFFBBF24)),
+  critical('危急', Color(0xFFEF4444)),
+  destroyed('已摧毁', Color(0xFF64748B));
+
+  const RtsEntityLifecycle(this.label, this.color);
+  final String label;
+  final Color color;
+}
 
 /// Independent numeric stats owned by every single building, unit, or resource.
 class RtsStats {
@@ -262,6 +275,9 @@ class RtsEntity {
     this.baseScale = 1.0,
     this.isPlayerOrdered = false,
     this.hasSavedPose = false,
+    this.ttlSeconds,
+    this.isEphemeral = false,
+    this.deployProgress = 1.0,
   }) {
     homeX = x;
     homeY = y;
@@ -339,18 +355,46 @@ class RtsEntity {
   bool isPlayerOrdered;
   bool hasSavedPose;
 
+  /// Optional lifetime in seconds for ephemeral summons / error raiders.
+  double? ttlSeconds;
+  double ageSeconds = 0;
+  final bool isEphemeral;
+
+  /// Smooth entrance/rollout progress (`0.0 -> 1.0`) so entities never pop in.
+  double deployProgress;
+
+  /// Smooth exit/retreat state before an ephemeral unit leaves the map edge.
+  bool isRetreating = false;
+  double retreatElapsed = 0;
+
+  /// Brief wreckage smoke/fade timer (`> 0` while dying) before removal.
+  double deathTimer = 0;
+
   // Domain references for deep inspection / navigation
   final BattleArmy? armyRef;
   final BattleTown? townRef;
   final BattleArtifactNode? artifactRef;
   final BattleOpDetail? opRef;
 
-  bool get active => isLiveActive || isPlayerOrdered;
+  bool get isDying => deathTimer > 0;
+  bool get active => !isDying && (isLiveActive || isPlayerOrdered || isEnemy || isRetreating);
+  bool get isEnemy => faction == RtsFaction.enemy;
   bool get isBuilding => category == RtsEntityCategory.building;
   bool get isUnit => category == RtsEntityCategory.unit;
   bool get isResource => category == RtsEntityCategory.resource;
   bool get isAir => unitKind?.isAir ?? false;
   bool get isNaval => unitKind?.isNaval ?? false;
+
+  RtsEntityLifecycle get lifecycle {
+    if (stats.hp <= 0 || isDying) return RtsEntityLifecycle.destroyed;
+    if (stats.buildProgress < 0.99 || deployProgress < 0.95) {
+      return RtsEntityLifecycle.spawning;
+    }
+    final r = stats.hpRatio;
+    if (r < 0.25) return RtsEntityLifecycle.critical;
+    if (r < 0.50) return RtsEntityLifecycle.degraded;
+    return RtsEntityLifecycle.active;
+  }
 
   String get typeLabel {
     if (buildingKind != null) return buildingKind!.label;
@@ -360,6 +404,7 @@ class RtsEntity {
   }
 
   Color get accentColor {
+    if (isEnemy) return const Color(0xFFF43F5E);
     if (isFailed) return const Color(0xFFEF4444);
     if (buildingKind != null) return buildingKind!.accent;
     if (unitKind != null) return unitKind!.accent;
@@ -666,8 +711,9 @@ class RtsWorld {
       replayTimeline.isEmpty ? 0 : replayTimeline.last.step;
 
   /// Dynamically add a new unique entity (used by `RtsCommandApi` & inline op deployment).
-  void addEntity(RtsEntity entity) {
-    removeEntity(entity.id);
+  /// Pass `rebuild: false` during batch inserts and call [rebuildSpatial] once at the end.
+  void addEntity(RtsEntity entity, {bool rebuild = true}) {
+    removeEntity(entity.id, rebuild: false);
     if (entity.isBuilding) {
       buildings.add(entity);
     } else if (entity.isResource) {
@@ -676,17 +722,17 @@ class RtsWorld {
       units.add(entity);
     }
     _byId[entity.id] = entity;
-    rebuildSpatial();
+    if (rebuild) rebuildSpatial();
   }
 
   /// Dynamically remove an entity by id (used by `destroy_structure` / `destroy_unit`).
-  RtsEntity? removeEntity(String id) {
+  RtsEntity? removeEntity(String id, {bool rebuild = true}) {
     final removed = _byId.remove(id);
     if (removed == null) return null;
     buildings.removeWhere((e) => e.id == id);
     units.removeWhere((e) => e.id == id);
     resources.removeWhere((e) => e.id == id);
-    rebuildSpatial();
+    if (rebuild) rebuildSpatial();
     return removed;
   }
 

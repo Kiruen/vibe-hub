@@ -211,6 +211,97 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       setState(() {});
       _bumpPaint();
     }
+    // Progressively hydrate real snapshots for active + historical conversations
+    // so local battlefields unfold smoothly right inside the unified mega-map!
+    unawaited(_hydrateHistoricalBattlefields());
+  }
+
+  bool _hydratingHistory = false;
+
+  /// Continuous, zero-jank async background loader that expands ALL online
+  /// active & historical conversations into inline local battlefields one at
+  /// a time with generous frame yields between parses so 60 FPS UI never drops.
+  Future<void> _hydrateHistoricalBattlefields() async {
+    if (_hydratingHistory || _disposed || widget.client.demoMode) return;
+    _hydratingHistory = true;
+    try {
+      var lastPaintMs = DateTime.now().millisecondsSinceEpoch;
+      var dirtySincePaint = false;
+
+      // Keep draining until every online conversation is expanded (or disposed).
+      while (!_disposed && mounted) {
+        final queue = _snapshot.armies.where((a) {
+          if (_arenaFetchAttemptedKeys.contains(a.key)) return false;
+          if (widget.client.getCachedSnapshot(a.hostId, a.threadId) != null) {
+            return false;
+          }
+          return widget.client.transportForHost(a.hostId) !=
+              ActiveTransport.disconnected;
+        }).toList();
+        if (queue.isEmpty) break;
+
+        queue.sort((a, b) {
+          final pa = (a.stance == ArmyStance.fighting ? 1000 : 0) +
+              (a.hasPendingPrompt ? 500 : 0) +
+              (a.unread ? 200 : 0);
+          final pb = (b.stance == ArmyStance.fighting ? 1000 : 0) +
+              (b.hasPendingPrompt ? 500 : 0) +
+              (b.unread ? 200 : 0);
+          if (pa != pb) return pb.compareTo(pa);
+          return b.updatedAtMs.compareTo(a.updatedAtMs);
+        });
+
+        final army = queue.first;
+        _arenaFetchAttemptedKeys.add(army.key);
+        try {
+          final res = await widget.client.request(
+            army.hostId,
+            'thread.read',
+            {'threadId': army.threadId},
+          );
+          if (_disposed || !mounted) break;
+          // Yield a frame gap BEFORE decoding/building so RPC return spikes never stack!
+          await Future<void>.delayed(const Duration(milliseconds: 24));
+          if (_disposed || !mounted) break;
+
+          widget.client.decodeSnapshot(army.hostId, army.threadId, res);
+          final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+          if (snap != null && snap.items.isNotEmpty) {
+            // Yield another micro-gap before heavy entity/spatial deployment.
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            if (_disposed || !mounted) break;
+
+            final isFocused = army.key == _world.focusArmy?.key;
+            RtsBuilder.deployConversationOps(
+              _world,
+              army,
+              snap,
+              childSnapshots: _childSnapshotsFor(army),
+              compactHistorical: !isFocused,
+              updateFocus: isFocused,
+            );
+            dirtySincePaint = true;
+          }
+        } catch (_) {
+          // Skip transient offline/error thread and keep draining smoothly.
+        }
+
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (dirtySincePaint && nowMs - lastPaintMs >= 320 && !_disposed && mounted) {
+          dirtySincePaint = false;
+          lastPaintMs = nowMs;
+          _bumpPaint();
+        }
+        // Polite cooldown between historical conversations to keep battery & FPS pristine.
+        await Future<void>.delayed(const Duration(milliseconds: 90));
+      }
+
+      if (dirtySincePaint && !_disposed && mounted) {
+        _bumpPaint();
+      }
+    } finally {
+      _hydratingHistory = false;
+    }
   }
 
   BattleWorldSnapshot _compileSnapshot() {
@@ -704,7 +795,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       unawaited(_ensureTerrainBaked());
       _audio.play(BattleSfxKind.switchMode, _settings);
     } else {
-      RtsPersistence.applyAutoFormation(_world, preset);
+      RtsPersistence.applyAutoFormation(_world, preset, animate: true);
       await _persistence.saveWorld(_world, scope);
       _audio.play(BattleSfxKind.confirm, _settings);
     }

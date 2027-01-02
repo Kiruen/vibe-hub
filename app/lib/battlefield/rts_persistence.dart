@@ -217,8 +217,9 @@ class RtsPersistence {
   /// boxing or overlap. Caller persists via [saveWorld] or [saveEntity].
   static void applyAutoFormation(
     RtsWorld world,
-    RtsFormationPreset preset,
-  ) {
+    RtsFormationPreset preset, {
+    bool animate = false,
+  }) {
     if (preset == RtsFormationPreset.reset) return;
     final units = world.units.where((u) => !u.isNaval).toList();
     if (units.isEmpty) return;
@@ -261,13 +262,24 @@ class RtsPersistence {
         final col = i % cols;
         final row = i ~/ cols;
         final u = ordered[i];
-        u.x = startX + col * spacingX;
-        u.y = startY + row * spacingY;
-        u.heading = 0;
-        u.turretAngle = 0;
-        u.patrolCenterX = u.x;
-        u.patrolCenterY = u.y;
-        u.order = u.isLiveActive ? u.defaultOrder : RtsOrderKind.idle;
+        final tx = startX + col * spacingX;
+        final ty = startY + row * spacingY;
+        if (animate) {
+          u.goalX = tx;
+          u.goalY = ty;
+          u.order = RtsOrderKind.move;
+          u.isPlayerOrdered = true;
+          u.patrolCenterX = tx;
+          u.patrolCenterY = ty;
+        } else {
+          u.x = tx;
+          u.y = ty;
+          u.heading = 0;
+          u.turretAngle = 0;
+          u.patrolCenterX = u.x;
+          u.patrolCenterY = u.y;
+          u.order = u.isLiveActive ? u.defaultOrder : RtsOrderKind.idle;
+        }
         u.hasSavedPose = true;
       }
     } else {
@@ -284,15 +296,26 @@ class RtsPersistence {
         final ang = startAngle + frac * spread;
         final rad = ringBase + ring * 78.0;
         final u = ordered[i];
-        u.x = (anchor.dx + math.cos(ang) * rad)
+        final tx = (anchor.dx + math.cos(ang) * rad)
             .clamp(world.bounds.left + 48, world.bounds.right - 48);
-        u.y = (anchor.dy + math.sin(ang) * rad * (world.isSkirmish ? 0.85 : 0.72))
+        final ty = (anchor.dy + math.sin(ang) * rad * (world.isSkirmish ? 0.85 : 0.72))
             .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
-        u.heading = ang;
-        u.turretAngle = ang;
-        u.patrolCenterX = u.x;
-        u.patrolCenterY = u.y;
-        u.order = u.isLiveActive ? u.defaultOrder : RtsOrderKind.idle;
+        if (animate) {
+          u.goalX = tx;
+          u.goalY = ty;
+          u.order = RtsOrderKind.move;
+          u.isPlayerOrdered = true;
+          u.patrolCenterX = tx;
+          u.patrolCenterY = ty;
+        } else {
+          u.x = tx;
+          u.y = ty;
+          u.heading = ang;
+          u.turretAngle = ang;
+          u.patrolCenterX = u.x;
+          u.patrolCenterY = u.y;
+          u.order = u.isLiveActive ? u.defaultOrder : RtsOrderKind.idle;
+        }
         u.hasSavedPose = true;
       }
     }

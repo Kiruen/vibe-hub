@@ -233,6 +233,8 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
       (label: '造兵营', color: const Color(0xFF4ADE80), cmd: {'cmd': 'build_structure', 'kind': 'barracks'}),
       (label: '建实验室', color: const Color(0xFFE879F9), cmd: {'cmd': 'build_structure', 'kind': 'battleLab'}),
       (label: '建靶堡', color: const Color(0xFFEF4444), cmd: {'cmd': 'spawn_resource', 'kind': 'hostileTarget'}),
+      (label: '敌军突袭', color: const Color(0xFFF43F5E), cmd: {'cmd': 'spawn_enemy', 'kind': 'tank', 'count': 1}),
+      (label: '敌方磁暴堡', color: const Color(0xFFE11D48), cmd: {'cmd': 'spawn_enemy', 'kind': 'bunker'}),
       (label: '扇形防线', color: const Color(0xFF34D399), cmd: {'cmd': 'arrange_formation', 'preset': 'perimeter'}),
       (label: '全军停火', color: const Color(0xFF94A3B8), cmd: {'cmd': 'stop_unit', 'all': true}),
     ];
@@ -578,7 +580,7 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
                       const SizedBox(width: 5),
                       Expanded(
                         child: Text(
-                          '后台黑匣子：${rec.enabled ? "录制中" : "已暂停"} · ${rec.entryCount} 条 · ${rec.formatDiskSize()}',
+                          '后台黑匣子：${rec.enabled ? "存档中" : "已暂停"} · ${rec.totalRecordedCount} 条/${rec.archiveFileCount}卷 · 无上限 · ${rec.formatDiskSize()}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(

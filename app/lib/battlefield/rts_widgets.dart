@@ -347,8 +347,8 @@ class _RtsMinimapPainter extends CustomPainter {
       if (visibleFilter != null && !visibleFilter!(bld)) continue;
       final c = map(bld.x, bld.y);
       canvas.drawRect(
-        Rect.fromCenter(center: c, width: 4.0, height: 4.0),
-        Paint()..color = const Color(0xFFFDE047),
+        Rect.fromCenter(center: c, width: bld.isEnemy ? 5.0 : 4.0, height: bld.isEnemy ? 5.0 : 4.0),
+        Paint()..color = bld.isEnemy ? const Color(0xFFF43F5E) : const Color(0xFFFDE047),
       );
     }
 
@@ -359,13 +359,15 @@ class _RtsMinimapPainter extends CustomPainter {
       final isSel = u.id == selectedEntityId;
       canvas.drawCircle(
         c,
-        isSel ? 2.6 : 1.5,
+        isSel ? 2.6 : (u.isEnemy ? 2.4 : 1.5),
         Paint()
           ..color = isSel
               ? Colors.white
-              : (u.hasPendingPrompt
-                  ? const Color(0xFFFBBF24)
-                  : (u.active ? const Color(0xFF4ADE80) : u.teamColor)),
+              : (u.isEnemy
+                  ? const Color(0xFFF43F5E)
+                  : (u.hasPendingPrompt
+                      ? const Color(0xFFFBBF24)
+                      : (u.active ? const Color(0xFF4ADE80) : u.teamColor))),
       );
     }
 
@@ -499,7 +501,17 @@ class RtsEntityInspector extends StatelessWidget {
                   ),
                 ),
               ),
-              if (entity.isFailed)
+              if (entity.isRetreating)
+                _StateBadge('撤离退场', const Color(0xFF94A3B8))
+              else if (entity.deployProgress < 0.95)
+                _StateBadge('进场部署', const Color(0xFF38BDF8))
+              else if (entity.isEnemy)
+                _StateBadge('敌军·交战', const Color(0xFFF43F5E))
+              else if (entity.lifecycle == RtsEntityLifecycle.critical)
+                _StateBadge('危急', const Color(0xFFEF4444))
+              else if (entity.lifecycle == RtsEntityLifecycle.degraded)
+                _StateBadge('受损', const Color(0xFFFBBF24))
+              else if (entity.isFailed)
                 _StateBadge('战损', const Color(0xFFEF4444))
               else if (entity.hasPendingPrompt)
                 _StateBadge('待令', const Color(0xFFFBBF24))
@@ -522,7 +534,16 @@ class RtsEntityInspector extends StatelessWidget {
                       : (s.hpRatio > 0.3 ? const Color(0xFFFBBF24) : const Color(0xFFEF4444)),
                 ),
               ),
-              if (hasCargo) ...[
+              if (s.maxShield > 0) ...[
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _MiniStatBar(
+                    label: '护盾 ${s.shield.round()}/${s.maxShield.round()}',
+                    ratio: s.shieldRatio,
+                    color: const Color(0xFF38BDF8),
+                  ),
+                ),
+              ] else if (hasCargo) ...[
                 const SizedBox(width: 8),
                 Expanded(
                   child: _MiniStatBar(
@@ -563,6 +584,12 @@ class RtsEntityInspector extends StatelessWidget {
               if (s.attack > 0) _StatChip('火力', '${s.attack}'),
               if (s.range > 0) _StatChip('射程', '${s.range.round()}'),
               if (s.speed > 0) _StatChip('速度', '${s.speed.round()}'),
+              if (entity.ttlSeconds != null)
+                _StatChip(
+                  '寿命',
+                  '${(entity.ttlSeconds! - entity.ageSeconds).clamp(0, 9999).round()}s',
+                  color: const Color(0xFFFCA5A5),
+                ),
               if (s.powerDelta != 0)
                 _StatChip(
                   '电力',

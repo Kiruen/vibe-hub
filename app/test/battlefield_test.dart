@@ -1157,26 +1157,33 @@ void main() {
     try {
       final rec = RtsBlackboxRecorder(
         maxMemoryEntries: 50,
-        maxDiskLines: 100,
-        maxDiskBytes: 256 * 1024,
         flushBatchSize: 2,
       );
       expect(rec.enabled, isTrue);
+      expect(rec.isUnlimitedArchive, isTrue);
       await rec.init(storageDirOverride: tmpDir);
       rec.record(source: 'bg', verb: 'turn.started', summary: '测试对话开始');
       rec.record(source: 'api', verb: 'train_unit', summary: '造驱逐舰');
+      for (var i = 0; i < 65; i++) {
+        rec.record(source: 'bg', verb: 'archive_item_$i', summary: '无上限存档条目 $i');
+      }
       await rec.flushNow();
 
-      expect(rec.entryCount, greaterThanOrEqualTo(3));
+      // Memory ring stays bounded at 50 for zero RAM bloat while disk keeps ALL entries!
+      expect(rec.entryCount, 50);
+      expect(rec.totalRecordedCount, greaterThanOrEqualTo(68));
+      expect(rec.archiveFileCount, 1);
       final jsonl = await rec.exportJsonl();
       expect(jsonl, contains('turn.started'));
       expect(jsonl, contains('train_unit'));
+      expect(jsonl, contains('archive_item_0'));
+      expect(jsonl, contains('archive_item_64'));
       expect(rec.diskBytes, greaterThan(0));
 
       await rec.setEnabled(false);
-      final countWhilePaused = rec.entryCount;
+      final countWhilePaused = rec.totalRecordedCount;
       rec.record(source: 'bg', verb: 'ignored_event', summary: '不应记录');
-      expect(rec.entryCount, countWhilePaused);
+      expect(rec.totalRecordedCount, countWhilePaused);
 
       await rec.setEnabled(true);
       rec.record(source: 'bg', verb: 'resumed_event', summary: '恢复后记录');
@@ -1186,6 +1193,8 @@ void main() {
 
       await rec.clear();
       expect(rec.entryCount, 0);
+      expect(rec.totalRecordedCount, 0);
+      expect(rec.archiveFileCount, 0);
       expect(rec.diskBytes, 0);
       rec.dispose();
     } finally {
@@ -1277,5 +1286,222 @@ void main() {
     expect(node.subtitle, contains('2'));
     final linkedUnits = unified.units.where((u) => u.targetEntityId == node.id).toList();
     expect(linkedUnits.length, greaterThanOrEqualTo(2));
+  });
+
+  test('Combat lifecycle: shield/armor damage, destruction, XP bounty, turret auto-defense & enemy spawn API', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    final store = RtsPersistence();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+    final api = RtsCommandApi(
+      getWorld: () => world,
+      sim: sim,
+      persistence: store,
+      getSettings: () => settings,
+    );
+
+    // 1. Place allied turret and spawn weak enemy drone nearby via API (far from default bases)
+    final tx = world.bounds.right - 220;
+    final ty = world.bounds.bottom - 220;
+    final buildRes = api.execute({
+      'cmd': 'build_structure',
+      'kind': 'turret',
+      'x': tx,
+      'y': ty,
+      'label': '防线炮塔A',
+    });
+    expect(buildRes.ok, isTrue);
+    final turret = world.entityById(buildRes.entityId!)!;
+    turret.isLiveActive = false; // even in ceasefire, turret MUST auto-defend vs real enemy!
+
+    final spawnRes = api.execute({
+      'cmd': 'spawn_enemy',
+      'kind': 'drone',
+      'x': tx - 110,
+      'y': ty,
+      'label': '敌方侦察机',
+    });
+    expect(spawnRes.ok, isTrue);
+    final enemy = world.entityById(spawnRes.entityId!)!;
+    expect(enemy.isEnemy, isTrue);
+    expect(enemy.stats.maxShield, greaterThan(0));
+    expect(enemy.deployProgress, lessThan(0.5),
+        reason: 'newly spawned enemy must enter smoothly rather than popping in');
+    expect((enemy.position - Offset(tx - 110, ty)).distance, greaterThan(20),
+        reason: 'enemy must roll/fly in from further out toward rally point');
+    final initialCredits = world.credits;
+
+    // Step simulation until turret fires real shells, drains shield + HP, and destroys enemy
+    for (var i = 0; i < 300; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+      if (world.entityById(enemy.id) == null) break;
+    }
+    expect(world.entityById(enemy.id), isNull,
+        reason: 'allied turret should destroy hostile enemy unit in range');
+    expect(turret.stats.kills, greaterThanOrEqualTo(1));
+    expect(turret.stats.xp, greaterThanOrEqualTo(25));
+    expect(world.credits, greaterThan(initialCredits));
+
+    // 2. Newly trained unit rolls out smoothly from factory bay instead of teleporting
+    final trainRes = api.execute({
+      'cmd': 'train_unit',
+      'kind': 'tank',
+      'x': 900,
+      'y': 600,
+    });
+    expect(trainRes.ok, isTrue);
+    final newTank = world.entityById(trainRes.entityId!)!;
+    expect(newTank.deployProgress, lessThan(0.5));
+    expect(newTank.order, RtsOrderKind.move);
+
+    // 3. Auto-formation with animate=true issues smooth move orders instead of instant teleport
+    final tankBefore = newTank.position;
+    RtsPersistence.applyAutoFormation(world, RtsFormationPreset.parade, animate: true);
+    expect(newTank.position, equals(tankBefore));
+    expect(newTank.order, RtsOrderKind.move);
+
+    // 4. Lifecycle TTL expiration triggers smooth RETREAT to map edge before removal
+    final tempEnemy = sim.spawnEnemyUnit(
+      world,
+      kind: RtsUnitKind.infantry,
+      x: 1800,
+      y: 1800,
+      label: '限时突袭兵',
+      ttlSeconds: 1.0,
+      settings: settings,
+    );
+    expect(world.entityById(tempEnemy.id), isNotNull);
+    for (var i = 0; i < 30; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    expect(tempEnemy.isRetreating, isTrue,
+        reason: 'expired ephemeral unit must retreat toward map edge first');
+    expect(world.entityById(tempEnemy.id), isNotNull,
+        reason: 'retreating unit must not pop out instantaneously');
+    for (var i = 0; i < 200; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+      if (world.entityById(tempEnemy.id) == null) break;
+    }
+    expect(world.entityById(tempEnemy.id), isNull,
+        reason: 'retreating unit despawns cleanly after reaching edge/timeout');
+
+    // 3. Engineer welding advances buildProgress & HP durability to 100%
+    final site = RtsEntity(
+      id: 'res:test-site',
+      canonicalKey: 'res:test-site',
+      category: RtsEntityCategory.resource,
+      faction: RtsFaction.neutral,
+      resourceKind: RtsResourceKind.constructionSite,
+      label: '待建工地',
+      subtitle: 'test',
+      x: 200,
+      y: 200,
+      radius: 20,
+      teamColor: const Color(0xFF38BDF8),
+      stats: RtsStats(hp: 20, maxHp: 100, buildProgress: 0.2),
+    );
+    final eng = RtsEntity(
+      id: 'unit:test-eng',
+      canonicalKey: 'unit:test-eng',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.allied,
+      unitKind: RtsUnitKind.engineer,
+      label: '测试工程师',
+      subtitle: 'test',
+      x: 210,
+      y: 200,
+      radius: 12,
+      teamColor: const Color(0xFF0EA5E9),
+      order: RtsOrderKind.repair,
+      defaultOrder: RtsOrderKind.repair,
+      targetEntityId: site.id,
+      isLiveActive: true,
+      stats: RtsStats(hp: 100, maxHp: 100, speed: 60),
+    );
+    world.addEntity(site);
+    world.addEntity(eng);
+    for (var i = 0; i < 180; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    expect(site.stats.buildProgress, greaterThanOrEqualTo(0.99));
+    expect(site.stats.hp, closeTo(100, 1.0));
+    expect(site.lifecycle, RtsEntityLifecycle.active);
+
+    // 4. Harvester mining drains real ore vein durability & removes depleted vein
+    final vein = RtsEntity(
+      id: 'res:test-vein',
+      canonicalKey: 'res:test-vein',
+      category: RtsEntityCategory.resource,
+      faction: RtsFaction.neutral,
+      resourceKind: RtsResourceKind.oreIntermediate,
+      label: '测试小矿脉',
+      subtitle: 'test',
+      x: 260,
+      y: 200,
+      radius: 18,
+      teamColor: const Color(0xFFFBBF24),
+      stats: RtsStats(hp: 50, maxHp: 50, cargo: 40, maxCargo: 40),
+    );
+    final harv = RtsEntity(
+      id: 'unit:test-harv',
+      canonicalKey: 'unit:test-harv',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.allied,
+      unitKind: RtsUnitKind.harvester,
+      label: '测试采矿车',
+      subtitle: 'test',
+      x: 272,
+      y: 200,
+      radius: 14,
+      teamColor: const Color(0xFFF59E0B),
+      order: RtsOrderKind.harvest,
+      defaultOrder: RtsOrderKind.harvest,
+      targetEntityId: vein.id,
+      isLiveActive: true,
+      stats: RtsStats(hp: 200, maxHp: 200, speed: 60, maxCargo: 180),
+    );
+    world.addEntity(vein);
+    world.addEntity(harv);
+    for (var i = 0; i < 50; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    expect(world.entityById(vein.id), isNull,
+        reason: 'ore vein must collapse and disappear when cargo drains to 0');
+    expect(harv.stats.cargo, greaterThan(0));
+
+    // 5. Error event spawns a live hostile enemy raider drone
+    final beforeEnemies = world.units.where((u) => u.isEnemy).length;
+    sim.triggerThreadEvent(
+      world: world,
+      armyKey: snap.armies.first.key,
+      armyTitle: snap.armies.first.title,
+      kind: BattleEventKind.error,
+      settings: settings,
+    );
+    expect(world.units.where((u) => u.isEnemy).length, beforeEnemies + 1);
+
+    // 6. API spawn_enemy bunker creates hostile enemy building that deploys smoothly
+    final bunkerRes = api.execute({
+      'cmd': 'spawn_enemy',
+      'kind': 'bunker',
+      'x': 1200,
+      'y': 1200,
+    });
+    expect(bunkerRes.ok, isTrue);
+    final bunker = world.entityById(bunkerRes.entityId!)!;
+    expect(bunker.isBuilding, isTrue);
+    expect(bunker.isEnemy, isTrue);
+    expect(bunker.lifecycle, RtsEntityLifecycle.spawning);
+    for (var i = 0; i < 20; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    expect(bunker.lifecycle, RtsEntityLifecycle.active);
+
+    store.dispose();
   });
 }

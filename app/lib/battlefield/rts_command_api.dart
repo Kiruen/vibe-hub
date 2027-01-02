@@ -224,6 +224,7 @@ class RtsCommandApi {
           showLabel: true,
           labelPriority: 88,
           seed: _spawnCounter * 31,
+          deployProgress: 0.15,
           stats: RtsStats(
             hp: maxHp,
             maxHp: maxHp,
@@ -319,10 +320,18 @@ class RtsCommandApi {
         String? lastId;
         for (var i = 0; i < count; i++) {
           final anchor = _defaultAnchorForUnit(world, kind, cmd);
-          final pos = Offset(
-            (cmd['x'] is num ? (cmd['x'] as num).toDouble() : anchor.dx) + (i % 4) * 34.0,
-            (cmd['y'] is num ? (cmd['y'] as num).toDouble() : anchor.dy) + (i ~/ 4) * 34.0,
+          final rally = Offset(
+            ((cmd['x'] is num ? (cmd['x'] as num).toDouble() : anchor.dx) + (i % 4) * 34.0)
+                .clamp(world.bounds.left + 32, world.bounds.right - 32),
+            ((cmd['y'] is num ? (cmd['y'] as num).toDouble() : anchor.dy) + (i ~/ 4) * 34.0)
+                .clamp(world.bounds.top + 32, world.bounds.bottom - 32),
           );
+          // Roll/fly/sail OUT from the factory/dock/helipad bay smoothly (NO instant pop-in!)
+          final spawnStart = Offset(
+            (anchor.dx - (kind.isAir ? 48 : 26)).clamp(world.bounds.left + 24, world.bounds.right - 24),
+            (anchor.dy - (kind.isAir ? 36 : 0)).clamp(world.bounds.top + 24, world.bounds.bottom - 24),
+          );
+          final rollHeading = math.atan2(rally.dy - spawnStart.dy, rally.dx - spawnStart.dx);
           final id = 'unit:api:${kind.name}:${_spawnCounter++}';
           final label = count == 1
               ? strOr('label', '${kind.label} #${_spawnCounter - 1}')
@@ -336,17 +345,21 @@ class RtsCommandApi {
             unitKind: kind,
             label: label,
             subtitle: 'API 编队 · ${kind.label}',
-            detail: '通过统一指令接口训练/生产的「${kind.label}」。',
-            x: pos.dx.clamp(world.bounds.left + 32, world.bounds.right - 32),
-            y: pos.dy.clamp(world.bounds.top + 32, world.bounds.bottom - 32),
+            detail: '通过统一指令接口训练/生产的「${kind.label}」（从设施出口平滑驶出集结）。',
+            x: spawnStart.dx,
+            y: spawnStart.dy,
+            heading: rollHeading,
+            turretAngle: rollHeading,
             radius: kind == RtsUnitKind.destroyer || kind == RtsUnitKind.apocalypse ? 19 : 15,
             teamColor: kind.accent,
             order: kind == RtsUnitKind.harvester
                 ? RtsOrderKind.harvest
-                : (kind.isNaval || kind.isAir ? RtsOrderKind.patrol : RtsOrderKind.idle),
+                : (kind.isNaval || kind.isAir ? RtsOrderKind.patrol : RtsOrderKind.move),
             defaultOrder: kind == RtsUnitKind.harvester
                 ? RtsOrderKind.harvest
                 : (kind.isNaval || kind.isAir ? RtsOrderKind.patrol : RtsOrderKind.idle),
+            goalX: rally.dx,
+            goalY: rally.dy,
             targetEntityId: kind == RtsUnitKind.harvester
                 ? world.resources
                     .where((r) =>
@@ -361,8 +374,9 @@ class RtsCommandApi {
                     .map((b) => b.id)
                     .firstOrNull
                 : null,
-            isLiveActive: kind == RtsUnitKind.harvester || kind.isNaval || kind.isAir,
+            isLiveActive: true,
             isCompleted: true,
+            deployProgress: 0.15,
             squadSize: kind == RtsUnitKind.infantry ? intOr('squadSize', 4).clamp(1, 5) : 1,
             showLabel: true,
             labelPriority: 84,
@@ -469,6 +483,82 @@ class RtsCommandApi {
         unit.isPlayerOrdered = false;
         return finish(true, '「${unit.label}」已停止行动', entityId: unit.id, mutate: true);
 
+      case 'spawn_enemy':
+        final rawKind = strOr('kind', 'tank').toLowerCase();
+        final explicitX = cmd['x'] is num ? (cmd['x'] as num).toDouble() : null;
+        final explicitY = cmd['y'] is num ? (cmd['y'] as num).toDouble() : null;
+        if (rawKind == 'bunker' || rawKind == 'turret' || rawKind == 'enemybunker') {
+          final anchor = _defaultAnchor(world, cmd);
+          final x = (explicitX ?? anchor.dx + 220)
+              .clamp(world.bounds.left + 44, world.bounds.right - 44);
+          final y = (explicitY ?? anchor.dy)
+              .clamp(world.bounds.top + 44, world.bounds.bottom - 44);
+          final id = 'bld:enemy:bunker:${_spawnCounter++}';
+          final label = strOr('label', '敌方磁暴堡 #${_spawnCounter - 1}');
+        final ent = RtsEntity(
+            id: id,
+            canonicalKey: 'enemy:$id',
+            category: RtsEntityCategory.building,
+            faction: RtsFaction.enemy,
+            buildingKind: RtsBuildingKind.turret,
+            label: label,
+            subtitle: '敌方防御工事 · 会主动还击',
+            detail: '敌方磁暴防御堡，可被我方炮火摧毁并奖励经费与经验。',
+            x: x,
+            y: y,
+            radius: 23,
+            teamColor: const Color(0xFFF43F5E),
+            isLiveActive: true,
+            isCompleted: false,
+            deployProgress: 0.15,
+            showLabel: true,
+            labelPriority: 88,
+            seed: _spawnCounter * 23,
+            stats: RtsStats(
+              hp: 420,
+              maxHp: 420,
+              armor: 24,
+              shield: 60,
+              maxShield: 60,
+              attack: 26,
+              range: 250,
+              fireRate: 1.4,
+            ),
+          );
+          world.addEntity(ent);
+          sim.spawnEffectRing(x, y, const Color(0xFFF43F5E), settings, text: '敌方堡垒出现！');
+          return finish(
+            true,
+            '投放敌方建筑「$label」',
+            entityId: id,
+            sfx: BattleSfxKind.alert,
+            mutate: true,
+          );
+        }
+        final unitKind = _parseUnitKind(rawKind);
+        final count = intOr('count', 1).clamp(1, 8);
+        String? lastEnemyId;
+        for (var i = 0; i < count; i++) {
+          final enemy = sim.spawnEnemyUnit(
+            world,
+            kind: unitKind,
+            x: explicitX != null ? explicitX + (i % 3) * 30.0 : null,
+            y: explicitY != null ? explicitY + (i ~/ 3) * 30.0 : null,
+            label: cmd['label']?.toString(),
+            ttlSeconds: cmd['ttl'] is num ? (cmd['ttl'] as num).toDouble() : null,
+            settings: settings,
+          );
+          lastEnemyId = enemy.id;
+        }
+        return finish(
+          true,
+          '投放 $count 个敌军「${unitKind.label}」进入交战',
+          entityId: lastEnemyId,
+          sfx: BattleSfxKind.alert,
+          mutate: true,
+          data: {'kind': unitKind.name, 'count': count},
+        );
+
       case 'spawn_resource':
         final kind = _parseResourceKind(strOr('kind', 'hostileTarget'));
         final anchor = _defaultAnchor(world, cmd);
@@ -513,7 +603,7 @@ class RtsCommandApi {
         final preset = presetName == 'parade'
             ? RtsFormationPreset.parade
             : RtsFormationPreset.perimeter;
-        RtsPersistence.applyAutoFormation(world, preset);
+        RtsPersistence.applyAutoFormation(world, preset, animate: true);
         persistence.saveWorld(world, scope);
         return finish(
           true,
@@ -692,6 +782,18 @@ class RtsCommandApi {
           'cmd': 'destroy_unit',
           'desc': '销毁指定单位',
           'params': {'entityId': 'string'},
+        },
+        {
+          'cmd': 'spawn_enemy',
+          'desc': '投放真实敌军单位或敌方磁暴堡（会主动与我方炮塔/部队交战）',
+          'params': {
+            'kind': 'tank|apocalypse|drone|infantry|bunker',
+            'count': 'int 1..8?',
+            'x': 'number?',
+            'y': 'number?',
+            'ttl': 'number?',
+            'label': 'string?',
+          },
         },
         {
           'cmd': 'spawn_resource',
