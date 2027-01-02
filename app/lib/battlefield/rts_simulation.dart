@@ -264,31 +264,53 @@ class RtsSimulation {
     }
   }
 
+  /// Defense-in-depth predicate: strictly forbids friendly fire (same-faction
+  /// allied↔allied or enemy↔enemy) and protects non-hostile resources/files
+  /// from combat weapon damage.
+  static bool canDamageTarget(RtsEntity? shooter, RtsEntity target) {
+    if (target.isDying || target.stats.hp <= 0) return false;
+    if (target.isResource &&
+        target.resourceKind != RtsResourceKind.hostileTarget) {
+      return false;
+    }
+    if (shooter != null && shooter.faction == target.faction) {
+      return false;
+    }
+    return true;
+  }
+
   void issueTargetOrder(
     RtsEntity unit,
     RtsEntity target, {
     RtsWorld? world,
   }) {
     if (!unit.isUnit) return;
-    unit.targetEntityId = target.id;
+    final sameFaction = unit.faction == target.faction;
+    final isHostile = canDamageTarget(unit, target) &&
+        (target.resourceKind == RtsResourceKind.hostileTarget ||
+            target.faction != unit.faction);
     unit.isPlayerOrdered = true;
-    final isHostile = target.isEnemy || target.resourceKind == RtsResourceKind.hostileTarget;
     if (unit.unitKind == RtsUnitKind.harvester && target.isResource) {
+      unit.targetEntityId = target.id;
       unit.order = RtsOrderKind.harvest;
       pulses.add(RtsGroundPulse(x: target.x, y: target.y, color: const Color(0xFFFBBF24)));
       _spawnFloat(unit.x, unit.y - 20, '前往采矿', const Color(0xFFFDE047));
     } else if (unit.unitKind == RtsUnitKind.engineer &&
-        (target.resourceKind == RtsResourceKind.constructionSite || target.isBuilding)) {
+        (target.resourceKind == RtsResourceKind.constructionSite ||
+            (sameFaction && (target.isBuilding || target.isUnit)))) {
+      unit.targetEntityId = target.id;
       unit.order = RtsOrderKind.repair;
       pulses.add(RtsGroundPulse(x: target.x, y: target.y, color: const Color(0xFF38BDF8)));
-      _spawnFloat(unit.x, unit.y - 20, '前往施工', const Color(0xFF7DD3FC));
+      _spawnFloat(unit.x, unit.y - 20, sameFaction ? '前往抢修' : '前往施工', const Color(0xFF7DD3FC));
     } else if (unit.unitKind == RtsUnitKind.drone) {
+      unit.targetEntityId = target.id;
       unit.order = RtsOrderKind.recon;
       unit.patrolCenterX = target.x;
       unit.patrolCenterY = target.y;
       pulses.add(RtsGroundPulse(x: target.x, y: target.y, color: const Color(0xFF22D3EE)));
       _spawnFloat(unit.x, unit.y - 20, '锁定侦察', const Color(0xFF67E8F9));
-    } else {
+    } else if (isHostile) {
+      unit.targetEntityId = target.id;
       unit.order = RtsOrderKind.attack;
       pulses.add(RtsGroundPulse(
         x: target.x,
@@ -297,6 +319,23 @@ class RtsSimulation {
         isAttack: true,
       ));
       _spawnFloat(unit.x, unit.y - 20, '锁定目标', const Color(0xFFFCA5A5));
+    } else {
+      // Never attack same-faction allies or non-hostile file/ore nodes: rally beside target!
+      final offset = _convoySlotOffset(0);
+      final gx = world != null
+          ? (target.x + offset.dx).clamp(world.bounds.left + 28, world.bounds.right - 28)
+          : target.x + offset.dx;
+      final gy = world != null
+          ? (target.y + offset.dy).clamp(world.bounds.top + 28, world.bounds.bottom - 28)
+          : target.y + offset.dy;
+      unit.targetEntityId = null;
+      unit.order = RtsOrderKind.move;
+      unit.goalX = gx;
+      unit.goalY = gy;
+      unit.patrolCenterX = gx;
+      unit.patrolCenterY = gy;
+      pulses.add(RtsGroundPulse(x: target.x, y: target.y, color: const Color(0xFF4ADE80)));
+      _spawnFloat(unit.x, unit.y - 20, sameFaction ? '友军禁伤·集结' : '前往协同', const Color(0xFF86EFAC));
     }
 
     // Command vehicle target order rallies its attached allied squad too!
@@ -309,7 +348,7 @@ class RtsSimulation {
         ..sort((a, b) => a.id.compareTo(b.id));
       for (var i = 0; i < followers.length; i++) {
         final m = followers[i];
-        if (isHostile && m.stats.attack > 0) {
+        if (isHostile && m.stats.attack > 0 && canDamageTarget(m, target)) {
           m.order = RtsOrderKind.attack;
           m.targetEntityId = target.id;
           m.isPlayerOrdered = true;
@@ -390,8 +429,11 @@ class RtsSimulation {
           (e) => e.id != entity.id && !e.isDying && isEntityVisible(e) && e.isResource,
           maxDist: 560,
         );
-    // Trigger authentic combat SFX when engineer/tank/artillery fires during demo!
-    if (target != null && entity.isUnit && entity.stats.attack > 0) {
+    // Trigger authentic combat SFX when firing at a real hostile target!
+    if (target != null &&
+        entity.isUnit &&
+        entity.stats.attack > 0 &&
+        canDamageTarget(entity, target)) {
       _fireWeapon(entity, target, settings, force: true);
     } else {
       _spawnBurst(entity.x, entity.y, const Color(0xFFFDE047), count: 14, speed: 68, settings: settings);
@@ -781,7 +823,7 @@ class RtsSimulation {
     double rawDamage,
     BattlefieldSettings settings,
   ) {
-    if (rawDamage <= 0 || target.stats.hp <= 0 || target.isDying) return;
+    if (rawDamage <= 0 || !canDamageTarget(shooter, target)) return;
     target.hitFlash = 0.34;
     target.lastHitTime = worldTime;
 
@@ -1652,6 +1694,11 @@ class RtsSimulation {
           return;
         }
         var target = world.entityById(u.targetEntityId);
+        // Never allow friendly fire or firing on non-hostile file/ore nodes!
+        if (target != null && !canDamageTarget(u, target)) {
+          u.targetEntityId = null;
+          target = null;
+        }
         // Never allow anomaly escorts to keep shooting completed/ceasefire allied units!
         if (escort &&
             target != null &&
@@ -1807,6 +1854,7 @@ class RtsSimulation {
     bool force = false,
   }) {
     if (!force && shooter.cooldown > 0) return;
+    if (!canDamageTarget(shooter, target)) return;
     if (projectiles.length >= 64) return;
     shooter.cooldown = shooter.stats.fireRate * _rng.range(0.85, 1.25);
     shooter.recoil = 1.0;

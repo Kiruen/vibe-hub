@@ -468,7 +468,10 @@ class RtsCommandApi {
           return finish(false, '未找到攻击单位');
         }
         if (target == null) return finish(false, '未找到攻击目标');
-        sim.issueTargetOrder(unit, target);
+        if (!RtsSimulation.canDamageTarget(unit, target)) {
+          return finish(false, '禁止攻击友军或非敌对资源节点');
+        }
+        sim.issueTargetOrder(unit, target, world: world);
         unit.order = RtsOrderKind.attack;
         unit.isPlayerOrdered = true;
         return finish(

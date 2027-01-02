@@ -4855,5 +4855,150 @@ void main() {
       expect(find.textContaining('41基地'), findsOneWidget);
       expect(find.byType(FittedBox), findsOneWidget);
     });
+
+    test('Friendly fire is strictly blocked across target orders, AI, weapons, projectiles, and API', () {
+      final sim = RtsSimulation();
+      final allyA = RtsEntity(
+        id: 'ally_a',
+        canonicalKey: 'ally_a',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: RtsUnitKind.tank,
+        label: 'AllyA',
+        subtitle: '',
+        x: 200,
+        y: 200,
+        radius: 14,
+        teamColor: const Color(0xFF4ADE80),
+        isLiveActive: true,
+        stats: RtsStats(hp: 200, maxHp: 200, shield: 50, maxShield: 50, attack: 60, range: 200, speed: 60),
+      );
+      final allyB = RtsEntity(
+        id: 'ally_b',
+        canonicalKey: 'ally_b',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: RtsUnitKind.tank,
+        label: 'AllyB',
+        subtitle: '',
+        x: 240,
+        y: 200,
+        radius: 14,
+        teamColor: const Color(0xFF4ADE80),
+        stats: RtsStats(hp: 200, maxHp: 200, shield: 50, maxShield: 50, attack: 60, range: 200, speed: 60),
+      );
+      final ore = RtsEntity(
+        id: 'gfile:test.dart',
+        canonicalKey: 'gfile:test.dart',
+        category: RtsEntityCategory.resource,
+        faction: RtsFaction.neutral,
+        resourceKind: RtsResourceKind.oreIntermediate,
+        label: 'test.dart',
+        subtitle: '',
+        x: 280,
+        y: 200,
+        radius: 16,
+        teamColor: const Color(0xFFFBBF24),
+        stats: RtsStats(hp: 150, maxHp: 150),
+      );
+      final enemyA = RtsEntity(
+        id: 'enemy:a',
+        canonicalKey: 'enemy:a',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.enemy,
+        unitKind: RtsUnitKind.drone,
+        label: 'EnemyA',
+        subtitle: '',
+        x: 320,
+        y: 200,
+        radius: 12,
+        teamColor: const Color(0xFFF43F5E),
+        isLiveActive: true,
+        stats: RtsStats(hp: 100, maxHp: 100, attack: 30, range: 180, speed: 60),
+      );
+      final enemyB = RtsEntity(
+        id: 'enemy:b',
+        canonicalKey: 'enemy:b',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.enemy,
+        unitKind: RtsUnitKind.drone,
+        label: 'EnemyB',
+        subtitle: '',
+        x: 350,
+        y: 200,
+        radius: 12,
+        teamColor: const Color(0xFFF43F5E),
+        isLiveActive: true,
+        stats: RtsStats(hp: 100, maxHp: 100, attack: 30, range: 180, speed: 60),
+      );
+      final world = RtsWorld(
+        isSkirmish: false,
+        title: 'ff',
+        bounds: const Rect.fromLTWH(0, 0, 1000, 1000),
+        terrainSignature: 1,
+        biome: BiomeType.oliveBase,
+        liveState: RtsLiveState.fighting,
+        buildings: const [],
+        units: [allyA, allyB, enemyA, enemyB],
+        resources: [ore],
+        basePads: const [],
+        roads: const [],
+        waterBodies: const [],
+        ridges: const [],
+        orePatches: const [],
+        trees: const [],
+        powerProduced: 200,
+        powerUsed: 0,
+        credits: 0,
+      );
+
+      expect(RtsSimulation.canDamageTarget(allyA, allyB), isFalse);
+      expect(RtsSimulation.canDamageTarget(enemyA, enemyB), isFalse);
+      expect(RtsSimulation.canDamageTarget(allyA, ore), isFalse);
+      expect(RtsSimulation.canDamageTarget(allyA, enemyA), isTrue);
+
+      // UI target order on same-faction ally converts to rally move, never attack!
+      sim.issueTargetOrder(allyA, allyB, world: world);
+      expect(allyA.order, RtsOrderKind.move);
+      expect(allyA.targetEntityId, isNull);
+
+      // Forced attack order on same-faction ally gets cleared cleanly by AI step
+      allyA
+        ..order = RtsOrderKind.attack
+        ..targetEntityId = allyB.id;
+      // Inject an in-flight friendly projectile too
+      sim.projectiles.add(RtsProjectile(
+        kind: RtsProjectileKind.shell,
+        x: allyB.x,
+        y: allyB.y,
+        startX: allyA.x,
+        startY: allyA.y,
+        tx: allyB.x,
+        ty: allyB.y,
+        speed: 10,
+        color: const Color(0xFFFBBF24),
+        damage: 80,
+        sourceId: allyA.id,
+        targetId: allyB.id,
+      ));
+      sim.step(rawDt: 0.2, world: world, settings: const BattlefieldSettings());
+      expect(allyB.stats.hp, 200);
+      expect(allyB.stats.shield, 50);
+      expect(ore.stats.hp, 150);
+
+      // Command API strictly rejects attack_target against same-faction or non-hostile file nodes
+      final api = RtsCommandApi(
+        getWorld: () => world,
+        sim: sim,
+        persistence: RtsPersistence(),
+        getSettings: () => const BattlefieldSettings(),
+      );
+      final ffRes = api.execute({'cmd': 'attack_target', 'entityId': allyA.id, 'targetId': allyB.id});
+      expect(ffRes.ok, isFalse);
+      final fileRes = api.execute({'cmd': 'attack_target', 'entityId': allyA.id, 'targetId': ore.id});
+      expect(fileRes.ok, isFalse);
+      final enemyRes = api.execute({'cmd': 'attack_target', 'entityId': allyA.id, 'targetId': enemyA.id});
+      expect(enemyRes.ok, isTrue);
+    });
   });
 }
