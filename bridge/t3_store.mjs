@@ -128,14 +128,33 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       try {
         db.exec('PRAGMA busy_timeout = 3000; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;');
       } catch {}
+      // Inspect optional columns once so queries stay compatible with older T3 schemas.
+      const runColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_runs)').all().map((c) => c.name));
+      const msgColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_messages)').all().map((c) => c.name));
+      const itemColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_turn_items)').all().map((c) => c.name));
+      const hasRunOrdinal = runColumns.has('ordinal');
+      const hasTimelineRunOrder = hasRunOrdinal && msgColumns.has('run_id') && itemColumns.has('run_id');
       listStmt = db.prepare(`
         SELECT
           t.thread_id,
           t.title,
           t.default_provider,
           t.created_at,
-          COALESCE((SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m
-                    WHERE m.thread_id = t.thread_id AND m.role IN ('user','assistant')), t.created_at) AS activity_at,
+          ${hasTimelineRunOrder ? `COALESCE(
+            (SELECT m.created_at
+             FROM orchestration_v2_projection_messages m
+             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id
+             WHERE m.thread_id = t.thread_id AND m.role IN ('user','assistant')
+             ORDER BY COALESCE(r.ordinal, 0) DESC, m.created_at DESC, m.message_id DESC
+             LIMIT 1),
+            (SELECT COALESCE(r.completed_at, r.requested_at)
+             FROM orchestration_v2_projection_runs r
+             WHERE r.thread_id = t.thread_id
+             ORDER BY r.ordinal DESC
+             LIMIT 1),
+            t.created_at
+          )` : `COALESCE((SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m
+                    WHERE m.thread_id = t.thread_id AND m.role IN ('user','assistant')), t.created_at)`} AS activity_at,
           json_extract(t.payload_json, '$.pinnedAt') AS pinned_at,
           json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent_thread_id,
           json_extract(t.payload_json, '$.lineage.relationshipToParent') AS parent_rel,
@@ -163,11 +182,6 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         LIMIT 500
       `);
       // Keep the partial-index predicate and exclude idle subagents from active work.
-      const runColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_runs)').all().map((c) => c.name));
-      const msgColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_messages)').all().map((c) => c.name));
-      const itemColumns = new Set(db.prepare('PRAGMA table_info(orchestration_v2_projection_turn_items)').all().map((c) => c.name));
-      const hasRunOrdinal = runColumns.has('ordinal');
-      const hasTimelineRunOrder = hasRunOrdinal && msgColumns.has('run_id') && itemColumns.has('run_id');
       lastExecutedRunStmt = db.prepare(`
         SELECT run_id, status, completed_at
         FROM orchestration_v2_projection_runs

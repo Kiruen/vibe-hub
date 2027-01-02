@@ -445,6 +445,15 @@ test('t3_store orders runs and timeline by run ordinal across backward clock jum
     const list = Object.fromEntries(store.listThreads().map((t) => [t.id, t]));
     assert.equal(list['t3:t-jump'].status, 'paused');
     assert.equal(list['t3:t-jump'].runId, 'r6');
+    // listThreads updatedAt must match latest run's message (09:08:46Z), not MAX(created_at) from run 2 (10:18:05Z).
+    assert.equal(
+      list['t3:t-jump'].updatedAt,
+      Math.floor(Date.parse('2027-01-01T09:08:46.000Z') / 1000),
+    );
+    assert.equal(
+      list['t3:import:codex:cj'].updatedAt,
+      Math.floor(Date.parse('2027-01-01T08:04:00.000Z') / 1000),
+    );
 
     const page1 = store.readThread('t3:t-jump');
     assert.equal(page1.status, 'paused');
