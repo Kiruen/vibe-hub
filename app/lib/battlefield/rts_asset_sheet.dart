@@ -106,6 +106,29 @@ class _RtsAssetIndexSheetState extends State<RtsAssetIndexSheet> {
     return '${(micros / 1000.0).toStringAsFixed(2)}ms';
   }
 
+  String _formatBytes(int bytes) {
+    if (bytes <= 0) return '0 KB';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024.0).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024.0 * 1024.0)).toStringAsFixed(2)} MB';
+  }
+
+  void _showSqliteInfo(BuildContext context, RtsAssetIndexStats stats) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 4),
+        backgroundColor: const Color(0xFF0F1E18),
+        content: Text(
+          stats.sqliteEnabled
+              ? 'SQLite WAL 已同步 · ${_formatBytes(stats.sqliteSizeBytes)} · '
+                  '图边 ${stats.graphEdgeCount}\n${stats.sqlitePath}'
+              : 'SQLite 未就绪，当前使用内存 + JSON 兜底',
+          style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 12),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final stats = widget.index.stats;
@@ -204,6 +227,18 @@ class _RtsAssetIndexSheetState extends State<RtsAssetIndexSheet> {
                   stats.unresolvedIssueCount > 0
                       ? const Color(0xFFF87171)
                       : const Color(0xFF4ADE80),
+                ),
+                GestureDetector(
+                  onTap: () => _showSqliteInfo(context, stats),
+                  child: _StatBadge(
+                    stats.sqliteEnabled ? 'SQLite WAL' : 'JSON兜底',
+                    stats.sqliteEnabled
+                        ? _formatBytes(stats.sqliteSizeBytes)
+                        : '待同步',
+                    stats.sqliteEnabled
+                        ? const Color(0xFF34D399)
+                        : const Color(0xFFFBBF24),
+                  ),
                 ),
               ],
             ),

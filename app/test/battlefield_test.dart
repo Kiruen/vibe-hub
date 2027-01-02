@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:vibe_hub/battlefield/battlefield_arena_sheet.dart';
 import 'package:vibe_hub/battlefield/battlefield_artifacts.dart';
 import 'package:vibe_hub/battlefield/battlefield_audio.dart';
@@ -3601,7 +3602,11 @@ void main() {
   });
 
   test('RtsAssetIndex 4-table sync, graph traversal, search, and disk roundtrip', () async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
     final tmpDir = await Directory.systemTemp.createTemp('rts_asset_idx_test_');
+    RtsAssetIndex? idx;
+    RtsAssetIndex? restored;
     try {
       final snap = BattlefieldMapper.build(
         _sampleInput(),
@@ -3612,7 +3617,7 @@ void main() {
       final armyB = snap.armies[1];
       final world = RtsBuilder.buildUnifiedWorld(snap);
 
-      final idx = RtsAssetIndex();
+      idx = RtsAssetIndex();
       idx.rebuildFrom(world: world, armies: snap.armies);
 
       final sharedPath = 'lib/shared/router.dart';
@@ -3691,14 +3696,140 @@ void main() {
       expect(path, isNotNull);
       expect(path!.edges.length, 2);
 
-      // Disk persistence roundtrip
+      // Disk persistence roundtrip via real SQLite (asset_index.db, WAL mode)
       await idx.flushToDisk(directory: tmpDir);
-      final restored = RtsAssetIndex();
+      expect(idx.sqliteEnabled, isTrue);
+      expect(idx.sqliteSizeBytes, greaterThan(0));
+      expect(File('${tmpDir.path}/asset_index.db').existsSync(), isTrue);
+
+      // Verify materialized graph_edges & direct SQL queryability
+      final edgeRows = await idx.querySqlite(
+        'SELECT from_id, to_id, kind FROM graph_edges WHERE to_id = ?',
+        ['f:${routerFile.fileKey}'],
+      );
+      expect(edgeRows.length, 2);
+
+      // Incremental delta sync (update armyB to drop router.dart + blackbox event)
+      idx.syncConversation(
+        army: armyB,
+        snapshot: ThreadSnapshotData(
+          threadId: armyB.threadId,
+          hostId: armyB.hostId,
+          title: armyB.title,
+          cwd: '/repos/pay',
+          projectId: 'p1',
+          status: 'idle',
+          more: false,
+          before: null,
+          items: [
+            ChatItem(
+              id: 'b-2',
+              kind: 'tool',
+              title: 'read_file lib/other.dart',
+              text: 'read_file lib/other.dart',
+              status: 'completed',
+            ),
+          ],
+        ),
+        world: world,
+        persist: false,
+      );
+      idx.syncBlackboxEntry(
+        RtsBlackboxEntry(
+          seq: 77,
+          ts: DateTime.now().millisecondsSinceEpoch,
+          source: 'live',
+          verb: 'test_ok',
+          summary: '增量黑匣子写入校验',
+          hostId: armyA.hostId,
+          threadId: armyA.threadId,
+        ),
+        notify: false,
+      );
+      await idx.flushToDisk(directory: tmpDir);
+
+      final updatedEdgeRows = await idx.querySqlite(
+        'SELECT COUNT(*) AS cnt FROM graph_edges WHERE to_id = ?',
+        ['f:${routerFile.fileKey}'],
+      );
+      expect((updatedEdgeRows.first['cnt'] as num).toInt(), 1);
+      await idx.closeDatabase();
+
+      // Reload into a brand-new RtsAssetIndex instance from SQLite only
+      restored = RtsAssetIndex();
       final loaded = await restored.loadFromDisk(directory: tmpDir);
       expect(loaded, isTrue);
+      expect(restored.sqliteEnabled, isTrue);
       expect(restored.stats.fileCount, idx.stats.fileCount);
-      expect(restored.threadsForFile(routerFile.fileKey).length, 2);
+      expect(restored.threadsForFile(routerFile.fileKey).length, 1);
+      final restoredThreadA = restored.listThreads(query: armyA.title).first;
+      expect(restoredThreadA.lastEventSummary, '增量黑匣子写入校验');
     } finally {
+      await idx?.closeDatabase();
+      await restored?.closeDatabase();
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    }
+  });
+
+  test('RtsAssetIndex migrates legacy asset_index_v1.json into SQLite once', () async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    final tmpDir = await Directory.systemTemp.createTemp('rts_asset_migrate_');
+    RtsAssetIndex? migrated;
+    RtsAssetIndex? reopened;
+    try {
+      final legacy = File('${tmpDir.path}/${RtsAssetIndex.fileName}');
+      await legacy.writeAsString('''
+{
+  "v": 1,
+  "syncMs": 1700000000000,
+  "threads": [{
+    "k": "h1::t1",
+    "h": "h1",
+    "t": "t1",
+    "ti": "Legacy Thread",
+    "pid": "p1",
+    "pl": "Capable",
+    "st": "idle",
+    "ts": 1700000000000
+  }],
+  "files": [{
+    "k": "lib/legacy.dart",
+    "n": "legacy.dart",
+    "p": "lib/legacy.dart",
+    "tc": 1,
+    "rc": 2,
+    "wc": 1
+  }],
+  "links": [{
+    "a": "h1::t1",
+    "f": "lib/legacy.dart",
+    "rc": 2,
+    "wc": 1
+  }],
+  "artifacts": [],
+  "issues": []
+}
+''');
+
+      migrated = RtsAssetIndex();
+      final ok = await migrated.loadFromDisk(directory: tmpDir);
+      expect(ok, isTrue);
+      expect(migrated.sqliteEnabled, isTrue);
+      expect(File('${tmpDir.path}/asset_index.db').existsSync(), isTrue);
+      final sqlRows = await migrated.querySqlite('SELECT title FROM threads');
+      expect(sqlRows.single['title'], 'Legacy Thread');
+      await migrated.closeDatabase();
+
+      // Remove legacy JSON and confirm fresh instance loads straight from SQLite
+      await legacy.delete();
+      reopened = RtsAssetIndex();
+      expect(await reopened.loadFromDisk(directory: tmpDir), isTrue);
+      expect(reopened.listFiles().single.displayName, 'legacy.dart');
+      expect(reopened.threadsForFile('lib/legacy.dart').length, 1);
+    } finally {
+      await migrated?.closeDatabase();
+      await reopened?.closeDatabase();
       if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
     }
   });

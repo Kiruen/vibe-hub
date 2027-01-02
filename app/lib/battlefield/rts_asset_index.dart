@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import '../models/codex_models.dart';
 import 'battlefield_artifacts.dart';
 import 'battlefield_models.dart';
+import 'rts_asset_sqlite.dart';
 import 'rts_enemy_extractor.dart';
 import 'rts_models.dart';
 import 'rts_recorder.dart';
@@ -497,6 +498,9 @@ class RtsAssetIndexStats {
     required this.unresolvedIssueCount,
     required this.lastSyncMs,
     required this.lastQueryMicros,
+    this.sqliteEnabled = false,
+    this.sqliteSizeBytes = 0,
+    this.sqlitePath = '',
   });
 
   final int threadCount;
@@ -509,6 +513,9 @@ class RtsAssetIndexStats {
   final int unresolvedIssueCount;
   final int lastSyncMs;
   final int lastQueryMicros;
+  final bool sqliteEnabled;
+  final int sqliteSizeBytes;
+  final String sqlitePath;
 
   /// Total directed typed graph edges derivable across the 4 tables.
   int get graphEdgeCount => linkCount + artifactCount + issueCount;
@@ -571,8 +578,10 @@ class RtsGraphPath {
 ///
 /// Runs 100% in pure Dart RAM with pre-lowercased search haystacks and O(1)
 /// hash joins (**sub-millisecond queries**, zero JNI/SQLite method-channel
-/// overhead, zero impact on the 60fps render ticker!), and persists atomically
-/// to `asset_index_v1.json` in the app support directory.
+/// overhead on frame loops), **and** incrementally mirrors every change into a
+/// durable WAL SQLite database (`asset_index.db`, including materialized
+/// `graph_edges`). Falls back to atomic `asset_index_v1.json` if SQLite cannot
+/// open in a restricted environment.
 class RtsAssetIndex extends ChangeNotifier {
   RtsAssetIndex({
     this.flushDelay = const Duration(milliseconds: 1500),
@@ -601,6 +610,17 @@ class RtsAssetIndex extends ChangeNotifier {
   int _linkCount = 0;
   bool _dirty = false;
   bool _loaded = false;
+  final RtsAssetSqliteStore _sqlite = RtsAssetSqliteStore();
+  bool _sqliteEnabled = false;
+  int _sqliteSizeBytes = 0;
+  bool _fullSqliteResync = false;
+  final Set<String> _dirtyThreads = {};
+  final Set<String> _dirtyFiles = {};
+  final Set<String> _deletedFiles = {};
+  final Set<(String, String)> _dirtyLinks = {};
+  final Set<(String, String)> _deletedLinks = {};
+  final Set<String> _dirtyArtifacts = {};
+  final Set<String> _dirtyIssues = {};
   Timer? _flushTimer;
   Future<void>? _flushInFlight;
   Directory? _overrideDir;
@@ -609,6 +629,9 @@ class RtsAssetIndex extends ChangeNotifier {
   int _lastIngestedBlackboxSeq = 0;
 
   bool get isLoaded => _loaded;
+  bool get sqliteEnabled => _sqliteEnabled;
+  String get sqlitePath => _sqlite.dbPath ?? '';
+  int get sqliteSizeBytes => _sqliteSizeBytes;
   int get unresolvedIssueCount => _unresolvedIssueCount;
   int get sharedFileCount => _sharedFileCount;
 
@@ -623,7 +646,30 @@ class RtsAssetIndex extends ChangeNotifier {
         unresolvedIssueCount: _unresolvedIssueCount,
         lastSyncMs: _lastSyncMs,
         lastQueryMicros: _lastQueryMicros,
+        sqliteEnabled: _sqliteEnabled,
+        sqliteSizeBytes: _sqliteSizeBytes,
+        sqlitePath: _sqlite.dbPath ?? '',
       );
+
+  /// Run a direct read-only SQL query against the synchronized `asset_index.db`.
+  Future<List<Map<String, Object?>>> querySqlite(
+    String sql, [
+    List<Object?>? args,
+  ]) async {
+    if (!_sqlite.isOpen) {
+      final dir = await _resolveDir();
+      await _sqlite.open(dir);
+      _sqliteEnabled = _sqlite.isOpen;
+    }
+    return _sqlite.rawQuery(sql, args);
+  }
+
+  /// Close the underlying SQLite connection (used by teardown/tests).
+  Future<void> closeDatabase() async {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    await _sqlite.close();
+  }
 
   /// Normalize any local/remote file path into a canonical case-insensitive key.
   static String normalizeFileKey(String rawPath) {
@@ -675,20 +721,33 @@ class RtsAssetIndex extends ChangeNotifier {
         lower.endsWith('.mp4');
   }
 
-  /// Clear all tables in memory (and optionally delete the persisted index file).
+  /// Clear all tables in memory (and optionally delete the persisted SQLite/JSON files).
   Future<void> clear({bool deleteDisk = false, Directory? directory}) async {
     _clearMemory();
+    _clearDirtyTracking();
     _dirty = false;
     _flushTimer?.cancel();
     _flushTimer = null;
     if (deleteDisk) {
       try {
+        await _sqlite.clear(deleteFile: true);
+        _sqliteEnabled = false;
+        _sqliteSizeBytes = 0;
         final dir = directory ?? await _resolveDir();
-        final f = File('${dir.path}/$fileName');
-        if (await f.exists()) {
-          await f.delete();
+        for (final name in [
+          fileName,
+          RtsAssetSqliteStore.dbFileName,
+          '${RtsAssetSqliteStore.dbFileName}-wal',
+          '${RtsAssetSqliteStore.dbFileName}-shm',
+        ]) {
+          final f = File('${dir.path}/$name');
+          if (await f.exists()) {
+            await f.delete();
+          }
         }
       } catch (_) {}
+    } else {
+      _fullSqliteResync = true;
     }
     notifyListeners();
   }
@@ -708,6 +767,17 @@ class RtsAssetIndex extends ChangeNotifier {
     _linkCount = 0;
     _lastSyncMs = 0;
     _lastIngestedBlackboxSeq = 0;
+  }
+
+  void _clearDirtyTracking() {
+    _fullSqliteResync = false;
+    _dirtyThreads.clear();
+    _dirtyFiles.clear();
+    _deletedFiles.clear();
+    _dirtyLinks.clear();
+    _deletedLinks.clear();
+    _dirtyArtifacts.clear();
+    _dirtyIssues.clear();
   }
 
   /// Attach to [RtsBlackboxRecorder] so new events incrementally update the
@@ -756,6 +826,8 @@ class RtsAssetIndex extends ChangeNotifier {
     bool persist = true,
   }) {
     _clearMemory();
+    _clearDirtyTracking();
+    _fullSqliteResync = true;
     syncWorld(world, armies: armies, notify: false, persist: false);
 
     if (snapshotsByArmyKey != null) {
@@ -830,6 +902,7 @@ class RtsAssetIndex extends ChangeNotifier {
         lastEventTs: prev?.lastEventTs ?? 0,
         searchHaystack: '$title $projectLabel ${a.key} $phaseLabel $summary'.toLowerCase(),
       );
+      _dirtyThreads.add(a.key);
     }
 
     // 2. Scan world entities once to capture anchors, shared files, monuments, enemies
@@ -863,6 +936,7 @@ class RtsAssetIndex extends ChangeNotifier {
           searchHaystack:
               '${a.title} ${a.projectLabel} ${a.key} $phaseLabel $summary'.toLowerCase(),
         );
+        _dirtyThreads.add(a.key);
       } else if (e.id.startsWith('gfile:')) {
         final rawPath = e.resolvedFilePath ?? e.displayFullName;
         final fKey = e.id.substring(6).toLowerCase();
@@ -885,6 +959,7 @@ class RtsAssetIndex extends ChangeNotifier {
               lastItemId: e.sourceId ?? _fileToThreads[fKey]?[ak]?.lastItemId,
               lastTouchedTs: nowMs,
             ),
+            markDirty: true,
           );
         }
         final totalLinks = _fileToThreads[fKey]?.length ?? armyCount;
@@ -911,6 +986,8 @@ class RtsAssetIndex extends ChangeNotifier {
           searchHaystack: '$name $rawPath $fKey'.toLowerCase(),
         );
         _files[fKey] = nextFile;
+        _deletedFiles.remove(fKey);
+        _dirtyFiles.add(fKey);
       } else if (e.isBuilding &&
           e.buildingKind == RtsBuildingKind.monument &&
           e.armyRef != null) {
@@ -933,6 +1010,7 @@ class RtsAssetIndex extends ChangeNotifier {
             searchHaystack:
                 '${e.displayFullName} $fullPath $kind ${e.armyRef!.title}'.toLowerCase(),
           ),
+          markDirty: true,
         );
       } else if (e.isEnemy &&
           e.armyRef != null &&
@@ -960,6 +1038,7 @@ class RtsAssetIndex extends ChangeNotifier {
                 '${e.displayFullName} ${e.label} ${e.sourceQuote} ${e.enemySourceType ?? ''} ${e.resolutionKey ?? ''} ${e.armyRef!.title}'
                     .toLowerCase(),
           ),
+          markDirty: true,
         );
       }
     }
@@ -1012,6 +1091,7 @@ class RtsAssetIndex extends ChangeNotifier {
           '${army.title} ${army.projectLabel} ${army.key} $phaseLabel $summary'
               .toLowerCase(),
     );
+    _dirtyThreads.add(army.key);
 
     // Extract files + deliverables from ChatItems using existing classifier!
     final fileReadAccum = <String, int>{};
@@ -1071,6 +1151,7 @@ class RtsAssetIndex extends ChangeNotifier {
             updatedAtMs: nowMs,
             searchHaystack: '$name $rawPath $kind ${army.title}'.toLowerCase(),
           ),
+          markDirty: true,
         );
       }
     }
@@ -1124,6 +1205,8 @@ class RtsAssetIndex extends ChangeNotifier {
       if (!fileDisplay.containsKey(fk)) {
         _fileToThreads[fk]?.remove(army.key);
         _threadToFiles[army.key]?.remove(fk);
+        _dirtyLinks.remove((army.key, fk));
+        _deletedLinks.add((army.key, fk));
         _refreshFileRow(fk, nowMs);
       }
     }
@@ -1141,6 +1224,7 @@ class RtsAssetIndex extends ChangeNotifier {
           lastItemId: fileItemId[fk],
           lastTouchedTs: nowMs,
         ),
+        markDirty: true,
       );
       final worldEntity = world?.entityById('gfile:$fk');
       final prevFile = _files[fk];
@@ -1177,6 +1261,8 @@ class RtsAssetIndex extends ChangeNotifier {
         entityId: worldEntity?.id ?? prevFile?.entityId,
         searchHaystack: '$displayName $fullPath $fk'.toLowerCase(),
       );
+      _deletedFiles.remove(fk);
+      _dirtyFiles.add(fk);
     }
 
     // Sync real causal issues via Phase 1 RtsEnemyExtractor + Phase 2 verified AI
@@ -1210,6 +1296,7 @@ class RtsAssetIndex extends ChangeNotifier {
               '${spec.fullName} ${spec.label} ${spec.sourceQuote} ${spec.sourceType} ${spec.resolutionKey} ${army.title}'
                   .toLowerCase(),
         ),
+        markDirty: true,
       );
     }
 
@@ -1235,6 +1322,7 @@ class RtsAssetIndex extends ChangeNotifier {
       lastEventTs: entry.ts,
       updatedAtMs: entry.ts > existing.updatedAtMs ? entry.ts : existing.updatedAtMs,
     );
+    _dirtyThreads.add(key);
     if (notify) {
       _markDirtyAndScheduleFlush();
       notifyListeners();
@@ -1590,11 +1678,55 @@ class RtsAssetIndex extends ChangeNotifier {
     return null;
   }
 
-  /// Load persisted JSON snapshot into RAM tables.
+  /// Load durable SQLite mirror (`asset_index.db`) into RAM tables.
+  ///
+  /// If SQLite is empty and a legacy `asset_index_v1.json` snapshot exists,
+  /// transparently migrates the legacy JSON into SQLite once.
   Future<bool> loadFromDisk({Directory? directory}) async {
     if (directory != null) _overrideDir = directory;
     try {
       final dir = directory ?? await _resolveDir();
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      try {
+        await _sqlite.open(dir);
+        _sqliteEnabled = _sqlite.isOpen;
+      } catch (_) {
+        _sqliteEnabled = false;
+      }
+
+      if (_sqlite.isOpen) {
+        final snap = await _sqlite.loadAll();
+        if (!snap.isEmpty) {
+          _clearMemory();
+          for (final row in snap.threads) {
+            _threads[row.armyKey] = row;
+          }
+          for (final row in snap.files) {
+            _files[row.fileKey] = row;
+          }
+          for (final row in snap.links) {
+            _upsertLinkInternal(row);
+          }
+          for (final row in snap.artifacts) {
+            _upsertArtifactInternal(row);
+          }
+          for (final row in snap.issues) {
+            _upsertIssueInternal(row);
+          }
+          _lastSyncMs = snap.lastSyncMs;
+          _lastIngestedBlackboxSeq = snap.lastBlackboxSeq;
+          _sqliteSizeBytes = snap.sizeBytes;
+          _clearDirtyTracking();
+          _recomputeCounters();
+          _loaded = true;
+          notifyListeners();
+          return true;
+        }
+      }
+
+      // One-time migration from legacy JSON snapshot (or fallback if SQLite unavailable)
       final f = File('${dir.path}/$fileName');
       if (!await f.exists()) {
         _loaded = true;
@@ -1648,6 +1780,20 @@ class RtsAssetIndex extends ChangeNotifier {
       }
       _lastSyncMs = (decoded['syncMs'] as num?)?.toInt() ?? 0;
       _recomputeCounters();
+
+      if (_sqlite.isOpen) {
+        await _sqlite.replaceAll(
+          threads: _threads.values,
+          files: _files.values,
+          links: _allLinks(),
+          artifacts: _artifacts.values,
+          issues: _issues.values,
+          lastSyncMs: _lastSyncMs,
+          lastBlackboxSeq: _lastIngestedBlackboxSeq,
+        );
+        _sqliteSizeBytes = await _sqlite.fileSizeBytes();
+      }
+      _clearDirtyTracking();
       _loaded = true;
       notifyListeners();
       return true;
@@ -1657,14 +1803,30 @@ class RtsAssetIndex extends ChangeNotifier {
     }
   }
 
-  /// Atomically flush all 4 tables to `asset_index_v1.json`.
+  Iterable<RtsThreadFileLink> _allLinks() sync* {
+    for (final map in _fileToThreads.values) {
+      yield* map.values;
+    }
+  }
+
+  bool get _hasPendingSqliteDelta =>
+      _dirtyThreads.isNotEmpty ||
+      _dirtyFiles.isNotEmpty ||
+      _deletedFiles.isNotEmpty ||
+      _dirtyLinks.isNotEmpty ||
+      _deletedLinks.isNotEmpty ||
+      _dirtyArtifacts.isNotEmpty ||
+      _dirtyIssues.isNotEmpty;
+
+  /// Persist incrementally into WAL SQLite (`asset_index.db`), with atomic
+  /// JSON fallback if SQLite cannot open in the current environment.
   Future<void> flushToDisk({Directory? directory}) async {
     _flushTimer?.cancel();
     _flushTimer = null;
     if (directory != null) _overrideDir = directory;
     if (_flushInFlight != null) {
       await _flushInFlight;
-      if (!_dirty) return;
+      if (!_dirty && !_fullSqliteResync && !_hasPendingSqliteDelta) return;
     }
     final completer = Completer<void>();
     _flushInFlight = completer.future;
@@ -1673,6 +1835,117 @@ class RtsAssetIndex extends ChangeNotifier {
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
+
+      if (!_sqlite.isOpen) {
+        try {
+          await _sqlite.open(dir);
+          _sqliteEnabled = _sqlite.isOpen;
+        } catch (_) {
+          _sqliteEnabled = false;
+        }
+      }
+
+      if (_sqlite.isOpen) {
+        final doFull = _fullSqliteResync;
+        final snapThreads = _dirtyThreads.toList(growable: false);
+        final snapFiles = _dirtyFiles.toList(growable: false);
+        final snapDelFiles = _deletedFiles.toList(growable: false);
+        final snapLinks = _dirtyLinks.toList(growable: false);
+        final snapDelLinks = _deletedLinks.toList(growable: false);
+        final snapArtifacts = _dirtyArtifacts.toList(growable: false);
+        final snapIssues = _dirtyIssues.toList(growable: false);
+        final syncMs = _lastSyncMs;
+        final seq = _lastIngestedBlackboxSeq;
+        final hasDelta = snapThreads.isNotEmpty ||
+            snapFiles.isNotEmpty ||
+            snapDelFiles.isNotEmpty ||
+            snapLinks.isNotEmpty ||
+            snapDelLinks.isNotEmpty ||
+            snapArtifacts.isNotEmpty ||
+            snapIssues.isNotEmpty;
+
+        // If first flush after opening an empty DB with in-memory rows, do a full sync.
+        final needBootstrap = !doFull &&
+            !hasDelta &&
+            _dirty &&
+            (_threads.isNotEmpty ||
+                _files.isNotEmpty ||
+                _artifacts.isNotEmpty ||
+                _issues.isNotEmpty);
+
+        if (doFull || needBootstrap) {
+          _clearDirtyTracking();
+          try {
+            await _sqlite.replaceAll(
+              threads: _threads.values.toList(growable: false),
+              files: _files.values.toList(growable: false),
+              links: _allLinks().toList(growable: false),
+              artifacts: _artifacts.values.toList(growable: false),
+              issues: _issues.values.toList(growable: false),
+              lastSyncMs: syncMs,
+              lastBlackboxSeq: seq,
+            );
+          } catch (_) {
+            _fullSqliteResync = true;
+            _dirty = true;
+            rethrow;
+          }
+        } else if (hasDelta) {
+          _clearDirtyTracking();
+          final upsertThreads = <RtsIndexedThread>[
+            for (final k in snapThreads)
+              if (_threads[k] != null) _threads[k]!,
+          ];
+          final upsertFiles = <RtsIndexedFile>[
+            for (final k in snapFiles)
+              if (_files[k] != null) _files[k]!,
+          ];
+          final upsertLinks = <RtsThreadFileLink>[
+            for (final lk in snapLinks)
+              if (_fileToThreads[lk.$2]?[lk.$1] != null)
+                _fileToThreads[lk.$2]![lk.$1]!,
+          ];
+          final upsertArtifacts = <RtsIndexedArtifact>[
+            for (final k in snapArtifacts)
+              if (_artifacts[k] != null) _artifacts[k]!,
+          ];
+          final upsertIssues = <RtsIndexedIssue>[
+            for (final k in snapIssues)
+              if (_issues[k] != null) _issues[k]!,
+          ];
+          try {
+            await _sqlite.applyDelta(
+              upsertThreads: upsertThreads,
+              upsertFiles: upsertFiles,
+              deleteFileKeys: snapDelFiles,
+              upsertLinks: upsertLinks,
+              deleteLinks: snapDelLinks,
+              upsertArtifacts: upsertArtifacts,
+              upsertIssues: upsertIssues,
+              lastSyncMs: syncMs,
+              lastBlackboxSeq: seq,
+            );
+          } catch (_) {
+            _dirtyThreads.addAll(snapThreads);
+            _dirtyFiles.addAll(snapFiles);
+            _deletedFiles.addAll(snapDelFiles);
+            _dirtyLinks.addAll(snapLinks);
+            _deletedLinks.addAll(snapDelLinks);
+            _dirtyArtifacts.addAll(snapArtifacts);
+            _dirtyIssues.addAll(snapIssues);
+            _dirty = true;
+            rethrow;
+          }
+        }
+
+        _sqliteSizeBytes = await _sqlite.fileSizeBytes();
+        _sqliteEnabled = true;
+        _dirty = _fullSqliteResync || _hasPendingSqliteDelta;
+        notifyListeners();
+        return;
+      }
+
+      // Fallback: atomic JSON snapshot when SQLite is unavailable
       final links = <Map<String, dynamic>>[];
       for (final map in _fileToThreads.values) {
         for (final lk in map.values) {
@@ -1692,6 +1965,7 @@ class RtsAssetIndex extends ChangeNotifier {
       final dst = File('${dir.path}/$fileName');
       await tmp.writeAsString(payload, flush: true);
       await tmp.rename(dst.path);
+      _clearDirtyTracking();
       _dirty = false;
     } catch (_) {
       // Never crash gameplay/rendering on background disk hiccups.
@@ -1719,24 +1993,34 @@ class RtsAssetIndex extends ChangeNotifier {
     return dir;
   }
 
-  void _upsertLinkInternal(RtsThreadFileLink link) {
+  void _upsertLinkInternal(RtsThreadFileLink link, {bool markDirty = false}) {
     final map = _fileToThreads.putIfAbsent(link.fileKey, () => {});
     map[link.armyKey] = link;
     final rev = _threadToFiles.putIfAbsent(link.armyKey, () => {});
     rev.add(link.fileKey);
+    if (markDirty) {
+      _deletedLinks.remove((link.armyKey, link.fileKey));
+      _dirtyLinks.add((link.armyKey, link.fileKey));
+    }
   }
 
-  void _upsertArtifactInternal(RtsIndexedArtifact art) {
+  void _upsertArtifactInternal(RtsIndexedArtifact art, {bool markDirty = false}) {
     _artifacts[art.artifactKey] = art;
     if (art.armyKey.isNotEmpty) {
       _threadToArtifacts.putIfAbsent(art.armyKey, () => {}).add(art.artifactKey);
     }
+    if (markDirty) {
+      _dirtyArtifacts.add(art.artifactKey);
+    }
   }
 
-  void _upsertIssueInternal(RtsIndexedIssue issue) {
+  void _upsertIssueInternal(RtsIndexedIssue issue, {bool markDirty = false}) {
     _issues[issue.issueKey] = issue;
     if (issue.armyKey.isNotEmpty) {
       _threadToIssues.putIfAbsent(issue.armyKey, () => {}).add(issue.issueKey);
+    }
+    if (markDirty) {
+      _dirtyIssues.add(issue.issueKey);
     }
   }
 
@@ -1746,6 +2030,8 @@ class RtsAssetIndex extends ChangeNotifier {
     if (map == null || map.isEmpty) {
       _fileToThreads.remove(fKey);
       _files.remove(fKey);
+      _dirtyFiles.remove(fKey);
+      _deletedFiles.add(fKey);
       return;
     }
     if (prev == null) return;
@@ -1767,6 +2053,8 @@ class RtsAssetIndex extends ChangeNotifier {
       entityId: prev.entityId,
       searchHaystack: prev.searchHaystack,
     );
+    _deletedFiles.remove(fKey);
+    _dirtyFiles.add(fKey);
   }
 
   int _sumReads(String fKey, {int fallback = 0}) {
