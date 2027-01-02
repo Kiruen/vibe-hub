@@ -25,6 +25,7 @@ import 'rts_persistence.dart';
 import 'rts_recorder.dart';
 import 'rts_simulation.dart';
 import 'rts_terrain.dart';
+import 'rts_viewport_streamer.dart';
 import 'rts_widgets.dart';
 
 /// **Unified Single Mega-Map Red Alert 2D RTS Battlefield**.
@@ -103,6 +104,14 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   Timer? _rebuildDebounce;
   final Set<String> _fetchingArenaKeys = {};
   final Set<String> _arenaFetchAttemptedKeys = {};
+  final RtsViewportStreamer _streamer = RtsViewportStreamer();
+  final Set<String> _streamingInFlight = {};
+  final Set<String> _streamedFullKeys = {};
+  Timer? _viewportStreamDebounce;
+  double _lastStreamCamX = double.nan;
+  double _lastStreamCamY = double.nan;
+  double _lastStreamCamZoom = double.nan;
+  static const int _maxConcurrentViewportFetches = 3;
 
   BattlefieldSettings get _settings => _settingsCtrl.value;
 
@@ -306,9 +315,187 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       setState(() {});
       _bumpPaint();
     }
-    // Progressively hydrate real snapshots for active + historical conversations
-    // so local battlefields unfold smoothly right inside the unified mega-map!
+    // Immediately hydrate & stream everything inside the active camera viewport first!
+    _pumpViewportCachedDeploys(forceSyncSelected: true);
+    _scheduleViewportPrefetch(immediate: true);
+    // Then politely drain remaining distant historical conversations in background.
     unawaited(_hydrateHistoricalBattlefields());
+  }
+
+  /// Synchronously deploys already-cached squads inside the active camera
+  /// viewport (0ms for selected/focused army, bounded ~4ms/frame budget so
+  /// panning stays locked at 60 FPS).
+  void _pumpViewportCachedDeploys({bool forceSyncSelected = false, int budgetMs = 4}) {
+    if (_disposed || !mounted || _viewportSize.isEmpty) return;
+    final visibleRect = _cam.visibleWorldRect(_viewportSize, margin: 0);
+    final prefetchRect = RtsViewportStreamer.computePrefetchRect(visibleRect, _cam.zoom);
+    final selectedArmyKey = _world.entityById(_selectedEntityId)?.armyRef?.key;
+    final focusKey = _world.focusArmy?.key;
+
+    final candidates = _streamer.collectPriorityArmies(
+      world: _world,
+      visibleRect: visibleRect,
+      prefetchRect: prefetchRect,
+      selectedArmyKey: selectedArmyKey,
+      focusedArmyKey: focusKey,
+      maxResults: 28,
+    );
+    if (candidates.isEmpty) return;
+
+    final sw = Stopwatch()..start();
+    var deployed = 0;
+    for (final army in candidates) {
+      _streamer.touchWarm(army.key);
+      final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+      if (snap == null || snap.items.isEmpty) continue;
+
+      final anchor = _world.entityById('army:${army.key}');
+      final inScreen = anchor != null && visibleRect.contains(anchor.position);
+      final isKeyTarget = army.key == selectedArmyKey || army.key == focusKey;
+      final wantFull = isKeyTarget || (_cam.zoom >= 0.55 && inScreen);
+
+      final prevCount = _deployedItemCounts[army.key] ?? 0;
+      final alreadyFull = _streamedFullKeys.contains(army.key) ||
+          _world.expandedArmyKeys.contains(army.key);
+      if (prevCount == snap.items.length && (!wantFull || alreadyFull)) {
+        continue;
+      }
+
+      _deployedItemCounts[army.key] = snap.items.length;
+      if (wantFull) _streamedFullKeys.add(army.key);
+      RtsBuilder.deployConversationOps(
+        _world,
+        army,
+        snap,
+        childSnapshots: _childSnapshotsFor(army),
+        compactHistorical: !wantFull,
+        updateFocus: army.key == focusKey,
+      );
+      deployed++;
+      final allowOverBudget = forceSyncSelected && isKeyTarget;
+      if (!allowOverBudget && deployed >= 2 && sw.elapsedMilliseconds >= budgetMs) {
+        break;
+      }
+      if (deployed >= 4 && sw.elapsedMilliseconds >= budgetMs) break;
+    }
+
+    if (deployed > 0) {
+      _bumpPaint();
+    }
+  }
+
+  /// Schedules viewport-priority RPC prefetching for un-cached armies around
+  /// the camera center (concurrency-bounded to avoid network spikes).
+  void _scheduleViewportPrefetch({bool immediate = false}) {
+    if (_disposed || !mounted || widget.client.demoMode) return;
+    _viewportStreamDebounce?.cancel();
+    if (immediate) {
+      _drainViewportPrefetch();
+    } else {
+      _viewportStreamDebounce = Timer(
+        const Duration(milliseconds: 65),
+        _drainViewportPrefetch,
+      );
+    }
+  }
+
+  void _drainViewportPrefetch() {
+    if (_disposed || !mounted || widget.client.demoMode || _viewportSize.isEmpty) {
+      return;
+    }
+    _pumpViewportCachedDeploys();
+    if (_streamingInFlight.length >= _maxConcurrentViewportFetches) return;
+
+    final visibleRect = _cam.visibleWorldRect(_viewportSize, margin: 0);
+    final prefetchRect = RtsViewportStreamer.computePrefetchRect(visibleRect, _cam.zoom);
+    final selectedArmyKey = _world.entityById(_selectedEntityId)?.armyRef?.key;
+    final focusKey = _world.focusArmy?.key;
+    final candidates = _streamer.collectPriorityArmies(
+      world: _world,
+      visibleRect: visibleRect,
+      prefetchRect: prefetchRect,
+      selectedArmyKey: selectedArmyKey,
+      focusedArmyKey: focusKey,
+      maxResults: 24,
+    );
+
+    for (final army in candidates) {
+      if (_streamingInFlight.length >= _maxConcurrentViewportFetches) break;
+      if (_streamingInFlight.contains(army.key) ||
+          _arenaFetchAttemptedKeys.contains(army.key)) {
+        continue;
+      }
+      if (widget.client.getCachedSnapshot(army.hostId, army.threadId) != null) {
+        continue;
+      }
+      if (widget.client.transportForHost(army.hostId) ==
+          ActiveTransport.disconnected) {
+        continue;
+      }
+      final anchor = _world.entityById('army:${army.key}');
+      final inScreen = anchor != null && visibleRect.contains(anchor.position);
+      final wantFull = army.key == selectedArmyKey ||
+          army.key == focusKey ||
+          (_cam.zoom >= 0.55 && inScreen);
+      unawaited(_fetchAndStreamArmy(army, wantFull: wantFull));
+    }
+  }
+
+  Future<void> _fetchAndStreamArmy(BattleArmy army, {required bool wantFull}) async {
+    _streamingInFlight.add(army.key);
+    _arenaFetchAttemptedKeys.add(army.key);
+    _fetchingArenaKeys.add(army.key);
+    try {
+      final res = await widget.client.request(
+        army.hostId,
+        'thread.read',
+        {'threadId': army.threadId},
+      );
+      if (_disposed || !mounted) return;
+      widget.client.decodeSnapshot(army.hostId, army.threadId, res);
+      final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+      if (snap != null && snap.items.isNotEmpty) {
+        _deployedItemCounts[army.key] = snap.items.length;
+        final isFocused = army.key == _world.focusArmy?.key;
+        final selectedArmyKey = _world.entityById(_selectedEntityId)?.armyRef?.key;
+        final full = wantFull ||
+            isFocused ||
+            army.key == selectedArmyKey ||
+            _world.expandedArmyKeys.contains(army.key);
+        if (full) _streamedFullKeys.add(army.key);
+        RtsBuilder.deployConversationOps(
+          _world,
+          army,
+          snap,
+          childSnapshots: _childSnapshotsFor(army),
+          compactHistorical: !full,
+          updateFocus: isFocused,
+        );
+        _bumpPaint();
+      }
+    } catch (_) {
+      // Keep streaming remaining visible sectors even if one thread fails.
+    } finally {
+      _streamingInFlight.remove(army.key);
+      _fetchingArenaKeys.remove(army.key);
+      if (!_disposed && mounted) {
+        _drainViewportPrefetch();
+      }
+    }
+  }
+
+  void _onCameraMoved({bool immediatePrefetch = false}) {
+    final dx = (_cam.x - _lastStreamCamX).abs();
+    final dy = (_cam.y - _lastStreamCamY).abs();
+    final dz = (_cam.zoom - _lastStreamCamZoom).abs();
+    final worldStep = 36.0 / _cam.zoom.clamp(0.15, 2.0);
+    final moved = _lastStreamCamX.isNaN || dx > worldStep || dy > worldStep || dz > 0.04;
+    if (!moved) return;
+    _lastStreamCamX = _cam.x;
+    _lastStreamCamY = _cam.y;
+    _lastStreamCamZoom = _cam.zoom;
+    _pumpViewportCachedDeploys(budgetMs: 2);
+    _scheduleViewportPrefetch(immediate: immediatePrefetch);
   }
 
   bool _hydratingHistory = false;
@@ -325,9 +512,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
       // Keep draining until every online conversation is expanded (or disposed).
       while (!_disposed && mounted) {
-        // Yield cleanly while the user is actively dragging/pinching/zooming!
+        // Yield cleanly while the user is actively dragging/pinching/zooming OR viewport prefetching!
         final gestureIdleMs = DateTime.now().millisecondsSinceEpoch - _lastGestureMs;
-        if (gestureIdleMs < 450) {
+        if (gestureIdleMs < 450 || _streamingInFlight.isNotEmpty) {
           await Future<void>.delayed(const Duration(milliseconds: 120));
           continue;
         }
@@ -474,11 +661,14 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     _selectedEntityId = selfUnit?.id ?? hq?.id;
     _followEntityId = null;
     _commandMode = false;
-    _cam.focusOn(focusPt.dx, focusPt.dy, targetZoom: 0.92);
+      _cam.focusOn(focusPt.dx, focusPt.dy, targetZoom: 0.92);
     if (instant) {
       _cam.step(1.0);
     }
     _didInitialFit = true;
+    _streamedFullKeys.add(army.key);
+    _pumpViewportCachedDeploys(forceSyncSelected: true);
+    _scheduleViewportPrefetch(immediate: true);
     unawaited(_ensureArenaLoaded(army));
     _api.recordEvent(
       verb: 'focus_conversation',
@@ -795,6 +985,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
         _followEntityId = null;
       }
     }
+    if (camBusy) {
+      _onCameraMoved();
+    }
 
     final targetFps = (camBusy ||
             _sim.hasLiveFx ||
@@ -807,7 +1000,16 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     final stepDt = _frameAccum;
     _frameAccum = 0;
 
-    _sim.step(rawDt: stepDt, world: _world, settings: _settings);
+    final simMargin =
+        RtsViewportStreamer.overscanMarginForZoom(_cam.zoom) + 120.0;
+    _sim.step(
+      rawDt: stepDt,
+      world: _world,
+      settings: _settings,
+      activeViewRect: _viewportSize.isEmpty
+          ? null
+          : _cam.visibleWorldRect(_viewportSize, margin: simMargin),
+    );
     _bumpPaint();
   }
 
@@ -873,6 +1075,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
         _selectedEntityId = hit.id;
         _commandMode = false;
       });
+      if (hit.armyRef != null) {
+        _pumpViewportCachedDeploys(forceSyncSelected: true);
+        _scheduleViewportPrefetch(immediate: true);
+      }
       _bumpPaint();
     } else if (_selectedEntityId != null) {
       setState(() {
@@ -1330,6 +1536,8 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     RtsBlackboxRecorder.instance.removeListener(_onRecorderChanged);
     _settingsCtrl.dispose();
     _rebuildDebounce?.cancel();
+    _viewportStreamDebounce?.cancel();
+    _streamer.clear();
     _ticker.dispose();
     _paintTick.dispose();
     _terrain.dispose();
@@ -1379,6 +1587,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       final factor = event.scrollDelta.dy > 0 ? 0.88 : 1.14;
                       _cam.zoomAround(factor, event.localPosition, size);
                       _cam.clampTo(_world.bounds);
+                      _onCameraMoved();
                       _bumpPaint();
                     }
                   },
@@ -1449,6 +1658,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         _cam.panByScreenDelta(delta);
                       }
                       _cam.clampTo(_world.bounds);
+                      _onCameraMoved();
                       _bumpPaint();
                     },
                     onScaleEnd: (_) {
@@ -1463,6 +1673,8 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         setState(() => _draggingEntityId = null);
                         _bumpPaint();
                       }
+                      _pumpViewportCachedDeploys(budgetMs: 4);
+                      _scheduleViewportPrefetch(immediate: true);
                     },
                     child: RepaintBoundary(
                       child: CustomPaint(

@@ -3002,9 +3002,12 @@ class RtsBuilder {
         resEnt.stats.shield = prevR.stats.shield.clamp(0.0, resEnt.stats.maxShield);
         resEnt.lastHitTime = prevR.lastHitTime;
         resEnt.deathTimer = prevR.deathTimer;
+        resEnt.deployProgress = prevR.deployProgress;
         // Keep existing resource anchor so bunkers/files never teleport on refresh!
         resEnt.x = prevR.x;
         resEnt.y = prevR.y;
+      } else {
+        resEnt.deployProgress = 0.08;
       }
       world.addEntity(resEnt, rebuild: false);
     }
@@ -3053,7 +3056,7 @@ class RtsBuilder {
         squadSize: u.squadSize,
         deployProgress: prevU != null
             ? prevU.deployProgress
-            : (effectiveCompact ? 0.85 : (u.isEnemy ? u.deployProgress : 0.45)),
+            : (u.isEnemy ? u.deployProgress : 0.08),
         seed: u.seed,
       );
       if (prevU != null) {

@@ -6,6 +6,7 @@ import 'battlefield_settings.dart';
 import 'rts_models.dart';
 import 'rts_simulation.dart';
 import 'rts_terrain.dart';
+import 'rts_viewport_streamer.dart';
 
 /// Ultra-fast procedural **Red Alert 2 2D RTS Painter**.
 ///
@@ -54,6 +55,7 @@ class RtsPainter extends CustomPainter {
     ..style = PaintingStyle.stroke
     ..strokeCap = StrokeCap.round;
   static final Paint _imgPaint = Paint()..filterQuality = FilterQuality.low;
+  static final Paint _alphaLayerPaint = Paint();
   static final Path _bunkerHex = Path()
     ..moveTo(-12, -14)
     ..lineTo(12, -14)
@@ -98,7 +100,11 @@ class RtsPainter extends CustomPainter {
     canvas.scale(camera.zoom, camera.zoom);
     canvas.translate(-camera.x, -camera.y);
 
-    final visible = camera.visibleWorldRect(size, margin: 120);
+    final screenWorld = camera.visibleWorldRect(size, margin: 0);
+    final cull = RtsViewportStreamer.computeCullingRects(screenWorld, camera.zoom);
+    final visible = cull.outer;
+    final spriteAlpha = RtsViewportStreamer.spriteLodAlpha(camera.zoom);
+    final detailAlpha = RtsViewportStreamer.detailLodAlpha(camera.zoom);
 
     // 1. Pre-baked open Red Alert terrain
     final img = terrain.image;
@@ -180,15 +186,20 @@ class RtsPainter extends CustomPainter {
     final groundItems = _groundScratch;
     final airItems = _airScratch;
 
-    final isStrategic = camera.zoom < 0.42;
-    final isUltraFar = camera.zoom < 0.22;
+    final isStrategic = detailAlpha < 0.5;
+    final isPureStrategicDots = spriteAlpha <= 0.02;
+    final isCrossfadingLod = spriteAlpha > 0.02 && spriteAlpha < 0.98;
 
-    if (isUltraFar) {
-      // Ultra-fast strategic LOD for gigantic unified mega-maps (60fps even with 1000+ entities!)
+    void drawStrategicDotLayer(double dotAlpha) {
+      if (dotAlpha <= 0.02) return;
       for (var i = 0; i < groundItems.length; i++) {
         final e = groundItems[i];
+        final edgeA = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer);
+        final a = edgeA * dotAlpha;
+        if (a <= 0.02) continue;
         if (e.isBuilding) {
-          _fill.color = e.id == selectedEntityId ? const Color(0xFF4ADE80) : e.teamColor;
+          final baseCol = e.id == selectedEntityId ? const Color(0xFF4ADE80) : e.teamColor;
+          _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
           canvas.drawRect(
             Rect.fromCenter(center: e.position, width: e.radius * 1.9, height: e.radius * 1.6),
             _fill,
@@ -200,25 +211,34 @@ class RtsPainter extends CustomPainter {
             canvas.restore();
           }
         } else if (e.isResource) {
-          _fill.color = e.teamColor;
+          _fill.color = a >= 0.98 ? e.teamColor : e.teamColor.withValues(alpha: e.teamColor.a * a);
           canvas.drawRect(
             Rect.fromCenter(center: e.position, width: 18, height: 18),
             _fill,
           );
         } else {
-          _fill.color = e.hasPendingPrompt
+          final baseCol = e.hasPendingPrompt
               ? const Color(0xFFFBBF24)
               : (e.isLiveActive ? const Color(0xFF4ADE80) : e.teamColor);
+          _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
           canvas.drawCircle(e.position, e.id == selectedEntityId ? 15 : 10, _fill);
         }
       }
       for (var i = 0; i < airItems.length; i++) {
         final e = airItems[i];
-        _fill.color = e.isLiveActive ? const Color(0xFF22D3EE) : e.teamColor;
+        final edgeA = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer);
+        final a = edgeA * dotAlpha;
+        if (a <= 0.02) continue;
+        final baseCol = e.isLiveActive ? const Color(0xFF22D3EE) : e.teamColor;
+        _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
         canvas.drawCircle(e.position, e.id == selectedEntityId ? 15 : 11, _fill);
       }
+    }
+
+    if (isPureStrategicDots) {
+      // Ultra-fast strategic LOD for gigantic unified mega-maps (60fps even with 1000+ entities!)
+      drawStrategicDotLayer(1.0);
       if (sim.projectiles.isNotEmpty) _drawProjectiles(canvas);
-      // Only draw top-priority HQ/selected labels when zoomed way out
       _labelCandScratch.clear();
       for (var i = 0; i < visibleEntities.length; i++) {
         final e = visibleEntities[i];
@@ -228,7 +248,7 @@ class RtsPainter extends CustomPainter {
           _labelCandScratch.add(e);
         }
       }
-      _drawLabels(canvas, size, _labelCandScratch, selected);
+      _drawLabels(canvas, size, _labelCandScratch, selected, cull.inner, cull.outer);
       if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
         _fill.color = const Color(0xFF0A192F).withValues(alpha: 0.24);
         canvas.drawRect(visible, _fill);
@@ -238,6 +258,11 @@ class RtsPainter extends CustomPainter {
       }
       canvas.restore();
       return;
+    }
+
+    if (isCrossfadingLod) {
+      // Smoothly cross-fade strategic dots OUT as detailed sprites fade IN!
+      drawStrategicDotLayer(1.0 - spriteAlpha);
     }
 
     // 5b. Cross-conversation shared-file convergence links (skipped instantly when none exist!)
@@ -266,16 +291,34 @@ class RtsPainter extends CustomPainter {
       }
     }
 
+    void drawWithOptionalFade(RtsEntity e, VoidCallback drawFn) {
+      final a = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer) * spriteAlpha;
+      if (a <= 0.015) return;
+      if (a >= 0.985) {
+        drawFn();
+        return;
+      }
+      // Allocate saveLayer ONLY for the tiny subset of currently fading entities!
+      final pad = e.radius * (e.isBuilding ? 2.25 : 1.8) + 22;
+      final bounds = Rect.fromCenter(center: e.position, width: pad * 2, height: pad * 2);
+      _alphaLayerPaint.color = Color.fromARGB((a * 255).round().clamp(0, 255), 255, 255, 255);
+      canvas.saveLayer(bounds, _alphaLayerPaint);
+      drawFn();
+      canvas.restore();
+    }
+
     for (final e in groundItems) {
       final isBeat = replayBeatId != null && e.id == replayBeatId;
       if (isBeat) _drawReplayBeatRing(canvas, e);
-      if (e.isBuilding) {
-        _drawBuilding(canvas, e, selected: e.id == selectedEntityId);
-      } else if (e.isResource) {
-        _drawResource(canvas, e, selected: e.id == selectedEntityId);
-      } else {
-        _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
-      }
+      drawWithOptionalFade(e, () {
+        if (e.isBuilding) {
+          _drawBuilding(canvas, e, selected: e.id == selectedEntityId);
+        } else if (e.isResource) {
+          _drawResource(canvas, e, selected: e.id == selectedEntityId);
+        } else {
+          _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
+        }
+      });
     }
 
     // 6. Airborne units drawn above ground with offset drop shadows!
@@ -283,7 +326,9 @@ class RtsPainter extends CustomPainter {
       if (replayBeatId != null && e.id == replayBeatId) {
         _drawReplayBeatRing(canvas, e);
       }
-      _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
+      drawWithOptionalFade(e, () {
+        _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
+      });
     }
 
     // 7. Ballistic projectiles, arcs, tracers, lasers, recon scans
@@ -299,8 +344,8 @@ class RtsPainter extends CustomPainter {
       _drawFloatTexts(canvas);
     }
 
-    // 10. Priority anti-overlap labels
-    _drawLabels(canvas, size, visibleEntities, selected);
+    // 10. Priority anti-overlap labels with smooth overscan & zoom fade
+    _drawLabels(canvas, size, visibleEntities, selected, cull.inner, cull.outer);
 
     // 11. Subtle night/dusk tactical atmosphere tint
     if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
@@ -1403,18 +1448,23 @@ class RtsPainter extends CustomPainter {
     Size viewport,
     List<RtsEntity> visible,
     RtsEntity? selected,
+    Rect innerRect,
+    Rect outerRect,
   ) {
     if (settings.labelDensity == BattleLabelDensity.minimal && selected == null) {
       return;
     }
     _labelCandScratch.clear();
     final densityAll = settings.labelDensity == BattleLabelDensity.all;
-    final zoomedIn = camera.zoom > 1.05;
+    final secondaryAlpha = RtsViewportStreamer.secondaryLabelAlpha(camera.zoom);
+    final showSecondary = secondaryAlpha > 0.03;
     for (var i = 0; i < visible.length; i++) {
       final e = visible[i];
       if (e.isDying || !sim.isEntityVisible(e)) continue;
       if (e.id == selected?.id ||
-          (densityAll ? (e.isBuilding || e.isResource || e.active) : (e.showLabel || (zoomedIn && e.isBuilding)))) {
+          (densityAll
+              ? (e.isBuilding || e.isResource || e.active)
+              : (e.showLabel || (showSecondary && e.isBuilding)))) {
         _labelCandScratch.add(e);
       }
     }
@@ -1426,14 +1476,19 @@ class RtsPainter extends CustomPainter {
 
     _placedScratch.clear();
     final maxLabels = densityAll
-        ? 44
-        : (world.isSkirmish ? 18 : 26);
+        ? 48
+        : (world.isSkirmish ? 22 : (camera.zoom >= 0.7 ? 34 : 26));
 
     for (var i = 0; i < _labelCandScratch.length; i++) {
       final e = _labelCandScratch[i];
       if (_placedScratch.length >= maxLabels && e.id != selected?.id) break;
       final isSel = e.id == selected?.id;
-      final phaseInfo = (camera.zoom >= 0.35 && e.id.startsWith('army:') && e.armyRef != null)
+      final baseLabelAlpha = isSel
+          ? 1.0
+          : (RtsViewportStreamer.computeEntityFadeAlpha(e, innerRect, outerRect) *
+              (e.showLabel || densityAll ? 1.0 : secondaryAlpha));
+      if (baseLabelAlpha <= 0.04) continue;
+      final phaseInfo = (camera.zoom >= 0.30 && e.id.startsWith('army:') && e.armyRef != null)
           ? world.phaseByArmyKey[e.armyRef!.key]
           : null;
       final showPhasePrefix = phaseInfo != null &&
@@ -1442,15 +1497,25 @@ class RtsPainter extends CustomPainter {
       final displayText = showPhasePrefix
           ? '[${phaseInfo.phase.shortLabel}] $rawText'
           : rawText;
-      final key = Object.hash(displayText, isSel, e.isBuilding, e.isEnemy, showPhasePrefix ? phaseInfo.phase.index : -1);
+      final alphaBucket = isSel ? 5 : (baseLabelAlpha * 5).ceil().clamp(1, 5);
+      final qa = alphaBucket / 5.0;
+      final key = Object.hash(
+        displayText,
+        isSel,
+        e.isBuilding,
+        e.isEnemy,
+        showPhasePrefix ? phaseInfo.phase.index : -1,
+        alphaBucket,
+      );
       final tp = _cachedPainter(
         key,
         TextSpan(
           text: displayText,
           style: TextStyle(
-            color: isSel
-                ? const Color(0xFFFEF08A)
-                : (e.isEnemy ? const Color(0xFFFECDD3) : const Color(0xFFF1F5F9)),
+            color: (isSel
+                    ? const Color(0xFFFEF08A)
+                    : (e.isEnemy ? const Color(0xFFFECDD3) : const Color(0xFFF1F5F9)))
+                .withValues(alpha: qa),
             fontSize: e.isBuilding || isSel ? 11.5 : 10.5,
             fontWeight: e.isBuilding || isSel ? FontWeight.w800 : FontWeight.w600,
           ),
@@ -1479,7 +1544,7 @@ class RtsPainter extends CustomPainter {
       _fill.color = (isSel
               ? const Color(0xFF0F2F1F)
               : (e.isEnemy ? const Color(0xFF3F0D18) : const Color(0xFF0F172A)))
-          .withValues(alpha: 0.80);
+          .withValues(alpha: 0.80 * qa);
       final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(4));
       canvas.drawRRect(rrect, _fill);
       if (isSel || e.isBuilding || e.isEnemy) {
@@ -1487,7 +1552,7 @@ class RtsPainter extends CustomPainter {
           ..color = (isSel
                   ? const Color(0xFF4ADE80)
                   : (e.isEnemy ? const Color(0xFFF43F5E) : e.teamColor))
-              .withValues(alpha: 0.78)
+              .withValues(alpha: 0.78 * qa)
           ..strokeWidth = 1.0;
         canvas.drawRRect(rrect, _stroke);
       }

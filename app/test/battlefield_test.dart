@@ -19,6 +19,7 @@ import 'package:vibe_hub/battlefield/rts_models.dart';
 import 'package:vibe_hub/battlefield/rts_persistence.dart';
 import 'package:vibe_hub/battlefield/rts_recorder.dart';
 import 'package:vibe_hub/battlefield/rts_simulation.dart';
+import 'package:vibe_hub/battlefield/rts_viewport_streamer.dart';
 import 'package:vibe_hub/battlefield/rts_widgets.dart';
 import 'package:vibe_hub/jarvis/gateway.dart';
 import 'package:vibe_hub/models/codex_models.dart';
@@ -2521,5 +2522,144 @@ void main() {
     }
     final endDist = (members.first.position - const Offset(destX, destY)).distance;
     expect(endDist, lessThan(startDist));
+  });
+
+  test('RtsViewportStreamer prioritizes focused/selected & nearest visible armies over distant ones', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final streamer = RtsViewportStreamer();
+
+    // Place 3 clear test anchors along X: far-right selected, center visible, outer prefetch
+    final armies = snap.armies;
+    expect(armies.length, greaterThanOrEqualTo(3));
+    final aCenter = armies[0];
+    final aRing = armies[1];
+    final aSelected = armies[2];
+
+    world.entityById('army:${aCenter.key}')!
+      ..x = 1000
+      ..y = 1000;
+    world.entityById('army:${aRing.key}')!
+      ..x = 1450
+      ..y = 1000;
+    world.entityById('army:${aSelected.key}')!
+      ..x = 2400
+      ..y = 1000;
+    world.rebuildSpatial();
+
+    const visibleRect = Rect.fromLTWH(800, 800, 400, 400);
+    final prefetchRect = RtsViewportStreamer.computePrefetchRect(visibleRect, 1.0);
+    final ordered = streamer.collectPriorityArmies(
+      world: world,
+      visibleRect: visibleRect,
+      prefetchRect: prefetchRect,
+      selectedArmyKey: aSelected.key,
+    );
+
+    expect(ordered.first.key, aSelected.key,
+        reason: 'selected army must always hydrate first');
+    expect(ordered.indexWhere((a) => a.key == aCenter.key),
+        lessThan(ordered.indexWhere((a) => a.key == aRing.key)),
+        reason: 'in-viewport center army must precede outer prefetch-ring army');
+
+    // Keep-warm LRU tracks recently seen armies
+    streamer.touchWarm(aCenter.key);
+    expect(streamer.isWarm(aCenter.key), isTrue);
+    expect(streamer.isWarm('nonexistent'), isFalse);
+    streamer.clear();
+    expect(streamer.isWarm(aCenter.key), isFalse);
+  });
+
+  test('Smooth overscan edge fade & zoom-LOD crossfade transition monotonically with zero hard cliffs', () {
+    const screen = Rect.fromLTWH(100, 100, 400, 400);
+    final cull = RtsViewportStreamer.computeCullingRects(screen, 1.0);
+
+    // Inner rect is strictly opaque (1.0); outer band fades smoothly; outside is 0.0
+    expect(RtsViewportStreamer.computeEdgeFadeAlpha(300, 300, cull.inner, cull.outer), 1.0);
+    expect(RtsViewportStreamer.computeEdgeFadeAlpha(cull.inner.left, 300, cull.inner, cull.outer), 1.0);
+    final midX = (cull.inner.left + cull.outer.left) * 0.5;
+    final midAlpha = RtsViewportStreamer.computeEdgeFadeAlpha(midX, 300, cull.inner, cull.outer);
+    expect(midAlpha, greaterThan(0.1));
+    expect(midAlpha, lessThan(0.9));
+    expect(RtsViewportStreamer.computeEdgeFadeAlpha(cull.outer.left - 10, 300, cull.inner, cull.outer), 0.0);
+
+    // Zoom-LOD blend curves transition continuously instead of jumping 0->1
+    var prevSprite = RtsViewportStreamer.spriteLodAlpha(0.10);
+    expect(prevSprite, 0.0);
+    for (final z in [0.18, 0.20, 0.22, 0.24, 0.26, 0.28, 0.35]) {
+      final cur = RtsViewportStreamer.spriteLodAlpha(z);
+      expect(cur, greaterThanOrEqualTo(prevSprite));
+      prevSprite = cur;
+    }
+    expect(prevSprite, 1.0);
+    final crossAtOldCliff = RtsViewportStreamer.spriteLodAlpha(0.22);
+    expect(crossAtOldCliff, greaterThan(0.1));
+    expect(crossAtOldCliff, lessThan(0.9));
+
+    final detailMid = RtsViewportStreamer.detailLodAlpha(0.41);
+    expect(detailMid, greaterThan(0.1));
+    expect(detailMid, lessThan(0.9));
+    final lblMid = RtsViewportStreamer.secondaryLabelAlpha(1.02);
+    expect(lblMid, greaterThan(0.1));
+    expect(lblMid, lessThan(0.9));
+  });
+
+  test('Newly deployed inline squad fades in smoothly and preserves deployProgress across refreshes', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = snap.armies.first;
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+
+    final threadSnap = ThreadSnapshotData(
+      threadId: army.threadId,
+      hostId: army.hostId,
+      title: army.title,
+      cwd: '/repos/capable',
+      projectId: 'p1',
+      status: 'completed',
+      more: false,
+      before: null,
+      items: const [
+        ChatItem(
+          id: 's-1',
+          kind: 'tool',
+          title: 'command_execution',
+          text: 'test',
+          detail: r'$ flutter test',
+          status: 'completed',
+        ),
+      ],
+    );
+
+    RtsBuilder.deployConversationOps(world, army, threadSnap);
+    final prefix = 'inl:${army.key}:';
+    final squadUnit = world.units.firstWhere((u) => u.id.startsWith(prefix));
+    expect(squadUnit.deployProgress, lessThan(0.2),
+        reason: 'newly streamed squad unit must fade in smoothly rather than pop in');
+
+    // Step ~0.35s — even outside active fighting, deployProgress completes cleanly!
+    for (var i = 0; i < 8; i++) {
+      sim.step(
+        rawDt: 0.05,
+        world: world,
+        settings: settings,
+        activeViewRect: const Rect.fromLTWH(0, 0, 10, 10),
+      );
+    }
+    expect(squadUnit.deployProgress, 1.0);
+
+    // Re-hydrating the same conversation must NOT reset deployProgress (zero flicker!)
+    RtsBuilder.deployConversationOps(world, army, threadSnap);
+    final refreshedUnit = world.units.firstWhere((u) => u.id == squadUnit.id);
+    expect(refreshedUnit.deployProgress, 1.0);
   });
 }

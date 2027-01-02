@@ -911,6 +911,7 @@ class RtsSimulation {
     required double rawDt,
     required RtsWorld world,
     required BattlefieldSettings settings,
+    Rect? activeViewRect,
   }) {
     final dt = rawDt.clamp(0.0, 0.05);
     worldTime += dt;
@@ -947,7 +948,23 @@ class RtsSimulation {
       final b = _buildingScratch[bi];
       if (!isEntityVisible(b)) continue;
       if (b.deployProgress < 1.0) {
-        b.deployProgress = math.min(1.0, b.deployProgress + dt * 1.8);
+        b.deployProgress = math.min(1.0, b.deployProgress + dt * 3.6);
+      }
+      final inView =
+          activeViewRect == null || activeViewRect.contains(Offset(b.x, b.y));
+      if (!inView &&
+          !b.isDying &&
+          !b.isLiveActive &&
+          !b.isEnemy &&
+          b.ttlSeconds == null &&
+          b.hitFlash <= 0 &&
+          b.recoil <= 0) {
+        if (b.stats.maxShield > 0 &&
+            worldTime - b.lastHitTime >= 3.5 &&
+            b.stats.shield < b.stats.maxShield) {
+          b.stats.shield = math.min(b.stats.maxShield, b.stats.shield + dt * 2.5);
+        }
+        continue;
       }
       if (b.isDying) {
         b.deathTimer -= dt;
@@ -1028,9 +1045,12 @@ class RtsSimulation {
       }
     }
 
-    // 2. Resources (no fake looping progress bars in ceasefire!)
+    // 2. Resources (smooth deploy fade-in; no fake looping progress bars in ceasefire!)
     for (final r in world.resources) {
       if (!isEntityVisible(r)) continue;
+      if (r.deployProgress < 1.0) {
+        r.deployProgress = math.min(1.0, r.deployProgress + dt * 3.6);
+      }
       if (r.hitFlash > 0) r.hitFlash = math.max(0, r.hitFlash - dt * 2.6);
       r.animPhase += dt;
     }
@@ -1045,7 +1065,7 @@ class RtsSimulation {
       final u = _unitScratch[ui];
       if (!isEntityVisible(u)) continue;
       if (u.deployProgress < 1.0) {
-        u.deployProgress = math.min(1.0, u.deployProgress + dt * 1.9);
+        u.deployProgress = math.min(1.0, u.deployProgress + dt * 3.6);
       }
       if (u.isDying) {
         u.deathTimer -= dt;
@@ -1100,8 +1120,10 @@ class RtsSimulation {
         continue;
       }
 
-      // Damaged/critical/failed units emit smoke (<50%) & fire sparks (<25%)
-      if ((u.isFailed || u.stats.hpRatio < 0.50) && settings.showParticles) {
+      final inView =
+          activeViewRect == null || activeViewRect.contains(Offset(u.x, u.y));
+      // Damaged/critical/failed units emit smoke (<50%) & fire sparks (<25%) only inside active view!
+      if (inView && (u.isFailed || u.stats.hpRatio < 0.50) && settings.showParticles) {
         u.smokeTimer += dt;
         if (u.smokeTimer >= (u.stats.hpRatio < 0.25 ? 0.30 : 0.55)) {
           u.smokeTimer = 0;
@@ -1117,6 +1139,7 @@ class RtsSimulation {
       if (!acting) {
         // Ceasefire / Standby: settle calmly, zero fake firing, zero fake wandering!
         if (isEscortEnemy(u)) u.targetEntityId = null;
+        if (!inView && u.vx.abs() < 0.1 && u.vy.abs() < 0.1) continue;
         u.vx *= 0.8;
         u.vy *= 0.8;
         u.animPhase += dt * (u.isAir ? 1.8 : 0.4);
