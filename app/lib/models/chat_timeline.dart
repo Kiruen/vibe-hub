@@ -95,3 +95,40 @@ List<ChatItem> pendingQueueItems(List<ChatItem> history, List<ChatItem> queued) 
     return seen.add(cid ?? item.id);
   }).toList();
 }
+
+/// Merges an anchor/quote search [fetchedPage] with the live [liveItems] tail
+/// without ever discarding newer or ongoing messages.
+///
+/// Returns `contiguous: true` when [fetchedPage] overlaps [liveItems] (so
+/// [items] holds the unified history + live tail), or `contiguous: false` when
+/// [fetchedPage] is a disconnected older window (still returned in full, never
+/// truncated at the matched index).
+({List<ChatItem> items, bool contiguous}) mergeAnchorPage(
+  List<ChatItem> liveItems,
+  List<ChatItem> fetchedPage,
+) {
+  if (fetchedPage.isEmpty) {
+    return (items: List<ChatItem>.of(liveItems), contiguous: true);
+  }
+  if (liveItems.isEmpty) {
+    return (items: List<ChatItem>.of(fetchedPage), contiguous: false);
+  }
+  final liveIds = {for (final it in liveItems) it.id};
+  final overlaps = fetchedPage.any((it) => liveIds.contains(it.id));
+  if (!overlaps) {
+    return (items: List<ChatItem>.of(fetchedPage), contiguous: false);
+  }
+  final merged = <ChatItem>[];
+  final seen = <String>{};
+  for (final it in fetchedPage) {
+    if (!liveIds.contains(it.id) && seen.add(it.id)) {
+      merged.add(it);
+    }
+  }
+  for (final it in liveItems) {
+    if (seen.add(it.id)) {
+      merged.add(it);
+    }
+  }
+  return (items: merged, contiguous: true);
+}

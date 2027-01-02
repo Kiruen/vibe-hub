@@ -36,6 +36,7 @@ class BattlefieldSettings {
     this.groupT3Satellites = true,
     this.showBattleTicker = true,
     this.autoPulseAlerts = true,
+    this.backgroundRecordingEnabled = true,
   });
 
   // Audio
@@ -71,6 +72,7 @@ class BattlefieldSettings {
   final bool groupT3Satellites;
   final bool showBattleTicker;
   final bool autoPulseAlerts;
+  final bool backgroundRecordingEnabled;
 
   int get effectiveMaxParticles => quality.maxParticlesCap;
 
@@ -101,6 +103,7 @@ class BattlefieldSettings {
     bool? groupT3Satellites,
     bool? showBattleTicker,
     bool? autoPulseAlerts,
+    bool? backgroundRecordingEnabled,
   }) {
     return BattlefieldSettings(
       sfxEnabled: sfxEnabled ?? this.sfxEnabled,
@@ -129,6 +132,8 @@ class BattlefieldSettings {
       groupT3Satellites: groupT3Satellites ?? this.groupT3Satellites,
       showBattleTicker: showBattleTicker ?? this.showBattleTicker,
       autoPulseAlerts: autoPulseAlerts ?? this.autoPulseAlerts,
+      backgroundRecordingEnabled:
+          backgroundRecordingEnabled ?? this.backgroundRecordingEnabled,
     );
   }
 
@@ -159,6 +164,7 @@ class BattlefieldSettings {
         'groupT3Satellites': groupT3Satellites,
         'showBattleTicker': showBattleTicker,
         'autoPulseAlerts': autoPulseAlerts,
+        'backgroundRecordingEnabled': backgroundRecordingEnabled,
       };
 
   factory BattlefieldSettings.fromJson(Map<String, dynamic> json) {
@@ -234,6 +240,9 @@ class BattlefieldSettings {
           : true,
       autoPulseAlerts: json['autoPulseAlerts'] is bool
           ? json['autoPulseAlerts'] as bool
+          : true,
+      backgroundRecordingEnabled: json['backgroundRecordingEnabled'] is bool
+          ? json['backgroundRecordingEnabled'] as bool
           : true,
     );
   }

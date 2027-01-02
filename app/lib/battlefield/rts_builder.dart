@@ -2175,9 +2175,46 @@ class RtsBuilder {
     return world;
   }
 
+  /// Extracts a stable global canonical key for a shared file/artifact node so
+  /// identical files touched across **multiple conversations** collapse into a
+  /// **SINGLE global strategic node** inside the unified mega-map.
+  ///
+  /// Returns `null` for non-shareable local nodes (e.g. per-turn hostile
+  /// bunkers or abstract phase nodes).
+  static String? globalSharedFileKey(RtsEntity r) {
+    if (r.category != RtsEntityCategory.resource) return null;
+    if (r.resourceKind == RtsResourceKind.hostileTarget) return null;
+    // Prefer the untruncated full path stored on line 1 of `r.detail`
+    // (since `r.label` is shortened to <=15 chars for compact HUD rendering!).
+    final detailFirst = r.detail.split('\n').first.trim();
+    final candidate = (detailFirst.contains('.') || detailFirst.contains('/') || detailFirst.contains('\\'))
+        ? detailFirst
+        : r.label.trim();
+    final raw = candidate.replaceAll('\\', '/');
+    if (raw.isEmpty) return null;
+    // Ignore bare labels without a file extension or path separator.
+    final hasExt = RegExp(r'\.[a-zA-Z0-9]{1,8}$').hasMatch(raw);
+    final hasSlash = raw.contains('/');
+    if (!hasExt && !hasSlash) return null;
+    final lower = raw.toLowerCase();
+    final parts = lower.split('/').where((p) => p.isNotEmpty).toList();
+    if (parts.isEmpty) return null;
+    // Use last 2 segments when available (e.g. `screens/chat_screen.dart`) to
+    // avoid collapsing unrelated `index.ts` across different modules while
+    // still unifying identical files across conversations.
+    final tail = parts.length >= 2
+        ? '${parts[parts.length - 2]}/${parts.last}'
+        : parts.last;
+    return 'gfile:$tail';
+  }
+
   /// Lazily deploy a single conversation's unique op units, artifact nodes, and
   /// red hostile target bunker **inline right beside its project base inside
   /// the SAME single unified mega-map** (never switches to a second map!).
+  ///
+  /// Cross-conversation shared files/artifacts resolve through
+  /// [globalSharedFileKey] into **ONE globally unique node** whose target links
+  /// are shared by every conversation reading or writing that file.
   ///
   /// Returns the focal center [Offset] of the deployed conversation sector.
   static Offset deployConversationOps(
@@ -2213,14 +2250,110 @@ class RtsBuilder {
     const srcOriginX = 680.0;
     const srcOriginY = 440.0;
 
+    // Maps local skirmish resource IDs -> actual unified-world entity ID
+    // (either a per-conversation inline node OR a global shared file nexus!).
+    final resolvedResId = <String, String>{};
+    var sharedMerged = 0;
+
     for (final r in skirmish.resources) {
+      final globalKey = globalSharedFileKey(r);
+      if (globalKey != null) {
+        final existing = world.entityById(globalKey);
+        if (existing != null) {
+          resolvedResId[r.id] = existing.id;
+          sharedMerged++;
+          final alreadyMentioned = existing.detail.contains(army.key);
+          final nextCount = alreadyMentioned ? existing.stackCount : existing.stackCount + 1;
+          final nextActive = existing.isLiveActive || r.isLiveActive;
+          final contested = nextCount >= 2 && existing.isLiveActive && r.isLiveActive;
+          final mergedDetail = alreadyMentioned
+              ? existing.detail
+              : '${existing.detail}\n• ${army.title} (${army.key})';
+          world.addEntity(RtsEntity(
+            id: existing.id,
+            canonicalKey: globalKey,
+            category: existing.category,
+            faction: existing.faction,
+            resourceKind: (r.isFinal || existing.isFinal)
+                ? RtsResourceKind.gemFinal
+                : existing.resourceKind,
+            label: existing.label,
+            subtitle: contested
+                ? '全局共享文件 · $nextCount 对话并发修改'
+                : '全局共享文件 · $nextCount 个对话关联',
+            detail: mergedDetail,
+            x: existing.x,
+            y: existing.y,
+            radius: (existing.radius + 1.5).clamp(24.0, 34.0),
+            teamColor: contested
+                ? const Color(0xFFF59E0B)
+                : (r.isFinal ? const Color(0xFF34D399) : existing.teamColor),
+            stats: RtsStats(
+              hp: math.max(existing.stats.hp, r.stats.hp),
+              maxHp: math.max(existing.stats.maxHp, r.stats.maxHp),
+              armor: existing.stats.armor,
+              cargo: existing.stats.cargo + r.stats.cargo,
+              maxCargo: existing.stats.maxCargo + r.stats.maxCargo,
+              additions: existing.stats.additions + r.stats.additions,
+              deletions: existing.stats.deletions + r.stats.deletions,
+              rank: (nextCount - 1).clamp(0, 3),
+            ),
+            isLiveActive: nextActive,
+            isCompleted: existing.isCompleted && r.isCompleted,
+            isFailed: existing.isFailed || r.isFailed,
+            isFinal: existing.isFinal || r.isFinal,
+            stackCount: nextCount,
+            spawnOrder: math.min(existing.spawnOrder, r.spawnOrder),
+            showLabel: true,
+            labelPriority: contested ? 99 : 92,
+            armyRef: existing.armyRef ?? army,
+            seed: existing.seed,
+          ));
+          continue;
+        }
+        // First conversation referencing this file -> create the SINGLE global node!
+        final nx = (anchorX + (r.x - srcOriginX) * 0.72)
+            .clamp(world.bounds.left + 48, world.bounds.right - 48);
+        final ny = (anchorY + (r.y - srcOriginY) * 0.72)
+            .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
+        resolvedResId[r.id] = globalKey;
+        world.addEntity(RtsEntity(
+          id: globalKey,
+          canonicalKey: globalKey,
+          category: r.category,
+          faction: RtsFaction.neutral,
+          resourceKind: r.resourceKind,
+          label: r.label,
+          subtitle: '全局唯一文件 · 1 个对话关联',
+          detail: '跨对话全局共享文件节点：\n• ${army.title} (${army.key})',
+          x: nx,
+          y: ny,
+          radius: r.radius,
+          teamColor: r.teamColor,
+          stats: r.stats,
+          isLiveActive: r.isLiveActive,
+          isCompleted: r.isCompleted,
+          isFailed: r.isFailed,
+          isFinal: r.isFinal,
+          stackCount: 1,
+          spawnOrder: r.spawnOrder,
+          showLabel: true,
+          labelPriority: 90,
+          armyRef: army,
+          seed: r.seed,
+        ));
+        continue;
+      }
+
       final nx = (anchorX + (r.x - srcOriginX) * 0.72)
           .clamp(world.bounds.left + 48, world.bounds.right - 48);
       final ny = (anchorY + (r.y - srcOriginY) * 0.72)
           .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
+      final localId = '$prefix${r.id}';
+      resolvedResId[r.id] = localId;
       world.addEntity(RtsEntity(
-        id: '$prefix${r.id}',
-        canonicalKey: '$prefix${r.canonicalKey}',
+        id: localId,
+        canonicalKey: localId,
         category: r.category,
         faction: r.faction,
         resourceKind: r.resourceKind,
@@ -2250,6 +2383,9 @@ class RtsBuilder {
           .clamp(world.bounds.left + 48, world.bounds.right - 48);
       final ny = (anchorY + (u.y - srcOriginY) * 0.72)
           .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
+      final mappedTarget = u.targetEntityId != null
+          ? (resolvedResId[u.targetEntityId!] ?? '$prefix${u.targetEntityId}')
+          : null;
       world.addEntity(RtsEntity(
         id: '$prefix${u.id}',
         canonicalKey: '$prefix${u.canonicalKey}',
@@ -2269,7 +2405,7 @@ class RtsBuilder {
         order: u.order,
         defaultOrder: u.defaultOrder,
         homeEntityId: hq?.id ?? selfUnit?.id,
-        targetEntityId: u.targetEntityId != null ? '$prefix${u.targetEntityId}' : null,
+        targetEntityId: mappedTarget,
         patrolCenterX: nx,
         patrolCenterY: ny,
         patrolRadius: 56,
@@ -2290,7 +2426,7 @@ class RtsBuilder {
       for (final ev in skirmish.replayTimeline)
         RtsReplayEvent(
           step: ev.step,
-          entityId: '$prefix${ev.entityId}',
+          entityId: resolvedResId[ev.entityId] ?? '$prefix${ev.entityId}',
           label: ev.label,
           kindLabel: ev.kindLabel,
           accent: ev.accent,
@@ -2300,7 +2436,7 @@ class RtsBuilder {
     ];
     world.arenaSnapshot = skirmish.arenaSnapshot;
     world.focusArmy = army;
-    world.mergedOpCount = skirmish.mergedOpCount;
+    world.mergedOpCount = skirmish.mergedOpCount + sharedMerged;
     world.rebuildSpatial();
 
     return Offset(

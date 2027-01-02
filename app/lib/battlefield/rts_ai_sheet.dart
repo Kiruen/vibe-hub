@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'rts_ai_director.dart';
 import 'rts_command_api.dart';
+import 'rts_recorder.dart';
 
 /// Opens the sleek **Command Console / AI Director** bottom sheet with 3 tabs:
 /// 1. **`指令与 AI`** — natural language order input (0-token local fast path
@@ -15,6 +17,7 @@ Future<void> showRtsAiCommandSheet({
   required BuildContext context,
   required RtsCommandApi api,
   required RtsAiDirector ai,
+  RtsBlackboxRecorder? recorder,
   VoidCallback? onAfterMutate,
 }) {
   return showModalBottomSheet<void>(
@@ -29,6 +32,7 @@ Future<void> showRtsAiCommandSheet({
       child: _RtsAiCommandSheetBody(
         api: api,
         ai: ai,
+        recorder: recorder ?? RtsBlackboxRecorder.instance,
         onAfterMutate: onAfterMutate,
       ),
     ),
@@ -39,11 +43,13 @@ class _RtsAiCommandSheetBody extends StatefulWidget {
   const _RtsAiCommandSheetBody({
     required this.api,
     required this.ai,
+    required this.recorder,
     this.onAfterMutate,
   });
 
   final RtsCommandApi api;
   final RtsAiDirector ai;
+  final RtsBlackboxRecorder recorder;
   final VoidCallback? onAfterMutate;
 
   @override
@@ -62,6 +68,7 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
   bool _preferLocalFirst = true;
   bool _busy = false;
   bool _showLlmConfig = false;
+  bool _showBlackboxLogs = true;
   String? _briefing;
   String? _lastStatus;
   String? _lastBadge;
@@ -542,70 +549,268 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
   }
 
   Widget _buildEventLogTab() {
-    final logs = widget.api.eventLog.toList();
-    if (logs.isEmpty) {
-      return const Center(
-        child: Text(
-          '暂无事件记录，执行指令或等待实时同步后会显示在这里。',
-          style: TextStyle(color: Color(0xFF64748B), fontSize: 12),
-        ),
-      );
-    }
-    return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 20),
-      itemCount: logs.length,
-      separatorBuilder: (_, __) => const Divider(color: Color(0xFF1F2D25), height: 1),
-      itemBuilder: (_, i) {
-        final ev = logs[i];
-        final dotColor = ev.ok ? const Color(0xFF4ADE80) : const Color(0xFFEF4444);
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 7),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Icon(Icons.circle, size: 7, color: dotColor),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          '#${ev.seq} ${ev.verb}',
-                          style: const TextStyle(
-                            color: Color(0xFFFDE047),
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF1E2924),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            ev.source,
-                            style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 9.5),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      ev.summary,
-                      style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.5),
-                    ),
-                  ],
+    return AnimatedBuilder(
+      animation: widget.recorder,
+      builder: (context, _) {
+        final rec = widget.recorder;
+        final bgLogs = rec.recentEntries(limit: 180);
+        final liveLogs = widget.api.eventLog.toList();
+        return Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+              decoration: const BoxDecoration(
+                color: Color(0xFF0E1915),
+                border: Border(
+                  bottom: BorderSide(color: Color(0xFF1F2D25)),
                 ),
               ),
-            ],
-          ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        rec.enabled ? Icons.fiber_manual_record_rounded : Icons.pause_circle_outline_rounded,
+                        size: 13,
+                        color: rec.enabled ? const Color(0xFF22C55E) : const Color(0xFF94A3B8),
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          '后台黑匣子：${rec.enabled ? "录制中" : "已暂停"} · ${rec.entryCount} 条 · ${rec.formatDiskSize()}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xFFE2E8F0),
+                            fontSize: 11.2,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      Switch.adaptive(
+                        value: rec.enabled,
+                        activeColor: const Color(0xFF22C55E),
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onChanged: (v) => unawaited(rec.setEnabled(v)),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      ChoiceChip(
+                        label: Text('后台录像 (${bgLogs.length})', style: const TextStyle(fontSize: 10.5)),
+                        selected: _showBlackboxLogs,
+                        selectedColor: const Color(0xFF22C55E).withValues(alpha: 0.25),
+                        backgroundColor: const Color(0xFF16221D),
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) => setState(() => _showBlackboxLogs = true),
+                      ),
+                      ChoiceChip(
+                        label: Text('本局事件 (${liveLogs.length})', style: const TextStyle(fontSize: 10.5)),
+                        selected: !_showBlackboxLogs,
+                        selectedColor: const Color(0xFF38BDF8).withValues(alpha: 0.25),
+                        backgroundColor: const Color(0xFF16221D),
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) => setState(() => _showBlackboxLogs = false),
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.copy_rounded, size: 13, color: Color(0xFF4ADE80)),
+                        label: const Text('复制JSONL', style: TextStyle(fontSize: 10.5, color: Color(0xFF86EFAC))),
+                        backgroundColor: const Color(0xFF16221D),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          final text = await rec.exportJsonl();
+                          await Clipboard.setData(ClipboardData(text: text));
+                          if (mounted) {
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                content: Text('已复制完整黑匣子录像 JSONL'),
+                                duration: Duration(milliseconds: 1400),
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.delete_outline_rounded, size: 13, color: Color(0xFFF87171)),
+                        label: const Text('清空', style: TextStyle(fontSize: 10.5, color: Color(0xFFFCA5A5))),
+                        backgroundColor: const Color(0xFF16221D),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => unawaited(rec.clear()),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: _showBlackboxLogs
+                  ? (bgLogs.isEmpty
+                      ? const Center(
+                          child: Text(
+                            '后台黑匣子暂无记录，等待对话事件或战斗操作...',
+                            style: TextStyle(color: Color(0xFF64748B), fontSize: 12),
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 20),
+                          itemCount: bgLogs.length,
+                          separatorBuilder: (_, __) =>
+                              const Divider(color: Color(0xFF1F2D25), height: 1),
+                          itemBuilder: (_, i) {
+                            final ev = bgLogs[i];
+                            final dt = DateTime.fromMillisecondsSinceEpoch(ev.ts);
+                            final hh = dt.hour.toString().padLeft(2, '0');
+                            final mm = dt.minute.toString().padLeft(2, '0');
+                            final ss = dt.second.toString().padLeft(2, '0');
+                            final dotColor = ev.ok
+                                ? const Color(0xFF4ADE80)
+                                : const Color(0xFFEF4444);
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Icon(Icons.circle, size: 6.5, color: dotColor),
+                                  ),
+                                  const SizedBox(width: 7),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Text(
+                                              '$hh:$mm:$ss',
+                                              style: const TextStyle(
+                                                color: Color(0xFF64748B),
+                                                fontSize: 9.8,
+                                                fontFamily: 'monospace',
+                                              ),
+                                            ),
+                                            const SizedBox(width: 5),
+                                            Flexible(
+                                              child: Text(
+                                                '#${ev.seq} ${ev.verb}',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  color: Color(0xFFFDE047),
+                                                  fontSize: 10.6,
+                                                  fontWeight: FontWeight.w800,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 5),
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                  horizontal: 4.5, vertical: 1),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xFF1E2924),
+                                                borderRadius: BorderRadius.circular(4),
+                                              ),
+                                              child: Text(
+                                                ev.source,
+                                                style: const TextStyle(
+                                                    color: Color(0xFF94A3B8), fontSize: 9.2),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          ev.summary,
+                                          style: const TextStyle(
+                                              color: Color(0xFFE2E8F0), fontSize: 11.2),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ))
+                  : (liveLogs.isEmpty
+                      ? const Center(
+                          child: Text(
+                            '本局暂无事件记录，执行指令或等待实时同步后会显示在这里。',
+                            style: TextStyle(color: Color(0xFF64748B), fontSize: 12),
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 20),
+                          itemCount: liveLogs.length,
+                          separatorBuilder: (_, __) =>
+                              const Divider(color: Color(0xFF1F2D25), height: 1),
+                          itemBuilder: (_, i) {
+                            final ev = liveLogs[i];
+                            final dotColor = ev.ok
+                                ? const Color(0xFF4ADE80)
+                                : const Color(0xFFEF4444);
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 7),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Icon(Icons.circle, size: 7, color: dotColor),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Text(
+                                              '#${ev.seq} ${ev.verb}',
+                                              style: const TextStyle(
+                                                color: Color(0xFFFDE047),
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w800,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                  horizontal: 5, vertical: 1),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xFF1E2924),
+                                                borderRadius: BorderRadius.circular(4),
+                                              ),
+                                              child: Text(
+                                                ev.source,
+                                                style: const TextStyle(
+                                                    color: Color(0xFF94A3B8), fontSize: 9.5),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          ev.summary,
+                                          style: const TextStyle(
+                                              color: Color(0xFFE2E8F0), fontSize: 11.5),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        )),
+            ),
+          ],
         );
       },
     );

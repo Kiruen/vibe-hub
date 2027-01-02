@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,6 +17,7 @@ import 'package:vibe_hub/battlefield/rts_builder.dart';
 import 'package:vibe_hub/battlefield/rts_command_api.dart';
 import 'package:vibe_hub/battlefield/rts_models.dart';
 import 'package:vibe_hub/battlefield/rts_persistence.dart';
+import 'package:vibe_hub/battlefield/rts_recorder.dart';
 import 'package:vibe_hub/battlefield/rts_simulation.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/meta_models.dart';
@@ -1147,5 +1149,133 @@ void main() {
     expect(cls2['label'], cls1['label']);
 
     store.dispose();
+  });
+
+  test('RtsBlackboxRecorder defaults ON, persists JSONL, pauses, exports, and clears', () async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = await Directory.systemTemp.createTemp('vibe_hub_rec_test_');
+    try {
+      final rec = RtsBlackboxRecorder(
+        maxMemoryEntries: 50,
+        maxDiskLines: 100,
+        maxDiskBytes: 256 * 1024,
+        flushBatchSize: 2,
+      );
+      expect(rec.enabled, isTrue);
+      await rec.init(storageDirOverride: tmpDir);
+      rec.record(source: 'bg', verb: 'turn.started', summary: '测试对话开始');
+      rec.record(source: 'api', verb: 'train_unit', summary: '造驱逐舰');
+      await rec.flushNow();
+
+      expect(rec.entryCount, greaterThanOrEqualTo(3));
+      final jsonl = await rec.exportJsonl();
+      expect(jsonl, contains('turn.started'));
+      expect(jsonl, contains('train_unit'));
+      expect(rec.diskBytes, greaterThan(0));
+
+      await rec.setEnabled(false);
+      final countWhilePaused = rec.entryCount;
+      rec.record(source: 'bg', verb: 'ignored_event', summary: '不应记录');
+      expect(rec.entryCount, countWhilePaused);
+
+      await rec.setEnabled(true);
+      rec.record(source: 'bg', verb: 'resumed_event', summary: '恢复后记录');
+      final exported2 = await rec.exportJsonl();
+      expect(exported2, contains('resumed_event'));
+      expect(exported2, isNot(contains('ignored_event')));
+
+      await rec.clear();
+      expect(rec.entryCount, 0);
+      expect(rec.diskBytes, 0);
+      rec.dispose();
+    } finally {
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    }
+  });
+
+  test('Global shared file nexus deduplicates identical files across conversations', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    expect(snap.armies.length, greaterThanOrEqualTo(2));
+    final unified = RtsBuilder.buildUnifiedWorld(snap);
+    final armyA = snap.armies[0];
+    final armyB = snap.armies[1];
+
+    final snapA = ThreadSnapshotData(
+      threadId: armyA.threadId,
+      hostId: armyA.hostId,
+      title: armyA.title,
+      cwd: '/repos/capable',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: const [
+        ChatItem(
+          id: 'fa-1',
+          kind: 'tool',
+          title: 'file_change',
+          text: 'edit',
+          detail: 'UPDATE app/lib/screens/chat_screen.dart',
+          status: 'inProgress',
+          changes: [
+            FileDiffEntry(
+              path: 'app/lib/screens/chat_screen.dart',
+              name: 'chat_screen.dart',
+              additions: 12,
+              deletions: 3,
+              diff: '',
+            ),
+          ],
+        ),
+      ],
+    );
+    final snapB = ThreadSnapshotData(
+      threadId: armyB.threadId,
+      hostId: armyB.hostId,
+      title: armyB.title,
+      cwd: '/repos/capable',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: const [
+        ChatItem(
+          id: 'fb-1',
+          kind: 'tool',
+          title: 'file_change',
+          text: 'edit',
+          detail: 'UPDATE app/lib/screens/chat_screen.dart',
+          status: 'inProgress',
+          changes: [
+            FileDiffEntry(
+              path: 'app/lib/screens/chat_screen.dart',
+              name: 'chat_screen.dart',
+              additions: 4,
+              deletions: 1,
+              diff: '',
+            ),
+          ],
+        ),
+      ],
+    );
+
+    RtsBuilder.deployConversationOps(unified, armyA, snapA);
+    RtsBuilder.deployConversationOps(unified, armyB, snapB);
+
+    final sharedNodes = unified.resources
+        .where((r) => r.id == 'gfile:screens/chat_screen.dart')
+        .toList();
+    expect(sharedNodes.length, 1);
+    final node = sharedNodes.single;
+    expect(node.stackCount, 2);
+    expect(node.subtitle, contains('2'));
+    final linkedUnits = unified.units.where((u) => u.targetEntityId == node.id).toList();
+    expect(linkedUnits.length, greaterThanOrEqualTo(2));
   });
 }

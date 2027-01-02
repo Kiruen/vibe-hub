@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'battlefield/rts_recorder.dart';
 import 'screens/home_screen.dart';
 import 'services/codex_client.dart';
 import 'services/eink_mode.dart';
@@ -35,6 +37,9 @@ class _CodexMobileAppState extends State<CodexMobileApp>
     _client.init().catchError((Object err, StackTrace st) {
       debugPrint('CodexClient init error: $err');
     });
+    // Start persistent background battle blackbox recorder immediately (default ON).
+    RtsBlackboxRecorder.instance.attachToClient(_client);
+    unawaited(RtsBlackboxRecorder.instance.init());
   }
 
   @override
@@ -46,12 +51,15 @@ class _CodexMobileAppState extends State<CodexMobileApp>
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _client.setPowerState(appResumed: false);
+      unawaited(RtsBlackboxRecorder.instance.flushNow());
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(RtsBlackboxRecorder.instance.flushNow());
+    RtsBlackboxRecorder.instance.detachFromClient();
     _client.dispose();
     super.dispose();
   }

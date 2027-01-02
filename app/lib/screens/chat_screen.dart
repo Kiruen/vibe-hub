@@ -276,6 +276,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _initialAnchorHandled = false;
   bool _referenceMode = false;
   String? _highlightedItemId;
+  final GlobalKey _highlightedItemKey = GlobalKey();
+  int _scrollToHighlightToken = 0;
+  int _lastRenderedRowCount = 0;
+  int _lastHighlightedRowIndex = -1;
   ThreadResource? _sourceResource;
   int _sourceFlashId = 0;
   String? _highlightedExcerpt;
@@ -1511,6 +1515,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _scrollToLatest({bool animated = true}) {
+    _scrollToHighlightToken++;
     if (_referenceMode) {
       setState(() {
         _referenceMode = false;
@@ -1524,9 +1529,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       unawaited(_loadInitial());
       return;
     }
-    if (mounted && _reading != null) {
+    if (mounted && (_reading != null || _highlightedItemId != null)) {
       setState(() {
         _reading = null;
+        _highlightedItemId = null;
+        _sourceResource = null;
+        _highlightedExcerpt = null;
         _showScrollDown = false;
       });
     }
@@ -1737,23 +1745,79 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       return false;
     }
     final matchedItem = page[index];
-    setState(() {
-      _referenceMode = true;
-      _highlightedItemId = matchedItem.id;
-      _sourceResource = resource;
-      _sourceFlashId++;
-      if (resource != null) _expandedTools.add(matchedItem.id);
-      _highlightedExcerpt = excerpt.isEmpty ? null : excerpt;
-      _reading = page.take(index + 1).toList();
-      _hasMore = more;
-      _beforeOrdinal = before;
-      _paged = true;
-      _showScrollDown = true;
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
-    });
+    final merged = mergeAnchorPage(_items, page);
+    final token = ++_scrollToHighlightToken;
+    if (merged.contiguous) {
+      // Never truncate newer or ongoing live items when jumping to a quote/anchor!
+      setState(() {
+        _referenceMode = false;
+        _highlightedItemId = matchedItem.id;
+        _sourceResource = resource;
+        _sourceFlashId++;
+        if (resource != null) _expandedTools.add(matchedItem.id);
+        _highlightedExcerpt = excerpt.isEmpty ? null : excerpt;
+        if (merged.items.length > _items.length) {
+          _items
+            ..clear()
+            ..addAll(merged.items);
+          _hasMore = more;
+          _beforeOrdinal = before;
+          _paged = true;
+        }
+        _reading = null;
+        _showScrollDown = true;
+      });
+      _scheduleScrollToHighlighted(token, attemptsLeft: 8);
+    } else {
+      // Truly disconnected older window: still show the full fetched page
+      // instead of slicing off messages after the matched item.
+      setState(() {
+        _referenceMode = true;
+        _highlightedItemId = matchedItem.id;
+        _sourceResource = resource;
+        _sourceFlashId++;
+        if (resource != null) _expandedTools.add(matchedItem.id);
+        _highlightedExcerpt = excerpt.isEmpty ? null : excerpt;
+        _reading = merged.items;
+        _hasMore = more;
+        _beforeOrdinal = before;
+        _paged = true;
+        _showScrollDown = true;
+      });
+      _scheduleScrollToHighlighted(token, attemptsLeft: 8);
+    }
     return true;
+  }
+
+  void _scheduleScrollToHighlighted(int token, {int attemptsLeft = 8}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || token != _scrollToHighlightToken || !_scrollCtrl.hasClients) {
+        return;
+      }
+      final ctx = _highlightedItemKey.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+        return;
+      }
+      if (attemptsLeft <= 0) return;
+      final totalRows = _lastRenderedRowCount;
+      final targetRow = _lastHighlightedRowIndex;
+      if (totalRows <= 1 || targetRow < 0) return;
+      final maxExtent = _scrollCtrl.position.maxScrollExtent;
+      if (maxExtent <= 0) return;
+      // reverse: true -> row 0 (oldest) is near maxScrollExtent, last row (newest) is 0.
+      final ratio = ((totalRows - 1 - targetRow) / (totalRows - 1)).clamp(0.0, 1.0);
+      final targetOffset = (maxExtent * ratio).clamp(0.0, maxExtent);
+      if ((targetOffset - _scrollCtrl.position.pixels).abs() > 1.0) {
+        _scrollCtrl.jumpTo(targetOffset);
+      }
+      _scheduleScrollToHighlighted(token, attemptsLeft: attemptsLeft - 1);
+    });
   }
 
   Future<void> _loadOlder() async {
@@ -3058,16 +3122,49 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       child: GestureDetector(
                         onTap: () => _scrollToLatest(),
                         child: Container(
-                          width: 38,
                           height: 38,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: (_referenceMode || _isRunning) ? 11 : 0,
+                          ),
+                          width: (_referenceMode || _isRunning) ? null : 38,
                           decoration: BoxDecoration(
                             color: const Color(0xFF1F1F23),
-                            shape: BoxShape.circle,
+                            borderRadius: BorderRadius.circular(19),
                             border: Border.all(
-                                color: const Color(0xFF3A3A3C), width: 1),
+                              color: _isRunning
+                                  ? const Color(0xFF4ADE80).withValues(alpha: 0.72)
+                                  : const Color(0xFF3A3A3C),
+                              width: 1,
+                            ),
                           ),
-                          child: const Icon(Icons.arrow_downward_rounded,
-                              color: Colors.white, size: 19),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_referenceMode || _isRunning) ...[
+                                if (_isRunning)
+                                  Container(
+                                    width: 6,
+                                    height: 6,
+                                    margin: const EdgeInsets.only(right: 5),
+                                    decoration: const BoxDecoration(
+                                      color: Color(0xFF4ADE80),
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                Text(
+                                  _isRunning ? '回到最新·进行中' : '回到最新',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              const Icon(Icons.arrow_downward_rounded,
+                                  color: Colors.white, size: 19),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -3692,6 +3789,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final indexById = <String, int>{
       for (var idx = 0; idx < rows.length; idx++) rows[idx].key: idx,
     };
+    _lastRenderedRowCount = rows.length;
+    _lastHighlightedRowIndex = _highlightedItemId == null
+        ? -1
+        : rows.indexWhere((r) => r.item?.id == _highlightedItemId);
     final chatScale = widget.client.chatScale.clamp(0.5, 1.5);
     final sysScale = MediaQuery.textScalerOf(context).scale(1);
     return MediaQuery(
@@ -3846,11 +3947,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         if (item.id == _highlightedItemId) {
           return KeyedSubtree(
             key: ValueKey(row.key),
-            child: ResourceSourceFlash(
-              key: ValueKey(_sourceFlashId),
-              resource: _sourceResource,
-              excerpt: _highlightedExcerpt,
-              child: rowChild,
+            child: KeyedSubtree(
+              key: _highlightedItemKey,
+              child: ResourceSourceFlash(
+                key: ValueKey(_sourceFlashId),
+                resource: _sourceResource,
+                excerpt: _highlightedExcerpt,
+                child: rowChild,
+              ),
             ),
           );
         }

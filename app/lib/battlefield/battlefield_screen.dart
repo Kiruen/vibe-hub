@@ -20,6 +20,7 @@ import 'rts_command_api.dart';
 import 'rts_models.dart';
 import 'rts_painter.dart';
 import 'rts_persistence.dart';
+import 'rts_recorder.dart';
 import 'rts_simulation.dart';
 import 'rts_terrain.dart';
 import 'rts_widgets.dart';
@@ -115,7 +116,17 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       onSetSessionMode: _selectSessionMode,
       onResetLayout: () => _applyFormation(RtsFormationPreset.reset),
       onSfx: (k) => _audio.play(k, _settings),
-      onEvent: (_) {
+      onEvent: (rec) {
+        if (rec.source != 'live' || !RtsBlackboxRecorder.instance.isAttached) {
+          RtsBlackboxRecorder.instance.record(
+            source: rec.source,
+            verb: rec.verb,
+            summary: rec.summary,
+            ok: rec.ok,
+            entityId: rec.entityId,
+            payload: rec.payload.isEmpty ? null : rec.payload,
+          );
+        }
         if (!_disposed && mounted) _bumpPaint();
       },
       onWorldMutated: () {
@@ -149,6 +160,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     widget.client.addListener(_scheduleWorldRebuild);
     widget.client.addThreadEventListener(_onThreadEvent);
     _settingsCtrl.addListener(_onSettingsChanged);
+    RtsBlackboxRecorder.instance.addListener(_onRecorderChanged);
+    RtsBlackboxRecorder.instance.attachToClient(widget.client);
+    unawaited(RtsBlackboxRecorder.instance.init());
 
     _ticker = createTicker(_onTick)..start();
     unawaited(_audio.preload());
@@ -170,6 +184,16 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     await _settingsCtrl.load();
     await _ai.load();
     if (_disposed) return;
+
+    // Keep BattlefieldSettings and singleton recorder flag synchronized.
+    if (RtsBlackboxRecorder.instance.enabled !=
+        _settings.backgroundRecordingEnabled) {
+      _settingsCtrl.update(
+        _settings.copyWith(
+          backgroundRecordingEnabled: RtsBlackboxRecorder.instance.enabled,
+        ),
+      );
+    }
 
     await _ensureTerrainBaked();
     final scope = RtsPersistence.scopeForWorld(_world);
@@ -363,6 +387,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       context: context,
       api: _api,
       ai: _ai,
+      recorder: RtsBlackboxRecorder.instance,
       onAfterMutate: () {
         if (!_disposed && mounted) {
           setState(() {});
@@ -388,10 +413,37 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
   void _onSettingsChanged() {
     if (_disposed || !mounted) return;
+    if (RtsBlackboxRecorder.instance.enabled !=
+        _settings.backgroundRecordingEnabled) {
+      unawaited(
+        RtsBlackboxRecorder.instance
+            .setEnabled(_settings.backgroundRecordingEnabled),
+      );
+    }
     _labelCache.clear();
     unawaited(_ensureTerrainBaked());
     setState(() {});
     _bumpPaint();
+  }
+
+  void _onRecorderChanged() {
+    if (_disposed || !mounted) return;
+    setState(() {});
+  }
+
+  void _toggleBackgroundRecording() {
+    final next = !RtsBlackboxRecorder.instance.enabled;
+    _settingsCtrl.update(_settings.copyWith(backgroundRecordingEnabled: next));
+    unawaited(RtsBlackboxRecorder.instance.setEnabled(next));
+    _audio.play(next ? BattleSfxKind.confirm : BattleSfxKind.tap, _settings);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(next
+            ? '后台战斗黑匣子已开启（退出战场仍持续录制）'
+            : '后台战斗黑匣子已暂停'),
+        duration: const Duration(milliseconds: 1600),
+      ),
+    );
   }
 
   void _onThreadEvent(String hostId, String threadId, Map<String, dynamic> ev) {
@@ -730,6 +782,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     widget.client.removeListener(_scheduleWorldRebuild);
     widget.client.removeThreadEventListener(_onThreadEvent);
     _settingsCtrl.removeListener(_onSettingsChanged);
+    RtsBlackboxRecorder.instance.removeListener(_onRecorderChanged);
     _settingsCtrl.dispose();
     _rebuildDebounce?.cancel();
     _ticker.dispose();
@@ -926,6 +979,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       onSelectSessionMode: _selectSessionMode,
                       onReturnTheater: () => _cam.fitWorld(_world.bounds, _viewportSize, instant: false),
                       onOpenAiConsole: _openAiConsole,
+                      backgroundRecordingEnabled:
+                          RtsBlackboxRecorder.instance.enabled,
+                      onToggleBackgroundRecording: _toggleBackgroundRecording,
                       onFitAll: () {
                         _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
                         _audio.play(BattleSfxKind.tap, _settings);

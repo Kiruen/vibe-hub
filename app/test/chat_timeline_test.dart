@@ -114,4 +114,33 @@ void main() {
     expect(items.length, 1);
     expect(items.single.id, 'srv-dup');
   });
+
+  test('mergeAnchorPage preserves all newer ongoing items when jumping to an earlier quote', () {
+    final live = [
+      msg('m1', 'old quoted reply'),
+      msg('m2', 'latest user prompt'),
+      const ChatItem(id: 'm3', kind: 'reasoning', text: 'thinking...', status: 'inProgress'),
+    ];
+    // Simulate quote search slice containing only items before the reply.
+    final slice = [live.first];
+    final result = mergeAnchorPage(live, slice);
+    expect(result.contiguous, isTrue);
+    expect(result.items.map((e) => e.id).toList(), ['m1', 'm2', 'm3']);
+  });
+
+  test('mergeAnchorPage prepends contiguous older history without losing live tail', () {
+    final live = [msg('m2', 'current'), msg('m3', 'ongoing')];
+    final older = [msg('m0', 'ancient'), msg('m1', 'earlier'), msg('m2', 'current')];
+    final result = mergeAnchorPage(live, older);
+    expect(result.contiguous, isTrue);
+    expect(result.items.map((e) => e.id).toList(), ['m0', 'm1', 'm2', 'm3']);
+  });
+
+  test('mergeAnchorPage keeps full disconnected older page without slicing tail', () {
+    final live = [msg('m99', 'live now')];
+    final older = [msg('m0', 'ancient'), msg('m1', 'next ancient')];
+    final result = mergeAnchorPage(live, older);
+    expect(result.contiguous, isFalse);
+    expect(result.items.map((e) => e.id).toList(), ['m0', 'm1']);
+  });
 }

@@ -825,6 +825,8 @@ class RtsModeStrip extends StatelessWidget {
     this.onOpenAiConsole,
     this.onFitAll,
     this.unifiedMode = false,
+    this.backgroundRecordingEnabled = true,
+    this.onToggleBackgroundRecording,
     this.deduplicatedCount = 0,
     this.mergedOpCount = 0,
     this.hasReplayTimeline = false,
@@ -845,6 +847,8 @@ class RtsModeStrip extends StatelessWidget {
   final VoidCallback? onOpenAiConsole;
   final VoidCallback? onFitAll;
   final bool unifiedMode;
+  final bool backgroundRecordingEnabled;
+  final VoidCallback? onToggleBackgroundRecording;
   final int deduplicatedCount;
   final int mergedOpCount;
   final bool hasReplayTimeline;
@@ -862,6 +866,17 @@ class RtsModeStrip extends StatelessWidget {
                     selected: true,
                     accent: const Color(0xFF4ADE80),
                     onTap: onOpenAiConsole!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                if (onToggleBackgroundRecording != null) ...[
+                  _ModeChip(
+                    label: backgroundRecordingEnabled ? '● 后台录制开' : '○ 后台录制关',
+                    selected: backgroundRecordingEnabled,
+                    accent: backgroundRecordingEnabled
+                        ? const Color(0xFF22C55E)
+                        : const Color(0xFF94A3B8),
+                    onTap: onToggleBackgroundRecording!,
                   ),
                   const SizedBox(width: 6),
                 ],

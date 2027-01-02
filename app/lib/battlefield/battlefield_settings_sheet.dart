@@ -376,6 +376,13 @@ class _BattlefieldSettingsBody extends StatelessWidget {
                       onChanged: (v) =>
                           controller.update(s.copyWith(showArchivedArmies: v)),
                     ),
+                    _SwitchRow(
+                      title: '后台录制战斗黑匣子',
+                      subtitle: '默认开启：未打开战场页时也持续记录精简事件日志（上限 1 MB）',
+                      value: s.backgroundRecordingEnabled,
+                      onChanged: (v) => controller.update(
+                          s.copyWith(backgroundRecordingEnabled: v)),
+                    ),
                     const SizedBox(height: 16),
                     Container(
                       padding: const EdgeInsets.all(12),

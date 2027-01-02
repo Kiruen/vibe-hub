@@ -195,6 +195,30 @@ class RtsPainter extends CustomPainter {
       return;
     }
 
+    // 5b. Cross-conversation shared-file convergence links (always visible
+    // when 2+ conversations interact with the exact same global `gfile:` node!).
+    for (final u in visibleEntities) {
+      if (!u.isUnit) continue;
+      final tid = u.targetEntityId;
+      if (tid == null || !tid.startsWith('gfile:')) continue;
+      final target = world.entityById(tid);
+      if (target == null || target.stackCount < 2 || !sim.isEntityVisible(target)) {
+        continue;
+      }
+      final linkColor = target.isLiveActive && u.isLiveActive
+          ? const Color(0xFFF59E0B)
+          : (u.order == RtsOrderKind.harvest
+              ? const Color(0xFF34D399)
+              : const Color(0xFF38BDF8));
+      _drawDashedLine(
+        canvas,
+        u.position,
+        target.position,
+        linkColor.withValues(alpha: u.isLiveActive ? 0.72 : 0.34),
+        u.isLiveActive ? 2.0 : 1.2,
+      );
+    }
+
     for (final e in groundItems) {
       final isBeat = replayBeatId != null && e.id == replayBeatId;
       if (isBeat) _drawReplayBeatRing(canvas, e);
@@ -596,6 +620,21 @@ class RtsPainter extends CustomPainter {
     canvas.translate(e.x, e.y);
     final pulse = 0.5 + 0.5 * math.sin(sim.worldTime * 3.8 + e.seed);
     final r = e.radius;
+
+    // Cross-conversation globally shared file/artifact nexus halo
+    if (e.id.startsWith('gfile:') && e.stackCount >= 2) {
+      final haloColor = e.isLiveActive
+          ? const Color(0xFFF59E0B)
+          : const Color(0xFF38BDF8);
+      canvas.drawCircle(
+        Offset.zero,
+        r + 9 + pulse * 5,
+        Paint()
+          ..color = haloColor.withValues(alpha: 0.22 + pulse * 0.22)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.0,
+      );
+    }
 
     switch (e.resourceKind ?? RtsResourceKind.oreIntermediate) {
       case RtsResourceKind.oreIntermediate:
