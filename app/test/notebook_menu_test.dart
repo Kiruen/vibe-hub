@@ -145,6 +145,7 @@ void main() {
       await tap(tester, '对话笔记列表');
       expect(find.text('全局备忘'), findsNothing);
       await tap(tester, '还没整理');
+      await tap(tester, '编辑');
       await tester.enterText(find.byType(TextField).last, '已整理');
       await tap(tester, '保存');
       final saved = (await store.list(chat.key)).single;
@@ -229,6 +230,7 @@ void main() {
       await tester.ensureVisible(favFinder);
       await tester.tap(favFinder);
       await tester.pumpAndSettle();
+      await tap(tester, '定位到原位置');
       expect(jumpedThread?.id, thread.id);
       expect(jumpedNote?.id, saved.id);
       expect(jumpedNote?.sourceItemId, 'msg-7');

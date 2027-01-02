@@ -2206,6 +2206,10 @@ class CodexClient extends ChangeNotifier {
         .whereType<Map>()
         .map((e) => PromptRequest.fromJson(Map<String, dynamic>.from(e)))
         .toList();
+    final scheduledTasks = ((t['scheduledTasks'] as List?) ?? const [])
+        .map(ScheduledTaskData.fromJson)
+        .whereType<ScheduledTaskData>()
+        .toList();
     final snap = ThreadSnapshotData(
       threadId: (t['id'] ?? threadId).toString(),
       autoApproveCommands: t['autoApproveCommands'] == true,
@@ -2224,6 +2228,7 @@ class CodexClient extends ChangeNotifier {
       forkedFrom: BranchOrigin.fromJson(t['forkedFrom']),
       items: items,
       prompts: prompts,
+      scheduledTasks: scheduledTasks,
       more: t['more'] == true,
       before: (t['before'] is num) ? (t['before'] as num).toInt() : null,
     );

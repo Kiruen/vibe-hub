@@ -137,6 +137,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       listStmt = db.prepare(`
         SELECT
           t.thread_id,
+          t.project_id,
           t.title,
           t.default_provider,
           t.created_at,
@@ -213,6 +214,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
       threadStmt = db.prepare(`
         SELECT
           t.thread_id,
+          t.project_id,
           t.title,
           t.default_provider,
           t.created_at,
@@ -478,19 +480,31 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         const used = Number(r?.used_tokens);
         const limit = Number(r?.max_tokens);
         if (Number.isFinite(used) && used >= 0 && Number.isFinite(limit) && limit > 0) {
-          ctx = {
+          const candidate = {
             used: Math.round(used),
             limit: Math.round(limit),
             percent: Math.min(100, Math.round((used / limit) * 100)),
             input: 0,
             cachedInput: 0,
+            cacheWrite: 0,
             output: 0,
             reasoning: 0,
             sessionTotal: 0,
+            sessionInput: 0,
+            sessionCachedInput: 0,
+            sessionCacheWrite: 0,
+            sessionOutput: 0,
+            sessionReasoning: 0,
+            turnCount: 0,
+            usageScope: 'turn',
             source: 't3-native',
             estimated: false,
           };
-          break;
+          if (!ctx) ctx = candidate;
+          if (used > 0) {
+            ctx = candidate;
+            break;
+          }
         }
       }
     } catch {}
@@ -498,31 +512,45 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     try {
       const turnAgg = db.prepare(`
         SELECT
+          COUNT(*) AS turn_count,
+          SUM(COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.inputTokens') AS REAL), 0)) AS session_input,
+          SUM(COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.cachedInputTokens') AS REAL), 0)) AS session_cached_input,
+          SUM(COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.cacheCreationTokens') AS REAL), 0)) AS session_cache_write,
+          SUM(COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.outputTokens') AS REAL), 0)) AS session_output,
+          SUM(COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.reasoningTokens') AS REAL), 0)) AS session_reasoning,
           SUM(COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.inputTokens') AS REAL), 0)
             + COALESCE(CAST(json_extract(payload_json, '$.turnTokenUsage.outputTokens') AS REAL), 0)) AS session_total
         FROM orchestration_v2_projection_provider_turns
         WHERE thread_id = ?
-          AND json_extract(payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
+          AND json_extract(payload_json, '$.turnTokenUsage.usageStatus') IN ('complete', 'partial')
       `).get(rawId);
       const lastTurn = db.prepare(`
         SELECT
           json_extract(payload_json, '$.turnTokenUsage.inputTokens') AS input_tokens,
           json_extract(payload_json, '$.turnTokenUsage.cachedInputTokens') AS cached_input_tokens,
+          json_extract(payload_json, '$.turnTokenUsage.cacheCreationTokens') AS cache_write_tokens,
           json_extract(payload_json, '$.turnTokenUsage.outputTokens') AS output_tokens,
           json_extract(payload_json, '$.turnTokenUsage.reasoningTokens') AS reasoning_tokens
         FROM orchestration_v2_projection_provider_turns
         WHERE thread_id = ?
-          AND json_extract(payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
+          AND json_extract(payload_json, '$.turnTokenUsage.usageStatus') IN ('complete', 'partial')
         ORDER BY ordinal DESC
         LIMIT 1
       `).get(rawId);
       if (lastTurn) {
         ctx.input = Math.max(0, Math.round(Number(lastTurn.input_tokens) || 0));
         ctx.cachedInput = Math.max(0, Math.round(Number(lastTurn.cached_input_tokens) || 0));
+        ctx.cacheWrite = Math.max(0, Math.round(Number(lastTurn.cache_write_tokens) || 0));
         ctx.output = Math.max(0, Math.round(Number(lastTurn.output_tokens) || 0));
         ctx.reasoning = Math.max(0, Math.round(Number(lastTurn.reasoning_tokens) || 0));
       }
       ctx.sessionTotal = Math.max(0, Math.round(Number(turnAgg?.session_total) || 0));
+      ctx.sessionInput = Math.max(0, Math.round(Number(turnAgg?.session_input) || 0));
+      ctx.sessionCachedInput = Math.max(0, Math.round(Number(turnAgg?.session_cached_input) || 0));
+      ctx.sessionCacheWrite = Math.max(0, Math.round(Number(turnAgg?.session_cache_write) || 0));
+      ctx.sessionOutput = Math.max(0, Math.round(Number(turnAgg?.session_output) || 0));
+      ctx.sessionReasoning = Math.max(0, Math.round(Number(turnAgg?.session_reasoning) || 0));
+      ctx.turnCount = Math.max(0, Math.round(Number(turnAgg?.turn_count) || 0));
     } catch {}
     return ctx;
   }
@@ -893,6 +921,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
 
   let cachedMsgCount = 0;
   let cachedMsgChars = 0;
+  let cachedStatsAt = 0;
   let cachedStatsVersion = '';
   let cachedStats = null;
   let cachedHourBuckets = new Map();
@@ -948,7 +977,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
   function refreshMessageStats() {
     if (!ensureDb()) return false;
     const version = getDbVersion();
-    if (cachedStats && version && cachedStatsVersion === version) return true;
+    if (cachedStats && ((version && cachedStatsVersion === version) || Date.now() - cachedStatsAt < 15_000)) return true;
     try {
       // Exclude imported Codex history rows (creationSource='server') to avoid
       // double-counting messages already counted in Codex thread_history_1.sqlite.
@@ -1069,6 +1098,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         latestActivityAt,
       };
       cachedStatsVersion = version;
+      cachedStatsAt = Date.now();
       return true;
     } catch {
       return false;
@@ -1469,6 +1499,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
           fileEdits: Number(itemAgg?.file_edits) || 0,
         };
       } catch {}
+      const scheduledTasks = listScheduledTasks(rawId, row.project_id);
       return {
         provider: String(row.default_provider || 'antigravity'),
         runtimeMode: String(tp?.runtimeMode || ''),
@@ -1482,6 +1513,7 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
         lineage: { parent },
         subagents,
         sideChats,
+        scheduledTasks,
         ...(totalStats ? { totalStats } : {}),
       };
     } catch (err) {
@@ -1490,5 +1522,67 @@ export function createT3Store(t3UserDataDir = join(homedir(), '.t3', 'userdata')
     }
   }
 
-  return { listThreads, findThreadByNativeId, readThread, getThreadDetails, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, countMessageChars, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
+  function listScheduledTasks(prefixedId, knownProjectId = null) {
+    if (!ensureDb()) return [];
+    const rawId = String(prefixedId || '').replace(/^t3:/, '');
+    if (!rawId) return [];
+    try {
+      let projectId = knownProjectId;
+      if (projectId == null) {
+        const row = threadStmt.get(rawId);
+        if (!row) return [];
+        projectId = row.project_id || null;
+      }
+      const cutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      const rows = db.prepare(`
+        SELECT task_id, title, prompt, enabled, schedule_json, project_id, thread_id,
+               thread_mode, send_mode, next_run_at, last_run_at, last_run_status,
+               last_run_error, last_run_queued, run_count, created_at, updated_at
+        FROM scheduled_tasks
+        WHERE (thread_id = ? OR (thread_id IS NULL AND project_id = ?))
+          AND (enabled = 1 OR (last_run_at IS NOT NULL AND last_run_at >= ?))
+        ORDER BY enabled DESC,
+                 CASE WHEN thread_id = ? THEN 0 ELSE 1 END,
+                 COALESCE(next_run_at, '9999-12-31T23:59:59.999Z') ASC,
+                 updated_at DESC
+        LIMIT 20
+      `).all(rawId, String(projectId || ''), cutoffIso, rawId);
+      return rows.map((r) => {
+        let rawSched = {};
+        try { rawSched = JSON.parse(r.schedule_json || '{}'); } catch {}
+        const sched = {
+          type: String(rawSched?.type || ''),
+          ...(Number.isFinite(Number(rawSched?.everyMs)) && Number(rawSched.everyMs) > 0
+            ? { everyMs: Number(rawSched.everyMs) }
+            : {}),
+          ...(rawSched?.timeOfDay ? { timeOfDay: String(rawSched.timeOfDay) } : {}),
+          ...(Array.isArray(rawSched?.weekdays) ? { weekdays: rawSched.weekdays.map(Number).filter(Number.isFinite) } : {}),
+          ...(rawSched?.runAt ? { runAt: String(rawSched.runAt) } : {}),
+        };
+        return {
+          id: String(r.task_id || ''),
+          title: String(r.title || '').trim().slice(0, 140),
+          prompt: String(r.prompt || '').trim().slice(0, 600),
+          enabled: Boolean(r.enabled),
+          scope: r.thread_id ? 'thread' : 'project',
+          threadId: r.thread_id ? (String(r.thread_id).startsWith('t3:') ? String(r.thread_id) : `t3:${r.thread_id}`) : '',
+          scheduleType: sched.type,
+          schedule: sched,
+          threadMode: String(r.thread_mode || ''),
+          sendMode: String(r.send_mode || ''),
+          nextRunAt: toEpochSec(r.next_run_at) || null,
+          lastRunAt: toEpochSec(r.last_run_at) || null,
+          lastRunStatus: String(r.last_run_status || ''),
+          lastRunError: r.last_run_error ? String(r.last_run_error).slice(0, 300) : '',
+          lastRunQueued: Boolean(r.last_run_queued),
+          runCount: Number(r.run_count) || 0,
+        };
+      });
+    } catch {
+      // Older T3 databases may not have scheduled_tasks yet.
+      return [];
+    }
+  }
+
+  return { listThreads, findThreadByNativeId, readThread, getThreadDetails, listScheduledTasks, listQueuedRuns, projectForDirectory, getHtmlAttachmentPath, getDbVersion, countMessages, countMessageChars, getStats, getSeries, listRecentUserTexts, close, isLastListOk: () => lastListOk };
 }

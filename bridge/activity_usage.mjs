@@ -88,9 +88,16 @@ function parseContext(line) {
       percent: Math.min(100, Math.round((used / limit) * 100)),
       input: Number(last.input_tokens) || 0,
       cachedInput: Number(last.cached_input_tokens) || 0,
+      cacheWrite: Number(last.cache_write_input_tokens) || 0,
       output: Number(last.output_tokens) || 0,
       reasoning: Number(last.reasoning_output_tokens) || 0,
       sessionTotal: Number(total?.total_tokens) || 0,
+      sessionInput: Number(total?.input_tokens) || 0,
+      sessionCachedInput: Number(total?.cached_input_tokens) || 0,
+      sessionCacheWrite: Number(total?.cache_write_input_tokens) || 0,
+      sessionOutput: Number(total?.output_tokens) || 0,
+      sessionReasoning: Number(total?.reasoning_output_tokens) || 0,
+      usageScope: 'call',
       source: 'codex-rollout',
     };
   } catch {
@@ -173,6 +180,7 @@ export function estimateContextUsage(items = [], { model = '', source = 'estimat
     output,
     reasoning,
     sessionTotal: used,
+    usageScope: 'estimate',
     source,
     estimated: true,
   };

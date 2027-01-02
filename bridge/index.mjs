@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { createServer } from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
@@ -915,6 +916,49 @@ function buildCatalog() {
 
 let cachedCodexStats = null;
 let cachedCodexStatsAt = 0;
+let cachedCodexDataVersion = -1;
+let cachedTotalMessages = 0;
+let cachedTotalChars = 0;
+const DB_SLOW_THRESHOLD_MS = 200;
+const dbMetrics = new Map();
+function recordDbMetric(op, ms, rows = 0, detail = '') {
+  const dur = Number.isFinite(ms) ? ms : 0;
+  let m = dbMetrics.get(op);
+  if (!m) {
+    m = { count: 0, maxMs: 0, lastMs: 0, lastAt: 0, slowCount: 0 };
+    dbMetrics.set(op, m);
+  }
+  m.count += 1;
+  m.lastMs = Math.round(dur * 10) / 10;
+  if (m.lastMs > m.maxMs) m.maxMs = m.lastMs;
+  m.lastAt = Date.now();
+  if (dur >= DB_SLOW_THRESHOLD_MS) {
+    m.slowCount += 1;
+    console.log(`[db-slow] op=${op} ms=${dur.toFixed(1)} rows=${rows}${detail ? ' ' + detail : ''}`);
+  }
+}
+function getHistoryDataVersion() {
+  try { return Number(history.prepare('PRAGMA data_version').get()?.data_version ?? -1); } catch { return -1; }
+}
+function getDbMetricsSnapshot() {
+  let slowCount = 0;
+  let maxMs = 0;
+  const ops = {};
+  for (const [k, m] of dbMetrics.entries()) {
+    slowCount += m.slowCount;
+    if (m.maxMs > maxMs) maxMs = m.maxMs;
+    ops[k] = { count: m.count, lastMs: m.lastMs, maxMs: m.maxMs, slowCount: m.slowCount };
+  }
+  return {
+    slowThresholdMs: DB_SLOW_THRESHOLD_MS,
+    slowCount,
+    maxMs,
+    codexStatsWarm: Boolean(cachedCodexStats),
+    codexStatsAgeSec: cachedCodexStatsAt > 0 ? Math.floor((Date.now() - cachedCodexStatsAt) / 1000) : null,
+    codexDataVersion: cachedCodexDataVersion,
+    ops,
+  };
+}
 
 function pad2Local(n) {
   return n < 10 ? `0${n}` : `${n}`;
@@ -941,7 +985,13 @@ function bumpRoleBucket(map, key, isUser) {
 
 function refreshCodexMessageTotals() {
   const now = Date.now();
-  if (cachedCodexStats && now - cachedCodexStatsAt < 60_000) return cachedCodexStats;
+  if (cachedCodexStats && now - cachedCodexStatsAt < 300_000) return cachedCodexStats;
+  const dv = getHistoryDataVersion();
+  if (cachedCodexStats && dv >= 0 && dv === cachedCodexDataVersion) {
+    cachedCodexStatsAt = now;
+    return cachedCodexStats;
+  }
+  const tStart = performance.now();
   let userMessages = 0;
   let assistantMessages = 0;
   let userChars = 0;
@@ -953,11 +1003,16 @@ function refreshCodexMessageTotals() {
   let rawUserChars = 0;
   let wrapperChars = 0;
   let latestTs = 0;
+  let userRowCount = 0;
+  let agentRowCount = 0;
+  let dirtyRowCount = 0;
   const dailyMap = new Map();
   const hourly = new Array(24).fill(0);
   const hourlyUser = new Array(24).fill(0);
   const userHourBuckets = new Map();
   const userMinuteBuckets = new Map();
+  const cleanAsstHourBuckets = new Map();
+  const cleanAsstMinuteBuckets = new Map();
   const dirtyAsstHourBuckets = new Map();
   const dirtyAsstMinuteBuckets = new Map();
 
@@ -968,10 +1023,13 @@ function refreshCodexMessageTotals() {
   };
 
   try {
-    // Uses partial index idx_thread_items_user_messages (fast even on multi-GB DBs)
+    // Uses partial index idx_thread_items_user_messages
+    const tUser = performance.now();
     const userRows = history
       .prepare(`SELECT created_at_ms, item_json FROM thread_items WHERE item_type = 'userMessage'`)
       .all();
+    userRowCount = userRows.length;
+    recordDbMetric('codex.userMessages', performance.now() - tUser, userRowCount);
     for (const r of userRows) {
       const { text, hasAttachments } = parseCodexUserItemJson(r.item_json);
       const cls = classifyUserMessage(text, { hasAttachments });
@@ -1000,55 +1058,50 @@ function refreshCodexMessageTotals() {
       }
     }
 
-    // Fast SQL path for clean agentMessage rows (99.7%+ of assistant rows)
-    const epochExpr = `CASE WHEN created_at_ms > 100000000000 THEN created_at_ms / 1000.0 ELSE created_at_ms END`;
-    const cleanRows = history.prepare(`
+    // Single pass over agentMessage (replaces cleanRows + dirtyRows + buildActivitySeries scans)
+    const tAgent = performance.now();
+    const agentRows = history.prepare(`
       SELECT
-        strftime('%Y-%m-%d %H', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
-        MAX(CASE WHEN created_at_ms > 100000000000 THEN created_at_ms ELSE created_at_ms * 1000 END) AS latest,
-        COUNT(*) AS cnt,
-        COALESCE(SUM(length(COALESCE(json_extract(item_json, '$.text'), ''))), 0) AS chars
+        CASE WHEN (item_json LIKE '%<SYSTEM_MESSAGE>%' OR item_json LIKE '%:codex-annotation{%') THEN item_json ELSE NULL END AS dirty_json,
+        created_at_ms,
+        length(COALESCE(json_extract(item_json, '$.text'), '')) AS tlen
       FROM thread_items
       WHERE item_type = 'agentMessage'
-        AND item_json NOT LIKE '%<SYSTEM_MESSAGE>%'
-        AND item_json NOT LIKE '%:codex-annotation{%'
-      GROUP BY bucket
     `).all();
-    for (const r of cleanRows) {
-      const cnt = Number(r.cnt) || 0;
-      assistantMessages += cnt;
-      assistantChars += Number(r.chars) || 0;
-      if (r.bucket) {
-        const hour = Number(String(r.bucket).slice(-2));
-        bumpDaily(String(r.bucket).slice(0, 10), 'assistant', cnt);
-        if (hour >= 0 && hour < 24) hourly[hour] += cnt;
-      }
-      latestTs = Math.max(latestTs, Number(r.latest) || 0);
-    }
-
-    // Slow JS sanitization only for the tiny subset containing SYSTEM_MESSAGE or codex-annotation
-    const dirtyRows = history.prepare(`
-      SELECT created_at_ms, json_extract(item_json, '$.text') AS text
-      FROM thread_items
-      WHERE item_type = 'agentMessage'
-        AND (item_json LIKE '%<SYSTEM_MESSAGE>%' OR item_json LIKE '%:codex-annotation{%')
-    `).all();
-    for (const r of dirtyRows) {
-      const cls = cleanAssistantMessage(typeof r.text === 'string' ? r.text : '');
-      if (cls.category === 'assistant') {
+    agentRowCount = agentRows.length;
+    recordDbMetric('codex.agentMessages', performance.now() - tAgent, agentRowCount);
+    for (const r of agentRows) {
+      if (r.dirty_json === null) {
         assistantMessages += 1;
-        assistantChars += cls.chars;
+        assistantChars += Number(r.tlen) || 0;
         const k = formatLocalKeysMs(Number(r.created_at_ms) || 0);
         if (k) {
           bumpDaily(k.day, 'assistant', 1);
           hourly[k.hr] += 1;
-          bumpRoleBucket(dirtyAsstHourBuckets, k.hourKey, false);
-          bumpRoleBucket(dirtyAsstMinuteBuckets, k.minuteKey, false);
+          bumpRoleBucket(cleanAsstHourBuckets, k.hourKey, false);
+          bumpRoleBucket(cleanAsstMinuteBuckets, k.minuteKey, false);
           if (k.ms > latestTs) latestTs = k.ms;
         }
-      } else if (cls.category === 'system') {
-        systemMessages += 1;
-        systemChars += cls.rawChars;
+      } else {
+        dirtyRowCount += 1;
+        let text = '';
+        try { text = String(JSON.parse(r.dirty_json)?.text || ''); } catch {}
+        const cls = cleanAssistantMessage(text);
+        if (cls.category === 'assistant') {
+          assistantMessages += 1;
+          assistantChars += cls.chars;
+          const k = formatLocalKeysMs(Number(r.created_at_ms) || 0);
+          if (k) {
+            bumpDaily(k.day, 'assistant', 1);
+            hourly[k.hr] += 1;
+            bumpRoleBucket(dirtyAsstHourBuckets, k.hourKey, false);
+            bumpRoleBucket(dirtyAsstMinuteBuckets, k.minuteKey, false);
+            if (k.ms > latestTs) latestTs = k.ms;
+          }
+        } else if (cls.category === 'system') {
+          systemMessages += 1;
+          systemChars += cls.rawChars;
+        }
       }
     }
   } catch {}
@@ -1072,21 +1125,31 @@ function refreshCodexMessageTotals() {
     hourlyUser,
     userHourBuckets,
     userMinuteBuckets,
+    cleanAsstHourBuckets,
+    cleanAsstMinuteBuckets,
     dirtyAsstHourBuckets,
     dirtyAsstMinuteBuckets,
   };
   cachedCodexStatsAt = now;
+  cachedCodexDataVersion = dv;
+  const t3Count = typeof t3Store.countMessages === 'function' ? t3Store.countMessages() : 0;
+  const t3Chars = typeof t3Store.countMessageChars === 'function' ? t3Store.countMessageChars() : 0;
+  cachedTotalMessages = cachedCodexStats.totalMessages + t3Count;
+  cachedTotalChars = cachedCodexStats.totalChars + t3Chars;
+  recordDbMetric('codex.refreshTotals', performance.now() - tStart, userRowCount + agentRowCount, `dirty=${dirtyRowCount} dv=${dv}`);
   return cachedCodexStats;
 }
 function totalMessagesCount() {
   const cs = refreshCodexMessageTotals();
   const t3Count = typeof t3Store.countMessages === 'function' ? t3Store.countMessages() : 0;
-  return cs.totalMessages + t3Count;
+  cachedTotalMessages = cs.totalMessages + t3Count;
+  return cachedTotalMessages;
 }
 function totalCharsCount() {
   const cs = refreshCodexMessageTotals();
   const t3Chars = typeof t3Store.countMessageChars === 'function' ? t3Store.countMessageChars() : 0;
-  return cs.totalChars + t3Chars;
+  cachedTotalChars = cs.totalChars + t3Chars;
+  return cachedTotalChars;
 }
 
 function buildActivitySeries({ granularity = 'hour', before = '', limit = 240 } = {}) {
@@ -1138,39 +1201,14 @@ function buildActivitySeries({ granularity = 'hour', before = '', limit = 240 } 
       bump(k, 0, Number(e?.assistant) || 0);
     }
 
-    const epochExpr = `CASE WHEN created_at_ms > 100000000000 THEN created_at_ms / 1000.0 ELSE created_at_ms END`;
-    const sql = beforeKey
-      ? `
-        SELECT
-          strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
-          COUNT(*) AS assistants
-        FROM thread_items
-        WHERE item_type = 'agentMessage'
-          AND item_json NOT LIKE '%<SYSTEM_MESSAGE>%'
-          AND item_json NOT LIKE '%:codex-annotation{%'
-        GROUP BY bucket
-        HAVING bucket < ?
-        ORDER BY bucket DESC
-        LIMIT ?
-      `
-      : `
-        SELECT
-          strftime('${fmt}', ${epochExpr}, 'unixepoch', 'localtime') AS bucket,
-          COUNT(*) AS assistants
-        FROM thread_items
-        WHERE item_type = 'agentMessage'
-          AND item_json NOT LIKE '%<SYSTEM_MESSAGE>%'
-          AND item_json NOT LIKE '%:codex-annotation{%'
-        GROUP BY bucket
-        ORDER BY bucket DESC
-        LIMIT ?
-      `;
-    const rows = beforeKey
-      ? history.prepare(sql).all(beforeKey, lim + 1)
-      : history.prepare(sql).all(lim + 1);
-    if (rows.length > lim) codexHasMore = true;
-    for (const r of rows.slice(0, lim)) {
-      if (r.bucket) bump(String(r.bucket), 0, Number(r.assistants) || 0);
+    const cBuckets = g === 'minute' ? cs.cleanAsstMinuteBuckets : cs.cleanAsstHourBuckets;
+    const cKeys = [...cBuckets.keys()]
+      .filter((k) => !beforeKey || k < beforeKey)
+      .sort((a, b) => b.localeCompare(a));
+    if (cKeys.length > lim) codexHasMore = true;
+    for (const k of cKeys.slice(0, lim)) {
+      const e = cBuckets.get(k);
+      bump(k, 0, Number(e?.assistant) || 0);
     }
   } catch {}
 
@@ -1635,6 +1673,7 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
         } catch {}
       }
     }
+    const scheduledTasks = t3Store.listScheduledTasks(threadId);
     const fakeRow = { id: threadId, cwd: t3.cwd, title: t3.title };
     return {
       thread: {
@@ -1648,6 +1687,7 @@ async function snapshotThread(threadId, { fresh = false } = {}) {
         activeSince: getT3ThreadStatus(threadId, t3) === 'active' ? t3.activeSince || null : null,
         autoApproveCommands: autoApproveThreads.has(threadId),
         ...(t3ContextUsage ? { contextUsage: t3ContextUsage } : {}),
+        scheduledTasks,
         provider: t3.provider || 'antigravity',
         model: t3.model || '',
         reasoningEffort: t3.reasoningEffort || '',
@@ -2489,12 +2529,19 @@ function isNoiseDirName(name) {
 
 let cachedDirUsage = null;
 let cachedDirUsageAt = 0;
+let cachedDirUsageDv = -1;
 
 function getDirUsageCorpus(force = false) {
   const now = Date.now();
-  if (!force && cachedDirUsage && now - cachedDirUsageAt < 60_000) {
+  if (!force && cachedDirUsage && now - cachedDirUsageAt < 300_000) {
     return cachedDirUsage;
   }
+  const dirDv = getHistoryDataVersion();
+  if (!force && cachedDirUsage && dirDv >= 0 && dirDv === cachedDirUsageDv) {
+    cachedDirUsageAt = now;
+    return cachedDirUsage;
+  }
+  const tDirStart = performance.now();
   const messages = [];
   try {
     const rows = history
@@ -2539,6 +2586,8 @@ function getDirUsageCorpus(force = false) {
   }
   cachedDirUsage = { messages, threadCwds };
   cachedDirUsageAt = now;
+  cachedDirUsageDv = dirDv;
+  recordDbMetric('codex.dirUsage', performance.now() - tDirStart, messages.length);
   return cachedDirUsage;
 }
 
@@ -3122,6 +3171,7 @@ async function handleRequest(method, params, source, clientWs) {
         lineage: { parent },
         subagents,
         sideChats: t3Details?.sideChats || [],
+        scheduledTasks: t3Details?.scheduledTasks || [],
         stats,
         totalLoadedItems: items.length,
       };
@@ -4889,8 +4939,9 @@ const httpServer = createServer((req, res) => {
       hostName,
       projects: projectData.length,
       threads: latestThreads.size,
-      messages: totalMessagesCount(),
-      chars: totalCharsCount(),
+      messages: cachedTotalMessages,
+      chars: cachedTotalChars,
+      dbMetrics: getDbMetricsSnapshot(),
       directClients: directClients.size,
       relayConnected: relaySocket?.readyState === WebSocket.OPEN,
       ...(authed ? { relayUrl: relayUrlRaw } : {}),

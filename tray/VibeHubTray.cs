@@ -213,7 +213,7 @@ namespace VibeHubTray
 
         public void StartWatchdog()
         {
-            _timer = new System.Threading.Timer(Tick, null, 0, 8000);
+            _timer = new System.Threading.Timer(Tick, null, 0, 4000);
         }
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
@@ -222,15 +222,15 @@ namespace VibeHubTray
             {
                 Log("System resumed from sleep/hibernate; triggering immediate bridge check.");
                 _nextRestartAt = DateTime.MinValue;
-                _backoffSec = 3;
-                if (_timer != null) _timer.Change(1500, 8000);
+                _backoffSec = 2;
+                if (_timer != null) _timer.Change(1000, 4000);
             }
         }
 
         private int _checking;
         private int _failedPid;
         private int _failures;
-        private const int FailureLimit = 4;
+        private const int FailureLimit = 3;
 
         private void Tick(object state)
         {
@@ -297,18 +297,19 @@ namespace VibeHubTray
                 using (var process = Process.GetProcessById(pid))
                 {
                     if (process.StartTime.ToUniversalTime() > DateTime.UtcNow.AddSeconds(-30)) return;
-                    if (FindBridgePid() != pid || process.HasExited || UserStopped) return;
+                    if (process.HasExited || UserStopped) return;
                     Log("Restarting unresponsive Bridge PID=" + pid);
                     process.Kill();
                     if (!process.WaitForExit(5000)) return;
                 }
-                if (FindBridgePid() != 0) return;
+                ClearPidFile();
+                if (_child != null) { try { _child.Dispose(); } catch { } _child = null; }
             }
             if (UserStopped || _disposed) return;
             _failures = 0;
             StartBridgeProcessLocked();
             _nextRestartAt = DateTime.UtcNow.AddSeconds(_backoffSec);
-            _backoffSec = Math.Min(_backoffSec * 2, 30);
+            _backoffSec = Math.Min(_backoffSec * 2, 15);
         }
 
         public void RestartNow()
@@ -415,6 +416,7 @@ namespace VibeHubTray
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
                 _child = proc;
+                WritePidFile(proc.Id);
                 Log("Started bridge PID=" + proc.Id + " dir=" + _bridgeDir);
             }
             catch (Exception ex)
@@ -460,6 +462,64 @@ namespace VibeHubTray
             catch { }
         }
 
+        private string PidFilePath { get { return Path.Combine(_bridgeDir, ".bridge.pid"); } }
+
+        private void WritePidFile(int pid)
+        {
+            try
+            {
+                long startTicks = 0;
+                try
+                {
+                    using (var p = Process.GetProcessById(pid))
+                    {
+                        if (!p.HasExited) startTicks = p.StartTime.ToUniversalTime().Ticks;
+                    }
+                }
+                catch { }
+                File.WriteAllText(PidFilePath, pid + ":" + startTicks, Encoding.ASCII);
+            }
+            catch { }
+        }
+
+        private void ClearPidFile()
+        {
+            try { if (File.Exists(PidFilePath)) File.Delete(PidFilePath); } catch { }
+        }
+
+        private int ReadLivePidFromFile()
+        {
+            try
+            {
+                if (!File.Exists(PidFilePath)) return 0;
+                string[] parts = File.ReadAllText(PidFilePath, Encoding.ASCII).Trim().Split(':');
+                int pid;
+                if (parts.Length == 0 || !int.TryParse(parts[0], out pid) || pid <= 0)
+                {
+                    ClearPidFile();
+                    return 0;
+                }
+                long expectedTicks = 0;
+                bool hasTicks = parts.Length >= 2 && long.TryParse(parts[1], out expectedTicks) && expectedTicks > 0;
+                using (var p = Process.GetProcessById(pid))
+                {
+                    if (!p.HasExited && string.Equals(p.ProcessName, "node", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (hasTicks && Math.Abs(p.StartTime.ToUniversalTime().Ticks - expectedTicks) > TimeSpan.TicksPerSecond * 2)
+                        {
+                            ClearPidFile();
+                            return 0;
+                        }
+                        if (!hasTicks) return 0;
+                        return pid;
+                    }
+                }
+            }
+            catch { }
+            ClearPidFile();
+            return 0;
+        }
+
         private int FindBridgePid()
         {
             if (_child != null)
@@ -468,6 +528,8 @@ namespace VibeHubTray
                 _child.Dispose();
                 _child = null;
             }
+            int fromFile = ReadLivePidFromFile();
+            if (fromFile > 0) return fromFile;
             // Only accept a node entry point, never an arbitrary command mentioning this directory.
             string entry = Regex.Escape(Path.GetFullPath(Path.Combine(_bridgeDir, "index.mjs")));
             string pattern = @"^\s*(?:""[^""]*node(?:\.exe)?""|\S*node(?:\.exe)?)\s+(?:--env-file=(?:""[^""]+""|\S+)\s+)?""?" +
@@ -484,7 +546,7 @@ namespace VibeHubTray
             using (var p = Process.Start(psi))
             {
                 if (p == null) return -1;
-                if (!p.WaitForExit(5000))
+                if (!p.WaitForExit(12000))
                 {
                     p.Kill();
                     Log("Bridge discovery timed out");
@@ -494,7 +556,12 @@ namespace VibeHubTray
                 string output = p.StandardOutput.ReadToEnd().Trim();
                 if (output.Length == 0) return 0;
                 int pid;
-                return int.TryParse(output, out pid) ? pid : -1;
+                if (int.TryParse(output, out pid))
+                {
+                    if (pid > 0) WritePidFile(pid);
+                    return pid;
+                }
+                return -1;
             }
         }
 
@@ -507,8 +574,8 @@ namespace VibeHubTray
                 req.Proxy = null;
                 req.KeepAlive = false;
                 req.AllowAutoRedirect = false;
-                req.Timeout = 3500;
-                req.ReadWriteTimeout = 3500;
+                req.Timeout = 6000;
+                req.ReadWriteTimeout = 6000;
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 using (var stream = resp.GetResponseStream())
                 using (var sr = new StreamReader(stream, Encoding.UTF8))
