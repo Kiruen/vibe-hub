@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../jarvis/gateway.dart';
+import '../models/codex_models.dart';
 import 'battlefield_models.dart';
 import 'rts_command_api.dart';
+import 'rts_enemy_extractor.dart';
 import 'rts_models.dart';
 
 /// User-supplied optional OpenAI-compatible LLM API config.
@@ -115,9 +117,12 @@ class RtsAiDirector {
   static const String _autoCfgKey = 'vibe_hub_rts_ai_auto_v1';
   static const String _clsCacheKey = 'vibe_hub_rts_ai_cls_cache_v1';
   static const String _orderCacheKey = 'vibe_hub_rts_ai_order_cache_v1';
+  static const String _enemyCacheKey = 'vibe_hub_rts_ai_enemy_cache_v1';
   static const int _maxOrderCacheEntries = 120;
+  static const int _maxEnemyCacheEntries = 240;
   static const int _minLiveLlmIntervalMs = 12000;
   static const int _minArmyLlmIntervalMs = 25000;
+  static const int _minEnemyLlmIntervalMs = 20000;
   static const Set<String> _safeAutoCommands = {
     'repair_structure',
     'repair_unit',
@@ -150,11 +155,18 @@ class RtsAiDirector {
   String _lastAutoEngine = 'local';
   int _lastAutoAtMs = 0;
   final Map<String, int> _lastArmyLlmMs = {};
+  final Map<String, int> _lastArmyEnemyLlmMs = {};
   final Set<String> _inFlightAutoKeys = {};
+  final Set<String> _inFlightEnemyKeys = {};
   void Function(String summary)? onAutoEvent;
+  void Function(String armyKey, List<RealEnemySpec> enemies)?
+      onVerifiedEnemiesExtracted;
+  Future<String?> Function(String system, String user, int maxTokens)?
+      testLlmOverride;
 
   final Map<String, Map<String, dynamic>> _classifyCache = {};
   final Map<String, List<Map<String, dynamic>>> _orderCache = {};
+  final Map<String, List<RealEnemySpec>> _enemyCache = {};
   String? _cachedBriefing;
   String? _cachedBriefingSig;
   int _cachedBriefingTs = 0;
@@ -263,6 +275,24 @@ class RtsAiDirector {
         }
       } catch (_) {}
     }
+    final rawEnemy = prefs.getString(_enemyCacheKey);
+    if (rawEnemy != null && rawEnemy.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawEnemy);
+        if (decoded is Map) {
+          for (final e in decoded.entries) {
+            if (e.value is List) {
+              final list = <RealEnemySpec>[];
+              for (final m in e.value.whereType<Map>()) {
+                final spec = RealEnemySpec.fromJson(Map<String, dynamic>.from(m));
+                if (spec != null) list.add(spec);
+              }
+              _enemyCache[e.key.toString()] = list;
+            }
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   Future<void> saveConfig(RtsAiConfig next) async {
@@ -276,14 +306,151 @@ class RtsAiDirector {
   Future<void> clearCache() async {
     _classifyCache.clear();
     _orderCache.clear();
+    _enemyCache.clear();
     _cachedBriefing = null;
     _cachedBriefingSig = null;
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_clsCacheKey);
     await prefs.remove(_orderCacheKey);
+    await prefs.remove(_enemyCacheKey);
   }
 
-  int get cachedRuleCount => _classifyCache.length + _orderCache.length;
+  int get cachedRuleCount =>
+      _classifyCache.length + _orderCache.length + _enemyCache.length;
+
+  /// Synchronous 0ms lookup of permanently cached, verbatim-verified LLM enemies
+  /// associated with [items]. Deduplicates by `resolutionKey`.
+  List<RealEnemySpec> getCachedVerifiedEnemiesForItems(List<ChatItem> items) {
+    if (_enemyCache.isEmpty || items.isEmpty) return const [];
+    final out = <RealEnemySpec>[];
+    final seenResKeys = <String>{};
+    for (final it in items) {
+      final list = _enemyCache[it.id];
+      if (list == null || list.isEmpty) continue;
+      for (final e in list) {
+        if (seenResKeys.add(e.resolutionKey)) {
+          out.add(e);
+        }
+      }
+    }
+    return out;
+  }
+
+  /// Phase 2 (Jarvis LLM deep extraction): mines real technical blockers from
+  /// uncached `reasoning` and messy `command_execution` outputs using a
+  /// `<= 300`-token digest, `temperature: 0`, permanent `itemId` cache,
+  /// 20s per-army cooldown, and **strict verbatim `sourceQuote` verification**
+  /// (any hallucinated or unquoted candidate is silently discarded).
+  Future<List<RealEnemySpec>> extractVerifiedEnemiesForItems({
+    required String armyKey,
+    required String armyTitle,
+    required List<ChatItem> items,
+    RtsCommandApi? api,
+    bool ignoreCooldown = false,
+  }) async {
+    await load();
+    if (!hasActiveLlm && testLlmOverride == null) return const [];
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!ignoreCooldown &&
+        nowMs - (_lastArmyEnemyLlmMs[armyKey] ?? 0) < _minEnemyLlmIntervalMs) {
+      return const [];
+    }
+
+    // Focus strictly on uncached `reasoning` or failed/warning `tool` items
+    // with meaningful content (never burn tokens on empty or already-cached items).
+    final candidates = <ChatItem>[];
+    for (final it in items.reversed) {
+      if (_enemyCache.containsKey(it.id)) continue;
+      final isReasoning = it.kind == 'reasoning';
+      final isMessyTool = it.kind == 'tool' &&
+          (it.status == 'failed' ||
+              (it.detail?.toLowerCase().contains('error') ?? false) ||
+              (it.detail?.toLowerCase().contains('warning') ?? false) ||
+              (it.detail?.toLowerCase().contains('fail') ?? false));
+      if (!isReasoning && !isMessyTool) continue;
+      final rawLen = it.text.trim().length + (it.detail?.trim().length ?? 0);
+      if (rawLen < 24) continue;
+      candidates.add(it);
+      if (candidates.length >= 2) break;
+    }
+    if (candidates.isEmpty) return const [];
+
+    final batchKey = 'enemy:$armyKey:${candidates.map((c) => c.id).join(',')}';
+    if (!_inFlightEnemyKeys.add(batchKey)) return const [];
+    _lastArmyEnemyLlmMs[armyKey] = nowMs;
+
+    try {
+      final digest = RtsEnemyExtractor.buildCompactDigest(
+        candidates,
+        maxChars: 520,
+      );
+      if (digest.length < 24) return const [];
+
+      const sys =
+          '你是红警战场的真实阻断提取器。仅从原文中提取真实存在的具体技术阻断/风险/待解难题。'
+          '仅输出JSON数组:[{label:"<=10字具体名",fullName:"完整阻断名",kind:"bunker|drone|infantry|tank",'
+          'sourceQuote:"必须逐字复制原文中的连续子串(>=4字)",resolutionKey:"英文短key"}]。'
+          '无真实阻断时输出[]。严禁编造或改写sourceQuote。';
+      final reply = await _chatCompletion(
+        system: sys,
+        user: '对话=$armyTitle\n$digest',
+        maxTokens: 180,
+      );
+      final parsed = _extractJsonArray(reply);
+      final verified = <RealEnemySpec>[];
+      final seenRes = <String>{};
+      if (parsed != null) {
+        for (final raw in parsed) {
+          final spec = RtsEnemyExtractor.verifyLlmEnemyCandidate(
+            raw,
+            digest,
+            itemId: candidates.first.id,
+          );
+          if (spec == null) continue;
+          if (!seenRes.add(spec.resolutionKey)) continue;
+          verified.add(spec);
+          if (verified.length >= 3) break;
+        }
+      }
+
+      // Permanently cache under every itemId in this digest (even if empty [])
+      // so we never spend tokens re-parsing the same item.
+      for (var i = 0; i < candidates.length; i++) {
+        _enemyCache[candidates[i].id] = i == 0 ? verified : const [];
+      }
+      while (_enemyCache.length > _maxEnemyCacheEntries) {
+        _enemyCache.remove(_enemyCache.keys.first);
+      }
+      final encoded = <String, dynamic>{
+        for (final entry in _enemyCache.entries)
+          entry.key: [for (final s in entry.value) s.toJson()],
+      };
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setString(_enemyCacheKey, jsonEncode(encoded));
+      }).catchError((_) {});
+
+      if (verified.isNotEmpty) {
+        _autoLlmCalls++;
+        _lastAutoEngine = isUsingJarvisGateway
+            ? '贾维斯:$activeModelLabel'
+            : activeModelLabel;
+        _lastAutoDecision =
+            '提取真实敌军 ${verified.length} 个：${verified.map((v) => v.label).join('、')}';
+        _lastAutoAtMs = DateTime.now().millisecondsSinceEpoch;
+        api?.recordEvent(
+          verb: 'ai_enemy_extract',
+          summary: 'AI[$_lastAutoEngine] $_lastAutoDecision（$armyTitle）',
+          source: 'ai',
+        );
+        onAutoEvent?.call(_lastAutoDecision!);
+        onVerifiedEnemiesExtracted?.call(armyKey, verified);
+      }
+      return verified;
+    } finally {
+      _inFlightEnemyKeys.remove(batchKey);
+    }
+  }
 
   /// ④ Active **Event-Stream AI Scheduler** — called asynchronously on live
   /// thread events so the AI Director genuinely participates in battlefield
@@ -880,6 +1047,10 @@ class RtsAiDirector {
     required String user,
     int maxTokens = 160,
   }) async {
+    final override = testLlmOverride;
+    if (override != null) {
+      return override(system, user, maxTokens);
+    }
     // Prefer the app's shared Jarvis Gateway (supports Bridge proxy jarvis.infer,
     // DeepSeek thinking-disabled, Ollama, and user-configured keys with zero duplication).
     final gw = attachedGateway;

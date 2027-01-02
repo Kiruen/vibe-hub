@@ -15,6 +15,7 @@ import 'package:vibe_hub/battlefield/battlefield_simulation.dart';
 import 'package:vibe_hub/battlefield/rts_ai_director.dart';
 import 'package:vibe_hub/battlefield/rts_builder.dart';
 import 'package:vibe_hub/battlefield/rts_command_api.dart';
+import 'package:vibe_hub/battlefield/rts_enemy_extractor.dart';
 import 'package:vibe_hub/battlefield/rts_models.dart';
 import 'package:vibe_hub/battlefield/rts_persistence.dart';
 import 'package:vibe_hub/battlefield/rts_recorder.dart';
@@ -1538,7 +1539,9 @@ void main() {
             .map((o) => (u.position - o.position).distance)
             .reduce((a, b) => a < b ? a : b))
         .reduce((a, b) => a < b ? a : b);
-    expect(minNeighborDist, lessThan(300.0),
+    expect(minNeighborDist, greaterThanOrEqualTo(320.0),
+        reason: '20% sparser squad spacing must give neighboring units generous room');
+    expect(minNeighborDist, lessThan(370.0),
         reason: 'sweet-spot spacing must not leave overly sparse empty fields');
 
     // 2. Active fighting skirmish with 5 errors scales bunker shield/HP & spawns escorts
@@ -1583,14 +1586,11 @@ void main() {
       ],
     );
     final skirmish = RtsBuilder.buildSkirmish(army: fightingArmy, snapshot: errorSnap);
-    final bunker = skirmish.resources
-        .firstWhere((r) => r.resourceKind == RtsResourceKind.hostileTarget);
-    expect(bunker.stats.maxHp, greaterThan(600));
-    expect(bunker.stats.maxShield, greaterThan(100));
-    final escorts = skirmish.units.where((u) => u.isEnemy).toList();
-    expect(escorts.length, 3,
-        reason: '5 live errors must deploy drone + infantry + tank escorts');
-    expect(escorts.map((e) => e.canonicalKey).toSet().length, escorts.length);
+    final realEnemies = skirmish.units.where((u) => u.isEnemy).toList();
+    expect(realEnemies.length, 5,
+        reason: '5 distinct failed commands must map to 5 unique real causal enemies');
+    expect(realEnemies.map((e) => e.canonicalKey).toSet().length, realEnemies.length);
+    expect(realEnemies.every((e) => e.sourceQuote != null && e.resolutionKey != null), isTrue);
 
     // 3. Coordinated triggerThreadEvent choreography
     final sim = RtsSimulation();
@@ -2114,16 +2114,15 @@ void main() {
     final bogusArtillery = skirmish.units.where((u) => !u.isEnemy && u.unitKind == RtsUnitKind.artillery);
     expect(bogusArtillery, isEmpty);
 
-    // Enemy escorts and hostile bunker carry exact causal failure text
-    final escorts = skirmish.units.where((u) => u.id.startsWith('enemy:escort-')).toList();
-    expect(escorts, isNotEmpty);
-    for (final e in escorts) {
+    // Real extracted causal enemies carry exact verbatim failure text (no dummy target!)
+    final realEnemies = skirmish.units.where((u) => u.isEnemy).toList();
+    expect(realEnemies, isNotEmpty);
+    for (final e in realEnemies) {
       expect(e.subtitle, contains('flutter analyze'));
       expect(e.detail, contains('flutter analyze'));
+      expect(e.sourceQuote, contains('flutter analyze'));
     }
-    final bunker = skirmish.entityById('tgt:firing-range');
-    expect(bunker, isNotNull);
-    expect(bunker!.detail, contains('flutter analyze'));
+    expect(skirmish.entityById('tgt:firing-range'), isNull);
   });
 
   test('Shield regen stays blocked during combat until 3.5s after lastHitTime', () {
@@ -3078,5 +3077,326 @@ void main() {
     stats.gainXp(250);
     expect(stats.rank, 6);
     expect(stats.rankStars, '6⭐');
+  });
+
+  testWidgets('Full entity name (never truncated ActiveAudioApp...) renders in Super Detail Sheet', (tester) async {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = snap.armies.first;
+    final threadSnap = ThreadSnapshotData(
+      threadId: army.threadId,
+      hostId: army.hostId,
+      title: army.title,
+      cwd: '/repos/capable',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: const [
+        ChatItem(
+          id: 'edit-long-cs',
+          kind: 'tool',
+          title: 'edit_file',
+          text: 'edit',
+          detail: 'Updated ActiveAudioAppsProvider.cs',
+          status: 'completed',
+          changes: [
+            FileDiffEntry(
+              path: 'src/Context/ActiveAudioAppsProvider.cs',
+              name: 'ActiveAudioAppsProvider.cs',
+              additions: 45,
+              deletions: 37,
+              diff: '',
+            ),
+          ],
+        ),
+      ],
+    );
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    RtsBuilder.deployConversationOps(world, army, threadSnap);
+    final gfile = world.resources.firstWhere(
+      (r) => r.id == 'gfile:context/activeaudioappsprovider.cs',
+    );
+    expect(gfile.displayFullName, 'ActiveAudioAppsProvider.cs');
+    expect(gfile.resolvedFilePath, 'src/Context/ActiveAudioAppsProvider.cs');
+    expect(gfile.sourceId, 'edit-long-cs');
+
+    var openedFile = false;
+    var jumpedToMsg = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => TextButton(
+              onPressed: () => showRtsEntitySuperDetailSheet(
+                ctx,
+                entity: gfile,
+                world: world,
+                onOpenFile: () => openedFile = true,
+                onJumpToChatItem: () => jumpedToMsg = true,
+              ),
+              child: const Text('OPEN'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('OPEN'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('ActiveAudioAppsProvider.cs'), findsOneWidget);
+    expect(find.textContaining('ActiveAudioApp...'), findsNothing);
+    expect(find.text('打开文件'), findsOneWidget);
+    expect(find.text('定位对话消息'), findsOneWidget);
+    await tester.tap(find.text('打开文件'));
+    await tester.pumpAndSettle();
+    expect(openedFile, isTrue);
+
+    await tester.tap(find.text('OPEN'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('定位对话消息'));
+    await tester.pumpAndSettle();
+    expect(jumpedToMsg, isTrue);
+  });
+
+  test('Phase 1 RtsEnemyExtractor maps plan checklists & concrete failures and auto-resolves them', () {
+    final items = <ChatItem>[
+      const ChatItem(
+        id: 'plan-1',
+        kind: 'plan',
+        title: '实施计划',
+        text: '- [ ] 修复支付回调超时\n- [ ] 补齐单元测试覆盖',
+        status: 'completed',
+      ),
+      const ChatItem(
+        id: 'err-analyze',
+        kind: 'tool',
+        title: 'command_execution',
+        text: 'analyze failed',
+        detail: r'$ flutter analyze lib/pay.dart' '\n'
+            'error • Undefined name foo • lib/pay.dart:42:7',
+        status: 'failed',
+      ),
+      const ChatItem(
+        id: 'err-test',
+        kind: 'tool',
+        title: 'command_execution',
+        text: 'test failed',
+        detail: r'$ flutter test test/pay_test.dart' '\n'
+            '[E] test/pay_test.dart: Expected 200 but got 500',
+        status: 'failed',
+      ),
+    ];
+
+    final extracted1 = RtsEnemyExtractor.extractLocalEnemies(items);
+    expect(extracted1.activeEnemies.length, 4);
+    expect(
+      extracted1.activeEnemies.any((e) => e.sourceType == 'plan' && e.isBunker),
+      isTrue,
+    );
+    expect(
+      extracted1.activeEnemies.any((e) => e.sourceType == 'compile_error'),
+      isTrue,
+    );
+    expect(
+      extracted1.activeEnemies.any((e) => e.sourceType == 'test_fail'),
+      isTrue,
+    );
+
+    // Skirmish must spawn real enemies & NOT fall back to dummy target!
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = snap.armies.first;
+    final skirmish = RtsBuilder.buildSkirmish(
+      army: army,
+      snapshot: ThreadSnapshotData(
+        threadId: army.threadId,
+        hostId: army.hostId,
+        title: army.title,
+        cwd: '/repos/pay',
+        projectId: 'p1',
+        status: 'active',
+        more: false,
+        before: null,
+        items: items,
+      ),
+    );
+    expect(
+      skirmish.resources.any((r) => r.label == '实弹演习靶堡'),
+      isFalse,
+      reason: 'dummy target must not spawn when real enemies exist',
+    );
+    expect(
+      skirmish.resources.any((r) => r.enemySourceType == 'plan'),
+      isTrue,
+    );
+    expect(
+      skirmish.units.any((u) => u.isEnemy && u.sourceQuote != null),
+      isTrue,
+    );
+
+    // Subsequent [x] plan check + passing analyze/test MUST resolve matching enemies!
+    final resolvedItems = <ChatItem>[
+      ...items,
+      const ChatItem(
+        id: 'plan-2',
+        kind: 'plan',
+        title: '实施计划',
+        text: '- [x] 修复支付回调超时\n- [ ] 补齐单元测试覆盖',
+        status: 'completed',
+      ),
+      const ChatItem(
+        id: 'ok-analyze',
+        kind: 'tool',
+        title: 'command_execution',
+        text: 'ok',
+        detail: r'$ flutter analyze lib/pay.dart' '\nNo issues found!',
+        status: 'completed',
+      ),
+      const ChatItem(
+        id: 'ok-test',
+        kind: 'tool',
+        title: 'command_execution',
+        text: 'ok',
+        detail: r'$ flutter test test/pay_test.dart' '\nAll tests passed!',
+        status: 'completed',
+      ),
+    ];
+    final extracted2 = RtsEnemyExtractor.extractLocalEnemies(resolvedItems);
+    expect(extracted2.activeEnemies.length, 1);
+    expect(extracted2.activeEnemies.first.fullName, contains('补齐单元测试覆盖'));
+  });
+
+  test('Phase 2 RtsAiDirector mines reasoning blockers with strict verbatim sourceQuote verification & cache', () async {
+    SharedPreferences.setMockInitialValues({});
+    var llmCalls = 0;
+    final director = RtsAiDirector();
+    director.testLlmOverride = (system, user, maxTokens) async {
+      llmCalls++;
+      // Return 1 REAL verbatim-quoted blocker + 1 HALLUCINATED enemy whose quote is NOT in user digest
+      return '''
+[
+  {
+    "label": "死锁风险",
+    "fullName": "共享音频锁竞争导致卡顿",
+    "kind": "tank",
+    "sourceQuote": "AudioSession mutex contention on resume",
+    "resolutionKey": "audio-mutex"
+  },
+  {
+    "label": "幻觉敌人",
+    "fullName": "不存在的数据库崩溃",
+    "kind": "bunker",
+    "sourceQuote": "database exploded on shard 99",
+    "resolutionKey": "fake-db"
+  }
+]
+''';
+    };
+
+    const items = <ChatItem>[
+      ChatItem(
+        id: 'rsn-1',
+        kind: 'reasoning',
+        title: '思考',
+        text: 'Investigating AudioSession mutex contention on resume after switching Bluetooth devices.',
+        status: 'completed',
+      ),
+    ];
+
+    final verified1 = await director.extractVerifiedEnemiesForItems(
+      armyKey: 'h1::t3:cmd-1',
+      armyTitle: '音频排查',
+      items: items,
+    );
+    expect(llmCalls, 1);
+    expect(verified1.length, 1, reason: 'hallucinated enemy must be strictly discarded');
+    expect(verified1.first.fullName, '共享音频锁竞争导致卡顿');
+    expect(verified1.first.sourceQuote, 'AudioSession mutex contention on resume');
+
+    // Second call hits permanent itemId cache -> ZERO extra LLM calls!
+    final verified2 = await director.extractVerifiedEnemiesForItems(
+      armyKey: 'h1::t3:cmd-1',
+      armyTitle: '音频排查',
+      items: items,
+      ignoreCooldown: true,
+    );
+    expect(llmCalls, 1);
+    expect(verified2, isEmpty);
+    expect(director.getCachedVerifiedEnemiesForItems(items).length, 1);
+
+    // Passing cached verified AI enemies into buildSkirmish spawns real enemy unit with quote!
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = snap.armies.first;
+    final skirmish = RtsBuilder.buildSkirmish(
+      army: army,
+      snapshot: ThreadSnapshotData(
+        threadId: army.threadId,
+        hostId: army.hostId,
+        title: army.title,
+        cwd: '/repos/pay',
+        projectId: 'p1',
+        status: 'active',
+        more: false,
+        before: null,
+        items: items,
+      ),
+      verifiedAiEnemies: director.getCachedVerifiedEnemiesForItems(items),
+    );
+    final llmEnemy = skirmish.units.firstWhere(
+      (u) => u.isEnemy && u.enemySourceType == 'llm_verified',
+    );
+    expect(llmEnemy.displayFullName, '共享音频锁竞争导致卡顿');
+    expect(llmEnemy.sourceQuote, 'AudioSession mutex contention on resume');
+  });
+
+  test('BattlefieldCamera inertial flick accelerates on hard swipe, glides, decelerates smoothly, and clamps at bounds', () {
+    final cam = BattlefieldCamera()
+      ..x = 1000
+      ..y = 800
+      ..zoom = 1.0;
+    const bounds = Rect.fromLTWH(0, 0, 2000, 1600);
+
+    // Gentle jitter does NOT trigger coasting
+    cam.startFling(const Offset(30, 0));
+    expect(cam.isFlinging, isFalse);
+
+    // Fast left flick glides camera rapidly right (+X) and decays monotonically
+    cam.startFling(const Offset(-2400, 0));
+    expect(cam.isFlinging, isTrue);
+    final v0 = cam.velocity.dx;
+    expect(v0, greaterThan(2400), reason: 'hard flick receives brisk acceleration boost');
+
+    cam.step(0.016, clampBounds: bounds);
+    final x1 = cam.x;
+    final v1 = cam.velocity.dx;
+    expect(x1, greaterThan(1000));
+    expect(v1, lessThan(v0));
+    expect(v1, greaterThan(0));
+
+    // Simulate until inertia glides smoothly to a dead stop (within bounds!)
+    for (var i = 0; i < 180 && cam.isFlinging; i++) {
+      cam.step(0.016, clampBounds: bounds);
+    }
+    expect(cam.isFlinging, isFalse);
+    expect(cam.x, greaterThan(x1));
+    expect(cam.x, lessThanOrEqualTo(bounds.right + 220));
+
+    // Touching down (stopInertia) immediately halts a flying camera
+    cam.startFling(const Offset(-1800, 900));
+    expect(cam.isFlinging, isTrue);
+    cam.stopInertia();
+    expect(cam.isFlinging, isFalse);
+    expect(cam.velocity, Offset.zero);
   });
 }

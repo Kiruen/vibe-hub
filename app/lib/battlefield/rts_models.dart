@@ -262,6 +262,11 @@ class RtsEntity {
     this.resourceKind,
     this.detail = '',
     this.sourceId,
+    this.filePath,
+    this.fullName,
+    this.resolutionKey,
+    this.sourceQuote,
+    this.enemySourceType,
     this.heading = 0,
     this.turretAngle = 0,
     this.order = RtsOrderKind.idle,
@@ -313,6 +318,68 @@ class RtsEntity {
   String subtitle;
   final String detail;
   final String? sourceId;
+
+  /// Optional real filesystem path on the owning host so shared files &
+  /// artifact nodes can open directly in the rich file preview sheet.
+  final String? filePath;
+
+  /// Best host file path associated with this entity (explicit [filePath] or
+  /// recovered from the first line of [detail] when it looks like a path).
+  String? get resolvedFilePath {
+    final explicit = filePath?.trim();
+    if (explicit != null && explicit.isNotEmpty) return explicit;
+    final first = detail.split('\n').first.trim();
+    if (first.isNotEmpty &&
+        !first.startsWith('跨对话') &&
+        !first.startsWith('【') &&
+        (first.contains('/') || first.contains('\\'))) {
+      return first;
+    }
+    return null;
+  }
+
+  /// Optional untruncated display name (prevents `ActiveAudioApp...` clipping
+  /// in the inspector marquee, long-press menu, and Super Detail Sheet).
+  final String? fullName;
+
+  /// Canonical key used to automatically resolve/destroy real enemies once a
+  /// later `[x]` checklist item or passing test/analyze/build clears them.
+  final String? resolutionKey;
+
+  /// Verbatim source excerpt that justified spawning this real enemy.
+  final String? sourceQuote;
+
+  /// `'plan' | 'test_fail' | 'compile_error' | 'runtime_error' | 'llm_verified'`
+  final String? enemySourceType;
+
+  /// Best untruncated display name for UI inspection surfaces.
+  String get displayFullName {
+    final explicit = fullName?.trim();
+    if (explicit != null && explicit.isNotEmpty) return explicit;
+    final clipped = label.endsWith('…') || label.endsWith('...');
+    if (!clipped) return label;
+    if (id.startsWith('army:') && armyRef != null && armyRef!.title.trim().isNotEmpty) {
+      return armyRef!.title.trim();
+    }
+    if (detail.trim().isNotEmpty) {
+      final firstLine = detail.split('\n').first.trim();
+      if (firstLine.isNotEmpty &&
+          !firstLine.startsWith('跨对话') &&
+          !firstLine.startsWith('【') &&
+          firstLine.length <= 200) {
+        final norm = firstLine.replaceAll('\\', '/');
+        final seg = norm.split('/').where((p) => p.isNotEmpty).lastOrNull;
+        if (seg != null && seg.contains('.') && seg.length > label.length) {
+          return seg;
+        }
+      }
+    }
+    if (canonicalKey.startsWith('gfile:')) {
+      final tail = canonicalKey.substring(6).split('/').lastOrNull;
+      if (tail != null && tail.isNotEmpty) return tail;
+    }
+    return label;
+  }
 
   final RtsBuildingKind? buildingKind;
   final RtsUnitKind? unitKind;

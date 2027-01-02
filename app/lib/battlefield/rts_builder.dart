@@ -4,6 +4,7 @@ import '../models/codex_models.dart';
 import 'battlefield_artifacts.dart';
 import 'battlefield_mapper.dart';
 import 'battlefield_models.dart';
+import 'rts_enemy_extractor.dart';
 import 'rts_models.dart';
 
 /// Deterministic PRNG for organic open-map Red Alert placement.
@@ -50,6 +51,7 @@ class _MergedOp {
     required this.firstOrder,
     required this.lastOrder,
     required this.primaryTargetPath,
+    this.lastItemId,
   });
 
   final String id;
@@ -59,6 +61,7 @@ class _MergedOp {
   String detail;
   final int firstOrder;
   int lastOrder;
+  String? lastItemId;
   int count = 1;
   int additions = 0;
   int deletions = 0;
@@ -72,16 +75,20 @@ class _MergedArtifact {
   _MergedArtifact({
     required this.canonicalKey,
     required this.label,
+    required this.fullLabel,
     required this.path,
     required this.tier,
     required this.firstOrder,
+    this.lastItemId,
   });
 
   final String canonicalKey;
   final String label;
+  final String fullLabel;
   final String path;
   ArtifactTier tier;
   final int firstOrder;
+  String? lastItemId;
   bool isRead = false;
   bool isWrite = false;
   bool anyRunning = false;
@@ -441,12 +448,20 @@ class RtsBuilder {
 
   /// Build a strictly synchronized, zero-clone **Red Alert 2 Skirmish World**
   /// for a single conversation with chronological [RtsReplayEvent] timeline.
+  static String _fullBaseName(String raw) {
+    final norm = raw.trim().replaceAll('\\', '/');
+    if (norm.isEmpty) return raw.trim();
+    final parts = norm.split('/').where((p) => p.isNotEmpty).toList();
+    return parts.isEmpty ? norm : parts.last;
+  }
+
   static RtsWorld buildSkirmish({
     required BattleArmy army,
     required ThreadSnapshotData? snapshot,
     List<({String label, ThreadSnapshotData snapshot})> childSnapshots =
         const [],
     BattleArenaSnapshot? prebuiltArena,
+    List<RealEnemySpec> verifiedAiEnemies = const [],
   }) {
     final arena = prebuiltArena ??
         BattlefieldArtifacts.buildArena(
@@ -553,9 +568,11 @@ class RtsBuilder {
               ch.name.isNotEmpty ? ch.name : fullPath,
               15,
             ),
+            fullLabel: _fullBaseName(ch.name.isNotEmpty ? ch.name : fullPath),
             path: fullPath,
             tier: tier,
             firstOrder: stepIdx,
+            lastItemId: it.id,
           ),
         );
         art.isWrite = true;
@@ -563,6 +580,7 @@ class RtsBuilder {
         art.additions += ch.additions;
         art.deletions += ch.deletions;
         art.lastOrder = stepIdx;
+        art.lastItemId = it.id;
         if (tier == ArtifactTier.finalProduct) art.tier = ArtifactTier.finalProduct;
         if (isRun) art.anyRunning = true;
       }
@@ -587,9 +605,11 @@ class RtsBuilder {
               () => _MergedArtifact(
                 canonicalKey: 'art:$aKey',
                 label: BattlefieldArtifacts.shortLabel(p, 15),
+                fullLabel: _fullBaseName(p),
                 path: p,
                 tier: tier,
                 firstOrder: stepIdx,
+                lastItemId: it.id,
               ),
             );
             if (isWrite) {
@@ -600,6 +620,7 @@ class RtsBuilder {
               art.readHits++;
             }
             art.lastOrder = stepIdx;
+            art.lastItemId = it.id;
             if (isRun) art.anyRunning = true;
           }
         }
@@ -610,6 +631,7 @@ class RtsBuilder {
       if (existing != null) {
         existing.count++;
         existing.lastOrder = stepIdx;
+        existing.lastItemId = it.id;
         existing.additions += itemAdd;
         existing.deletions += itemDel;
         existing.rawCommand = _extractCleanCommand(it);
@@ -626,6 +648,7 @@ class RtsBuilder {
           detail: it.detail ?? it.text,
           firstOrder: stepIdx,
           lastOrder: stepIdx,
+          lastItemId: it.id,
           primaryTargetPath: primaryArtKey,
         )
           ..additions = itemAdd
@@ -1096,6 +1119,9 @@ class RtsBuilder {
             : RtsFaction.objective,
         resourceKind: rk,
         label: a.label,
+        fullName: a.fullLabel,
+        filePath: a.path,
+        sourceId: a.lastItemId,
         subtitle: '读${a.readHits} · 写${a.writeHits} · +${a.additions}/-${a.deletions}',
         detail: '${a.path}\n读取 ${a.readHits} 次 · 写入 ${a.writeHits} 次\n代码差异 +${a.additions}/-${a.deletions}',
         x: p.dx,
@@ -1145,8 +1171,25 @@ class RtsBuilder {
       ));
     }
 
-    // Place a dedicated Red Hostile Test/Anomaly Target on the eastern firing range
-    // so combat/test/error units fire at a REAL enemy target — NEVER at our own codebase!
+    // Extract REAL causal enemies from `plan` checklists, test/compiler/runtime
+    // failures, and verified Jarvis LLM quotes — replacing dummy targets!
+    final localExtraction = RtsEnemyExtractor.extractLocalEnemies(orderedItems);
+    final mergedRealEnemies = <RealEnemySpec>[];
+    final seenEnemyResKeys = <String>{};
+    for (final e in localExtraction.activeEnemies) {
+      if (seenEnemyResKeys.add(e.resolutionKey)) {
+        mergedRealEnemies.add(e);
+      }
+    }
+    for (final aiE in verifiedAiEnemies) {
+      if (aiE.resolved || localExtraction.resolvedKeys.contains(aiE.resolutionKey)) {
+        continue;
+      }
+      if (seenEnemyResKeys.add(aiE.resolutionKey)) {
+        mergedRealEnemies.add(aiE);
+      }
+    }
+    final hasRealEnemies = mergedRealEnemies.isNotEmpty;
     final hasCombatUnits = mergedOps.values.any((op) =>
         op.sem.unitKind == RtsUnitKind.artillery ||
         op.sem.unitKind == RtsUnitKind.samVehicle ||
@@ -1154,7 +1197,122 @@ class RtsBuilder {
         op.sem.unitKind == RtsUnitKind.apocalypse ||
         op.lastFailed);
     String? hostileTargetId;
-    if (hasCombatUnits || failedOpCount > 0) {
+
+    if (hasRealEnemies) {
+      final bunkerSpecs = mergedRealEnemies.where((e) => e.isBunker).toList();
+      final mobileSpecs = mergedRealEnemies.where((e) => !e.isBunker).toList();
+      final primaryAnchor = pickSpot(1310, 1590, 410, 740, 108);
+      final isLiveBattle =
+          liveState == RtsLiveState.fighting || isConversationLiveFighting;
+
+      // Spawn real checklist / build-blocker strongholds as objective bunkers
+      for (var bi = 0; bi < bunkerSpecs.length; bi++) {
+        final spec = bunkerSpecs[bi];
+        final bp = bi == 0
+            ? primaryAnchor
+            : pickSpot(1250, 1640, 260, 880, 104);
+        final resId = 'tgt:${spec.id}';
+        hostileTargetId ??= resId;
+        resources.add(RtsEntity(
+          id: resId,
+          canonicalKey: 'tgt:${army.key}:${spec.resolutionKey}',
+          category: RtsEntityCategory.resource,
+          faction: RtsFaction.objective,
+          resourceKind: RtsResourceKind.hostileTarget,
+          label: spec.label,
+          fullName: spec.fullName,
+          sourceId: spec.sourceItemId,
+          resolutionKey: spec.resolutionKey,
+          sourceQuote: spec.sourceQuote,
+          enemySourceType: spec.sourceType,
+          subtitle: '原文：${BattlefieldArtifacts.shortLabel(spec.sourceQuote, 22)}',
+          detail: spec.causeDetail,
+          x: bp.dx,
+          y: bp.dy,
+          radius: 27,
+          teamColor: spec.sourceType == 'plan'
+              ? const Color(0xFFF59E0B)
+              : const Color(0xFFEF4444),
+          isLiveActive: isLiveBattle,
+          isFailed: spec.sourceType != 'plan',
+          isCompleted: false,
+          spawnOrder: 0,
+          showLabel: true,
+          labelPriority: spec.sourceType == 'plan' ? 84 : 94,
+          stats: RtsStats(
+            hp: spec.hp,
+            maxHp: spec.hp,
+            shield: spec.shield,
+            maxShield: spec.shield,
+            armor: spec.armor,
+            kills: 1,
+          ),
+        ));
+      }
+
+      // Spawn real named causal mobile enemies (test failures, compiler errors,
+      // LLM-verified blockers) ONLY during live combat — zero mobile enemies
+      // spawn to harass completed/ceasefire conversations!
+      if (isLiveBattle) {
+        for (var mi = 0; mi < mobileSpecs.length; mi++) {
+          final spec = mobileSpecs[mi];
+          final ang = -math.pi * 0.72 + mi * 0.92;
+          final dist = 74.0 + (mi % 2) * 34.0;
+          final ex = (primaryAnchor.dx + math.cos(ang) * dist).clamp(680.0, 1700.0);
+          final ey = (primaryAnchor.dy + math.sin(ang) * (dist * 0.85)).clamp(160.0, 1040.0);
+          final enemyId = 'enemy:${spec.id}';
+          // Only point artillery/tanks at a bunker if one exists; otherwise aim
+          // directly at the first real causal enemy unit!
+          hostileTargetId ??= enemyId;
+          units.add(RtsEntity(
+            id: enemyId,
+            canonicalKey: 'enemy:real:${army.key}:${spec.resolutionKey}',
+            category: RtsEntityCategory.unit,
+            faction: RtsFaction.enemy,
+            unitKind: spec.unitKind,
+            label: spec.label,
+            fullName: spec.fullName,
+            sourceId: spec.sourceItemId,
+            resolutionKey: spec.resolutionKey,
+            sourceQuote: spec.sourceQuote,
+            enemySourceType: spec.sourceType,
+            subtitle: '原文：${BattlefieldArtifacts.shortLabel(spec.sourceQuote, 22)}',
+            detail: spec.causeDetail,
+            x: ex,
+            y: ey,
+            heading: math.atan2(560 - ey, 720 - ex),
+            turretAngle: math.atan2(560 - ey, 720 - ex),
+            radius: spec.unitKind == RtsUnitKind.tank ? 17 : 13,
+            teamColor: spec.sourceType == 'llm_verified'
+                ? const Color(0xFFF97316)
+                : const Color(0xFFEF4444),
+            order: RtsOrderKind.attack,
+            defaultOrder: RtsOrderKind.attack,
+            patrolCenterX: primaryAnchor.dx,
+            patrolCenterY: primaryAnchor.dy,
+            patrolRadius: 96,
+            isLiveActive: true,
+            isCompleted: false,
+            showLabel: true,
+            labelPriority: spec.sourceType == 'llm_verified' ? 92 : 90,
+            squadSize: spec.squadSize,
+            deployProgress: 0.35,
+            seed: stableHash32('enemy:real:${army.key}:${spec.id}'),
+            stats: RtsStats(
+              hp: spec.hp,
+              maxHp: spec.hp,
+              shield: spec.shield,
+              maxShield: spec.shield,
+              armor: spec.armor,
+              attack: spec.attack,
+              range: spec.unitKind == RtsUnitKind.tank ? 210 : 165,
+              speed: spec.unitKind == RtsUnitKind.drone ? 88 : 54,
+              fireRate: spec.unitKind == RtsUnitKind.tank ? 2.0 : 1.55,
+            ),
+          ));
+        }
+      }
+    } else if (hasCombatUnits || failedOpCount > 0) {
       hostileTargetId = 'tgt:firing-range';
       final tp = pickSpot(1320, 1620, 420, 740, 110);
       final causeSummary = failedCauses.isEmpty
@@ -1167,12 +1325,13 @@ class RtsBuilder {
         faction: RtsFaction.objective,
         resourceKind: RtsResourceKind.hostileTarget,
         label: failedOpCount > 0 ? '异常告警堡垒 ($failedOpCount)' : '实弹演习靶堡',
+        fullName: failedOpCount > 0 ? '异常告警堡垒（累计 $failedOpCount 次失败）' : '实弹演习靶堡',
         subtitle: failedOpCount > 0
             ? '由 $failedOpCount 次真实失败触发${failedCauses.isNotEmpty ? ' · ${BattlefieldArtifacts.shortLabel(failedCauses.first, 22)}' : ''}'
             : '测试与构建验证目标',
         detail: failedOpCount > 0
             ? '$causeSummary\n\n按真实失败次数强化堡垒护盾并伴随护卫编队，主力炮火与防空单位正在锁定压制。'
-            : '前线靶场掩体，用于承载测试、打包与验收命令的火力验证（不会攻击己方代码文件）。',
+            : '无真实失败/未完清单项时保留的演习验证靶堡（不会攻击己方代码文件）。',
         x: tp.dx,
         y: tp.dy,
         radius: 28,
@@ -1193,8 +1352,7 @@ class RtsBuilder {
         ),
       ));
 
-      // Spawn strictly mapped enemy escort defenders when a live battle actually
-      // has real errors/failures (zero enemies spawned during idle ceasefire!).
+      // Fallback escort defenders only when failedOpCount > 0 without specific extracted lines
       if (failedOpCount > 0 &&
           (liveState == RtsLiveState.fighting || isConversationLiveFighting)) {
         final escorts = <({RtsUnitKind kind, String label, int squad, double hp, double shield, int atk})>[
@@ -1503,6 +1661,7 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           unitKind: op.sem.unitKind,
           label: displayLabel,
+          sourceId: op.lastItemId,
           subtitle: '${op.sem.roleDesc}$squadTag$statusSuffix',
           detail: '最新指令：${op.rawCommand}\n累计执行：${op.count} 次（已展开 $expandCount 个实装单位${overflowCount > 0 ? '，领队折叠 +$overflowCount 次' : ''}）${op.failCount > 0 ? '（失败 ${op.failCount} 次）' : ''}\n${op.detail.length > 180 ? '${op.detail.substring(0, 180)}…' : op.detail}',
           x: pos.dx,
@@ -1905,11 +2064,11 @@ class RtsBuilder {
       (armyByKey[army.townId] ??= <BattleArmy>[]).add(army);
     }
 
-    const hostGap = 1220.0;
-    const sectorGapX = 370.0;
-    const sectorGapY = 340.0;
-    const unitStepX = 276.0;
-    const unitStepY = 224.0;
+    const hostGap = 1460.0;
+    const sectorGapX = 444.0;
+    const sectorGapY = 408.0;
+    const unitStepX = 332.0;
+    const unitStepY = 269.0;
 
     var hostCursorX = 260.0;
     var maxWorldY = 1400.0;
@@ -2842,6 +3001,7 @@ class RtsBuilder {
         const [],
     bool compactHistorical = false,
     bool updateFocus = true,
+    List<RealEnemySpec> verifiedAiEnemies = const [],
   }) {
     final prefix = 'inl:${army.key}:';
     // Once a conversation is expanded at full scale (or currently focused),
@@ -2872,7 +3032,12 @@ class RtsBuilder {
       army: army,
       snapshot: snapshot,
       childSnapshots: childSnapshots,
+      verifiedAiEnemies: verifiedAiEnemies,
     );
+    final localResolvedKeys = RtsEnemyExtractor.extractLocalEnemies([
+      ...snapshot.items,
+      for (final c in childSnapshots) ...c.snapshot.items,
+    ]).resolvedKeys;
 
     // Anchor around the conversation's OWN unit position so multiple expanded
     // conversations spread naturally into distinct local battlefields instead of
@@ -2884,7 +3049,7 @@ class RtsBuilder {
     final spreadAngle = ((army.seed % 360) * math.pi) / 180.0;
     final anchorX = baseX + math.cos(spreadAngle) * (effectiveCompact ? 12.0 : 20.0);
     final anchorY = baseY + math.sin(spreadAngle) * (effectiveCompact ? 10.0 : 16.0);
-    final localScale = effectiveCompact ? 0.44 : 0.68;
+    final localScale = effectiveCompact ? 0.46 : 0.72;
 
     // Center skirmish around its own tactical midpoint so deployed squads stay
     // neatly inside each conversation's dedicated cell without spilling onto neighbors.
@@ -2961,6 +3126,11 @@ class RtsBuilder {
                   ? RtsResourceKind.gemFinal
                   : existing.resourceKind,
               label: existing.label,
+              filePath: existing.filePath ?? r.filePath,
+              sourceId: existing.sourceId ?? r.sourceId,
+              fullName: (existing.fullName != null && !existing.fullName!.endsWith('…'))
+                  ? existing.fullName
+                  : (r.fullName ?? existing.fullName),
               subtitle: contested
                   ? '全局共享文件 · $nextCount 对话并发修改'
                   : '全局共享文件 · $nextCount 个对话关联',
@@ -3012,6 +3182,9 @@ class RtsBuilder {
             faction: RtsFaction.neutral,
             resourceKind: r.resourceKind,
             label: r.label,
+            filePath: r.filePath,
+            sourceId: r.sourceId,
+            fullName: r.fullName,
             subtitle: '全局唯一文件 · 1 个对话关联',
             detail: '跨对话全局共享文件节点：\n• ${army.title} (${army.key})',
             x: nx,
@@ -3049,6 +3222,12 @@ class RtsBuilder {
         faction: r.faction,
         resourceKind: r.resourceKind,
         label: r.label,
+        filePath: r.filePath,
+        sourceId: r.sourceId,
+        fullName: r.fullName,
+        resolutionKey: r.resolutionKey,
+        sourceQuote: r.sourceQuote,
+        enemySourceType: r.enemySourceType,
         subtitle: '${army.title} · ${r.subtitle}',
         detail: r.detail,
         x: nx,
@@ -3102,6 +3281,12 @@ class RtsBuilder {
         faction: u.faction,
         unitKind: u.unitKind,
         label: u.label,
+        filePath: u.filePath,
+        sourceId: u.sourceId,
+        fullName: u.fullName,
+        resolutionKey: u.resolutionKey,
+        sourceQuote: u.sourceQuote,
+        enemySourceType: u.enemySourceType,
         subtitle: '${army.title} · ${u.subtitle}',
         detail: u.detail,
         x: nx,
@@ -3172,6 +3357,12 @@ class RtsBuilder {
       if (oldE.isUnit &&
           oldE.stats.hp > 0 &&
           (oldE.isDying || oldE.isRetreating || oldE.isEnemy || oldE.isPlayerOrdered)) {
+        // Do NOT resurrect real enemies whose resolutionKey was just cleared!
+        if (oldE.isEnemy &&
+            oldE.resolutionKey != null &&
+            localResolvedKeys.contains(oldE.resolutionKey)) {
+          continue;
+        }
         world.addEntity(oldE, rebuild: false);
       }
     }

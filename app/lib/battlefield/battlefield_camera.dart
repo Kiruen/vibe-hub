@@ -13,10 +13,49 @@ class BattlefieldCamera {
   double _targetZoom = 0.72;
   bool _animating = false;
 
+  // World-space inertial velocity (units/sec) for smooth flick panning.
+  double _velX = 0;
+  double _velY = 0;
+  bool _flinging = false;
+
   static const double minZoom = 0.02;
   static const double maxZoom = 3.0;
 
-  bool get isAnimating => _animating;
+  bool get isAnimating => _animating || _flinging;
+  bool get isFlinging => _flinging;
+  Offset get velocity => Offset(_velX, _velY);
+
+  void stopInertia() {
+    _velX = 0;
+    _velY = 0;
+    _flinging = false;
+  }
+
+  /// Launch smooth inertial panning from a finger release velocity in
+  /// screen pixels/second. Faster flicks get a subtle acceleration boost
+  /// before decaying smoothly to a stop.
+  void startFling(
+    Offset screenPixelsPerSecond, {
+    double minSpeedPx = 80.0,
+    double maxSpeedPx = 4600.0,
+  }) {
+    final rawSpeed = screenPixelsPerSecond.distance;
+    if (!rawSpeed.isFinite || rawSpeed < minSpeedPx) {
+      stopInertia();
+      return;
+    }
+    final clampedSpeed = rawSpeed.clamp(0.0, maxSpeedPx);
+    final speedRatio = (clampedSpeed / maxSpeedPx).clamp(0.0, 1.0);
+    // Subtle acceleration curve: hard flicks feel brisk & effortless.
+    final boost = 1.0 + speedRatio * 0.28;
+    final dirX = screenPixelsPerSecond.dx / rawSpeed;
+    final dirY = screenPixelsPerSecond.dy / rawSpeed;
+    final inv = 1.0 / zoom;
+    _velX = -dirX * clampedSpeed * boost * inv;
+    _velY = -dirY * clampedSpeed * boost * inv;
+    _flinging = true;
+    _animating = false;
+  }
 
   BattleLodLevel get lod {
     if (zoom < 0.52) return BattleLodLevel.strategic;
@@ -33,6 +72,7 @@ class BattlefieldCamera {
     _targetX = bounds.center.dx;
     _targetY = bounds.center.dy;
     _targetZoom = z;
+    stopInertia();
     if (instant) {
       x = _targetX;
       y = _targetY;
@@ -44,6 +84,7 @@ class BattlefieldCamera {
   }
 
   void focusOn(double wx, double wy, {double? targetZoom}) {
+    stopInertia();
     _targetX = wx;
     _targetY = wy;
     if (targetZoom != null) {
@@ -53,6 +94,7 @@ class BattlefieldCamera {
   }
 
   void panByScreenDelta(Offset delta) {
+    stopInertia();
     final inv = 1.0 / zoom;
     x -= delta.dx * inv;
     y -= delta.dy * inv;
@@ -62,6 +104,7 @@ class BattlefieldCamera {
   }
 
   void zoomAround(double factor, Offset focalScreen, Size viewport) {
+    stopInertia();
     final before = screenToWorld(focalScreen, viewport);
     zoom = (zoom * factor).clamp(minZoom, maxZoom);
     _targetZoom = zoom;
@@ -84,8 +127,47 @@ class BattlefieldCamera {
     _targetY = _targetY.clamp(minY, maxY);
   }
 
-  /// Advance smooth camera focus animation. Returns true while still moving.
-  bool step(double dt) {
+  /// Advance smooth camera focus or inertial fling animation.
+  /// Returns true while still moving.
+  bool step(double dt, {Rect? clampBounds, double pad = 220}) {
+    if (_flinging) {
+      final safeDt = dt.clamp(0.0, 0.05);
+      final drag = math.exp(-safeDt * 4.4);
+      x += _velX * safeDt;
+      y += _velY * safeDt;
+      _velX *= drag;
+      _velY *= drag;
+
+      if (clampBounds != null) {
+        final minX = clampBounds.left - pad;
+        final maxX = clampBounds.right + pad;
+        final minY = clampBounds.top - pad;
+        final maxY = clampBounds.bottom + pad;
+        if (x < minX) {
+          x = minX;
+          _velX = 0;
+        } else if (x > maxX) {
+          x = maxX;
+          _velX = 0;
+        }
+        if (y < minY) {
+          y = minY;
+          _velY = 0;
+        } else if (y > maxY) {
+          y = maxY;
+          _velY = 0;
+        }
+      }
+
+      _targetX = x;
+      _targetY = y;
+      final screenSpeed = math.sqrt(_velX * _velX + _velY * _velY) * zoom;
+      if (screenSpeed < 12.0) {
+        stopInertia();
+      }
+      return _flinging;
+    }
+
     if (!_animating) return false;
     final k = (1.0 - math.exp(-dt * 9.5)).clamp(0.05, 1.0);
     x += (_targetX - x) * k;

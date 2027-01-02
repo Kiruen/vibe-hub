@@ -8,6 +8,7 @@ import '../jarvis/session.dart';
 import '../models/codex_models.dart';
 import '../screens/chat_screen.dart';
 import '../services/codex_client.dart';
+import '../widgets/file_preview_sheet.dart';
 import 'battlefield_arena_sheet.dart';
 import 'battlefield_audio.dart';
 import 'battlefield_camera.dart';
@@ -98,6 +99,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   Size _viewportSize = const Size(400, 700);
   double _gestureStartZoom = 1.0;
   Offset _lastFocal = Offset.zero;
+  Offset _panVelPx = Offset.zero;
+  int _lastPanMicros = 0;
+  bool _didPinchZoom = false;
   int _lastGestureMs = 0;
   bool _lastRecorderEnabled = true;
   String _structuralSig = '';
@@ -128,6 +132,23 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
         _bumpPaint();
         setState(() {});
       }
+    };
+    _ai.onVerifiedEnemiesExtracted = (armyKey, _) {
+      if (_disposed || !mounted) return;
+      final army = _snapshot.armyByKey(armyKey);
+      if (army == null) return;
+      final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+      if (snap == null || snap.items.isEmpty) return;
+      _deployConversation(
+        army,
+        snap,
+        compactHistorical:
+            army.key != _world.focusArmy?.key &&
+            !_world.expandedArmyKeys.contains(army.key),
+        updateFocus: army.key == _world.focusArmy?.key,
+      );
+      _bumpPaint();
+      setState(() {});
     };
 
     _api = RtsCommandApi(
@@ -255,6 +276,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       childSnapshots: _childSnapshotsFor(army),
       compactHistorical: compactHistorical,
       updateFocus: updateFocus,
+      verifiedAiEnemies: _ai.getCachedVerifiedEnemiesForItems(snap.items),
     );
     _persistence.applyToArmyEntities(
       _world,
@@ -743,6 +765,14 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     Offset? target;
     if (cached != null) {
       target = _deployConversation(army, cached);
+      unawaited(
+        _ai.extractVerifiedEnemiesForItems(
+          armyKey: army.key,
+          armyTitle: army.title,
+          items: cached.items,
+          api: _api,
+        ),
+      );
     }
     final selfUnit = _world.entityById('army:${army.key}');
     final hq = _world.entityById('hq:${army.townId}');
@@ -846,6 +876,43 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
         builder: (_) => ChatScreen(
           client: widget.client,
           thread: thread,
+        ),
+      ),
+    );
+  }
+
+  void _openEntityFile(RtsEntity entity) {
+    final path = entity.resolvedFilePath;
+    final army = entity.armyRef ?? _world.focusArmy;
+    if (path == null || army == null) return;
+    _audio.play(BattleSfxKind.tap, _settings);
+    unawaited(
+      showFilePreviewSheet(
+        context: context,
+        client: widget.client,
+        hostId: army.hostId,
+        path: path,
+        label: entity.displayFullName,
+      ),
+    );
+  }
+
+  void _jumpToEntityChatItem(RtsEntity entity) {
+    final army = entity.armyRef ?? _world.focusArmy;
+    if (army == null) return;
+    final thread = widget.client.hosts[army.hostId]?.threads[army.threadId];
+    if (thread == null) return;
+    final excerpt = (entity.sourceQuote?.trim().isNotEmpty ?? false)
+        ? entity.sourceQuote!.trim()
+        : entity.displayFullName;
+    _audio.play(BattleSfxKind.confirm, _settings);
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChatScreen(
+          client: widget.client,
+          thread: thread,
+          initialAnchorId: entity.sourceId,
+          initialAnchorExcerpt: excerpt,
         ),
       ),
     );
@@ -1034,6 +1101,22 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
         isFailed: isFailed,
       ),
     );
+    if (army != null &&
+        (kind == BattleEventKind.reasoning ||
+            kind == BattleEventKind.error ||
+            (kind == BattleEventKind.toolStrike && isFailed))) {
+      final cachedSnap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+      if (cachedSnap != null && cachedSnap.items.isNotEmpty) {
+        unawaited(
+          _ai.extractVerifiedEnemiesForItems(
+            armyKey: army.key,
+            armyTitle: army.title,
+            items: cachedSnap.items,
+            api: _api,
+          ),
+        );
+      }
+    }
     _bumpPaint();
   }
 
@@ -1062,7 +1145,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     if (rawDt <= 0) return;
 
     final hasFollow = _followEntityId != null;
-    final camBusy = _cam.step(rawDt) || hasFollow;
+    final camBusy = _cam.step(rawDt, clampBounds: _world.bounds) || hasFollow;
     if (hasFollow) {
       final followed = _world.entityById(_followEntityId);
       if (followed != null) {
@@ -1186,6 +1269,27 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     );
     final selected = _world.entityById(_selectedEntityId);
 
+    // 0. Long-press EMPTY space while in continuous command mode -> EXIT mode cleanly!
+    if (_commandMode && hit == null) {
+      HapticFeedback.mediumImpact();
+      _audio.play(BattleSfxKind.switchMode, _settings);
+      setState(() => _commandMode = false);
+      _sim.spawnEffectRing(
+        worldPt.dx,
+        worldPt.dy,
+        const Color(0xFF94A3B8),
+        _settings,
+        text: '已退出持续机动模式',
+      );
+      _api.recordEvent(
+        verb: 'command_mode_exit',
+        summary: '长按空白处退出持续机动指令模式',
+        source: 'ui',
+      );
+      _bumpPaint();
+      return;
+    }
+
     // 1. Long-press any allied unit -> immediately select & enter CONTINUOUS maneuver command mode!
     if (hit != null && hit.isUnit && !hit.isEnemy && !hit.isDying) {
       HapticFeedback.mediumImpact();
@@ -1304,9 +1408,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   child: Text(
-                    '长按战术菜单 · ${hit.label}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    '长按战术菜单 · ${hit.displayFullName}',
                     style: const TextStyle(
                       color: Color(0xFFFDE047),
                       fontSize: 14,
@@ -1409,6 +1511,22 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                     subtitle: hit.armyRef!.title,
                     onTap: () => _focusAndDeployArmy(hit.armyRef!),
                   ),
+                if (hit.resolvedFilePath != null && (hit.armyRef ?? focusArmy) != null)
+                  actionTile(
+                    icon: Icons.description_outlined,
+                    color: const Color(0xFF34D399),
+                    title: '直接打开查看文件内容',
+                    subtitle: hit.resolvedFilePath!,
+                    onTap: () => _openEntityFile(hit),
+                  ),
+                if (hit.sourceId != null && (hit.armyRef ?? focusArmy) != null)
+                  actionTile(
+                    icon: Icons.my_location_rounded,
+                    color: const Color(0xFFA78BFA),
+                    title: '定位到对话中的具体位置',
+                    subtitle: '跳转到来源消息并高亮定位',
+                    onTap: () => _jumpToEntityChatItem(hit),
+                  ),
                 actionTile(
                   icon: Icons.open_with_rounded,
                   color: const Color(0xFF38BDF8),
@@ -1444,6 +1562,14 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         : null,
                     onOpenChat: focusArmy != null
                         ? () => _openArmyChat(focusArmy)
+                        : null,
+                    onOpenFile: (hit.resolvedFilePath != null &&
+                            (hit.armyRef ?? focusArmy) != null)
+                        ? () => _openEntityFile(hit)
+                        : null,
+                    onJumpToChatItem: (hit.sourceId != null &&
+                            (hit.armyRef ?? focusArmy) != null)
+                        ? () => _jumpToEntityChatItem(hit)
                         : null,
                   ),
                 ),
@@ -1684,6 +1810,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                     onDoubleTap: _handleDoubleTap,
                     onScaleStart: (d) {
                       _lastGestureMs = DateTime.now().millisecondsSinceEpoch;
+                      _lastPanMicros = DateTime.now().microsecondsSinceEpoch;
+                      _panVelPx = Offset.zero;
+                      _didPinchZoom = false;
+                      _cam.stopInertia();
                       _gestureStartZoom = _cam.zoom;
                       _lastFocal = d.localFocalPoint;
                       if (_followEntityId != null) {
@@ -1733,6 +1863,8 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         }
                       }
                       if ((d.scale - 1.0).abs() > 0.015) {
+                        _didPinchZoom = true;
+                        _panVelPx = Offset.zero;
                         final targetZoom = (_gestureStartZoom * d.scale)
                             .clamp(BattlefieldCamera.minZoom, BattlefieldCamera.maxZoom);
                         _cam.zoomAround(
@@ -1741,13 +1873,24 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                           size,
                         );
                       } else {
+                        final nowUs = DateTime.now().microsecondsSinceEpoch;
+                        final dtUs = nowUs - _lastPanMicros;
+                        _lastPanMicros = nowUs;
+                        if (dtUs > 1000 && dtUs < 90000) {
+                          final dtSec = dtUs / 1000000.0;
+                          final inst = delta / dtSec;
+                          _panVelPx = Offset(
+                            _panVelPx.dx * 0.42 + inst.dx * 0.58,
+                            _panVelPx.dy * 0.42 + inst.dy * 0.58,
+                          );
+                        }
                         _cam.panByScreenDelta(delta);
                       }
                       _cam.clampTo(_world.bounds);
                       _onCameraMoved();
                       _bumpPaint();
                     },
-                    onScaleEnd: (_) {
+                    onScaleEnd: (d) {
                       if (_draggingEntityId != null) {
                         final ent = _world.entityById(_draggingEntityId);
                         if (ent != null) {
@@ -1757,6 +1900,17 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                           _audio.play(BattleSfxKind.confirm, _settings);
                         }
                         setState(() => _draggingEntityId = null);
+                        _bumpPaint();
+                      } else if (!_didPinchZoom) {
+                        final rawVel = d.velocity.pixelsPerSecond;
+                        final useVel = rawVel.distance > 120.0
+                            ? Offset(
+                                rawVel.dx * 0.65 + _panVelPx.dx * 0.35,
+                                rawVel.dy * 0.65 + _panVelPx.dy * 0.35,
+                              )
+                            : _panVelPx;
+                        _cam.startFling(useVel);
+                        _panVelPx = Offset.zero;
                         _bumpPaint();
                       }
                       _pumpViewportCachedDeploys(budgetMs: 4);
@@ -2089,6 +2243,14 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         : null,
                     onOpenChat: (selected.armyRef ?? focusArmy) != null
                         ? () => _openArmyChat(selected.armyRef ?? focusArmy!)
+                        : null,
+                    onOpenFile: (selected.resolvedFilePath != null &&
+                            (selected.armyRef ?? focusArmy) != null)
+                        ? () => _openEntityFile(selected)
+                        : null,
+                    onJumpToChatItem: (selected.sourceId != null &&
+                            (selected.armyRef ?? focusArmy) != null)
+                        ? () => _jumpToEntityChatItem(selected)
                         : null,
                     onDamageEntity: () {
                       _api.execute({

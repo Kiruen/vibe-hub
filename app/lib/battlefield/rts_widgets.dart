@@ -569,6 +569,8 @@ class RtsEntityInspector extends StatelessWidget {
     this.onEnterSkirmish,
     this.onOpenDetails,
     this.onOpenChat,
+    this.onOpenFile,
+    this.onJumpToChatItem,
     this.onDamageEntity,
     this.onRepairEntity,
     this.onDestroyEntity,
@@ -586,6 +588,8 @@ class RtsEntityInspector extends StatelessWidget {
   final VoidCallback? onEnterSkirmish;
   final VoidCallback? onOpenDetails;
   final VoidCallback? onOpenChat;
+  final VoidCallback? onOpenFile;
+  final VoidCallback? onJumpToChatItem;
   final VoidCallback? onDamageEntity;
   final VoidCallback? onRepairEntity;
   final VoidCallback? onDestroyEntity;
@@ -659,6 +663,8 @@ class RtsEntityInspector extends StatelessWidget {
                     onEnterSkirmish: onEnterSkirmish,
                     onOpenDetails: onOpenDetails,
                     onOpenChat: onOpenChat,
+                    onOpenFile: onOpenFile,
+                    onJumpToChatItem: onJumpToChatItem,
                   ),
                   borderRadius: BorderRadius.circular(6),
                   child: Padding(
@@ -667,7 +673,7 @@ class RtsEntityInspector extends StatelessWidget {
                       children: [
                         Expanded(
                           child: _RtsMarqueeText(
-                            text: '${entity.label}$rankStars',
+                            text: '${entity.displayFullName}$rankStars',
                             style: const TextStyle(
                               color: Color(0xFFF8FAFC),
                               fontSize: 13.5,
@@ -719,6 +725,8 @@ class RtsEntityInspector extends StatelessWidget {
                 onEnterSkirmish: onEnterSkirmish,
                 onOpenDetails: onOpenDetails,
                 onOpenChat: onOpenChat,
+                onOpenFile: onOpenFile,
+                onJumpToChatItem: onJumpToChatItem,
               ),
               borderRadius: BorderRadius.circular(5),
               child: Padding(
@@ -1971,6 +1979,8 @@ Future<void> showRtsEntitySuperDetailSheet(
   VoidCallback? onEnterSkirmish,
   VoidCallback? onOpenDetails,
   VoidCallback? onOpenChat,
+  VoidCallback? onOpenFile,
+  VoidCallback? onJumpToChatItem,
 }) {
   final s = entity.stats;
   final role = _describeEntityRole(entity, world);
@@ -1999,13 +2009,18 @@ Future<void> showRtsEntitySuperDetailSheet(
     builder: (ctx) {
       return DraggableScrollableSheet(
         expand: false,
-        initialChildSize: 0.62,
+        initialChildSize: 0.72,
         minChildSize: 0.35,
-        maxChildSize: 0.92,
+        maxChildSize: 0.94,
         builder: (_, scrollController) {
           return ListView(
             controller: scrollController,
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+            padding: EdgeInsets.fromLTRB(
+              16,
+              10,
+              16,
+              MediaQuery.viewPaddingOf(ctx).bottom + 76,
+            ),
             children: [
               Center(
                 child: Container(
@@ -2062,7 +2077,7 @@ Future<void> showRtsEntitySuperDetailSheet(
               ),
               const SizedBox(height: 4),
               SelectableText(
-                '${entity.label}$rankStars',
+                '${entity.displayFullName}$rankStars',
                 style: const TextStyle(
                   color: Color(0xFFF8FAFC),
                   fontSize: 17,
@@ -2078,6 +2093,76 @@ Future<void> showRtsEntitySuperDetailSheet(
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
                 ),
+              ),
+              const SizedBox(height: 10),
+              // Quick action bar placed at TOP so system nav bar / floating pills NEVER hide buttons!
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (onOpenFile != null)
+                    _ActionBtn(
+                      label: '打开文件',
+                      icon: Icons.description_outlined,
+                      color: const Color(0xFF34D399),
+                      active: true,
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onOpenFile();
+                      },
+                    ),
+                  if (onJumpToChatItem != null)
+                    _ActionBtn(
+                      label: '定位对话消息',
+                      icon: Icons.my_location_rounded,
+                      color: const Color(0xFFA78BFA),
+                      active: onOpenFile == null,
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onJumpToChatItem();
+                      },
+                    ),
+                  if (onOpenChat != null)
+                    _ActionBtn(
+                      label: '进入对话',
+                      icon: Icons.chat_bubble_outline_rounded,
+                      color: const Color(0xFF4ADE80),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onOpenChat();
+                      },
+                    ),
+                  if (onEnterSkirmish != null)
+                    _ActionBtn(
+                      label: '定位展开沙盘',
+                      icon: Icons.zoom_in_map_rounded,
+                      color: const Color(0xFFFDE047),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onEnterSkirmish();
+                      },
+                    ),
+                  if (onOpenDetails != null)
+                    _ActionBtn(
+                      label: '战况明细',
+                      icon: Icons.list_alt_rounded,
+                      color: const Color(0xFF38BDF8),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onOpenDetails();
+                      },
+                    ),
+                  if (onDemoSalvo != null)
+                    _ActionBtn(
+                      label: '演练开火',
+                      icon: Icons.auto_awesome_rounded,
+                      color: const Color(0xFFFB923C),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onDemoSalvo();
+                      },
+                    ),
+                ],
               ),
               const SizedBox(height: 12),
               // Role & Squad Explanation Card
@@ -2166,7 +2251,7 @@ Future<void> showRtsEntitySuperDetailSheet(
                               Padding(
                                 padding: const EdgeInsets.only(bottom: 3),
                                 child: Text(
-                                  '• ${eu.label}（${eu.typeLabel}）— ${eu.subtitle}',
+                                  '• ${eu.displayFullName}（${eu.typeLabel}${eu.enemySourceType != null ? ' · ${eu.enemySourceType}' : ''}）— ${eu.subtitle}',
                                   style: const TextStyle(
                                     color: Color(0xFFFECDD3),
                                     fontSize: 10.2,
@@ -2255,6 +2340,16 @@ Future<void> showRtsEntitySuperDetailSheet(
                     _MetaLine('指令状态', '${entity.order.name}（默认 ${entity.defaultOrder.name}）'),
                     if (homeEnt != null) _MetaLine('归属建筑', '${homeEnt.label} (${homeEnt.id})'),
                     if (targetEnt != null) _MetaLine('锁定目标', '${targetEnt.label} (${targetEnt.id})'),
+                    if (entity.resolvedFilePath != null)
+                      _MetaLine('文件路径', entity.resolvedFilePath!),
+                    if (entity.sourceId != null && entity.sourceId!.isNotEmpty)
+                      _MetaLine('消息锚点', entity.sourceId!),
+                    if (entity.enemySourceType != null)
+                      _MetaLine('敌军来源', entity.enemySourceType!),
+                    if (entity.resolutionKey != null)
+                      _MetaLine('消解键', entity.resolutionKey!),
+                    if (entity.sourceQuote != null && entity.sourceQuote!.trim().isNotEmpty)
+                      _MetaLine('原文引证', '「${entity.sourceQuote!}」'),
                     if (army != null) _MetaLine('所属项目/主机', '${army.projectLabel} · ${army.hostLabel}'),
                   ],
                 ),
@@ -2287,54 +2382,6 @@ Future<void> showRtsEntitySuperDetailSheet(
                   ),
                 ),
               ],
-              const SizedBox(height: 14),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (onDemoSalvo != null)
-                    _ActionBtn(
-                      label: '演练开火',
-                      icon: Icons.auto_awesome_rounded,
-                      color: const Color(0xFFFB923C),
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        onDemoSalvo();
-                      },
-                    ),
-                  if (onEnterSkirmish != null)
-                    _ActionBtn(
-                      label: '定位展开沙盘',
-                      icon: Icons.zoom_in_map_rounded,
-                      color: const Color(0xFFFDE047),
-                      active: true,
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        onEnterSkirmish();
-                      },
-                    ),
-                  if (onOpenDetails != null)
-                    _ActionBtn(
-                      label: '战况明细',
-                      icon: Icons.list_alt_rounded,
-                      color: const Color(0xFF38BDF8),
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        onOpenDetails();
-                      },
-                    ),
-                  if (onOpenChat != null)
-                    _ActionBtn(
-                      label: '进入对话',
-                      icon: Icons.chat_bubble_outline_rounded,
-                      color: const Color(0xFF4ADE80),
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        onOpenChat();
-                      },
-                    ),
-                ],
-              ),
             ],
           );
         },
