@@ -355,11 +355,27 @@ class RtsEntity {
   /// Best untruncated display name for UI inspection surfaces.
   String get displayFullName {
     final explicit = fullName?.trim();
-    if (explicit != null && explicit.isNotEmpty) return explicit;
-    final clipped = label.endsWith('…') || label.endsWith('...');
-    if (!clipped) return label;
-    if (id.startsWith('army:') && armyRef != null && armyRef!.title.trim().isNotEmpty) {
-      return armyRef!.title.trim();
+    if (explicit != null &&
+        explicit.isNotEmpty &&
+        !explicit.contains('…') &&
+        !explicit.contains('...')) {
+      return explicit;
+    }
+    final clipped = label.contains('…') || label.contains('...');
+    if (!clipped) return (explicit != null && explicit.isNotEmpty) ? explicit : label;
+    if (id.startsWith('army:') && armyRef != null) {
+      final rawTitle = armyRef!.rawTitle.trim();
+      if (rawTitle.isNotEmpty) return rawTitle;
+      final title = armyRef!.title.trim();
+      if (title.isNotEmpty) return title;
+    }
+    // Recover infix-truncated town/project building names like `bilibili-ex... 电厂`.
+    final town = townRef;
+    if (town != null && town.displayFullLabel != town.label) {
+      if (label == town.label) return town.displayFullLabel;
+      if (label.startsWith(town.label)) {
+        return '${town.displayFullLabel}${label.substring(town.label.length)}';
+      }
     }
     if (detail.trim().isNotEmpty) {
       final firstLine = detail.split('\n').first.trim();
@@ -378,7 +394,7 @@ class RtsEntity {
       final tail = canonicalKey.substring(6).split('/').lastOrNull;
       if (tail != null && tail.isNotEmpty) return tail;
     }
-    return label;
+    return (explicit != null && explicit.isNotEmpty) ? explicit : label;
   }
 
   final RtsBuildingKind? buildingKind;

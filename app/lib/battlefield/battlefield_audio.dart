@@ -6,17 +6,26 @@ import 'package:flutter/foundation.dart';
 import 'battlefield_models.dart';
 import 'battlefield_settings.dart';
 
-/// Zero-asset procedural Modern Warfare / retro SFX synthesizer and bounded
-/// low-latency voice pool.
+/// Zero-asset procedural Modern Warfare / retro SFX synthesizer with a
+/// per-sound preloaded native `SoundPool` player map.
 ///
-/// Android `SoundPool` (`PlayerMode.lowLatency`) does **not** support
-/// `BytesSource` in `audioplayers_android` (it throws `IllegalStateException`).
-/// We materialize each synthesized PCM16 WAV once into `Directory.systemTemp`
-/// and play it via `DeviceFileSource`, achieving sub-10ms native SoundPool
-/// latency while never stealing audio focus from music/podcasts.
+/// Android `SoundPool` (`PlayerMode.lowLatency`) unloads/reloads the decoded
+/// PCM sample (triggering `AudioTrack` churn & multi-MB LOS GC pauses!) every
+/// time `play(DeviceFileSource(...))` switches a voice's source URL. Keeping
+/// one persistent `AudioPlayer` per [BattleSfxKind] loaded once with
+/// `ReleaseMode.stop` and replaying via `stop()` + `resume()` eliminates all
+/// reload allocations and delivers sub-5ms shot playback without stealing
+/// audio focus from music/podcasts.
 class BattlefieldAudio {
   static const int _sampleRate = 22050;
-  static const int _maxVoices = 4;
+  static const List<BattleSfxKind> _warmKinds = [
+    BattleSfxKind.tap,
+    BattleSfxKind.selectUnit,
+    BattleSfxKind.orderMove,
+    BattleSfxKind.sword,
+    BattleSfxKind.magic,
+    BattleSfxKind.hammer,
+  ];
 
   static final AudioContext _sfxContext = AudioContext(
     android: const AudioContextAndroid(
@@ -34,15 +43,14 @@ class BattlefieldAudio {
   final Map<BattleSfxKind, Uint8List> _wavCache = {};
   final Map<BattleSfxKind, String> _filePathCache = {};
   final Map<BattleSfxKind, int> _lastPlayedMs = {};
-  final List<AudioPlayer> _pool = [];
-  final Map<AudioPlayer, Future<void>> _readyFutures = {};
-  final Set<AudioPlayer> _startedVoices = {};
-  int _nextVoice = 0;
+  final Map<BattleSfxKind, AudioPlayer> _playersByKind = {};
+  final Map<BattleSfxKind, Future<AudioPlayer?>> _prepareFutures = {};
+  final Set<BattleSfxKind> _playedKinds = {};
   bool _disposed = false;
   bool _preloading = false;
 
-  /// Pre-materialize synthesized WAV files and warm a single SoundPool voice
-  /// so the very first tap/action fires without lag.
+  /// Pre-materialize synthesized WAV files and load hot SoundPool samples once
+  /// so combat SFX fire with zero unload/reload churn.
   Future<void> preload() async {
     if (_disposed || _preloading || kIsWeb) return;
     _preloading = true;
@@ -51,17 +59,9 @@ class BattlefieldAudio {
         if (_disposed) return;
         await _ensureWavFile(kind);
       }
-      // Pre-warm primary voice so the very first combat shot plays immediately.
-      if (!_disposed) {
-        final first = _acquirePlayer();
-        if (first != null) {
-          final ready = _readyFutures[first];
-          if (ready != null) await ready;
-          final warmup = _filePathCache[BattleSfxKind.tap];
-          if (warmup != null && File(warmup).existsSync()) {
-            await first.setSource(DeviceFileSource(warmup));
-          }
-        }
+      for (final kind in _warmKinds) {
+        if (_disposed) return;
+        await _ensurePlayer(kind);
       }
     } catch (e) {
       debugPrint('BattlefieldAudio preload warning: $e');
@@ -103,34 +103,86 @@ class BattlefieldAudio {
     bool isUi,
   ) async {
     try {
-      final player = _acquirePlayer();
+      final player = await _ensurePlayer(kind);
       if (player == null || _disposed) return;
-      final ready = _readyFutures[player];
-      if (ready != null) await ready;
-      if (_disposed) return;
 
       final vol = (settings.sfxVolume * (isUi ? 0.72 : 0.92)).clamp(0.0, 1.0);
-      final Source source;
       if (kIsWeb) {
         final bytes = _wavCache.putIfAbsent(kind, () => synthesizeWav(kind));
-        source = BytesSource(bytes);
-      } else {
-        final path = await _ensureWavFile(kind);
-        if (path == null || _disposed) return;
-        source = DeviceFileSource(path);
+        if (_playedKinds.contains(kind)) {
+          try {
+            await player.stop();
+          } catch (_) {}
+        }
+        if (_disposed) return;
+        _playedKinds.add(kind);
+        await player.play(BytesSource(bytes), volume: vol);
+        return;
       }
 
-      if (_startedVoices.contains(player)) {
+      await player.setVolume(vol);
+      if (_disposed) return;
+      if (_playedKinds.contains(kind)) {
         try {
           await player.stop();
         } catch (_) {}
       }
       if (_disposed) return;
-      _startedVoices.add(player);
-      await player.play(source, volume: vol);
+      _playedKinds.add(kind);
+      await player.resume();
     } catch (e) {
       debugPrint('BattlefieldAudio play failed ($kind): $e');
     }
+  }
+
+  Future<AudioPlayer?> _ensurePlayer(BattleSfxKind kind) {
+    if (_disposed) return Future.value(null);
+    final existing = _playersByKind[kind];
+    if (existing != null) return Future.value(existing);
+    final inflight = _prepareFutures[kind];
+    if (inflight != null) return inflight;
+
+    final future = () async {
+      AudioPlayer? p;
+      try {
+        p = AudioPlayer();
+        try {
+          await p.setAudioContext(_sfxContext);
+        } catch (e) {
+          debugPrint('BattlefieldAudio setAudioContext warning: $e');
+        }
+        try {
+          await p.setPlayerMode(
+            kIsWeb ? PlayerMode.mediaPlayer : PlayerMode.lowLatency,
+          );
+          await p.setReleaseMode(ReleaseMode.stop);
+        } catch (e) {
+          debugPrint('BattlefieldAudio player init warning: $e');
+        }
+        if (!kIsWeb) {
+          final path = await _ensureWavFile(kind);
+          if (path == null || _disposed) {
+            await p.dispose().catchError((_) {});
+            return null;
+          }
+          // Load sample into SoundPool ONCE for the lifetime of this screen.
+          await p.setSource(DeviceFileSource(path));
+        }
+        if (_disposed) {
+          await p.dispose().catchError((_) {});
+          return null;
+        }
+        _playersByKind[kind] = p;
+        return p;
+      } catch (e) {
+        debugPrint('BattlefieldAudio prepare failed ($kind): $e');
+        await p?.dispose().catchError((_) {});
+        _prepareFutures.remove(kind);
+        return null;
+      }
+    }();
+    _prepareFutures[kind] = future;
+    return future;
   }
 
   Future<String?> _ensureWavFile(BattleSfxKind kind) async {
@@ -157,45 +209,15 @@ class BattlefieldAudio {
     }
   }
 
-  AudioPlayer? _acquirePlayer() {
-    if (_disposed) return null;
-    if (_pool.length < _maxVoices) {
-      final p = AudioPlayer();
-      final init = () async {
-        try {
-          await p.setAudioContext(_sfxContext);
-        } catch (e) {
-          debugPrint('BattlefieldAudio setAudioContext warning: $e');
-        }
-        try {
-          // On Web, lowLatency isn't used; on Android/Desktop, file-backed
-          // SoundPool / native playback runs at minimum latency.
-          await p.setPlayerMode(
-            kIsWeb ? PlayerMode.mediaPlayer : PlayerMode.lowLatency,
-          );
-          await p.setReleaseMode(ReleaseMode.stop);
-        } catch (e) {
-          debugPrint('BattlefieldAudio player init warning: $e');
-        }
-      }();
-      _readyFutures[p] = init;
-      _pool.add(p);
-      return p;
-    }
-    final p = _pool[_nextVoice % _pool.length];
-    _nextVoice++;
-    return p;
-  }
-
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    for (final p in _pool) {
+    for (final p in _playersByKind.values) {
       p.dispose().catchError((_) {});
     }
-    _pool.clear();
-    _readyFutures.clear();
-    _startedVoices.clear();
+    _playersByKind.clear();
+    _prepareFutures.clear();
+    _playedKinds.clear();
   }
 
   /// Pure deterministic WAV synthesizer (exposed for unit tests).

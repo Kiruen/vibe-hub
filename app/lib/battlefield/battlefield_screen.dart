@@ -1551,12 +1551,20 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     );
     final selected = _world.entityById(_selectedEntityId);
 
-    // 0. Long-press EMPTY space while in continuous command mode -> EXIT mode cleanly!
-    if (_commandMode && hit == null) {
+    // 0. Long-press EMPTY space while in command mode OR anything is selected
+    //    -> cancel selection (immediately hides unit detail inspector) & exit mode!
+    if (hit == null &&
+        (_commandMode ||
+            _selectedEntityId != null ||
+            _multiSelectedIds.isNotEmpty)) {
       HapticFeedback.mediumImpact();
       _audio.play(BattleSfxKind.switchMode, _settings);
+      final wasCommandMode = _commandMode;
       setState(() {
         _commandMode = false;
+        _selectedEntityId = null;
+        _multiSelectedIds = const <String>{};
+        _followEntityId = null;
         _boxSelectStartWorld = null;
         _boxSelectEndWorld = null;
       });
@@ -1565,11 +1573,13 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
         worldPt.dy,
         const Color(0xFF94A3B8),
         _settings,
-        text: '已退出持续机动模式',
+        text: wasCommandMode ? '已退出持续机动并取消选中' : '已取消选中',
       );
       _api.recordEvent(
-        verb: 'command_mode_exit',
-        summary: '长按空白处退出持续机动指令模式',
+        verb: 'selection_clear',
+        summary: wasCommandMode
+            ? '长按空白处退出持续机动指令模式并取消选中'
+            : '长按空白处取消选中并隐藏详情面板',
         source: 'ui',
       );
       _bumpPaint();

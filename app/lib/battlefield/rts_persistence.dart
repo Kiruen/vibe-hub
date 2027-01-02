@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:ui';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -60,6 +61,16 @@ class SavedRtsEntityState {
       pinned: raw['p'] == 1,
     );
   }
+}
+
+/// Pure top-level encoder safe to execute inside `Isolate.run` so persisting
+/// large (10k+ entity) worlds never blocks the UI thread.
+String _encodeSavedScope(List<String> keys, List<SavedRtsEntityState> states) {
+  final out = <String, Map<String, dynamic>>{};
+  for (var i = 0; i < keys.length; i++) {
+    out[keys[i]] = states[i].toJson();
+  }
+  return jsonEncode(out);
 }
 
 /// Built-in tactical auto-arrangement formations for peacetime base/fleet layout.
@@ -256,22 +267,47 @@ class RtsPersistence {
     await prefs.remove('$_keyPrefix$scopeKey');
   }
 
+  final Map<String, Future<void>> _activeFlushes = {};
+  final Set<String> _dirtyScopes = {};
+
   void _scheduleFlush(String scopeKey) {
     _pendingTimers[scopeKey]?.cancel();
-    _pendingTimers[scopeKey] = Timer(const Duration(milliseconds: 280), () {
+    _pendingTimers[scopeKey] = Timer(const Duration(milliseconds: 800), () {
       unawaited(_flushScope(scopeKey));
     });
   }
 
-  Future<void> _flushScope(String scopeKey) async {
+  Future<void> _flushScope(String scopeKey) {
     _pendingTimers.remove(scopeKey)?.cancel();
-    final map = _cache[scopeKey];
-    if (map == null) return;
-    final prefs = await SharedPreferences.getInstance();
-    final encoded = jsonEncode({
-      for (final entry in map.entries) entry.key: entry.value.toJson(),
-    });
-    await prefs.setString('$_keyPrefix$scopeKey', encoded);
+    final inflight = _activeFlushes[scopeKey];
+    if (inflight != null) {
+      _dirtyScopes.add(scopeKey);
+      return inflight;
+    }
+    final future = _runFlushLoop(scopeKey);
+    _activeFlushes[scopeKey] = future;
+    return future;
+  }
+
+  Future<void> _runFlushLoop(String scopeKey) async {
+    try {
+      do {
+        _dirtyScopes.remove(scopeKey);
+        final map = _cache[scopeKey];
+        if (map == null) return;
+        // Snapshot into flat growable:false lists before awaiting so live edits
+        // never throw ConcurrentModificationError and isolate transfer is tiny.
+        final keys = map.keys.toList(growable: false);
+        final states = map.values.toList(growable: false);
+        final String encoded = keys.length >= 256
+            ? await Isolate.run(() => _encodeSavedScope(keys, states))
+            : _encodeSavedScope(keys, states);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('$_keyPrefix$scopeKey', encoded);
+      } while (_dirtyScopes.contains(scopeKey));
+    } finally {
+      _activeFlushes.remove(scopeKey);
+    }
   }
 
   void dispose() {

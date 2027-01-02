@@ -31,14 +31,19 @@ class _OpSemantics {
     required this.canonicalKey,
     required this.unitKind,
     required this.roleDesc,
+    this.fullLabel,
     this.preferResourceKind,
   });
 
   final String label;
+  final String? fullLabel;
   final String canonicalKey;
   final RtsUnitKind unitKind;
   final String roleDesc;
   final RtsResourceKind? preferResourceKind;
+
+  String get displayFullLabel =>
+      (fullLabel != null && fullLabel!.trim().isNotEmpty) ? fullLabel! : label;
 }
 
 class _MergedOp {
@@ -258,12 +263,11 @@ class RtsBuilder {
       );
     }
     if (titleLower.contains('mcp_')) {
-      final shortMcp = BattlefieldArtifacts.shortLabel(
-        it.title!.replaceFirst('mcp_', ''),
-        12,
-      );
+      final rawMcp = it.title!.replaceFirst('mcp_', '');
+      final shortMcp = BattlefieldArtifacts.shortLabel(rawMcp, 12);
       return _OpSemantics(
         label: '外联:$shortMcp',
+        fullLabel: '外联:$rawMcp',
         canonicalKey: 'cmd:mcp:${shortMcp.toLowerCase()}',
         unitKind: RtsUnitKind.drone,
         roleDesc: '外部 MCP 工具协同调度',
@@ -288,12 +292,11 @@ class RtsBuilder {
       );
     }
     if (it.kind == 'subagent') {
-      final lbl = BattlefieldArtifacts.shortLabel(
-        it.title?.isNotEmpty == true ? it.title! : '特种空降',
-        12,
-      );
+      final rawSub = it.title?.isNotEmpty == true ? it.title! : '特种空降';
+      final lbl = BattlefieldArtifacts.shortLabel(rawSub, 12);
       return _OpSemantics(
         label: '空降:$lbl',
+        fullLabel: '空降:$rawSub',
         canonicalKey: 'op:subagent:${lbl.toLowerCase()}',
         unitKind: RtsUnitKind.chopper,
         roleDesc: '并行子代理协同作战',
@@ -302,10 +305,11 @@ class RtsBuilder {
 
     if (it.changes.isNotEmpty) {
       final first = it.changes.first;
-      final base = BattlefieldArtifacts.shortLabel(
-        first.name.isNotEmpty ? first.name : first.path,
-        14,
-      );
+      final rawFile = first.name.isNotEmpty
+          ? first.name
+          : (first.path.replaceAll('\\', '/').split('/').where((s) => s.isNotEmpty).lastOrNull ??
+              first.path);
+      final base = BattlefieldArtifacts.shortLabel(rawFile, 14);
       final totalDiff = it.changes.fold<int>(
         0,
         (acc, c) => acc + c.additions + c.deletions,
@@ -313,6 +317,7 @@ class RtsBuilder {
       final isHuge = totalDiff >= 80;
       return _OpSemantics(
         label: '改:$base',
+        fullLabel: '改:$rawFile',
         canonicalKey: 'edit:${base.toLowerCase()}',
         unitKind: isHuge ? RtsUnitKind.apocalypse : RtsUnitKind.engineer,
         roleDesc: isHuge ? '大规模核心重构施工' : '代码修改焊接施工',
@@ -322,9 +327,11 @@ class RtsBuilder {
 
     if (opKind == TacticalOpKind.read || titleLower.contains('read_file')) {
       final m = RegExp(r'([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)').firstMatch(raw);
-      final target = m != null ? BattlefieldArtifacts.shortLabel(m.group(1)!, 14) : '代码文件';
+      final rawTarget = m != null ? m.group(1)! : '代码文件';
+      final target = m != null ? BattlefieldArtifacts.shortLabel(rawTarget, 14) : '代码文件';
       return _OpSemantics(
         label: '读:$target',
+        fullLabel: '读:$rawTarget',
         canonicalKey: 'read:${target.toLowerCase()}',
         unitKind: RtsUnitKind.drone,
         roleDesc: '单文件侦察读取',
@@ -336,9 +343,11 @@ class RtsBuilder {
         titleLower.contains('write_file') ||
         titleLower.contains('edit_file')) {
       final m = RegExp(r'([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)').firstMatch(raw);
-      final target = m != null ? BattlefieldArtifacts.shortLabel(m.group(1)!, 14) : '新文件';
+      final rawTarget = m != null ? m.group(1)! : '新文件';
+      final target = m != null ? BattlefieldArtifacts.shortLabel(rawTarget, 14) : '新文件';
       return _OpSemantics(
         label: '写:$target',
+        fullLabel: '写:$rawTarget',
         canonicalKey: 'write:${target.toLowerCase()}',
         unitKind: RtsUnitKind.engineer,
         roleDesc: '创建/修改文件目标',
@@ -376,6 +385,7 @@ class RtsBuilder {
       final shortErr = BattlefieldArtifacts.shortLabel(errSrc, 10);
       return _OpSemantics(
         label: shortErr.isNotEmpty ? '排障:$shortErr' : '异常排障单位',
+        fullLabel: errSrc.isNotEmpty ? '排障:$errSrc' : '异常排障单位',
         canonicalKey: 'op:error_check:${shortErr.toLowerCase()}',
         unitKind: RtsUnitKind.samVehicle,
         roleDesc: '真实失败/异常触发的排障单位',
@@ -390,12 +400,11 @@ class RtsBuilder {
         )
         .replaceAll(RegExp("^[\"'\\s]+|[\"'\\s]+\$"), '')
         .trim();
-    final short = BattlefieldArtifacts.shortLabel(
-      stripped.isNotEmpty ? stripped : (it.title ?? '战术指令'),
-      12,
-    );
+    final fullFallback = stripped.isNotEmpty ? stripped : (it.title ?? '战术指令');
+    final short = BattlefieldArtifacts.shortLabel(fullFallback, 12);
     return _OpSemantics(
       label: short,
+      fullLabel: fullFallback,
       canonicalKey: 'cmd:misc:${short.toLowerCase()}',
       unitKind: RtsUnitKind.artillery,
       roleDesc: '终端指令执行',
@@ -1637,6 +1646,9 @@ class RtsBuilder {
         final displayLabel = isLead && overflowCount > 0
             ? '${op.sem.label} +$overflowCount'
             : op.sem.label;
+        final fullDisplayLabel = isLead && overflowCount > 0
+            ? '${op.sem.displayFullLabel} +$overflowCount'
+            : op.sem.displayFullLabel;
         final statusSuffix = op.anyRunning
             ? ' · 正在执行'
             : (squadActive ? ' · 协同作战' : ' · 已驻防');
@@ -1661,6 +1673,7 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           unitKind: op.sem.unitKind,
           label: displayLabel,
+          fullName: fullDisplayLabel,
           sourceId: op.lastItemId,
           subtitle: '${op.sem.roleDesc}$squadTag$statusSuffix',
           detail: '最新指令：${op.rawCommand}\n累计执行：${op.count} 次（已展开 $expandCount 个实装单位${overflowCount > 0 ? '，领队折叠 +$overflowCount 次' : ''}）${op.failCount > 0 ? '（失败 ${op.failCount} 次）' : ''}\n${op.detail.length > 180 ? '${op.detail.substring(0, 180)}…' : op.detail}',
@@ -1717,6 +1730,7 @@ class RtsBuilder {
         faction: RtsFaction.allied,
         unitKind: RtsUnitKind.fromUnitClass(army.unitClass),
         label: army.title,
+        fullName: army.rawTitle.trim().isNotEmpty ? army.rawTitle.trim() : army.title,
         subtitle: '${army.unitClass.className} · ${liveState.label}',
         detail: '当前对话暂无可解析的操作明细，点击进入对话或等待同步。',
         x: 690,
@@ -1904,6 +1918,7 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             buildingKind: RtsBuildingKind.radarDome,
             label: '${town.label} 雷达',
+          fullName: '${town.displayFullLabel} 雷达',
             subtitle: '战区态势监控',
             x: cx - padW * 0.28,
             y: cy - padH * 0.24,
@@ -2174,8 +2189,9 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             buildingKind: RtsBuildingKind.navalYard,
             label: '${town.label} 海军船坞',
-            subtitle: '沿海舰队基地 · ${island.label}',
-            detail: '为「${island.label}」提供宙斯盾驱逐舰与攻击潜艇支援。',
+            fullName: '${town.displayFullLabel} 海军船坞',
+            subtitle: '沿海舰队基地 · ${island.displayFullLabel}',
+            detail: '为「${island.displayFullLabel}」提供宙斯盾驱逐舰与攻击潜艇支援。',
             x: dockX,
             y: dockY,
             radius: 36,
@@ -2194,6 +2210,7 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             unitKind: RtsUnitKind.destroyer,
             label: '${island.label} 驱逐舰',
+            fullName: '${island.displayFullLabel} 驱逐舰',
             subtitle: '海空防御舰 · 巡航待命',
             x: bayCenter.dx - 28,
             y: bayCenter.dy - 34,
@@ -2226,6 +2243,7 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             unitKind: RtsUnitKind.submarine,
             label: '${island.label} 潜艇',
+            fullName: '${island.displayFullLabel} 潜艇',
             subtitle: '隐身潜航警戒',
             x: bayCenter.dx - 46,
             y: bayCenter.dy + 42,
@@ -2276,8 +2294,9 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           buildingKind: RtsBuildingKind.hqYard,
           label: town.label,
+          fullName: town.displayFullLabel,
           subtitle: '集团军基地 · ${sec.armies.length} 唯一对话',
-          detail: '主机：${island.label}\n项目集团军：${town.label}\n活跃激战 ${town.activeCount} · 未读 ${town.unreadCount}',
+          detail: '主机：${island.displayFullLabel}\n项目集团军：${town.displayFullLabel}\n活跃激战 ${town.activeCount} · 未读 ${town.unreadCount}',
           x: cx - pw * 0.14,
           y: cy,
           radius: sec.isMajor ? 38 : 32,
@@ -2307,6 +2326,7 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           buildingKind: RtsBuildingKind.powerPlant,
           label: '${town.label} 电厂',
+          fullName: '${town.displayFullLabel} 电厂',
           subtitle: '基地电力保障',
           x: cx - pw * 0.34,
           y: cy - ph * 0.28,
@@ -2325,6 +2345,7 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           buildingKind: RtsBuildingKind.radarDome,
           label: '${town.label} 雷达',
+          fullName: '${town.displayFullLabel} 雷达',
           subtitle: '态势雷达监控',
           x: cx + pw * 0.04,
           y: cy - ph * 0.30,
@@ -2344,6 +2365,7 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             buildingKind: RtsBuildingKind.refinery,
             label: '${town.label} 矿厂',
+            fullName: '${town.displayFullLabel} 矿厂',
             subtitle: '产物与收益精炼',
             x: cx + pw * 0.30,
             y: cy - ph * 0.26,
@@ -2361,6 +2383,7 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             buildingKind: RtsBuildingKind.warFactory,
             label: '${town.label} 战车厂',
+            fullName: '${town.displayFullLabel} 战车厂',
             subtitle: '重甲与工具出车',
             x: cx + pw * 0.28,
             y: cy + ph * 0.22,
@@ -2378,6 +2401,7 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             buildingKind: RtsBuildingKind.barracks,
             label: '${town.label} 兵营',
+            fullName: '${town.displayFullLabel} 兵营',
             subtitle: '兵力集结部署',
             x: cx - pw * 0.32,
             y: cy + ph * 0.26,
@@ -2395,6 +2419,7 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             buildingKind: RtsBuildingKind.helipad,
             label: '${town.label} 停机坪',
+            fullName: '${town.displayFullLabel} 停机坪',
             subtitle: '空军起降补给',
             x: cx + pw * 0.01,
             y: cy + ph * 0.28,
@@ -2413,6 +2438,7 @@ class RtsBuilder {
               faction: RtsFaction.allied,
               buildingKind: RtsBuildingKind.battleLab,
               label: '${town.label} 实验室',
+              fullName: '${town.displayFullLabel} 实验室',
               subtitle: '高阶科技解锁',
               x: cx + pw * 0.14,
               y: cy + ph * 0.02,
@@ -2441,6 +2467,8 @@ class RtsBuilder {
                 ? RtsResourceKind.gemFinal
                 : RtsResourceKind.oreIntermediate,
             label: sIdx == 0 ? '${town.label} 金矿' : '${town.label} 矿脉',
+            fullName: sIdx == 0 ? '${town.displayFullLabel} 金矿' : '${town.displayFullLabel} 矿脉',
+            townRef: town,
             subtitle: '基地资源补给区',
             x: orePos.dx,
             y: orePos.dy,
@@ -2459,6 +2487,8 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           buildingKind: RtsBuildingKind.turret,
           label: '${town.label} 哨戒炮',
+          fullName: '${town.displayFullLabel} 哨戒炮',
+          townRef: town,
           subtitle: '基地防卫',
           x: padRect.right - 22,
           y: padRect.top + 22,
@@ -2475,6 +2505,8 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           buildingKind: RtsBuildingKind.samSite,
           label: '${town.label} 防空',
+          fullName: '${town.displayFullLabel} 防空',
+          townRef: town,
           subtitle: '空域警戒',
           x: padRect.right - 22,
           y: padRect.bottom - 22,
@@ -2522,6 +2554,7 @@ class RtsBuilder {
             faction: RtsFaction.allied,
             unitKind: leadKind,
             label: army.title,
+            fullName: army.rawTitle.trim().isNotEmpty ? army.rawTitle.trim() : army.title,
             subtitle: '${army.projectLabel} · ${army.stance.label}',
             detail: '${army.rawTitle}\n兵种 ${army.unitClass.className} · 绑定子任务 ${army.satellites.length}\n战果 ${army.cachedTools} · +${army.cachedDiffAdd}/-${army.cachedDiffDel}',
             x: ux,
@@ -3128,7 +3161,7 @@ class RtsBuilder {
               label: existing.label,
               filePath: existing.filePath ?? r.filePath,
               sourceId: existing.sourceId ?? r.sourceId,
-              fullName: (existing.fullName != null && !existing.fullName!.endsWith('…'))
+              fullName: (existing.fullName != null && !existing.fullName!.contains('…') && !existing.fullName!.contains('...'))
                   ? existing.fullName
                   : (r.fullName ?? existing.fullName),
               subtitle: contested
@@ -3456,8 +3489,8 @@ class RtsBuilder {
           ? (RegExp(r'[^\\/:\s]+\.(apk|aab|exe|msi|dmg|ipa)\b', caseSensitive: false)
                   .firstMatch(firstDetailLine)
                   ?.group(0) ??
-              r.label)
-          : r.label;
+              r.displayFullName)
+          : r.displayFullName;
       final slug = _monumentSlug(displayName);
       if (!seenSlugs.add(slug)) continue;
       final lower = displayName.toLowerCase();
@@ -3528,6 +3561,7 @@ class RtsBuilder {
             faction: existing.faction,
             buildingKind: RtsBuildingKind.monument,
             label: existing.label,
+            fullName: existing.fullName ?? spec.label,
             subtitle: upgradedSubtitle,
             detail: '${existing.detail}\n$ownerLine',
             x: existing.x,
@@ -3586,6 +3620,7 @@ class RtsBuilder {
           faction: RtsFaction.allied,
           buildingKind: RtsBuildingKind.monument,
           label: spec.label,
+          fullName: spec.label,
           subtitle: '${spec.subtitle} · 归属：$shortOwner',
           detail: '${spec.detail}\n\n【归属对话清单】\n• 所属对话 #1：${army.title} [${army.key}]',
           x: mx,

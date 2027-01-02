@@ -433,12 +433,17 @@ class BattleIsland {
     required this.activeCount,
     required this.messageCount,
     required this.decos,
+    this.fullLabel,
     this.subtitle,
   });
 
   final String id;
   final String label;
+  final String? fullLabel;
   final String? hostId;
+
+  String get displayFullLabel =>
+      (fullLabel != null && fullLabel!.trim().isNotEmpty) ? fullLabel! : label;
   final Rect bounds;
   final BiomeType biome;
   final Color accent;
@@ -468,6 +473,7 @@ class BattleTown {
     required this.armyCount,
     required this.activeCount,
     required this.unreadCount,
+    this.fullLabel,
     this.hostId,
     this.projectId,
     this.subtitle,
@@ -477,6 +483,10 @@ class BattleTown {
   final String id;
   final String islandId;
   final String label;
+  final String? fullLabel;
+
+  String get displayFullLabel =>
+      (fullLabel != null && fullLabel!.trim().isNotEmpty) ? fullLabel! : label;
   final double x;
   final double y;
   final double radius;
@@ -503,14 +513,19 @@ class BattleSatellite {
     required this.active,
     required this.orbitAngle,
     required this.orbitRadius,
+    this.fullLabel,
   });
 
   final String threadId;
   final String label;
+  final String? fullLabel;
   final UnitClass unitClass;
   final bool active;
   final double orbitAngle;
   final double orbitRadius;
+
+  String get displayFullLabel =>
+      (fullLabel != null && fullLabel!.trim().isNotEmpty) ? fullLabel! : label;
 }
 
 /// Conversation mapped to a modern-warfare legion stationed inside its HQ bay.

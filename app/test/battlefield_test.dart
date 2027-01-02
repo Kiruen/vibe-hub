@@ -566,16 +566,31 @@ void main() {
     await tester.tap(find.byTooltip('战场设置'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('音效'), findsOneWidget);
+    expect(find.text('画面'), findsOneWidget);
+    expect(find.text('性能'), findsOneWidget);
+    expect(find.text('编组'), findsOneWidget);
     expect(find.text('总声效开关'), findsOneWidget);
-    expect(find.text('声效与音效'), findsOneWidget);
-    final scrollable = find.byType(Scrollable).last;
-    await tester.scrollUntilVisible(find.text('画质档位'), 180,
-        scrollable: scrollable);
+
+    await tester.tap(find.text('画面'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('画质档位'), findsOneWidget);
+
+    await tester.tap(find.text('性能'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
     await tester.scrollUntilVisible(
-        find.text('渲染引擎：自研零依赖 Flutter 微引擎'), 220,
-        scrollable: scrollable);
+      find.text('渲染引擎：自研零依赖 Flutter 微引擎'),
+      160,
+      scrollable: find.byType(Scrollable).last,
+    );
     expect(find.text('渲染引擎：自研零依赖 Flutter 微引擎'), findsOneWidget);
+
+    await tester.tap(find.text('编组'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('进入时默认阵型'), findsOneWidget);
   });
 
   testWidgets('BattlefieldScreen flies inline inside unified mega-map & opens Arena sheet',
@@ -4244,6 +4259,313 @@ void main() {
         ),
       );
       expect(find.byType(RtsMinimapWidget), findsOneWidget);
+    });
+  });
+
+  group('Full names, long-press deselect & persistence/sim scaling', () {
+    test('BattleTown.fullLabel & displayFullName preserve full names for infix-ellipsis buildings & ops', () {
+      const longProject = 'bilibili-export-assistant-pro';
+      const longSatellite = '查找2020年前的QQ聊天记录归档任务';
+      final input = BattlefieldInput(
+        hosts: [
+          CodexHost(
+            id: 'h1',
+            name: 'kiruen-pc',
+            online: true,
+            projects: const [
+              CodexProject(id: 'p1', name: longProject, path: '/repos/$longProject'),
+            ],
+            threads: {
+              't3:main': const CodexThread(
+                id: 't3:main',
+                hostId: 'h1',
+                title: '长标题会话：修复 bilibili 导出工具全部名字截断与性能抖动问题',
+                preview: '',
+                cwd: '/repos/$longProject',
+                projectId: 'p1',
+                status: 'completed',
+                createdAt: 1700000000,
+                updatedAt: 1700000100,
+                pinned: false,
+                nativeThreadIds: ['nat-1'],
+              ),
+              'nat-1': const CodexThread(
+                id: 'nat-1',
+                hostId: 'h1',
+                title: longSatellite,
+                preview: '',
+                cwd: '/repos/$longProject',
+                projectId: 'p1',
+                status: 'completed',
+                createdAt: 1700000000,
+                updatedAt: 1700000050,
+                pinned: false,
+              ),
+            },
+          ),
+        ],
+        threadMeta: (_, __) => const ThreadMeta(),
+        projectMeta: (_, __) => const ProjectMeta(),
+        hostMeta: (_) => null,
+        isHostAvailable: (_) => true,
+        isThreadUnread: (_) => false,
+        getCachedSnapshot: (_, __) => null,
+        favoriteKeys: const {},
+        draftKeys: const {},
+        noteKeys: const {},
+        hostShortLabel: (_) => 'kiruen-pc',
+        hostColor: (_) => const Color(0xFF38BDF8),
+        transportKindForHost: (_) => 'direct',
+      );
+
+      final snap = BattlefieldMapper.build(
+        input,
+        layoutMode: BattleLayoutMode.project,
+        version: 1,
+      );
+      final town = snap.towns.single;
+      expect(town.label.contains('…'), isTrue,
+          reason: 'compact map label remains clipped for readability');
+      expect(town.displayFullLabel, longProject);
+
+      final sat = snap.armies.single.satellites.single;
+      expect(sat.displayFullLabel, longSatellite);
+
+      final world = RtsBuilder.buildUnifiedWorld(snap);
+      final pwr = world.buildings.firstWhere((b) => b.id.startsWith('pwr:'));
+      expect(pwr.label, contains('…'));
+      expect(pwr.displayFullName, '$longProject 电厂');
+
+      // Fallback recovery when fullName is absent but townRef carries fullLabel
+      final fallbackPwr = RtsEntity(
+        id: 'pwr:fallback',
+        canonicalKey: 'pwr:fallback',
+        category: RtsEntityCategory.building,
+        faction: RtsFaction.allied,
+        buildingKind: RtsBuildingKind.powerPlant,
+        label: '${town.label} 电厂',
+        subtitle: '基地电力保障',
+        x: 100,
+        y: 100,
+        radius: 22,
+        teamColor: const Color(0xFF38BDF8),
+        townRef: town,
+        stats: RtsStats(hp: 520, maxHp: 520),
+      );
+      expect(fallbackPwr.displayFullName, '$longProject 电厂');
+
+      // Inline op full names preserve full filenames even when canvas label is clipped
+      final sk = RtsBuilder.buildSkirmish(
+        army: snap.armies.single,
+        snapshot: ThreadSnapshotData(
+          threadId: 't3:main',
+          hostId: 'h1',
+          title: 'op-test',
+          cwd: '/repos/$longProject',
+          projectId: 'p1',
+          status: 'completed',
+          more: false,
+          before: null,
+          items: [
+            const ChatItem(
+              id: 'it-edit',
+              kind: 'tool',
+              title: 'edit_file',
+              text: 'edit',
+              status: 'completed',
+              changes: [
+                FileDiffEntry(
+                  path: 'src/ActiveAudioAppsProviderService.cs',
+                  name: 'ActiveAudioAppsProviderService.cs',
+                  additions: 12,
+                  deletions: 2,
+                  diff: '',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final editUnit = sk.units.firstWhere((u) => u.label.startsWith('改:'));
+      expect(editUnit.displayFullName, '改:ActiveAudioAppsProviderService.cs');
+      expect(editUnit.displayFullName.contains('…'), isFalse);
+    });
+
+    test('RtsPersistence offloads >256 entity encode to Isolate and coalesces concurrent flushes', () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = RtsPersistence();
+      addTearDown(store.dispose);
+      const scope = 'test_large_scope';
+      final units = List.generate(
+        320,
+        (i) => RtsEntity(
+          id: 'u_$i',
+          canonicalKey: 'ck_$i',
+          category: RtsEntityCategory.unit,
+          faction: RtsFaction.allied,
+          unitKind: RtsUnitKind.tank,
+          label: 'U$i',
+          subtitle: 's',
+          x: 100.0 + i * 2,
+          y: 200.0 + i,
+          radius: 14,
+          teamColor: const Color(0xFF34D399),
+          stats: RtsStats(hp: 100, maxHp: 100),
+        ),
+      );
+      final world = RtsWorld(
+        isSkirmish: false,
+        title: 'large',
+        bounds: const Rect.fromLTWH(0, 0, 4000, 4000),
+        terrainSignature: 1,
+        biome: BiomeType.oliveBase,
+        liveState: RtsLiveState.ceasefire,
+        buildings: const [],
+        units: units,
+        resources: const [],
+        basePads: const [],
+        roads: const [],
+        waterBodies: const [],
+        ridges: const [],
+        orePatches: const [],
+        trees: const [],
+        powerProduced: 200,
+        powerUsed: 0,
+        credits: 0,
+      );
+      await store.saveWorld(world, scope);
+      units[42].x = 777.0;
+      units[42].y = 888.0;
+      store.saveEntity(world, scope, units[42], immediate: true);
+      await store.saveWorld(world, scope);
+
+      final reloaded = RtsPersistence();
+      addTearDown(reloaded.dispose);
+      final loaded = await reloaded.loadScope(scope);
+      expect(loaded.length, 320);
+      expect(loaded['ck_42']?.x, 777.0);
+      expect(loaded['ck_42']?.y, 888.0);
+    });
+
+    testWidgets('Long-press on empty space clears selection and hides RtsEntityInspector',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final client = CodexClient();
+      addTearDown(client.dispose);
+      client.hosts['h1'] = CodexHost(
+        id: 'h1',
+        name: 'Host-126',
+        online: true,
+        projects: const [
+          CodexProject(id: 'p1', name: 'Capable', path: '/repos/capable'),
+        ],
+        threads: {
+          't1': const CodexThread(
+            id: 't1',
+            hostId: 'h1',
+            title: '长按取消选中测试',
+            preview: '',
+            cwd: '/repos/capable',
+            projectId: 'p1',
+            status: 'completed',
+            createdAt: 1700000000,
+            updatedAt: 1700000100,
+            pinned: false,
+          ),
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BattlefieldScreen(
+            client: client,
+            initialFocusThreadKey: 'h1::t1',
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Verify entity inspector is visible for the initially focused unit (or tap center to select)
+      if (find.byType(RtsEntityInspector).evaluate().isEmpty) {
+        await tester.tapAt(const Offset(200, 360));
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      expect(find.byType(RtsEntityInspector), findsOneWidget);
+
+      // Long-press empty left corner inside the 800x600 test viewport (far from base/units & HUD)
+      await tester.longPressAt(const Offset(24, 300));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byType(RtsEntityInspector), findsNothing,
+          reason: 'long-press on empty space must deselect and hide the unit detail panel');
+    });
+
+    test('RtsSimulation pure-field sleep gate skips settled off-screen units while advancing live ones', () {
+      final sim = RtsSimulation();
+      final settled = RtsEntity(
+        id: 'u_off',
+        canonicalKey: 'u_off',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: RtsUnitKind.tank,
+        label: 'Off',
+        subtitle: 'calm',
+        x: 3200,
+        y: 3200,
+        radius: 14,
+        teamColor: const Color(0xFF34D399),
+        isCompleted: true,
+        isLiveActive: false,
+        deployProgress: 1.0,
+        stats: RtsStats(hp: 100, maxHp: 100, shield: 0, maxShield: 0),
+      );
+      final live = RtsEntity(
+        id: 'u_live',
+        canonicalKey: 'u_live',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: RtsUnitKind.tank,
+        label: 'Live',
+        subtitle: 'active',
+        x: 3300,
+        y: 3300,
+        radius: 14,
+        teamColor: const Color(0xFF34D399),
+        isCompleted: false,
+        isLiveActive: true,
+        deployProgress: 0.2,
+        stats: RtsStats(hp: 100, maxHp: 100, shield: 0, maxShield: 0),
+      );
+      final world = RtsWorld(
+        isSkirmish: false,
+        title: 'sleep',
+        bounds: const Rect.fromLTWH(0, 0, 4000, 4000),
+        terrainSignature: 1,
+        biome: BiomeType.oliveBase,
+        liveState: RtsLiveState.fighting,
+        buildings: const [],
+        units: [settled, live],
+        resources: const [],
+        basePads: const [],
+        roads: const [],
+        waterBodies: const [],
+        ridges: const [],
+        orePatches: const [],
+        trees: const [],
+        powerProduced: 200,
+        powerUsed: 0,
+        credits: 0,
+      );
+      sim.step(
+        rawDt: 0.05,
+        world: world,
+        settings: const BattlefieldSettings(),
+        activeViewRect: const Rect.fromLTWH(0, 0, 500, 500),
+      );
+      expect(settled.x, 3200);
+      expect(live.deployProgress, greaterThan(0.2));
     });
   });
 }

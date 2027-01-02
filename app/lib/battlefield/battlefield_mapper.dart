@@ -131,6 +131,7 @@ class _DraftArmy {
     required this.projectLabel,
     required this.islandId,
     required this.islandLabel,
+    this.islandFullLabel,
     required this.islandBiome,
     required this.islandAccent,
     required this.islandHostId,
@@ -138,6 +139,7 @@ class _DraftArmy {
     required this.islandTransport,
     required this.townId,
     required this.townLabel,
+    this.townFullLabel,
     required this.townPinned,
     required this.townHasNote,
     required this.townHostId,
@@ -166,6 +168,7 @@ class _DraftArmy {
   final String projectLabel;
   final String islandId;
   final String islandLabel;
+  final String? islandFullLabel;
   final BiomeType islandBiome;
   final Color islandAccent;
   final String? islandHostId;
@@ -173,6 +176,7 @@ class _DraftArmy {
   final String islandTransport;
   final String townId;
   final String townLabel;
+  final String? townFullLabel;
   final bool townPinned;
   final bool townHasNote;
   final String? townHostId;
@@ -198,6 +202,7 @@ class _IslandBucket {
   _IslandBucket({
     required this.id,
     required this.label,
+    this.fullLabel,
     required this.biome,
     required this.accent,
     required this.hostId,
@@ -209,6 +214,7 @@ class _IslandBucket {
 
   final String id;
   final String label;
+  final String? fullLabel;
   final BiomeType biome;
   final Color accent;
   final String? hostId;
@@ -223,6 +229,7 @@ class _TownBucket {
   _TownBucket({
     required this.id,
     required this.label,
+    this.fullLabel,
     required this.accent,
     required this.pinned,
     required this.hasNote,
@@ -234,6 +241,7 @@ class _TownBucket {
 
   final String id;
   final String label;
+  final String? fullLabel;
   final Color accent;
   final bool pinned;
   final bool hasNote;
@@ -467,6 +475,7 @@ class BattlefieldMapper {
           satellites.add(BattleSatellite(
             threadId: ct.id,
             label: _shortTitle(ct.title, 10),
+            fullLabel: ct.title.trim().isNotEmpty ? ct.title.trim() : null,
             unitClass: UnitClass.fromHarnessId(cSpec.id),
             active: runs.isRunning(ct),
             orbitAngle:
@@ -483,6 +492,7 @@ class BattlefieldMapper {
 
       late final String islandId;
       late final String islandLabel;
+      String? islandFullLabel;
       late final BiomeType islandBiome;
       late final Color islandAccent;
       String? islandHostId;
@@ -491,6 +501,7 @@ class BattlefieldMapper {
 
       late final String townId;
       late final String townLabel;
+      String? townFullLabel;
       var townPinned = false;
       var townHasNote = false;
       String? townHostId;
@@ -502,11 +513,13 @@ class BattlefieldMapper {
         case BattleLayoutMode.project:
           islandId = 'host:${thread.hostId}';
           islandLabel = hostLabel;
+          islandFullLabel = hostLabel;
           islandHostId = thread.hostId;
           islandAccent = hostColor;
           islandBiome = _biomeForKey(thread.hostId, offline: !hostOnline);
           townId = 'proj:$projKey';
           townLabel = _shortTitle(projectLabel, 12);
+          townFullLabel = projectLabel;
           townPinned = projectPinned;
           townHasNote = projectHasNote;
           townHostId = thread.hostId;
@@ -522,6 +535,7 @@ class BattlefieldMapper {
               segs.length > 1 ? segs[1] : (segs.isNotEmpty ? '主力营' : '预备役');
           islandId = 'ai:$top';
           islandLabel = _shortTitle(top, 12);
+          islandFullLabel = top;
           islandAccent = Color.fromARGB(
             255,
             80 + (stableHash32(top) % 150),
@@ -534,6 +548,7 @@ class BattlefieldMapper {
           islandTransport = 'mixed';
           townId = 'ai:$top/$sub';
           townLabel = _shortTitle(sub, 12);
+          townFullLabel = sub;
           townSubtitle = segs.length > 2 ? segs.sublist(2).join(' › ') : null;
           townBiome = islandBiome;
 
@@ -600,6 +615,7 @@ class BattlefieldMapper {
         projectLabel: projectLabel,
         islandId: islandId,
         islandLabel: islandLabel,
+        islandFullLabel: islandFullLabel ?? islandLabel,
         islandBiome: islandBiome,
         islandAccent: islandAccent,
         islandHostId: islandHostId,
@@ -607,6 +623,7 @@ class BattlefieldMapper {
         islandTransport: islandTransport,
         townId: townId,
         townLabel: townLabel,
+        townFullLabel: townFullLabel ?? townLabel,
         townPinned: townPinned,
         townHasNote: townHasNote,
         townHostId: townHostId,
@@ -654,6 +671,7 @@ class BattlefieldMapper {
         () => _IslandBucket(
           id: da.islandId,
           label: da.islandLabel,
+          fullLabel: da.islandFullLabel,
           biome: da.islandBiome,
           accent: da.islandAccent,
           hostId: da.islandHostId,
@@ -669,6 +687,7 @@ class BattlefieldMapper {
         () => _TownBucket(
           id: da.townId,
           label: da.townLabel,
+          fullLabel: da.townFullLabel,
           accent: da.islandAccent,
           pinned: da.townPinned,
           hasNote: da.townHasNote,
@@ -983,6 +1002,7 @@ class BattlefieldMapper {
             id: tb.id,
             islandId: isl.id,
             label: tb.label,
+            fullLabel: tb.fullLabel,
             x: hqX,
             y: hqY,
             radius: math.max(worldBay.width, worldBay.height) * 0.5,
@@ -1004,6 +1024,7 @@ class BattlefieldMapper {
         finalIslands.add(BattleIsland(
           id: isl.id,
           label: isl.label,
+          fullLabel: isl.fullLabel,
           hostId: isl.hostId,
           bounds: rect,
           biome: isl.biome,

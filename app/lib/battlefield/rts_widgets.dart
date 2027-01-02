@@ -541,7 +541,7 @@ class _RtsMinimapPainter extends CustomPainter {
         cacheKey != _lastCacheKey ||
         selectedEntityId != _lastCacheSelId ||
         size != _lastCacheSize ||
-        nowMs - _lastBuildMs >= 150;
+        nowMs - _lastBuildMs >= 350;
     if (needRebuild) {
       _lastCacheWorldHash = worldSig;
       _lastCacheKey = cacheKey;
@@ -2339,7 +2339,7 @@ Future<void> showRtsEntitySuperDetailSheet(
                     if (army != null && army.satellites.isNotEmpty) ...[
                       const SizedBox(height: 7),
                       Text(
-                        '绑定子任务（${army.satellites.length}）：${army.satellites.map((x) => x.label).join('、')}',
+                        '绑定子任务（${army.satellites.length}）：${army.satellites.map((x) => x.displayFullLabel).join('、')}',
                         style: const TextStyle(
                           color: Color(0xFF86EFAC),
                           fontSize: 11,
@@ -2363,7 +2363,7 @@ Future<void> showRtsEntitySuperDetailSheet(
                         runSpacing: 4,
                         children: [
                           for (final u in subUnits.take(16))
-                            _StatChip(u.typeLabel, u.label, color: u.accentColor),
+                            _StatChip(u.typeLabel, u.displayFullName, color: u.accentColor),
                         ],
                       ),
                     ],
@@ -2481,8 +2481,8 @@ Future<void> showRtsEntitySuperDetailSheet(
                     _MetaLine('坐标', '(${entity.x.round()}, ${entity.y.round()})  半径 ${entity.radius.round()}'),
                     _MetaLine('生命周期', entity.lifecycle.name),
                     _MetaLine('指令状态', '${entity.order.name}（默认 ${entity.defaultOrder.name}）'),
-                    if (homeEnt != null) _MetaLine('归属建筑', '${homeEnt.label} (${homeEnt.id})'),
-                    if (targetEnt != null) _MetaLine('锁定目标', '${targetEnt.label} (${targetEnt.id})'),
+                    if (homeEnt != null) _MetaLine('归属建筑', '${homeEnt.displayFullName} (${homeEnt.id})'),
+                    if (targetEnt != null) _MetaLine('锁定目标', '${targetEnt.displayFullName} (${targetEnt.id})'),
                     if (entity.resolvedFilePath != null)
                       _MetaLine('文件路径', entity.resolvedFilePath!),
                     if (entity.sourceId != null && entity.sourceId!.isNotEmpty)
