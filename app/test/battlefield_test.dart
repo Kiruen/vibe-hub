@@ -273,7 +273,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
 
     expect(find.text('像素战场'), findsOneWidget);
-    expect(find.text('大陆 · 项目'), findsOneWidget);
+    expect(find.text('大陆 · 集团军'), findsOneWidget);
     expect(find.text('AI 领地'), findsOneWidget);
 
     await tester.tap(find.text('AI 领地'));
@@ -292,5 +292,49 @@ void main() {
         find.text('渲染引擎：自研零依赖 Flutter 微引擎'), 220,
         scrollable: scrollable);
     expect(find.text('渲染引擎：自研零依赖 Flutter 微引擎'), findsOneWidget);
+  });
+
+  testWidgets('BattlefieldScreen focuses target sub-legion when opened from chat',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = CodexClient();
+    addTearDown(client.dispose);
+    client.hosts['h1'] = CodexHost(
+      id: 'h1',
+      name: 'Host-126',
+      online: true,
+      projects: const [
+        CodexProject(id: 'p1', name: 'Capable', path: '/repos/capable'),
+      ],
+      threads: {
+        't1': const CodexThread(
+          id: 't1',
+          hostId: 'h1',
+          title: '战场视图调试',
+          preview: '',
+          cwd: '/repos/capable',
+          projectId: 'p1',
+          pinned: false,
+          status: 'active',
+          updatedAt: 1735800000,
+          createdAt: 1735700000,
+          provider: 'codex',
+        ),
+      },
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: BattlefieldScreen(
+          client: client,
+          initialFocusThreadKey: 'h1::t1',
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.textContaining('下级军团 · 战场视图调试'), findsOneWidget);
+    expect(find.textContaining('Capable集团军'), findsOneWidget);
+    expect(find.text('全局视野'), findsOneWidget);
   });
 }

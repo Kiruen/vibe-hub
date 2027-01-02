@@ -1647,7 +1647,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
-                    tooltip: '像素战场',
+                    tooltip: '像素战场 · 全局',
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                     visualDensity: VisualDensity.compact,

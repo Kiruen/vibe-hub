@@ -34,12 +34,18 @@ class BattlefieldScreen extends StatefulWidget {
     this.favoriteKeys = const {},
     this.draftKeys = const {},
     this.noteKeys = const {},
+    this.initialFocusThreadKey,
   });
 
   final CodexClient client;
   final Set<String> favoriteKeys;
   final Set<String> draftKeys;
   final Set<String> noteKeys;
+
+  /// Optional `hostId::threadId` when opened from a conversation screen.
+  /// Centers camera on that sub-legion while keeping the whole battlefield
+  /// freely pannable and zoomable.
+  final String? initialFocusThreadKey;
 
   @override
   State<BattlefieldScreen> createState() => _BattlefieldScreenState();
@@ -61,6 +67,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   BattleFilter _filter = const BattleFilter();
   String? _selectedArmyKey;
   String? _selectedTownId;
+  bool _inspectorExpanded = true;
   int _worldVersion = 1;
 
   late final Ticker _ticker;
@@ -85,6 +92,12 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
     _world = _compileWorld(snapInstant: true);
     _simulation.syncWorld(_world, snapInstant: true);
+    if (widget.initialFocusThreadKey != null &&
+        _world.armyByKey(widget.initialFocusThreadKey) != null) {
+      _selectedArmyKey = widget.initialFocusThreadKey;
+      // Start with compact pill so user sees the sub-legion & surrounding camp clearly.
+      _inspectorExpanded = false;
+    }
 
     widget.client.addListener(_scheduleWorldRebuild);
     widget.client.addThreadEventListener(_onThreadEvent);
@@ -98,7 +111,8 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   Future<void> _initAsync() async {
     await _settingsCtrl.load();
     if (_disposed) return;
-    if (_settings.defaultLayout != _layoutMode) {
+    if (_settings.defaultLayout != _layoutMode &&
+        widget.initialFocusThreadKey == null) {
       _layoutMode = _settings.defaultLayout;
       _world = _compileWorld(snapInstant: true);
       _simulation.syncWorld(_world, snapInstant: true);
@@ -274,6 +288,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       setState(() {
         _selectedArmyKey = army.key;
         _selectedTownId = null;
+        _inspectorExpanded = true;
       });
       _bumpPaint();
       return;
@@ -306,6 +321,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   }
 
   void _openArmyChat(BattleArmy army) {
+    if (widget.initialFocusThreadKey == army.key) {
+      Navigator.of(context).pop();
+      return;
+    }
     final host = widget.client.hosts[army.hostId];
     final CodexThread? thread = host?.threads[army.threadId];
     if (thread == null) return;
@@ -512,7 +531,17 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
           _viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
           if (!_didInitialFit && _viewportSize.width > 0) {
             _didInitialFit = true;
-            _camera.fitWorld(_world.worldBounds, _viewportSize, instant: true);
+            final focusKey = widget.initialFocusThreadKey;
+            final focusArmy = _world.armyByKey(focusKey);
+            if (focusArmy != null) {
+              _camera.fitWorld(_world.worldBounds, _viewportSize, instant: true);
+              _camera.x = focusArmy.x;
+              _camera.y = focusArmy.y;
+              _camera.zoom = 1.42;
+              _camera.focusOn(focusArmy.x, focusArmy.y, targetZoom: 1.42);
+            } else {
+              _camera.fitWorld(_world.worldBounds, _viewportSize, instant: true);
+            }
           }
 
           return Stack(
@@ -611,7 +640,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
               ),
 
               // ---- Corner Interactive Minimap ----
-              if (s.showMinimap && selectedArmy == null)
+              if (s.showMinimap && (selectedArmy == null || !_inspectorExpanded))
                 Positioned(
                   right: 12,
                   bottom: 16,
@@ -629,6 +658,92 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                           _camera.focusOn(worldPt.dx, worldPt.dy);
                           _bumpPaint();
                         },
+                      ),
+                    ),
+                  ),
+                ),
+
+              // ---- Compact Sub-Legion Focus Pill (when opened from a chat) ----
+              if (selectedArmy != null && !_inspectorExpanded)
+                Positioned(
+                  left: 12,
+                  bottom: 16,
+                  right: s.showMinimap ? 150 : 12,
+                  child: SafeArea(
+                    top: false,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: const Color(0xDD1F1814),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: selectedArmy.unitClass.color
+                              .withValues(alpha: 0.75),
+                          width: 1.2,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: () {
+                                _audio.play(BattleSfxKind.tap, _settings);
+                                setState(() => _inspectorExpanded = true);
+                              },
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '下级军团 · ${selectedArmy.title}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Color(0xFFFEF3C7),
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  Text(
+                                    '隶属 ${selectedArmy.projectLabel}集团军 · 点此展开',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Color(0xFFD6C2AE),
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          GestureDetector(
+                            onTap: () {
+                              _audio.play(BattleSfxKind.tap, _settings);
+                              _camera.fitWorld(_world.worldBounds, _viewportSize,
+                                  instant: false);
+                              _bumpPaint();
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF6C94E),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Text(
+                                '全局视野',
+                                style: TextStyle(
+                                  color: Color(0xFF1D1714),
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -696,7 +811,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                 ),
 
               // ---- Selected Army Inspector Card ----
-              if (selectedArmy != null)
+              if (selectedArmy != null && _inspectorExpanded)
                 Positioned(
                   left: 0,
                   right: 0,
@@ -709,7 +824,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                           .where((l) => l.armyKey == selectedArmy.key)
                           .toList(),
                       onClose: () {
-                        setState(() => _selectedArmyKey = null);
+                        setState(() => _inspectorExpanded = false);
                         _bumpPaint();
                       },
                       onOpenChat: () => _openArmyChat(selectedArmy),
@@ -789,7 +904,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
-                    '⚔${stats.fighting}  军${stats.armies}  岛${stats.onlineIslands}/${stats.islands}',
+                    '⚔${stats.fighting}  集团军${stats.towns}  军团${stats.armies}',
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: s.einkFriendly

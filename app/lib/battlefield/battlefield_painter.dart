@@ -518,20 +518,24 @@ class BattlefieldPainter extends CustomPainter {
       );
     }
 
-    // 2. Town plaques (visible in all modes except ultra-far strategic if minimal)
+    // 2. Army Group (project) HQ plaques
     if (!(density == BattleLabelDensity.minimal && lod == BattleLodLevel.strategic)) {
       for (final town in world.towns) {
         final pos = Offset(town.x, town.y + 30);
         if (!visible.inflate(100).contains(pos)) continue;
+        final isGroup = world.layoutMode == BattleLayoutMode.project;
+        final groupName = isGroup ? '${town.label}集团军' : town.label;
         final label = town.activeCount > 0
-            ? '${town.label} · ⚔${town.activeCount}'
-            : '${town.label} (${town.armyCount})';
+            ? '$groupName · ⚔${town.activeCount}/${town.armyCount}'
+            : '$groupName (${town.armyCount}团)';
         _drawBannerTag(
           canvas,
           pos,
           label,
           bg: eink ? const Color(0xFFF9FAFB) : const Color(0xCC3B281E),
-          border: eink ? const Color(0xFF111827) : const Color(0xFF9C6639),
+          border: eink
+              ? const Color(0xFF111827)
+              : (town.pinned ? const Color(0xFFF6C94E) : const Color(0xFF9C6639)),
           fg: eink ? const Color(0xFF111827) : const Color(0xFFFEF3C7),
           fontSize: lod == BattleLodLevel.strategic ? 13 : 11,
         );

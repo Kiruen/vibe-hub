@@ -272,7 +272,7 @@ class BattlefieldArmyCard extends StatelessWidget {
             runSpacing: 4,
             children: [
               _MetaChip(label: '大陆 ${army.hostLabel}', color: army.hostColor),
-              _MetaChip(label: '城池 ${army.projectLabel}'),
+              _MetaChip(label: '集团军 ${army.projectLabel}'),
               if (army.aiCategory != null && army.aiCategory!.isNotEmpty)
                 _MetaChip(label: '领地 ${army.aiCategory!}'),
               for (final tag in army.tags.take(4))
@@ -346,7 +346,7 @@ class BattlefieldArmyCard extends StatelessWidget {
                 ),
                 onPressed: onFocusTown,
                 icon: const Icon(Icons.fort_rounded, size: 15),
-                label: const Text('城池', style: TextStyle(fontSize: 12)),
+                label: const Text('集团军', style: TextStyle(fontSize: 12)),
               ),
               const SizedBox(width: 6),
               IconButton.outlined(

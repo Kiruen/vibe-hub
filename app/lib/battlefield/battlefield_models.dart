@@ -3,7 +3,7 @@ import 'dart:ui';
 
 /// How conversations are organized into territorial formations on the map.
 enum BattleLayoutMode {
-  project('大陆 · 项目', '按主机分岛，项目筑城'),
+  project('大陆 · 集团军', '按主机分岛，项目建集团军，对话为下级军团'),
   aiCategory('AI 领地', '按 AI 分类树划分生态行省'),
   harness('军种阵营', '按 Harness 六大军团方阵'),
   status('战况态势', '按激战 / 置顶 / 待命 / 离线四线布阵');

@@ -13,6 +13,7 @@ import '../models/thread_resources.dart';
 import '../services/codex_client.dart';
 import '../services/eink_mode.dart';
 import '../jarvis/controls.dart';
+import '../battlefield/battlefield_screen.dart';
 import 'stats_screen.dart';
 import '../services/floating_ball_service.dart';
 import '../services/attachment_drafts.dart';
@@ -3484,6 +3485,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 8),
+          if (!_isDraft && _threadId.isNotEmpty)
+            IconButton(
+              tooltip: '军团战场',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.fort_rounded, color: Color(0xFFF6C94E), size: 20),
+              onPressed: () {
+                HapticFeedback.lightImpact();
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => BattlefieldScreen(
+                      client: c,
+                      initialFocusThreadKey: '$hostId::$_threadId',
+                    ),
+                  ),
+                );
+              },
+            ),
           if (!_isDraft && _threadId.isNotEmpty)
             IconButton(
               tooltip: '会话详情',
