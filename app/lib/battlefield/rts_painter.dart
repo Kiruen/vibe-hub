@@ -78,9 +78,54 @@ class RtsPainter extends CustomPainter {
   static final List<RtsEntity> _visibleScratch = [];
   static final List<RtsEntity> _groundScratch = [];
   static final List<RtsEntity> _airScratch = [];
+  static final List<RtsEntity> _dimGroundScratch = [];
+  static final List<RtsEntity> _hiGroundScratch = [];
+  static final List<RtsEntity> _dimAirScratch = [];
+  static final List<RtsEntity> _hiAirScratch = [];
   static final List<RtsEntity> _labelCandScratch = [];
   static final List<Rect> _placedScratch = [];
   static final Map<int, TextPainter> _floatTextCache = {};
+
+  static final RegExp _inlLocalPrefix = RegExp(r':(op|art|tgt|enemy|mon|unit|bldg|res):');
+
+  /// Resolve the owning conversation squad key for ANY selected unit/entity.
+  static String? squadKeyForEntity(RtsEntity? e) {
+    if (e == null) return null;
+    final refKey = e.armyRef?.key;
+    if (refKey != null && refKey.isNotEmpty) return refKey;
+    if (e.id.startsWith('army:')) {
+      final tail = e.id.substring(5);
+      return tail.isEmpty ? null : tail;
+    }
+    if (e.id.startsWith('inl:')) {
+      final body = e.id.substring(4);
+      final m = _inlLocalPrefix.firstMatch(body);
+      if (m != null && m.start > 0) return body.substring(0, m.start);
+      final sep = body.lastIndexOf(':');
+      if (sep > 0) return body.substring(0, sep);
+      return body.isEmpty ? null : body;
+    }
+    return null;
+  }
+
+  /// True when [e] belongs to the same conversation squad as [selected],
+  /// including its MCV, inline op units, local resources/enemies, owned
+  /// monuments, and any cross-conversation shared `gfile:` node touching it.
+  static bool isEntityInSelectedSquad(
+    RtsEntity e,
+    RtsEntity? selected, {
+    String? cachedSquadKey,
+  }) {
+    if (selected == null) return false;
+    if (e.id == selected.id) return true;
+    final key = cachedSquadKey ?? squadKeyForEntity(selected);
+    if (key == null || key.isEmpty) return false;
+    if (e.id == 'army:$key') return true;
+    if (e.id.startsWith('inl:$key:')) return true;
+    if (e.armyRef?.key == key) return true;
+    if (e.id.startsWith('gfile:') && e.detail.contains(key)) return true;
+    return false;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -159,6 +204,8 @@ class RtsPainter extends CustomPainter {
 
     // 3. Selected entity range ring & order waypoint line
     final selected = world.entityById(selectedEntityId);
+    final selectedSquadKey = squadKeyForEntity(selected);
+    final hasSquadSpotlight = selected != null && selectedSquadKey != null;
     if (selected != null && sim.isEntityVisible(selected)) {
       _drawSelectionUnderlay(canvas, selected);
     }
@@ -195,13 +242,27 @@ class RtsPainter extends CustomPainter {
       for (var i = 0; i < groundItems.length; i++) {
         final e = groundItems[i];
         final edgeA = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer);
-        final a = edgeA * dotAlpha;
+        final inSquad = hasSquadSpotlight &&
+            isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
+        final dimMul = hasSquadSpotlight && !inSquad ? 0.28 : 1.0;
+        final a = edgeA * dotAlpha * dimMul;
         if (a <= 0.02) continue;
+        if (inSquad) {
+          final haloCol = e.isEnemy
+              ? const Color(0xFFFDA4AF)
+              : (e.id.startsWith('gfile:') ? const Color(0xFF67E8F9) : const Color(0xFFFEF08A));
+          _fill.color = haloCol.withValues(alpha: 0.34 * edgeA * dotAlpha);
+          canvas.drawCircle(e.position, (e.isBuilding ? e.radius * 1.45 : 16.5), _fill);
+        }
         if (e.isBuilding) {
-          final baseCol = e.id == selectedEntityId ? const Color(0xFF4ADE80) : e.teamColor;
+          final baseCol = e.id == selectedEntityId
+              ? const Color(0xFF4ADE80)
+              : (inSquad ? Color.lerp(e.teamColor, Colors.white, 0.28)! : e.teamColor);
           _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
+          final rw = inSquad ? e.radius * 2.15 : e.radius * 1.9;
+          final rh = inSquad ? e.radius * 1.85 : e.radius * 1.6;
           canvas.drawRect(
-            Rect.fromCenter(center: e.position, width: e.radius * 1.9, height: e.radius * 1.6),
+            Rect.fromCenter(center: e.position, width: rw, height: rh),
             _fill,
           );
           if (e.id == selectedEntityId) {
@@ -211,27 +272,47 @@ class RtsPainter extends CustomPainter {
             canvas.restore();
           }
         } else if (e.isResource) {
-          _fill.color = a >= 0.98 ? e.teamColor : e.teamColor.withValues(alpha: e.teamColor.a * a);
+          final baseCol = inSquad ? Color.lerp(e.teamColor, Colors.white, 0.32)! : e.teamColor;
+          _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
+          final sz = inSquad ? 22.0 : 18.0;
           canvas.drawRect(
-            Rect.fromCenter(center: e.position, width: 18, height: 18),
+            Rect.fromCenter(center: e.position, width: sz, height: sz),
             _fill,
           );
         } else {
-          final baseCol = e.hasPendingPrompt
+          final rawCol = e.hasPendingPrompt
               ? const Color(0xFFFBBF24)
               : (e.isLiveActive ? const Color(0xFF4ADE80) : e.teamColor);
+          final baseCol = inSquad ? Color.lerp(rawCol, Colors.white, 0.30)! : rawCol;
           _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
-          canvas.drawCircle(e.position, e.id == selectedEntityId ? 15 : 10, _fill);
+          canvas.drawCircle(
+            e.position,
+            e.id == selectedEntityId ? 16 : (inSquad ? 13 : 10),
+            _fill,
+          );
         }
       }
       for (var i = 0; i < airItems.length; i++) {
         final e = airItems[i];
         final edgeA = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer);
-        final a = edgeA * dotAlpha;
+        final inSquad = hasSquadSpotlight &&
+            isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
+        final dimMul = hasSquadSpotlight && !inSquad ? 0.28 : 1.0;
+        final a = edgeA * dotAlpha * dimMul;
         if (a <= 0.02) continue;
-        final baseCol = e.isLiveActive ? const Color(0xFF22D3EE) : e.teamColor;
+        if (inSquad) {
+          final haloCol = e.isEnemy ? const Color(0xFFFDA4AF) : const Color(0xFFFEF08A);
+          _fill.color = haloCol.withValues(alpha: 0.34 * edgeA * dotAlpha);
+          canvas.drawCircle(e.position, 17.5, _fill);
+        }
+        final rawCol = e.isLiveActive ? const Color(0xFF22D3EE) : e.teamColor;
+        final baseCol = inSquad ? Color.lerp(rawCol, Colors.white, 0.30)! : rawCol;
         _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
-        canvas.drawCircle(e.position, e.id == selectedEntityId ? 15 : 11, _fill);
+        canvas.drawCircle(
+          e.position,
+          e.id == selectedEntityId ? 16 : (inSquad ? 13.5 : 11),
+          _fill,
+        );
       }
     }
 
@@ -243,12 +324,23 @@ class RtsPainter extends CustomPainter {
       for (var i = 0; i < visibleEntities.length; i++) {
         final e = visibleEntities[i];
         if (!sim.isEntityVisible(e)) continue;
+        final inSquad = hasSquadSpotlight &&
+            isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
         if (e.id == selectedEntityId ||
+            inSquad ||
             (e.isBuilding && e.buildingKind == RtsBuildingKind.hqYard && e.labelPriority >= 60)) {
           _labelCandScratch.add(e);
         }
       }
-      _drawLabels(canvas, size, _labelCandScratch, selected, cull.inner, cull.outer);
+      _drawLabels(
+        canvas,
+        size,
+        _labelCandScratch,
+        selected,
+        cull.inner,
+        cull.outer,
+        selectedSquadKey: selectedSquadKey,
+      );
       if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
         _fill.color = const Color(0xFF0A192F).withValues(alpha: 0.24);
         canvas.drawRect(visible, _fill);
@@ -265,8 +357,8 @@ class RtsPainter extends CustomPainter {
       drawStrategicDotLayer(1.0 - spriteAlpha);
     }
 
-    // 5b. Cross-conversation shared-file convergence links (skipped instantly when none exist!)
-    if (world.sharedFileCount > 0 && camera.zoom >= 0.35) {
+    void drawSharedFileLinks({required bool highlightedOnly}) {
+      if (world.sharedFileCount <= 0 || camera.zoom < 0.35) return;
       for (var i = 0; i < groundItems.length; i++) {
         final u = groundItems[i];
         if (!u.isUnit) continue;
@@ -276,20 +368,30 @@ class RtsPainter extends CustomPainter {
         if (target == null || target.stackCount < 2 || !sim.isEntityVisible(target)) {
           continue;
         }
+        final isHiLink = hasSquadSpotlight &&
+            (isEntityInSelectedSquad(u, selected, cachedSquadKey: selectedSquadKey) ||
+                isEntityInSelectedSquad(target, selected, cachedSquadKey: selectedSquadKey));
+        if (highlightedOnly != isHiLink) continue;
         final linkColor = target.isLiveActive && u.isLiveActive
             ? const Color(0xFFF59E0B)
             : (u.order == RtsOrderKind.harvest
                 ? const Color(0xFF34D399)
                 : const Color(0xFF38BDF8));
+        final alpha = isHiLink
+            ? 0.92
+            : (hasSquadSpotlight ? 0.16 : (u.isLiveActive ? 0.72 : 0.34));
         _drawDashedLine(
           canvas,
           u.position,
           target.position,
-          linkColor.withValues(alpha: u.isLiveActive ? 0.72 : 0.34),
-          u.isLiveActive ? 2.0 : 1.2,
+          linkColor.withValues(alpha: alpha),
+          isHiLink ? 2.4 : (u.isLiveActive ? 2.0 : 1.2),
         );
       }
     }
+
+    // 5b. Cross-conversation shared-file convergence links (skipped instantly when none exist!)
+    drawSharedFileLinks(highlightedOnly: false);
 
     void drawWithOptionalFade(RtsEntity e, VoidCallback drawFn) {
       final a = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer) * spriteAlpha;
@@ -307,7 +409,27 @@ class RtsPainter extends CustomPainter {
       canvas.restore();
     }
 
-    for (final e in groundItems) {
+    void drawSquadGlowHalo(RtsEntity e) {
+      final a = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer) * spriteAlpha;
+      if (a <= 0.04) return;
+      final isSel = e.id == selectedEntityId;
+      final haloCol = isSel
+          ? const Color(0xFFFEF08A)
+          : (e.isEnemy
+              ? const Color(0xFFFDA4AF)
+              : (e.id.startsWith('gfile:')
+                  ? const Color(0xFF67E8F9)
+                  : const Color(0xFF86EFAC)));
+      final r = e.radius * (e.isBuilding ? 1.32 : 1.48) + (isSel ? 8.0 : 5.0);
+      _fill.color = haloCol.withValues(alpha: (isSel ? 0.28 : 0.22) * a);
+      canvas.drawCircle(e.position, r, _fill);
+      _stroke
+        ..color = haloCol.withValues(alpha: (isSel ? 0.85 : 0.56) * a)
+        ..strokeWidth = isSel ? 2.2 : 1.4;
+      canvas.drawCircle(e.position, r, _stroke);
+    }
+
+    void drawGroundEntity(RtsEntity e) {
       final isBeat = replayBeatId != null && e.id == replayBeatId;
       if (isBeat) _drawReplayBeatRing(canvas, e);
       drawWithOptionalFade(e, () {
@@ -321,14 +443,70 @@ class RtsPainter extends CustomPainter {
       });
     }
 
-    // 6. Airborne units drawn above ground with offset drop shadows!
-    for (final e in airItems) {
+    void drawAirEntity(RtsEntity e) {
       if (replayBeatId != null && e.id == replayBeatId) {
         _drawReplayBeatRing(canvas, e);
       }
       drawWithOptionalFade(e, () {
         _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
       });
+    }
+
+    if (!hasSquadSpotlight) {
+      for (final e in groundItems) {
+        drawGroundEntity(e);
+      }
+      // 6. Airborne units drawn above ground with offset drop shadows!
+      for (final e in airItems) {
+        drawAirEntity(e);
+      }
+    } else {
+      // Single-scrim squad spotlight (0 extra saveLayers -> full 60fps on mobile!):
+      // Pass 1: draw non-squad entities -> apply one subtle dark scrim ->
+      // Pass 2: draw all same-squad entities + glow halos on top at full brightness!
+      _dimGroundScratch.clear();
+      _hiGroundScratch.clear();
+      _dimAirScratch.clear();
+      _hiAirScratch.clear();
+      for (var i = 0; i < groundItems.length; i++) {
+        final e = groundItems[i];
+        if (isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey)) {
+          _hiGroundScratch.add(e);
+        } else {
+          _dimGroundScratch.add(e);
+        }
+      }
+      for (var i = 0; i < airItems.length; i++) {
+        final e = airItems[i];
+        if (isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey)) {
+          _hiAirScratch.add(e);
+        } else {
+          _dimAirScratch.add(e);
+        }
+      }
+
+      for (final e in _dimGroundScratch) {
+        drawGroundEntity(e);
+      }
+      for (final e in _dimAirScratch) {
+        drawAirEntity(e);
+      }
+
+      // One filled rect dims all other squads by several shades with zero GPU saveLayer cost!
+      _fill.color = (settings.einkFriendly ? const Color(0xFFFFFFFF) : const Color(0xFF040A08))
+          .withValues(alpha: (settings.einkFriendly ? 0.52 : 0.44) * spriteAlpha);
+      canvas.drawRect(visible, _fill);
+
+      // Draw highlighted squad's shared-file links & luminous halos above the scrim!
+      drawSharedFileLinks(highlightedOnly: true);
+      for (final e in _hiGroundScratch) {
+        drawSquadGlowHalo(e);
+        drawGroundEntity(e);
+      }
+      for (final e in _hiAirScratch) {
+        drawSquadGlowHalo(e);
+        drawAirEntity(e);
+      }
     }
 
     // 7. Ballistic projectiles, arcs, tracers, lasers, recon scans
@@ -345,7 +523,15 @@ class RtsPainter extends CustomPainter {
     }
 
     // 10. Priority anti-overlap labels with smooth overscan & zoom fade
-    _drawLabels(canvas, size, visibleEntities, selected, cull.inner, cull.outer);
+    _drawLabels(
+      canvas,
+      size,
+      visibleEntities,
+      selected,
+      cull.inner,
+      cull.outer,
+      selectedSquadKey: selectedSquadKey,
+    );
 
     // 11. Subtle night/dusk tactical atmosphere tint
     if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
@@ -1551,11 +1737,13 @@ class RtsPainter extends CustomPainter {
     List<RtsEntity> visible,
     RtsEntity? selected,
     Rect innerRect,
-    Rect outerRect,
-  ) {
+    Rect outerRect, {
+    String? selectedSquadKey,
+  }) {
     if (settings.labelDensity == BattleLabelDensity.minimal && selected == null) {
       return;
     }
+    final hasSquadSpotlight = selected != null && selectedSquadKey != null;
     _labelCandScratch.clear();
     final densityAll = settings.labelDensity == BattleLabelDensity.all;
     final secondaryAlpha = RtsViewportStreamer.secondaryLabelAlpha(camera.zoom);
@@ -1563,7 +1751,10 @@ class RtsPainter extends CustomPainter {
     for (var i = 0; i < visible.length; i++) {
       final e = visible[i];
       if (e.isDying || !sim.isEntityVisible(e)) continue;
+      final inSquad = hasSquadSpotlight &&
+          isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
       if (e.id == selected?.id ||
+          inSquad ||
           (densityAll
               ? (e.isBuilding || e.isResource || e.active)
               : (e.showLabel || (showSecondary && e.isBuilding)))) {
@@ -1573,6 +1764,11 @@ class RtsPainter extends CustomPainter {
     _labelCandScratch.sort((a, b) {
       if (a.id == selected?.id) return -1;
       if (b.id == selected?.id) return 1;
+      if (hasSquadSpotlight) {
+        final aIn = isEntityInSelectedSquad(a, selected, cachedSquadKey: selectedSquadKey);
+        final bIn = isEntityInSelectedSquad(b, selected, cachedSquadKey: selectedSquadKey);
+        if (aIn != bIn) return aIn ? -1 : 1;
+      }
       return b.labelPriority.compareTo(a.labelPriority);
     });
 
@@ -1583,12 +1779,16 @@ class RtsPainter extends CustomPainter {
 
     for (var i = 0; i < _labelCandScratch.length; i++) {
       final e = _labelCandScratch[i];
-      if (_placedScratch.length >= maxLabels && e.id != selected?.id) break;
       final isSel = e.id == selected?.id;
+      final inSquad = hasSquadSpotlight &&
+          isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
+      if (_placedScratch.length >= maxLabels && !isSel && !inSquad) break;
+      final dimMul = hasSquadSpotlight && !inSquad ? 0.42 : 1.0;
       final baseLabelAlpha = isSel
           ? 1.0
           : (RtsViewportStreamer.computeEntityFadeAlpha(e, innerRect, outerRect) *
-              (e.showLabel || densityAll ? 1.0 : secondaryAlpha));
+              (inSquad || e.showLabel || densityAll ? 1.0 : secondaryAlpha) *
+              dimMul);
       if (baseLabelAlpha <= 0.04) continue;
       final phaseInfo = (camera.zoom >= 0.30 && e.id.startsWith('army:') && e.armyRef != null)
           ? world.phaseByArmyKey[e.armyRef!.key]
@@ -1603,11 +1803,12 @@ class RtsPainter extends CustomPainter {
       final displayText = showPhasePrefix
           ? '[${phaseInfo.phase.shortLabel}] $rawText'
           : '$rawText$monOwnerTag';
-      final alphaBucket = isSel ? 5 : (baseLabelAlpha * 5).ceil().clamp(1, 5);
+      final alphaBucket = (isSel || inSquad) ? 5 : (baseLabelAlpha * 5).ceil().clamp(1, 5);
       final qa = alphaBucket / 5.0;
       final key = Object.hash(
         displayText,
         isSel,
+        inSquad,
         e.isBuilding,
         e.isEnemy,
         showPhasePrefix ? phaseInfo.phase.index : -1,
@@ -1620,10 +1821,12 @@ class RtsPainter extends CustomPainter {
           style: TextStyle(
             color: (isSel
                     ? const Color(0xFFFEF08A)
-                    : (e.isEnemy ? const Color(0xFFFECDD3) : const Color(0xFFF1F5F9)))
+                    : (inSquad
+                        ? (e.isEnemy ? const Color(0xFFFFE4E6) : const Color(0xFFFEF9C3))
+                        : (e.isEnemy ? const Color(0xFFFECDD3) : const Color(0xFFF1F5F9))))
                 .withValues(alpha: qa),
             fontSize: e.isBuilding || isSel ? 11.5 : 10.5,
-            fontWeight: e.isBuilding || isSel ? FontWeight.w800 : FontWeight.w600,
+            fontWeight: e.isBuilding || isSel || inSquad ? FontWeight.w800 : FontWeight.w600,
           ),
         ),
       );
@@ -1649,17 +1852,25 @@ class RtsPainter extends CustomPainter {
 
       _fill.color = (isSel
               ? const Color(0xFF0F2F1F)
-              : (e.isEnemy ? const Color(0xFF3F0D18) : const Color(0xFF0F172A)))
-          .withValues(alpha: 0.80 * qa);
+              : (inSquad
+                  ? (e.isEnemy ? const Color(0xFF4C1120) : const Color(0xFF133626))
+                  : (e.isEnemy ? const Color(0xFF3F0D18) : const Color(0xFF0F172A))))
+          .withValues(alpha: (inSquad ? 0.90 : 0.80) * qa);
       final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(4));
       canvas.drawRRect(rrect, _fill);
-      if (isSel || e.isBuilding || e.isEnemy) {
+      if (isSel || inSquad || e.isBuilding || e.isEnemy) {
         _stroke
           ..color = (isSel
                   ? const Color(0xFF4ADE80)
-                  : (e.isEnemy ? const Color(0xFFF43F5E) : e.teamColor))
-              .withValues(alpha: 0.78 * qa)
-          ..strokeWidth = 1.0;
+                  : (inSquad
+                      ? (e.isEnemy
+                          ? const Color(0xFFFDA4AF)
+                          : (e.id.startsWith('gfile:')
+                              ? const Color(0xFF67E8F9)
+                              : const Color(0xFF86EFAC)))
+                      : (e.isEnemy ? const Color(0xFFF43F5E) : e.teamColor)))
+              .withValues(alpha: (inSquad ? 0.92 : 0.78) * qa)
+          ..strokeWidth = inSquad ? 1.3 : 1.0;
         canvas.drawRRect(rrect, _stroke);
       }
       tp.paint(canvas, Offset(rect.left + padX, rect.top + padY));

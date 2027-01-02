@@ -17,6 +17,7 @@ import 'package:vibe_hub/battlefield/rts_builder.dart';
 import 'package:vibe_hub/battlefield/rts_command_api.dart';
 import 'package:vibe_hub/battlefield/rts_enemy_extractor.dart';
 import 'package:vibe_hub/battlefield/rts_models.dart';
+import 'package:vibe_hub/battlefield/rts_painter.dart';
 import 'package:vibe_hub/battlefield/rts_persistence.dart';
 import 'package:vibe_hub/battlefield/rts_recorder.dart';
 import 'package:vibe_hub/battlefield/rts_simulation.dart';
@@ -3398,5 +3399,83 @@ void main() {
     cam.stopInertia();
     expect(cam.isFlinging, isFalse);
     expect(cam.velocity, Offset.zero);
+  });
+
+  test('RtsPainter highlights the entire owning squad when ANY unit/entity in that squad is selected', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final armyA = snap.armies[0];
+    final armyB = snap.armies[1];
+
+    RtsEntity makeEntity(
+      String id, {
+      RtsEntityCategory category = RtsEntityCategory.unit,
+      RtsFaction faction = RtsFaction.allied,
+      RtsUnitKind? unitKind = RtsUnitKind.infantry,
+      RtsBuildingKind? buildingKind,
+      BattleArmy? armyRef,
+      String detail = '',
+    }) {
+      return RtsEntity(
+        id: id,
+        canonicalKey: id,
+        category: category,
+        faction: faction,
+        unitKind: unitKind,
+        buildingKind: buildingKind,
+        label: id,
+        subtitle: '',
+        detail: detail,
+        x: 0,
+        y: 0,
+        radius: 14,
+        teamColor: const Color(0xFF4ADE80),
+        armyRef: armyRef,
+        stats: RtsStats(hp: 100, maxHp: 100),
+      );
+    }
+
+    final mcvA = makeEntity('army:${armyA.key}', unitKind: RtsUnitKind.mcv, armyRef: armyA);
+    final opA = makeEntity('inl:${armyA.key}:op:edit', unitKind: RtsUnitKind.tank, armyRef: armyA);
+    final opANoRef = makeEntity('inl:${armyA.key}:op:read', unitKind: RtsUnitKind.drone);
+    final enemyA = makeEntity('inl:${armyA.key}:enemy:bug-1', faction: RtsFaction.enemy, armyRef: armyA);
+    final monA = makeEntity('mon:${armyA.key}:apk', category: RtsEntityCategory.building, buildingKind: RtsBuildingKind.monument, armyRef: armyA);
+    final sharedAB = makeEntity(
+      'gfile:lib/main.dart',
+      category: RtsEntityCategory.resource,
+      detail: '跨对话全局共享文件节点：\n• ${armyA.title} (${armyA.key})',
+    );
+    final mcvB = makeEntity('army:${armyB.key}', unitKind: RtsUnitKind.mcv, armyRef: armyB);
+    final opB = makeEntity('inl:${armyB.key}:op:edit', unitKind: RtsUnitKind.tank, armyRef: armyB);
+    final hostHq = makeEntity('hq:host1', category: RtsEntityCategory.building, buildingKind: RtsBuildingKind.hqYard);
+
+    // Selecting the MCV highlights every element in squad A (and shared file), excludes squad B & host HQ
+    expect(RtsPainter.squadKeyForEntity(mcvA), armyA.key);
+    expect(RtsPainter.isEntityInSelectedSquad(mcvA, mcvA), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(opA, mcvA), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(opANoRef, mcvA), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(enemyA, mcvA), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(monA, mcvA), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(sharedAB, mcvA), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(mcvB, mcvA), isFalse);
+    expect(RtsPainter.isEntityInSelectedSquad(opB, mcvA), isFalse);
+    expect(RtsPainter.isEntityInSelectedSquad(hostHq, mcvA), isFalse);
+
+    // Selecting ANY unit (even an inline op unit WITHOUT armyRef, containing colons in army key)
+    // highlights the exact same squad A!
+    expect(RtsPainter.squadKeyForEntity(opANoRef), armyA.key);
+    expect(RtsPainter.isEntityInSelectedSquad(mcvA, opANoRef), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(opA, opANoRef), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(enemyA, opANoRef), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(monA, opANoRef), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(sharedAB, opANoRef), isTrue);
+    expect(RtsPainter.isEntityInSelectedSquad(mcvB, opANoRef), isFalse);
+
+    // Selecting a host HQ does NOT trigger squad spotlight
+    expect(RtsPainter.squadKeyForEntity(hostHq), isNull);
+    expect(RtsPainter.isEntityInSelectedSquad(mcvA, hostHq), isFalse);
   });
 }
