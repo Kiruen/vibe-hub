@@ -1248,12 +1248,17 @@ class RtsBuilder {
             turretAngle: math.atan2(560 - ey, 720 - ex),
             radius: eSpec.kind == RtsUnitKind.tank ? 17 : 13,
             teamColor: const Color(0xFFEF4444),
-            order: RtsOrderKind.attack,
-            defaultOrder: RtsOrderKind.attack,
+            order: liveState == RtsLiveState.fighting
+                ? RtsOrderKind.attack
+                : RtsOrderKind.patrol,
+            defaultOrder: liveState == RtsLiveState.fighting
+                ? RtsOrderKind.attack
+                : RtsOrderKind.patrol,
             patrolCenterX: tp.dx,
             patrolCenterY: tp.dy,
             patrolRadius: 92,
-            isLiveActive: true,
+            isLiveActive: liveState == RtsLiveState.fighting,
+            isCompleted: liveState != RtsLiveState.fighting,
             showLabel: true,
             labelPriority: 88,
             squadSize: eSpec.squad,

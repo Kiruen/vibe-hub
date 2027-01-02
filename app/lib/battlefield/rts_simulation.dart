@@ -112,8 +112,15 @@ class RtsSimulation {
   }
 
   /// Strictly determines whether [e] should actually move/fire/mine right now.
+  /// True for historical/conversation-scoped anomaly escorts (NOT global live raids).
+  static bool isEscortEnemy(RtsEntity e) =>
+      e.isEnemy &&
+      (e.id.contains('enemy:escort-') ||
+          e.canonicalKey.contains('enemy:escort:'));
+
   /// In LIVE mode, ended/idle conversations NEVER fake combat!
-  /// Hostile enemies and retreating units keep moving smoothly.
+  /// Dormant anomaly escorts of completed conversations also stand down.
+  /// Global live raid enemies and retreating units keep moving smoothly.
   bool isEntityActing(RtsEntity e, RtsWorld world) {
     if (e.isDying) return false;
     if (sessionMode == RtsSessionMode.replay) {
@@ -122,6 +129,7 @@ class RtsSimulation {
       final beatId = currentReplayEntityId(world);
       return beatId != null && e.id == beatId;
     }
+    if (isEscortEnemy(e)) return e.isLiveActive;
     if (e.isEnemy || e.isRetreating) return true;
     if (e.isPlayerOrdered) return true;
     // LIVE mode: strictly mirror real backend running state!
@@ -998,6 +1006,7 @@ class RtsSimulation {
       final acting = isEntityActing(u, world);
       if (!acting) {
         // Ceasefire / Standby: settle calmly, zero fake firing, zero fake wandering!
+        if (isEscortEnemy(u)) u.targetEntityId = null;
         u.vx *= 0.8;
         u.vy *= 0.8;
         u.animPhase += dt * (u.isAir ? 1.8 : 0.4);
@@ -1266,21 +1275,68 @@ class RtsSimulation {
         return;
 
       case RtsOrderKind.attack:
+        final escort = isEscortEnemy(u);
+        if (escort && !u.isLiveActive) {
+          u.targetEntityId = null;
+          u.vx = 0;
+          u.vy = 0;
+          return;
+        }
         var target = world.entityById(u.targetEntityId);
+        // Never allow anomaly escorts to keep shooting completed/ceasefire allied units!
+        if (escort &&
+            target != null &&
+            (target.isCompleted || !target.isLiveActive)) {
+          u.targetEntityId = null;
+          target = null;
+        }
         // Auto-acquire hostile enemy or allied target when current target is missing/dying/destroyed
         if (target == null || target.stats.hp <= 0 || target.isDying) {
           if (u.isEnemy) {
-            target = world.nearestMatching(
-              u.x,
-              u.y,
-              (e) =>
-                  !e.isEnemy &&
-                  !e.isResource &&
-                  !e.isDying &&
-                  e.stats.hp > 0 &&
-                  isEntityVisible(e),
-              maxDist: 1400,
-            );
+            if (escort) {
+              // Conversation anomaly escorts ONLY engage active allied units of their own active army.
+              target = world.nearestMatching(
+                u.x,
+                u.y,
+                (e) =>
+                    !e.isEnemy &&
+                    !e.isResource &&
+                    !e.isDying &&
+                    !e.isCompleted &&
+                    e.isLiveActive &&
+                    e.stats.hp > 0 &&
+                    (u.armyRef == null || e.armyRef?.key == u.armyRef?.key) &&
+                    isEntityVisible(e),
+                maxDist: 900,
+              );
+            } else {
+              // Global live raid enemies prefer active units and NEVER shoot completed ceasefire armies.
+              target = world.nearestMatching(
+                    u.x,
+                    u.y,
+                    (e) =>
+                        !e.isEnemy &&
+                        !e.isResource &&
+                        !e.isDying &&
+                        !e.isCompleted &&
+                        e.isLiveActive &&
+                        e.stats.hp > 0 &&
+                        isEntityVisible(e),
+                    maxDist: 1400,
+                  ) ??
+                  world.nearestMatching(
+                    u.x,
+                    u.y,
+                    (e) =>
+                        !e.isEnemy &&
+                        e.isBuilding &&
+                        !e.isDying &&
+                        !e.isCompleted &&
+                        e.stats.hp > 0 &&
+                        isEntityVisible(e),
+                    maxDist: 1400,
+                  );
+            }
           } else {
             target = world.nearestMatching(
               u.x,

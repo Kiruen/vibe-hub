@@ -237,6 +237,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       if (anchor != null) {
         anchor.isLiveActive = isLive;
         anchor.hasPendingPrompt = army.hasPendingPrompt;
+        anchor.isCompleted = !isLive && !army.hasPendingPrompt;
       }
       final prevItems = _deployedItemCounts[army.key] ?? 0;
       if (snap != null &&
@@ -257,8 +258,12 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       } else if (snap != null && !isLive && !army.hasPendingPrompt) {
         final prefix = 'inl:${army.key}:';
         for (final u in _world.units) {
-          if (u.id.startsWith(prefix) && !u.isEnemy) {
+          if (u.id.startsWith(prefix)) {
             u.isLiveActive = false;
+            u.isCompleted = true;
+            if (RtsSimulation.isEscortEnemy(u)) {
+              u.targetEntityId = null;
+            }
           }
         }
       }
@@ -821,11 +826,28 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     final selected = _world.entityById(_selectedEntityId);
 
     if (_commandMode && selected != null && selected.isUnit) {
+      if (hit != null && hit.id == selected.id) {
+        // Tapping the commanded unit itself exits continuous maneuver mode.
+        _audio.play(BattleSfxKind.tap, _settings);
+        setState(() => _commandMode = false);
+        _bumpPaint();
+        return;
+      }
       if (hit != null && hit.id != selected.id) {
         _sim.issueTargetOrder(selected, hit);
+        _sim.spawnEffectRing(
+          hit.x,
+          hit.y,
+          hit.isEnemy || hit.resourceKind == RtsResourceKind.hostileTarget
+              ? const Color(0xFFF87171)
+              : (hit.isResource
+                  ? const Color(0xFFFBBF24)
+                  : const Color(0xFF38BDF8)),
+          _settings,
+        );
         _api.recordEvent(
           verb: 'target_order',
-          summary: '「${selected.label}」锁定「${hit.label}」',
+          summary: '「${selected.label}」锁定「${hit.label}」（持续机动）',
           entityId: selected.id,
           source: 'ui',
         );
@@ -833,13 +855,13 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
         _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds);
         _api.recordEvent(
           verb: 'move_unit',
-          summary: '调度「${selected.label}」至 (${worldPt.dx.round()}, ${worldPt.dy.round()})',
+          summary: '调度「${selected.label}」至 (${worldPt.dx.round()}, ${worldPt.dy.round()})（持续机动）',
           entityId: selected.id,
           source: 'ui',
         );
       }
       _audio.play(BattleSfxKind.orderMove, _settings);
-      setState(() => _commandMode = false);
+      // Stay in continuous command mode until explicitly exited!
       _bumpPaint();
       return;
     }
@@ -863,23 +885,282 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   }
 
   void _handleLongPress(LongPressStartDetails d) {
-    final selected = _world.entityById(_selectedEntityId);
-    if (selected == null || !selected.isUnit) return;
     final worldPt = _cam.screenToWorld(d.localPosition, _viewportSize);
     final hit = _world.hitTest(
       worldPt.dx,
       worldPt.dy,
-      extraPadding: 14,
+      extraPadding: 18,
       visibleFilter: _sim.isEntityVisible,
     );
-    HapticFeedback.mediumImpact();
-    if (hit != null && hit.id != selected.id) {
-      _sim.issueTargetOrder(selected, hit);
-    } else {
-      _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds);
+    final selected = _world.entityById(_selectedEntityId);
+
+    // 1. Long-press any allied unit -> immediately select & enter CONTINUOUS maneuver command mode!
+    if (hit != null && hit.isUnit && !hit.isEnemy && !hit.isDying) {
+      HapticFeedback.mediumImpact();
+      _audio.play(BattleSfxKind.selectUnit, _settings);
+      setState(() {
+        _arrangeMode = false;
+        _selectedEntityId = hit.id;
+        _commandMode = true;
+      });
+      _sim.spawnEffectRing(
+        hit.x,
+        hit.y,
+        const Color(0xFF4ADE80),
+        _settings,
+        text: '持续机动 · 点地移动/点目标行动',
+      );
+      _api.recordEvent(
+        verb: 'command_mode_enter',
+        summary: '长按锁定「${hit.label}」进入持续机动指令模式',
+        entityId: hit.id,
+        source: 'ui',
+      );
+      _bumpPaint();
+      return;
     }
-    _audio.play(BattleSfxKind.orderMove, _settings);
-    _bumpPaint();
+
+    // 2. If already in continuous command mode, long-press dispatches target/move while staying active.
+    if (_commandMode && selected != null && selected.isUnit) {
+      HapticFeedback.mediumImpact();
+      if (hit != null && hit.id != selected.id) {
+        _sim.issueTargetOrder(selected, hit);
+        _api.recordEvent(
+          verb: 'target_order',
+          summary: '「${selected.label}」锁定「${hit.label}」（持续机动）',
+          entityId: selected.id,
+          source: 'ui',
+        );
+      } else {
+        _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds);
+        _api.recordEvent(
+          verb: 'move_unit',
+          summary: '调度「${selected.label}」至 (${worldPt.dx.round()}, ${worldPt.dy.round()})（持续机动）',
+          entityId: selected.id,
+          source: 'ui',
+        );
+      }
+      _audio.play(BattleSfxKind.orderMove, _settings);
+      _bumpPaint();
+      return;
+    }
+
+    // 3. Long-press any other element (building, resource, shared nexus, enemy) -> quick tactical menu!
+    if (hit != null && !hit.isDying) {
+      HapticFeedback.mediumImpact();
+      _audio.play(BattleSfxKind.selectUnit, _settings);
+      setState(() {
+        _selectedEntityId = hit.id;
+        _commandMode = false;
+      });
+      final ringColor = hit.isEnemy || hit.resourceKind == RtsResourceKind.hostileTarget
+          ? const Color(0xFFF43F5E)
+          : (hit.isResource
+              ? const Color(0xFFFBBF24)
+              : const Color(0xFF38BDF8));
+      _sim.spawnEffectRing(hit.x, hit.y, ringColor, _settings);
+      _bumpPaint();
+      _showLongPressEntityMenu(hit);
+    }
+  }
+
+  void _showLongPressEntityMenu(RtsEntity hit) {
+    final isHostile = hit.isEnemy || hit.resourceKind == RtsResourceKind.hostileTarget;
+    final focusArmy = hit.armyRef ?? _world.focusArmy;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF0E1713),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) {
+        Widget actionTile({
+          required IconData icon,
+          required Color color,
+          required String title,
+          required String subtitle,
+          required VoidCallback onTap,
+        }) =>
+            ListTile(
+              dense: true,
+              leading: Icon(icon, color: color, size: 20),
+              title: Text(
+                title,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              subtitle: Text(
+                subtitle,
+                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+              ),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                onTap();
+              },
+            );
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  child: Text(
+                    '长按战术菜单 · ${hit.label}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFFFDE047),
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                const Divider(color: Color(0xFF22332B), height: 10),
+                if (isHostile)
+                  actionTile(
+                    icon: Icons.gps_fixed_rounded,
+                    color: const Color(0xFFF87171),
+                    title: '派附近武装集火攻击',
+                    subtitle: '调度最近的我方作战单位锁定该目标',
+                    onTap: () {
+                      final defender = _world.nearestMatching(
+                        hit.x,
+                        hit.y,
+                        (e) =>
+                            e.isUnit &&
+                            !e.isEnemy &&
+                            !e.isDying &&
+                            e.stats.attack > 0,
+                        maxDist: 2000,
+                      );
+                      if (defender != null) {
+                        _sim.issueTargetOrder(defender, hit);
+                        _audio.play(BattleSfxKind.orderMove, _settings);
+                        setState(() {
+                          _selectedEntityId = defender.id;
+                          _commandMode = true;
+                        });
+                        _api.recordEvent(
+                          verb: 'attack_target',
+                          summary: '长按集火：「${defender.label}」->「${hit.label}」',
+                          entityId: defender.id,
+                          source: 'ui',
+                        );
+                        _bumpPaint();
+                      }
+                    },
+                  ),
+                if (hit.isResource && !isHostile)
+                  actionTile(
+                    icon: Icons.precision_manufacturing_rounded,
+                    color: const Color(0xFFFBBF24),
+                    title: '派最近采矿车前来采集',
+                    subtitle: '自动调度采矿车或工程车前往',
+                    onTap: () {
+                      final worker = _world.nearestMatching(
+                        hit.x,
+                        hit.y,
+                        (e) =>
+                            e.isUnit &&
+                            !e.isEnemy &&
+                            !e.isDying &&
+                            (e.unitKind == RtsUnitKind.harvester ||
+                                e.unitKind == RtsUnitKind.engineer),
+                        maxDist: 2200,
+                      );
+                      if (worker != null) {
+                        _sim.issueTargetOrder(worker, hit);
+                        _audio.play(BattleSfxKind.orderMove, _settings);
+                        setState(() => _selectedEntityId = worker.id);
+                        _bumpPaint();
+                      }
+                    },
+                  ),
+                if (hit.isBuilding && !hit.isEnemy && hit.stats.hp < hit.stats.maxHp)
+                  actionTile(
+                    icon: Icons.build_rounded,
+                    color: const Color(0xFF4ADE80),
+                    title: '抢修该建筑',
+                    subtitle: '当前 HP ${hit.stats.hp.round()}/${hit.stats.maxHp.round()}',
+                    onTap: () {
+                      _api.execute({
+                        'cmd': 'repair_structure',
+                        'entityId': hit.id,
+                      }, source: 'ui');
+                      _bumpPaint();
+                    },
+                  ),
+                if (hit.isBuilding && !hit.isEnemy)
+                  actionTile(
+                    icon: Icons.auto_fix_high_rounded,
+                    color: const Color(0xFFFB923C),
+                    title: '演练开火 / 火力测试',
+                    subtitle: '触发该建筑/防御炮台演练齐射',
+                    onTap: () {
+                      _sim.triggerDemoSalvo(hit, _world, _settings);
+                      _audio.play(BattleSfxKind.sword, _settings);
+                      _bumpPaint();
+                    },
+                  ),
+                if (hit.armyRef != null)
+                  actionTile(
+                    icon: Icons.zoom_in_map_rounded,
+                    color: const Color(0xFF34D399),
+                    title: '展开并聚焦该对话局部战场',
+                    subtitle: hit.armyRef!.title,
+                    onTap: () => _focusAndDeployArmy(hit.armyRef!),
+                  ),
+                actionTile(
+                  icon: Icons.open_with_rounded,
+                  color: const Color(0xFF38BDF8),
+                  title: _arrangeMode ? '退出自由布阵拖拽' : '进入自由布阵拖拽该元素',
+                  subtitle: '拖动后自动持久保存位置',
+                  onTap: () {
+                    setState(() {
+                      _arrangeMode = !_arrangeMode;
+                      if (_arrangeMode) _commandMode = false;
+                    });
+                    _bumpPaint();
+                  },
+                ),
+                actionTile(
+                  icon: Icons.info_outline_rounded,
+                  color: const Color(0xFFCBD5E1),
+                  title: '查看超级详情与因果依据',
+                  subtitle: '完整数值、来源与所属小队明细',
+                  onTap: () => showRtsEntitySuperDetailSheet(
+                    context,
+                    entity: hit,
+                    world: _world,
+                    onDemoSalvo: () {
+                      _sim.triggerDemoSalvo(hit, _world, _settings);
+                      _audio.play(BattleSfxKind.sword, _settings);
+                      _bumpPaint();
+                    },
+                    onEnterSkirmish: hit.armyRef != null
+                        ? () => _focusAndDeployArmy(hit.armyRef!)
+                        : null,
+                    onOpenDetails: focusArmy != null
+                        ? () => _openDetailsFor(focusArmy)
+                        : null,
+                    onOpenChat: focusArmy != null
+                        ? () => _openArmyChat(focusArmy)
+                        : null,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   void _handleDoubleTap() {
@@ -1366,6 +1647,86 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       _bumpPaint();
                     },
                     onExitReplay: () => _selectSessionMode(RtsSessionMode.live),
+                  ),
+                ),
+
+              // 3.8 Active Continuous Maneuver Command Banner
+              if (_commandMode && selected != null && selected.isUnit)
+                Positioned(
+                  left: 12,
+                  right: 12,
+                  bottom: 184 + bottomInset,
+                  child: Center(
+                    child: Material(
+                      color: const Color(0xFF0A241A).withValues(alpha: 0.94),
+                      borderRadius: BorderRadius.circular(20),
+                      child: Container(
+                        padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: const Color(0xFF4ADE80),
+                            width: 1.2,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: const Color(0xFF4ADE80).withValues(alpha: 0.25),
+                              blurRadius: 10,
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.near_me_rounded,
+                              size: 14,
+                              color: Color(0xFF4ADE80),
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                '持续机动中 · ${selected.label} · 点地移动 / 点目标行动',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFFDCFCE7),
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            InkWell(
+                              onTap: () {
+                                setState(() => _commandMode = false);
+                                _audio.play(BattleSfxKind.tap, _settings);
+                                _bumpPaint();
+                              },
+                              borderRadius: BorderRadius.circular(14),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF14532D),
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: const Text(
+                                  '退出',
+                                  style: TextStyle(
+                                    color: Color(0xFF86EFAC),
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w900,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
 

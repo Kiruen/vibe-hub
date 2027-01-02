@@ -2315,4 +2315,121 @@ void main() {
 
     store.dispose();
   });
+
+  test('Dormant anomaly escorts stand down & NEVER attack completed ceasefire armies', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final armyA = snap.armies[0];
+    final armyB = snap.armies[1];
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+
+    // Completed ceasefire army placed RIGHT NEXT to an enemy escort!
+    final doneAnchor = RtsEntity(
+      id: 'army:${armyA.key}',
+      canonicalKey: 'legion:${armyA.key}',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.allied,
+      unitKind: RtsUnitKind.mcv,
+      label: '[完工] ${armyA.title}',
+      subtitle: '已停火 · 完工',
+      detail: '',
+      x: 400,
+      y: 400,
+      radius: 20,
+      teamColor: const Color(0xFF94A3B8),
+      armyRef: armyA,
+      isLiveActive: false,
+      isCompleted: true,
+      stats: RtsStats(hp: 624, maxHp: 624),
+    );
+    final dormantEscort = RtsEntity(
+      id: 'inl:${armyA.key}:enemy:escort-0',
+      canonicalKey: 'inl:${armyA.key}:enemy:escort:${armyA.key}:0',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.enemy,
+      unitKind: RtsUnitKind.infantry,
+      label: '异常突击班',
+      subtitle: '因果：历史报错',
+      detail: '',
+      x: 425,
+      y: 400,
+      radius: 13,
+      teamColor: const Color(0xFFEF4444),
+      armyRef: armyA,
+      order: RtsOrderKind.attack,
+      targetEntityId: doneAnchor.id,
+      isLiveActive: false,
+      isCompleted: true,
+      stats: RtsStats(hp: 150, maxHp: 150, attack: 25, range: 160),
+    );
+    final activeNeighborEscort = RtsEntity(
+      id: 'inl:${armyB.key}:enemy:escort-0',
+      canonicalKey: 'inl:${armyB.key}:enemy:escort:${armyB.key}:0',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.enemy,
+      unitKind: RtsUnitKind.tank,
+      label: '异常磁暴坦克',
+      subtitle: '因果：实时报错',
+      detail: '',
+      x: 430,
+      y: 410,
+      radius: 17,
+      teamColor: const Color(0xFFEF4444),
+      armyRef: armyB,
+      order: RtsOrderKind.attack,
+      isLiveActive: true,
+      isCompleted: false,
+      stats: RtsStats(hp: 260, maxHp: 260, attack: 26, range: 180),
+    );
+    world.addEntity(doneAnchor);
+    world.addEntity(dormantEscort);
+    world.addEntity(activeNeighborEscort);
+
+    expect(RtsSimulation.isEscortEnemy(dormantEscort), isTrue);
+    expect(sim.isEntityActing(dormantEscort, world), isFalse);
+
+    // Step combat for 1.5s — completed base MUST take ZERO damage from either escort!
+    for (var i = 0; i < 30; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+    expect(doneAnchor.stats.hp, 624);
+    expect(dormantEscort.targetEntityId, isNull);
+    expect(activeNeighborEscort.targetEntityId, isNot(doneAnchor.id));
+  });
+
+  test('buildSkirmish spawns zero anomaly escorts when conversation is completed', () {
+    final doneArmy = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    ).armies.firstWhere((a) => a.stance != ArmyStance.fighting);
+    final snap = ThreadSnapshotData(
+      threadId: doneArmy.threadId,
+      hostId: doneArmy.hostId,
+      title: doneArmy.title,
+      cwd: '/repos/pay',
+      projectId: 'p1',
+      status: 'completed',
+      more: false,
+      before: null,
+      items: [
+        ChatItem(
+          id: 'err-1',
+          kind: 'tool',
+          title: 'command_execution',
+          text: '',
+          detail: 'flutter analyze failed earlier',
+          status: 'failed',
+        ),
+      ],
+    );
+    final skirmish = RtsBuilder.buildSkirmish(army: doneArmy, snapshot: snap);
+    final escorts = skirmish.units.where((u) => u.id.startsWith('enemy:escort-')).toList();
+    expect(escorts, isEmpty);
+  });
 }

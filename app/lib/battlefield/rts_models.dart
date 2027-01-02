@@ -324,7 +324,7 @@ class RtsEntity {
 
   /// Strictly true ONLY when the underlying thread/item is actually running!
   bool isLiveActive;
-  final bool isCompleted;
+  bool isCompleted;
   bool isFailed;
 
   /// How many repeated operations/hits folded into this single unique entity.

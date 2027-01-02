@@ -908,7 +908,7 @@ class RtsEntityInspector extends StatelessWidget {
               children: [
                 if (entity.isUnit) ...[
                   _ActionBtn(
-                    label: commandMode ? '点击地面机动…' : '机动指令',
+                    label: commandMode ? '持续机动中(点退出)' : '持续机动指令',
                     icon: Icons.near_me_rounded,
                     color: commandMode
                         ? const Color(0xFF4ADE80)
@@ -1239,7 +1239,7 @@ class RtsModeStrip extends StatelessWidget {
                   const SizedBox(width: 6),
                 ],
                 _ModeChip(
-                  label: commandMode ? '点击地面发令中' : '机动指令模式',
+                  label: commandMode ? '持续机动发令中' : '持续机动模式',
                   selected: commandMode,
                   accent: const Color(0xFF38BDF8),
                   onTap: onToggleCommandHint,
@@ -1314,7 +1314,7 @@ class RtsModeStrip extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 _ModeChip(
-                  label: commandMode ? '点击地面发令中' : '机动指令模式',
+                  label: commandMode ? '持续机动发令中' : '持续机动模式',
                   selected: commandMode,
                   accent: const Color(0xFF4ADE80),
                   onTap: onToggleCommandHint,
