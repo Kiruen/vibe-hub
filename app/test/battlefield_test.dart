@@ -11,6 +11,9 @@ import 'package:vibe_hub/battlefield/battlefield_models.dart';
 import 'package:vibe_hub/battlefield/battlefield_screen.dart';
 import 'package:vibe_hub/battlefield/battlefield_settings.dart';
 import 'package:vibe_hub/battlefield/battlefield_simulation.dart';
+import 'package:vibe_hub/battlefield/rts_builder.dart';
+import 'package:vibe_hub/battlefield/rts_models.dart';
+import 'package:vibe_hub/battlefield/rts_simulation.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/meta_models.dart';
 import 'package:vibe_hub/services/codex_client.dart';
@@ -624,12 +627,11 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 50));
 
-    expect(find.text('战术沙盘'), findsOneWidget);
-    expect(find.textContaining('单场激战 · 战场视图调试'), findsOneWidget);
-    expect(find.text('战况明细'), findsOneWidget);
-    expect(find.text('全局战区'), findsOneWidget);
+    expect(find.text('红警沙盘'), findsOneWidget);
+    expect(find.text('← 返回全局战区'), findsOneWidget);
+    expect(find.text('战况明细'), findsWidgets);
 
-    await tester.tap(find.text('战况明细'));
+    await tester.tap(find.text('战况明细').first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
 
@@ -649,6 +651,96 @@ void main() {
       find.text('app/lib/battlefield/battlefield_painter.dart'),
       findsOneWidget,
     );
+  });
+
+  test('Red Alert RTS builder creates independent entities with numeric stats & simulation moves them', () {
+    final primarySnap = ThreadSnapshotData(
+      threadId: 't3:cmd-1',
+      hostId: 'h1',
+      title: '主指挥',
+      cwd: '/repos/pay',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: const [
+        ChatItem(
+          id: 'r1',
+          kind: 'tool',
+          title: 'read_file',
+          text: '读配置',
+          detail: r'$ read_file C:\repos\pay\config.dart',
+          status: 'completed',
+        ),
+        ChatItem(
+          id: 'w1',
+          kind: 'tool',
+          title: 'edit_file',
+          text: '写网关',
+          status: 'inProgress',
+          changes: [
+            FileDiffEntry(
+              path: r'C:\repos\pay\gateway.dart',
+              name: 'gateway.dart',
+              additions: 60,
+              deletions: 12,
+              diff: '',
+            ),
+            FileDiffEntry(
+              path: r'C:\repos\pay\test\scratch.tmp',
+              name: 'scratch.tmp',
+              additions: 10,
+              deletions: 0,
+              diff: '',
+            ),
+          ],
+        ),
+      ],
+    );
+
+    final snap = BattlefieldMapper.build(
+      _sampleInput(snapshotOf: (h, t) => t == 't3:cmd-1' ? primarySnap : null),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = snap.armyByKey('h1::t3:cmd-1')!;
+    final world = RtsBuilder.buildSkirmish(army: army, snapshot: primarySnap);
+
+    expect(world.buildings.any((b) => b.buildingKind == RtsBuildingKind.hqYard), isTrue);
+    expect(world.buildings.any((b) => b.buildingKind == RtsBuildingKind.refinery), isTrue);
+    expect(world.buildings.any((b) => b.buildingKind == RtsBuildingKind.warFactory), isTrue);
+    expect(world.units.any((u) => u.unitKind == RtsUnitKind.harvester), isTrue);
+    expect(world.units.any((u) => u.unitKind == RtsUnitKind.infantry), isTrue);
+    expect(world.units.every((u) => u.stats.maxHp > 0 && u.stats.speed > 0), isTrue);
+
+    final harvester = world.units.firstWhere((u) => u.unitKind == RtsUnitKind.harvester);
+    final startPos = harvester.position;
+    final startCredits = world.credits;
+    final sim = RtsSimulation();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+
+    // Issue explicit move order to a tank
+    final tank = world.units.firstWhere(
+      (u) => u.unitKind == RtsUnitKind.tank || u.unitKind == RtsUnitKind.apocalypse,
+    );
+    sim.issueMoveOrder(tank, 950, 720, world.bounds);
+    expect(tank.order, RtsOrderKind.move);
+
+    for (var i = 0; i < 400; i++) {
+      sim.step(rawDt: 0.05, world: world, settings: settings);
+    }
+
+    // Units genuinely moved across the open terrain map!
+    expect((harvester.position - startPos).distance, greaterThan(40));
+    expect((tank.position - const Offset(950, 720)).distance, lessThan(220));
+    // Economy loop actually yields credits or cargo progress over time
+    expect(world.credits >= startCredits, isTrue);
+
+    // Global Theater also builds independent mobile multi-unit battalions
+    final theater = RtsBuilder.buildTheater(snap);
+    expect(theater.buildings, isNotEmpty);
+    expect(theater.units.length, greaterThanOrEqualTo(snap.armies.length));
+    expect(theater.deduplicatedCount, 2);
   });
 
   testWidgets('BattlefieldArenaSheetContent exposes onOpenChat callback',

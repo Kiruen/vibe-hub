@@ -364,7 +364,7 @@ enum BattleEventKind {
   error, // red damage warning
 }
 
-/// Synthesized retro 8/16-bit modern-tactical SFX triggers.
+/// Synthesized retro 8/16-bit modern-tactical & Red Alert RTS SFX triggers.
 enum BattleSfxKind {
   tap,
   confirm,
@@ -377,6 +377,11 @@ enum BattleSfxKind {
   alert,
   victory,
   error,
+  selectUnit,
+  orderMove,
+  oreDump,
+  radarPing,
+  buildComplete,
 }
 
 /// Static modern-warfare decorative prop baked into the terrain cache.

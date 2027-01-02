@@ -1,0 +1,953 @@
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import 'battlefield_camera.dart';
+import 'battlefield_models.dart';
+import 'battlefield_settings.dart';
+import 'rts_models.dart';
+import 'rts_simulation.dart';
+import 'rts_terrain.dart';
+
+/// Ultra-fast procedural **Red Alert 2 2D RTS Painter**.
+///
+/// Renders:
+/// 1. Pre-baked open terrain bitmap (`RtsTerrainCache`) in ONE GPU draw call.
+/// 2. Persistent scorched craters & fading tank tread tracks.
+/// 3. Selection corner brackets, weapon range ring, and live order waypoint line.
+/// 4. Y-sorted Red Alert buildings (with rotating radar dishes & turrets!),
+///    mineral/gem/intel/construction-site objectives, and moving multi-unit
+///    RTS vehicles/aircraft/infantry squads ("一堆小人").
+/// 5. Crisp unit HP bars, Harvester cargo bars, Construction progress bars,
+///    and veterancy chevrons.
+/// 6. Parabolic artillery shells with ground shadows, rockets, welding beams,
+///    blue recon scan pulses, explosions, smoke, and floating combat numbers.
+/// 7. Priority anti-overlap labels (only HQ / selected / key objectives).
+class RtsPainter extends CustomPainter {
+  RtsPainter({
+    required this.world,
+    required this.sim,
+    required this.camera,
+    required this.terrain,
+    required this.settings,
+    required this.selectedEntityId,
+    required this.followEntityId,
+    required this.labelCache,
+    required Listenable repaint,
+  }) : super(repaint: repaint);
+
+  final RtsWorld world;
+  final RtsSimulation sim;
+  final BattlefieldCamera camera;
+  final RtsTerrainCache terrain;
+  final BattlefieldSettings settings;
+  final String? selectedEntityId;
+  final String? followEntityId;
+  final Map<int, TextPainter> labelCache;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final timeMode = settings.timeOfDay.resolve(DateTime.now());
+    final bgColor = settings.einkFriendly
+        ? const Color(0xFFE5E7EB)
+        : switch (timeMode) {
+            BattleTimeOfDay.night => const Color(0xFF141D1B),
+            BattleTimeOfDay.dusk => const Color(0xFF21241E),
+            _ => const Color(0xFF1E2920),
+          };
+    canvas.drawRect(Offset.zero & size, Paint()..color = bgColor);
+
+    canvas.save();
+    canvas.translate(size.width * 0.5, size.height * 0.5);
+    canvas.scale(camera.zoom, camera.zoom);
+    canvas.translate(-camera.x, -camera.y);
+
+    final visible = camera.visibleWorldRect(size, margin: 120);
+
+    // 1. Pre-baked open Red Alert terrain
+    final img = terrain.image;
+    if (img != null) {
+      final src = Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble());
+      canvas.drawImageRect(
+        img,
+        src,
+        terrain.worldBounds,
+        Paint()..filterQuality = FilterQuality.low,
+      );
+    } else {
+      canvas.drawRect(world.bounds, Paint()..color = const Color(0xFF3E4D31));
+    }
+
+    // 2. Tank tread tracks & blast craters
+    _drawTracksAndCraters(canvas, visible);
+
+    // 3. Selected entity range ring & order waypoint line
+    final selected = world.entityById(selectedEntityId);
+    if (selected != null) {
+      _drawSelectionUnderlay(canvas, selected);
+    }
+
+    // 4. Interactive ground command pulses (green move chevron / red attack reticle)
+    _drawGroundPulses(canvas);
+
+    // 5. Gather visible entities & Y-sort for crisp 2.5D top-down depth
+    final visibleEntities = world.queryRect(visible);
+    final groundItems = <RtsEntity>[];
+    final airItems = <RtsEntity>[];
+    for (final e in visibleEntities) {
+      if (e.isAir) {
+        airItems.add(e);
+      } else {
+        groundItems.add(e);
+      }
+    }
+    groundItems.sort((a, b) => a.y.compareTo(b.y));
+    airItems.sort((a, b) => a.y.compareTo(b.y));
+
+    final isStrategic = camera.zoom < 0.42;
+
+    for (final e in groundItems) {
+      if (e.isBuilding) {
+        _drawBuilding(canvas, e, selected: e.id == selectedEntityId);
+      } else if (e.isResource) {
+        _drawResource(canvas, e, selected: e.id == selectedEntityId);
+      } else {
+        _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
+      }
+    }
+
+    // 6. Airborne units drawn above ground with offset drop shadows!
+    for (final e in airItems) {
+      _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
+    }
+
+    // 7. Ballistic projectiles, arcs, tracers, lasers, recon scans
+    _drawProjectiles(canvas);
+
+    // 8. Particles & shockwaves
+    if (settings.showParticles) {
+      _drawParticles(canvas);
+    }
+
+    // 9. Floating combat / economy numbers (+$180, 收到！机动, etc.)
+    if (settings.showFloatingText) {
+      _drawFloatTexts(canvas);
+    }
+
+    // 10. Priority anti-overlap labels
+    _drawLabels(canvas, size, visibleEntities, selected);
+
+    // 11. Subtle night/dusk tactical atmosphere tint
+    if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
+      canvas.drawRect(
+        visible,
+        Paint()..color = const Color(0xFF0A192F).withValues(alpha: 0.24),
+      );
+    } else if (!settings.einkFriendly && timeMode == BattleTimeOfDay.dusk) {
+      canvas.drawRect(
+        visible,
+        Paint()..color = const Color(0xFF451A03).withValues(alpha: 0.10),
+      );
+    }
+
+    canvas.restore();
+  }
+
+  void _drawTracksAndCraters(Canvas canvas, Rect visible) {
+    final trackPaint = Paint()..color = Colors.black.withValues(alpha: 0.18);
+    for (final tr in sim.tracks) {
+      if (!visible.contains(Offset(tr.x, tr.y))) continue;
+      final a = (tr.life / 7.0).clamp(0.0, 1.0) * 0.22;
+      trackPaint.color = Colors.black.withValues(alpha: a);
+      canvas.save();
+      canvas.translate(tr.x, tr.y);
+      canvas.rotate(tr.angle);
+      canvas.drawRect(const Rect.fromLTWH(-4, -5, 5, 2.5), trackPaint);
+      canvas.drawRect(const Rect.fromLTWH(-4, 2.5, 5, 2.5), trackPaint);
+      canvas.restore();
+    }
+
+    for (final c in sim.craters) {
+      if (!visible.contains(Offset(c.x, c.y))) continue;
+      canvas.drawOval(
+        Rect.fromCenter(center: Offset(c.x, c.y), width: c.radius * 2.2, height: c.radius * 1.4),
+        Paint()..color = const Color(0xFF1F1A14).withValues(alpha: c.alpha * 0.72),
+      );
+      canvas.drawOval(
+        Rect.fromCenter(center: Offset(c.x, c.y), width: c.radius * 1.2, height: c.radius * 0.75),
+        Paint()..color = Colors.black.withValues(alpha: c.alpha * 0.65),
+      );
+    }
+  }
+
+  void _drawSelectionUnderlay(Canvas canvas, RtsEntity e) {
+    // Dashed weapon / radar range ring
+    if (e.stats.range > 10) {
+      final col = e.buildingKind == RtsBuildingKind.radarDome || e.unitKind == RtsUnitKind.drone
+          ? const Color(0xFF38BDF8)
+          : const Color(0xFF4ADE80);
+      canvas.drawCircle(
+        e.position,
+        e.stats.range,
+        Paint()
+          ..color = col.withValues(alpha: 0.10)
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawCircle(
+        e.position,
+        e.stats.range,
+        Paint()
+          ..color = col.withValues(alpha: 0.55)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6,
+      );
+    }
+
+    // Active order waypoint / target line
+    Offset? targetPos;
+    Color lineColor = const Color(0xFF4ADE80);
+    if (e.order == RtsOrderKind.move && e.goalX != null && e.goalY != null) {
+      targetPos = Offset(e.goalX!, e.goalY!);
+    } else if (e.targetEntityId != null) {
+      final t = world.entityById(e.targetEntityId);
+      if (t != null) {
+        targetPos = t.position;
+        lineColor = e.order == RtsOrderKind.attack
+            ? const Color(0xFFF87171)
+            : (e.order == RtsOrderKind.harvest
+                ? const Color(0xFFFBBF24)
+                : const Color(0xFF38BDF8));
+      }
+    }
+    if (targetPos != null) {
+      _drawDashedLine(canvas, e.position, targetPos, lineColor.withValues(alpha: 0.8), 1.8);
+      canvas.drawCircle(targetPos, 5, Paint()..color = lineColor.withValues(alpha: 0.8));
+    }
+  }
+
+  void _drawGroundPulses(Canvas canvas) {
+    for (final p in sim.pulses) {
+      final t = (p.age / RtsGroundPulse.duration).clamp(0.0, 1.0);
+      final r = 8 + t * 28;
+      final alpha = 1.0 - t;
+      final paint = Paint()
+        ..color = p.color.withValues(alpha: alpha * 0.9)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.4;
+      canvas.drawCircle(Offset(p.x, p.y), r, paint);
+      if (p.isAttack) {
+        canvas.drawLine(Offset(p.x - r * 0.6, p.y), Offset(p.x + r * 0.6, p.y), paint);
+        canvas.drawLine(Offset(p.x, p.y - r * 0.6), Offset(p.x, p.y + r * 0.6), paint);
+      } else {
+        canvas.drawCircle(Offset(p.x, p.y), 4 * (1 - t * 0.5), Paint()..color = p.color.withValues(alpha: alpha));
+      }
+    }
+  }
+
+  void _drawBuilding(Canvas canvas, RtsEntity b, {required bool selected}) {
+    canvas.save();
+    canvas.translate(b.x, b.y);
+    final flash = b.hitFlash > 0.02;
+    final team = flash ? Colors.white : b.teamColor;
+    final r = b.radius;
+
+    // Ground drop shadow
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: const Offset(5, 7), width: r * 1.9, height: r * 1.5),
+        const Radius.circular(6),
+      ),
+      Paint()..color = Colors.black.withValues(alpha: 0.34),
+    );
+
+    switch (b.buildingKind ?? RtsBuildingKind.hqYard) {
+      case RtsBuildingKind.hqYard:
+        // Classic Red Alert Construction Yard
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.8, height: r * 1.45),
+            Paint()..color = const Color(0xFF374151));
+        canvas.drawRect(Rect.fromCenter(center: const Offset(-6, -4), width: r * 1.2, height: r * 0.95),
+            Paint()..color = const Color(0xFF6B7280));
+        // Yellow/black industrial crane roof stripe
+        canvas.drawRect(Rect.fromLTWH(r * 0.15, -r * 0.55, r * 0.62, r * 1.1),
+            Paint()..color = const Color(0xFF4B5563));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.56, r * 0.9, 6),
+            Paint()..color = team);
+        // Rotating crane boom
+        final ang = math.sin(sim.worldTime * 0.8 + b.seed) * 0.35;
+        canvas.save();
+        canvas.translate(r * 0.36, 0);
+        canvas.rotate(ang);
+        canvas.drawRect(const Rect.fromLTWH(-4, -3, 28, 5), Paint()..color = const Color(0xFFF59E0B));
+        canvas.drawCircle(Offset.zero, 5, Paint()..color = const Color(0xFF1F2937));
+        canvas.restore();
+        // Blinking command beacon
+        final pulse = (math.sin(sim.worldTime * 5 + b.seed) * 0.5 + 0.5);
+        canvas.drawCircle(
+          Offset(-r * 0.45, r * 0.28),
+          4,
+          Paint()..color = (b.active ? const Color(0xFF4ADE80) : const Color(0xFFFBBF24)).withValues(alpha: 0.45 + pulse * 0.55),
+        );
+        break;
+
+      case RtsBuildingKind.powerPlant:
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.7, height: r * 1.4),
+            Paint()..color = const Color(0xFF334155));
+        // Two glowing cooling turbines
+        for (final dx in [-r * 0.35, r * 0.35]) {
+          canvas.drawCircle(Offset(dx, -2), r * 0.36, Paint()..color = const Color(0xFF475569));
+          canvas.drawCircle(Offset(dx, -2), r * 0.22,
+              Paint()..color = world.isLowPower ? const Color(0xFFEF4444) : const Color(0xFF38BDF8));
+        }
+        break;
+
+      case RtsBuildingKind.radarDome:
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.55, height: r * 1.35),
+            Paint()..color = const Color(0xFF334155));
+        canvas.drawCircle(const Offset(0, -2), r * 0.52, Paint()..color = const Color(0xFF64748B));
+        // Spinning radar dish + faint scan cone
+        canvas.save();
+        canvas.translate(0, -2);
+        canvas.rotate(b.turretAngle);
+        if (b.active && !settings.einkFriendly) {
+          canvas.drawArc(
+            Rect.fromCircle(center: Offset.zero, radius: r * 2.1),
+            -0.42,
+            0.84,
+            true,
+            Paint()..color = const Color(0xFF38BDF8).withValues(alpha: 0.18),
+          );
+        }
+        canvas.drawRect(Rect.fromLTWH(-3, -r * 0.46, 6, r * 0.92), Paint()..color = const Color(0xFFE2E8F0));
+        canvas.drawRect(Rect.fromLTWH(2, -r * 0.28, 7, r * 0.56), Paint()..color = team);
+        canvas.restore();
+        break;
+
+      case RtsBuildingKind.refinery:
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.9, height: r * 1.4),
+            Paint()..color = const Color(0xFF44403C));
+        // Ore hopper bay
+        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.42, r * 0.7, r * 0.85),
+            Paint()..color = const Color(0xFF292524));
+        canvas.drawRect(
+          Rect.fromLTWH(-r * 0.64, -r * 0.34, r * 0.54, r * 0.68 * math.max(0.2, b.stats.cargoRatio)),
+          Paint()..color = const Color(0xFFFBBF24),
+        );
+        // Smokestacks & roof
+        canvas.drawRect(Rect.fromLTWH(0, -r * 0.55, r * 0.76, r * 1.1),
+            Paint()..color = const Color(0xFF78716C));
+        canvas.drawRect(Rect.fromLTWH(0, -r * 0.55, r * 0.76, 6), Paint()..color = team);
+        canvas.drawCircle(Offset(r * 0.42, -r * 0.15), 7, Paint()..color = const Color(0xFF1C1917));
+        break;
+
+      case RtsBuildingKind.warFactory:
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.95, height: r * 1.48),
+            Paint()..color = const Color(0xFF3F3F46));
+        // Vehicle exit ramp bay
+        canvas.drawRect(Rect.fromLTWH(r * 0.22, -r * 0.4, r * 0.74, r * 0.82),
+            Paint()..color = const Color(0xFF18181B));
+        // Roof stripes
+        canvas.drawRect(Rect.fromLTWH(-r * 0.88, -r * 0.6, r * 1.1, r * 1.2),
+            Paint()..color = const Color(0xFF52525B));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.88, -r * 0.6, r * 1.1, 7),
+            Paint()..color = const Color(0xFFFB923C));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.72, -r * 0.22, r * 0.72, 6),
+            Paint()..color = team);
+        break;
+
+      case RtsBuildingKind.barracks:
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.65, height: r * 1.28),
+            Paint()..color = const Color(0xFF365314));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.7, -r * 0.5, r * 1.4, r * 0.35),
+            Paint()..color = team);
+        canvas.drawRect(Rect.fromLTWH(-r * 0.28, r * 0.12, r * 0.56, r * 0.44),
+            Paint()..color = const Color(0xFF1A2E05));
+        break;
+
+      case RtsBuildingKind.helipad:
+        canvas.drawCircle(Offset.zero, r * 0.92, Paint()..color = const Color(0xFF374151));
+        canvas.drawCircle(Offset.zero, r * 0.78,
+            Paint()
+              ..color = const Color(0xFFFBBF24)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 2.6);
+        final hPaint = Paint()..color = const Color(0xFFF3F4F6);
+        canvas.drawRect(Rect.fromLTWH(-11, -13, 4.5, 26), hPaint);
+        canvas.drawRect(Rect.fromLTWH(6.5, -13, 4.5, 26), hPaint);
+        canvas.drawRect(const Rect.fromLTWH(-11, -2.5, 22, 5), hPaint);
+        break;
+
+      case RtsBuildingKind.turret:
+      case RtsBuildingKind.samSite:
+        final isSam = b.buildingKind == RtsBuildingKind.samSite;
+        canvas.drawCircle(Offset.zero, r * 0.85, Paint()..color = const Color(0xFF475569));
+        canvas.drawCircle(Offset.zero, r * 0.65, Paint()..color = const Color(0xFF1E293B));
+        canvas.save();
+        canvas.rotate(b.turretAngle);
+        final off = -b.recoil * 3.0;
+        if (isSam) {
+          canvas.drawRect(Rect.fromLTWH(-8 + off, -8, 18, 5), Paint()..color = const Color(0xFFEF4444));
+          canvas.drawRect(Rect.fromLTWH(-8 + off, 3, 18, 5), Paint()..color = const Color(0xFFEF4444));
+        } else {
+          canvas.drawRect(Rect.fromLTWH(0 + off, -3, 18, 6), Paint()..color = const Color(0xFFCBD5E1));
+        }
+        canvas.drawCircle(Offset.zero, 8, Paint()..color = team);
+        canvas.restore();
+        break;
+    }
+
+    // Pending prompt alert beacon
+    if (b.hasPendingPrompt) {
+      final bob = math.sin(sim.worldTime * 6) * 3;
+      canvas.drawCircle(Offset(0, -r - 12 + bob), 7, Paint()..color = const Color(0xFFFBBF24));
+      canvas.drawRect(Rect.fromLTWH(-1.4, -r - 16 + bob, 2.8, 5.5), Paint()..color = Colors.black);
+      canvas.drawRect(Rect.fromLTWH(-1.4, -r - 9 + bob, 2.8, 2.4), Paint()..color = Colors.black);
+    }
+
+    if (selected) {
+      _drawSelectionBrackets(canvas, r * 1.15, const Color(0xFF4ADE80));
+    }
+
+    // Building HP bar & rank chevrons
+    _drawHealthBar(
+      canvas,
+      yOffset: -r - 7,
+      width: math.max(32, r * 1.25),
+      ratio: b.stats.hpRatio,
+      alwaysShow: selected || b.stats.hpRatio < 0.99 || b.isBuilding,
+    );
+
+    canvas.restore();
+  }
+
+  void _drawResource(Canvas canvas, RtsEntity e, {required bool selected}) {
+    canvas.save();
+    canvas.translate(e.x, e.y);
+    final pulse = 0.5 + 0.5 * math.sin(sim.worldTime * 3.8 + e.seed);
+    final r = e.radius;
+
+    switch (e.resourceKind ?? RtsResourceKind.oreIntermediate) {
+      case RtsResourceKind.oreIntermediate:
+        final scale = 0.72 + 0.28 * e.stats.cargoRatio;
+        canvas.scale(scale, scale);
+        canvas.drawOval(Rect.fromCenter(center: const Offset(2, 5), width: 32, height: 18),
+            Paint()..color = Colors.black.withValues(alpha: 0.25));
+        for (final o in const [Offset(-9, 2), Offset(8, 3), Offset(0, -7), Offset(-2, 4)]) {
+          canvas.drawRect(
+            Rect.fromCenter(center: o, width: 11, height: 9),
+            Paint()..color = const Color(0xFFD97706),
+          );
+          canvas.drawRect(
+            Rect.fromCenter(center: o.translate(-1, -1.5), width: 5, height: 4),
+            Paint()..color = const Color(0xFFFDE047),
+          );
+        }
+        break;
+
+      case RtsResourceKind.gemFinal:
+        // Glowing final deliverable gem / gold tech crate cluster
+        canvas.drawCircle(
+          Offset.zero,
+          r * (0.95 + pulse * 0.22),
+          Paint()..color = const Color(0xFF34D399).withValues(alpha: 0.16 + pulse * 0.12),
+        );
+        final path = Path()
+          ..moveTo(0, -16)
+          ..lineTo(13, -4)
+          ..lineTo(9, 10)
+          ..lineTo(-9, 10)
+          ..lineTo(-13, -4)
+          ..close();
+        canvas.drawPath(path, Paint()..color = const Color(0xFF059669));
+        final inner = Path()
+          ..moveTo(0, -12)
+          ..lineTo(7, -3)
+          ..lineTo(4, 6)
+          ..lineTo(-4, 6)
+          ..lineTo(-7, -3)
+          ..close();
+        canvas.drawPath(inner, Paint()..color = const Color(0xFF6EE7B7));
+        break;
+
+      case RtsResourceKind.intelBeacon:
+        // Forward READ radar outpost beacon
+        canvas.drawCircle(
+          Offset.zero,
+          r * (0.7 + pulse * 0.9),
+          Paint()
+            ..color = const Color(0xFF38BDF8).withValues(alpha: (1 - pulse) * 0.55)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.0,
+        );
+        canvas.drawRect(Rect.fromCenter(center: const Offset(0, 4), width: 18, height: 10),
+            Paint()..color = const Color(0xFF334155));
+        canvas.drawRect(const Rect.fromLTWH(-2, -14, 4, 16), Paint()..color = const Color(0xFF94A3B8));
+        canvas.drawCircle(const Offset(0, -15), 5, Paint()..color = const Color(0xFF38BDF8));
+        break;
+
+      case RtsResourceKind.constructionSite:
+        // WRITE/EDIT active construction scaffold pad
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: 34, height: 24),
+            Paint()..color = const Color(0xFF44403C));
+        final fillW = 28 * e.stats.buildProgress.clamp(0.12, 1.0);
+        canvas.drawRect(Rect.fromLTWH(-14, -9, fillW, 18),
+            Paint()..color = e.active ? const Color(0xFFFB923C) : const Color(0xFF60A5FA));
+        // Yellow scaffold girders
+        canvas.drawRect(
+          Rect.fromCenter(center: Offset.zero, width: 34, height: 24),
+          Paint()
+            ..color = const Color(0xFFFDE047)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.0,
+        );
+        break;
+    }
+
+    if (selected) {
+      _drawSelectionBrackets(canvas, r * 1.15, const Color(0xFFFBBF24));
+    }
+
+    if (selected || e.resourceKind == RtsResourceKind.constructionSite) {
+      _drawHealthBar(
+        canvas,
+        yOffset: -r - 6,
+        width: 30,
+        ratio: e.resourceKind == RtsResourceKind.constructionSite
+            ? e.stats.buildProgress
+            : e.stats.cargoRatio,
+        fillColor: e.resourceKind == RtsResourceKind.constructionSite
+            ? const Color(0xFF38BDF8)
+            : (e.isFinal ? const Color(0xFF34D399) : const Color(0xFFFBBF24)),
+        alwaysShow: true,
+      );
+    }
+
+    canvas.restore();
+  }
+
+  void _drawUnit(
+    Canvas canvas,
+    RtsEntity u, {
+    required bool selected,
+    required bool compact,
+  }) {
+    canvas.save();
+    canvas.translate(u.x, u.y);
+    final flash = u.hitFlash > 0.02;
+    final team = flash ? Colors.white : u.teamColor;
+    final bob = u.isAir ? math.sin(u.animPhase * 0.45 + u.seed) * 2.5 - 10 : 0.0;
+
+    // Ground shadow
+    canvas.drawOval(
+      Rect.fromCenter(
+        center: Offset(u.isAir ? 6 : 2, u.isAir ? 10 : 5),
+        width: u.radius * (u.isAir ? 1.55 : 1.7),
+        height: u.radius * 0.9,
+      ),
+      Paint()..color = Colors.black.withValues(alpha: u.isAir ? 0.24 : 0.34),
+    );
+
+    canvas.translate(0, bob);
+
+    final kind = u.unitKind ?? RtsUnitKind.tank;
+    switch (kind) {
+      case RtsUnitKind.tank:
+      case RtsUnitKind.apocalypse:
+      case RtsUnitKind.mcv:
+        final isHeavy = kind == RtsUnitKind.apocalypse || kind == RtsUnitKind.mcv;
+        final s = isHeavy ? 1.24 : 1.0;
+        canvas.save();
+        canvas.rotate(u.heading);
+        canvas.scale(s, s);
+        // Tracks
+        canvas.drawRect(const Rect.fromLTWH(-12, -9, 24, 5), Paint()..color = const Color(0xFF1F2937));
+        canvas.drawRect(const Rect.fromLTWH(-12, 4, 24, 5), Paint()..color = const Color(0xFF1F2937));
+        // Armored Hull
+        canvas.drawRect(const Rect.fromLTWH(-10, -6, 20, 12), Paint()..color = team);
+        canvas.drawRect(const Rect.fromLTWH(-7, -4, 14, 8),
+            Paint()..color = kind == RtsUnitKind.mcv ? const Color(0xFFFDE047) : const Color(0xFF374151));
+        canvas.restore();
+
+        if (kind != RtsUnitKind.mcv) {
+          canvas.save();
+          canvas.rotate(u.turretAngle);
+          canvas.scale(s, s);
+          final off = -u.recoil * 3.0;
+          if (kind == RtsUnitKind.apocalypse) {
+            canvas.drawRect(Rect.fromLTWH(2 + off, -3.6, 15, 2.5), Paint()..color = const Color(0xFFE5E7EB));
+            canvas.drawRect(Rect.fromLTWH(2 + off, 1.1, 15, 2.5), Paint()..color = const Color(0xFFE5E7EB));
+          } else {
+            canvas.drawRect(Rect.fromLTWH(2 + off, -1.6, 14, 3.2), Paint()..color = const Color(0xFFE5E7EB));
+          }
+          canvas.drawRect(const Rect.fromLTWH(-5, -4.5, 10, 9), Paint()..color = team);
+          canvas.restore();
+        }
+        break;
+
+      case RtsUnitKind.artillery:
+      case RtsUnitKind.samVehicle:
+        canvas.save();
+        canvas.rotate(u.heading);
+        canvas.drawRect(const Rect.fromLTWH(-12, -8, 24, 16), Paint()..color = const Color(0xFF27272A));
+        canvas.drawRect(const Rect.fromLTWH(-9, -6, 18, 12), Paint()..color = team);
+        canvas.restore();
+        canvas.save();
+        canvas.rotate(u.turretAngle);
+        final off = -u.recoil * 3.5;
+        canvas.drawRect(
+          Rect.fromLTWH(-4 + off, -3, 21, 6),
+          Paint()..color = kind == RtsUnitKind.samVehicle ? const Color(0xFFEF4444) : const Color(0xFFFBBF24),
+        );
+        canvas.restore();
+        break;
+
+      case RtsUnitKind.harvester:
+        canvas.save();
+        canvas.rotate(u.heading);
+        canvas.drawRect(const Rect.fromLTWH(-13, -9, 26, 18), Paint()..color = const Color(0xFF374151));
+        canvas.drawRect(const Rect.fromLTWH(-10, -7, 16, 14), Paint()..color = const Color(0xFFF59E0B));
+        // Visible ore cargo load inside hopper!
+        if (u.stats.cargoRatio > 0.08) {
+          canvas.drawRect(
+            Rect.fromLTWH(-9, -5, 13 * u.stats.cargoRatio, 10),
+            Paint()..color = const Color(0xFFFDE047),
+          );
+        }
+        // Front mining jaws
+        canvas.drawRect(const Rect.fromLTWH(6, -8, 6, 4), Paint()..color = const Color(0xFF9CA3AF));
+        canvas.drawRect(const Rect.fromLTWH(6, 4, 6, 4), Paint()..color = const Color(0xFF9CA3AF));
+        canvas.restore();
+        break;
+
+      case RtsUnitKind.chopper:
+        canvas.save();
+        canvas.rotate(u.heading);
+        canvas.drawOval(const Rect.fromLTWH(-10, -5, 22, 10), Paint()..color = team);
+        canvas.drawRect(const Rect.fromLTWH(-16, -2, 8, 4), Paint()..color = const Color(0xFF1F2937));
+        canvas.drawCircle(const Offset(6, 0), 3.5, Paint()..color = const Color(0xFF67E8F9));
+        canvas.restore();
+        // Spinning rotor blades
+        canvas.save();
+        canvas.rotate(u.animPhase * 1.4);
+        canvas.drawLine(const Offset(-16, 0), const Offset(16, 0),
+            Paint()..color = const Color(0xFFE2E8F0).withValues(alpha: 0.78)..strokeWidth = 2.0);
+        canvas.drawLine(const Offset(0, -16), const Offset(0, 16),
+            Paint()..color = const Color(0xFFE2E8F0).withValues(alpha: 0.55)..strokeWidth = 1.6);
+        canvas.restore();
+        break;
+
+      case RtsUnitKind.drone:
+        canvas.save();
+        canvas.rotate(u.heading);
+        canvas.drawLine(const Offset(-8, -8), const Offset(8, 8),
+            Paint()..color = const Color(0xFF94A3B8)..strokeWidth = 2.2);
+        canvas.drawLine(const Offset(-8, 8), const Offset(8, -8),
+            Paint()..color = const Color(0xFF94A3B8)..strokeWidth = 2.2);
+        canvas.drawCircle(Offset.zero, 4.5, Paint()..color = team);
+        canvas.drawCircle(const Offset(4, 0), 2.2, Paint()..color = const Color(0xFF38BDF8));
+        canvas.restore();
+        break;
+
+      case RtsUnitKind.engineer:
+        final step = math.sin(u.animPhase) * 1.5;
+        canvas.drawCircle(Offset(0, -4 + step * 0.4), 4.0, Paint()..color = const Color(0xFFFDE047));
+        canvas.drawRect(Rect.fromLTWH(-3.5, 0, 7, 7), Paint()..color = const Color(0xFF0EA5E9));
+        break;
+
+      case RtsUnitKind.infantry:
+        // Draw a lively cluster of little troopers ("一堆小人")!
+        final count = compact ? 1 : u.squadSize.clamp(1, 5);
+        for (var i = 0; i < count; i++) {
+          final ox = count == 1 ? 0.0 : ((i % 3) - (count > 2 ? 1 : 0.5)) * 8.5;
+          final oy = count == 1 ? 0.0 : (i ~/ 3) * 7.0 - (count > 3 ? 2.5 : 0.0);
+          final bobI = math.sin(u.animPhase + i * 1.4) * (u.active ? 1.4 : 0.4);
+          canvas.drawCircle(Offset(ox, oy - 3 + bobI), 2.8, Paint()..color = const Color(0xFFE5E7EB));
+          canvas.drawRect(Rect.fromLTWH(ox - 2.6, oy - 0.5 + bobI, 5.2, 5.5), Paint()..color = team);
+        }
+        break;
+    }
+
+    // Pending prompt alert icon
+    if (u.hasPendingPrompt) {
+      final abob = math.sin(sim.worldTime * 6 + u.seed) * 2.5;
+      canvas.drawCircle(Offset(0, -u.radius - 11 + abob), 6, Paint()..color = const Color(0xFFFBBF24));
+      canvas.drawRect(Rect.fromLTWH(-1.2, -u.radius - 14.5 + abob, 2.4, 4.5), Paint()..color = Colors.black);
+    }
+
+    // Selection brackets
+    if (selected) {
+      _drawSelectionBrackets(canvas, u.radius + 5, const Color(0xFF4ADE80));
+    }
+
+    // Unit HP bar (shown when selected, damaged, active, or Harvester)
+    if (!compact || selected || u.unread || u.hasPendingPrompt) {
+      _drawHealthBar(
+        canvas,
+        yOffset: -u.radius - 6,
+        width: math.max(18, u.radius * 1.4),
+        ratio: u.stats.hpRatio,
+        alwaysShow: selected || u.active || u.stats.hpRatio < 0.99,
+      );
+      if (u.unitKind == RtsUnitKind.harvester && u.stats.cargoRatio > 0.02) {
+        _drawHealthBar(
+          canvas,
+          yOffset: -u.radius - 2.5,
+          width: math.max(18, u.radius * 1.4),
+          ratio: u.stats.cargoRatio,
+          fillColor: const Color(0xFFFDE047),
+          height: 2.4,
+          alwaysShow: true,
+        );
+      }
+    }
+
+    // Veterancy rank chevrons
+    if (u.stats.rank > 0 && (!compact || selected)) {
+      final chevPaint = Paint()
+        ..color = const Color(0xFFFDE047)
+        ..strokeWidth = 1.4
+        ..style = PaintingStyle.stroke;
+      for (var c = 0; c < u.stats.rank.clamp(0, 3); c++) {
+        final cx = u.radius + 5;
+        final cy = -6 + c * 4.5;
+        canvas.drawLine(Offset(cx - 2.5, cy + 1.5), Offset(cx, cy - 1), chevPaint);
+        canvas.drawLine(Offset(cx, cy - 1), Offset(cx + 2.5, cy + 1.5), chevPaint);
+      }
+    }
+
+    canvas.restore();
+  }
+
+  void _drawProjectiles(Canvas canvas) {
+    for (final p in sim.projectiles) {
+      final t = p.progress.clamp(0.0, 1.0);
+      final arc = math.sin(t * math.pi) * p.arcHeight;
+      switch (p.kind) {
+        case RtsProjectileKind.laserWeld:
+        case RtsProjectileKind.reconPing:
+          canvas.drawLine(
+            Offset(p.startX, p.startY),
+            Offset(p.tx, p.ty),
+            Paint()
+              ..color = p.color.withValues(alpha: (1 - t) * 0.85)
+              ..strokeWidth = p.kind == RtsProjectileKind.laserWeld ? 2.4 : 1.6,
+          );
+          break;
+        case RtsProjectileKind.tracer:
+          final prevT = (t - 0.14).clamp(0.0, 1.0);
+          final px = p.startX + (p.tx - p.startX) * prevT;
+          final py = p.startY + (p.ty - p.startY) * prevT;
+          canvas.drawLine(
+            Offset(px, py),
+            Offset(p.x, p.y),
+            Paint()
+              ..color = p.color
+              ..strokeWidth = 2.6
+              ..strokeCap = StrokeCap.round,
+          );
+          break;
+        case RtsProjectileKind.shell:
+        case RtsProjectileKind.rocket:
+        case RtsProjectileKind.samMissile:
+          // Ground shadow beneath arcing shell!
+          canvas.drawCircle(
+            Offset(p.x, p.y),
+            3.2,
+            Paint()..color = Colors.black.withValues(alpha: 0.35),
+          );
+          canvas.drawCircle(
+            Offset(p.x, p.y - arc),
+            p.kind == RtsProjectileKind.shell ? 4.2 : 3.4,
+            Paint()..color = p.color,
+          );
+          canvas.drawCircle(
+            Offset(p.x, p.y - arc),
+            2.0,
+            Paint()..color = Colors.white,
+          );
+          break;
+      }
+    }
+  }
+
+  void _drawParticles(Canvas canvas) {
+    for (final p in sim.aliveParticles) {
+      final t = (p.age / p.life).clamp(0.0, 1.0);
+      final alpha = (1.0 - t).clamp(0.0, 1.0);
+      if (p.isRing) {
+        canvas.drawCircle(
+          Offset(p.x, p.y),
+          p.size * (0.4 + t * 1.15),
+          Paint()
+            ..color = p.color.withValues(alpha: alpha * 0.78)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.2 * (1 - t * 0.5),
+        );
+      } else {
+        canvas.drawCircle(
+          Offset(p.x, p.y),
+          p.size * (1.0 - t * 0.45),
+          Paint()..color = p.color.withValues(alpha: alpha * 0.85),
+        );
+      }
+    }
+  }
+
+  void _drawFloatTexts(Canvas canvas) {
+    for (final ft in sim.aliveFloatTexts) {
+      final t = (ft.age / ft.life).clamp(0.0, 1.0);
+      final alpha = (1.0 - t).clamp(0.0, 1.0);
+      final tp = TextPainter(
+        text: TextSpan(
+          text: ft.text,
+          style: TextStyle(
+            color: ft.color.withValues(alpha: alpha),
+            fontSize: 12,
+            fontWeight: FontWeight.w800,
+            shadows: [
+              Shadow(
+                color: Colors.black.withValues(alpha: alpha * 0.9),
+                blurRadius: 3,
+              ),
+            ],
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(ft.x - tp.width * 0.5, ft.y - tp.height * 0.5));
+    }
+  }
+
+  void _drawLabels(
+    Canvas canvas,
+    Size viewport,
+    List<RtsEntity> visible,
+    RtsEntity? selected,
+  ) {
+    if (settings.labelDensity == BattleLabelDensity.minimal && selected == null) {
+      return;
+    }
+    final candidates = visible.where((e) {
+      if (e.id == selected?.id) return true;
+      if (settings.labelDensity == BattleLabelDensity.all) return e.isBuilding || e.isResource || e.active;
+      return e.showLabel || (camera.zoom > 1.05 && e.isBuilding);
+    }).toList()
+      ..sort((a, b) {
+        if (a.id == selected?.id) return -1;
+        if (b.id == selected?.id) return 1;
+        return b.labelPriority.compareTo(a.labelPriority);
+      });
+
+    final placed = <Rect>[];
+    final maxLabels = settings.labelDensity == BattleLabelDensity.all
+        ? 44
+        : (world.isSkirmish ? 18 : 26);
+
+    for (final e in candidates) {
+      if (placed.length >= maxLabels && e.id != selected?.id) break;
+      final isSel = e.id == selected?.id;
+      final key = Object.hash(e.label, isSel, e.isBuilding);
+      var tp = labelCache[key];
+      if (tp == null) {
+        tp = TextPainter(
+          text: TextSpan(
+            text: e.label.length > 14 ? '${e.label.substring(0, 13)}…' : e.label,
+            style: TextStyle(
+              color: isSel ? const Color(0xFFFEF08A) : const Color(0xFFF1F5F9),
+              fontSize: e.isBuilding || isSel ? 11.5 : 10.5,
+              fontWeight: e.isBuilding || isSel ? FontWeight.w800 : FontWeight.w600,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        labelCache[key] = tp;
+      }
+
+      final padX = 5.0;
+      final padY = 2.0;
+      final rect = Rect.fromCenter(
+        center: Offset(e.x, e.y + e.radius + 11),
+        width: tp.width + padX * 2,
+        height: tp.height + padY * 2,
+      );
+      if (!isSel && placed.any((r) => r.overlaps(rect))) continue;
+      placed.add(rect);
+
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, const Radius.circular(4)),
+        Paint()
+          ..color = (isSel ? const Color(0xFF0F2F1F) : const Color(0xFF0F172A))
+              .withValues(alpha: 0.78),
+      );
+      if (isSel || e.isBuilding) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(rect, const Radius.circular(4)),
+          Paint()
+            ..color = (isSel ? const Color(0xFF4ADE80) : e.teamColor).withValues(alpha: 0.7)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.0,
+        );
+      }
+      tp.paint(canvas, Offset(rect.left + padX, rect.top + padY));
+    }
+  }
+
+  void _drawSelectionBrackets(Canvas canvas, double r, Color color) {
+    final p = Paint()
+      ..color = color
+      ..strokeWidth = 2.2
+      ..style = PaintingStyle.stroke;
+    final len = math.max(6.0, r * 0.34);
+    // 4 classic Red Alert corner brackets
+    canvas.drawLine(Offset(-r, -r), Offset(-r + len, -r), p);
+    canvas.drawLine(Offset(-r, -r), Offset(-r, -r + len), p);
+    canvas.drawLine(Offset(r, -r), Offset(r - len, -r), p);
+    canvas.drawLine(Offset(r, -r), Offset(r, -r + len), p);
+    canvas.drawLine(Offset(-r, r), Offset(-r + len, r), p);
+    canvas.drawLine(Offset(-r, r), Offset(-r, r - len), p);
+    canvas.drawLine(Offset(r, r), Offset(r - len, r), p);
+    canvas.drawLine(Offset(r, r), Offset(r, r - len), p);
+  }
+
+  void _drawHealthBar(
+    Canvas canvas, {
+    required double yOffset,
+    required double width,
+    required double ratio,
+    double height = 3.5,
+    Color? fillColor,
+    bool alwaysShow = false,
+  }) {
+    if (!alwaysShow) return;
+    final clamped = ratio.clamp(0.0, 1.0);
+    final col = fillColor ??
+        (clamped > 0.6
+            ? const Color(0xFF4ADE80)
+            : (clamped > 0.3 ? const Color(0xFFFBBF24) : const Color(0xFFEF4444)));
+    final bg = Rect.fromLTWH(-width * 0.5, yOffset, width, height);
+    canvas.drawRect(bg, Paint()..color = Colors.black.withValues(alpha: 0.72));
+    canvas.drawRect(Rect.fromLTWH(-width * 0.5, yOffset, width * clamped, height), Paint()..color = col);
+  }
+
+  void _drawDashedLine(Canvas canvas, Offset a, Offset b, Color color, double width) {
+    final diff = b - a;
+    final len = diff.distance;
+    if (len < 1) return;
+    final dir = diff / len;
+    const dash = 8.0;
+    const gap = 6.0;
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = width;
+    for (var d = 0.0; d < len; d += dash + gap) {
+      final p1 = a + dir * d;
+      final p2 = a + dir * math.min(len, d + dash);
+      canvas.drawLine(p1, p2, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant RtsPainter oldDelegate) =>
+      oldDelegate.world != world ||
+      oldDelegate.selectedEntityId != selectedEntityId ||
+      oldDelegate.followEntityId != followEntityId ||
+      oldDelegate.settings != settings ||
+      oldDelegate.terrain.image != terrain.image;
+}

@@ -62,10 +62,13 @@ class BattlefieldAudio {
 
     final isUi = kind == BattleSfxKind.tap ||
         kind == BattleSfxKind.confirm ||
-        kind == BattleSfxKind.switchMode;
+        kind == BattleSfxKind.switchMode ||
+        kind == BattleSfxKind.selectUnit ||
+        kind == BattleSfxKind.orderMove;
     final isAlert = kind == BattleSfxKind.alert ||
         kind == BattleSfxKind.victory ||
-        kind == BattleSfxKind.error;
+        kind == BattleSfxKind.error ||
+        kind == BattleSfxKind.buildComplete;
     final isBattle = !isUi && !isAlert;
 
     if (isUi && !settings.sfxUiEnabled) return;
@@ -205,6 +208,16 @@ class BattlefieldAudio {
         _arpeggio([523.25, 659.25, 783.99, 1046.5], 0.085, wave: _Wave.triangle, amp: 0.45),
       BattleSfxKind.error =>
         _arpeggio([246.94, 185.0], 0.11, wave: _Wave.saw, amp: 0.36),
+      BattleSfxKind.selectUnit =>
+        _arpeggio([660.0, 990.0], 0.032, wave: _Wave.square, amp: 0.28),
+      BattleSfxKind.orderMove =>
+        _arpeggio([587.33, 440.0, 659.25], 0.038, wave: _Wave.triangle, amp: 0.42),
+      BattleSfxKind.oreDump =>
+        _arpeggio([523.25, 659.25, 783.99, 1046.5], 0.042, wave: _Wave.sine, amp: 0.40),
+      BattleSfxKind.radarPing =>
+        _tone(1280, 1180, 0.14, wave: _Wave.sine, amp: 0.32),
+      BattleSfxKind.buildComplete =>
+        _arpeggio([440.0, 554.37, 659.25, 880.0], 0.055, wave: _Wave.triangle, amp: 0.46),
     };
     return _encodePcm16Wav(samples, _sampleRate);
   }
