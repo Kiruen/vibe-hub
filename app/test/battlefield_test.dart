@@ -827,12 +827,17 @@ void main() {
     expect(skKeys.toSet().length, skKeys.length,
         reason: 'every skirmish entity must have a unique canonicalKey');
 
-    // 3. Smart semantic naming: NO pwsh.exe clones; repeated flutter test merges ×2!
+    // 3. Smart semantic naming: NO pwsh.exe clones; repeated flutter test expands into lively sibling units!
     expect(world.units.any((u) => u.label.toLowerCase().contains('pwsh')), isFalse);
-    final testUnit = world.units.firstWhere((u) => u.canonicalKey == 'cmd:run_tests');
-    expect(testUnit.stackCount, 2);
+    final testUnits = world.units
+        .where((u) => u.canonicalKey == 'cmd:run_tests' || u.canonicalKey.startsWith('cmd:run_tests#'))
+        .toList();
+    expect(testUnits.length, 2,
+        reason: '2 flutter test ops should expand into 2 real sibling artillery units');
+    final testUnit = testUnits.first;
+    expect(testUnit.stackCount, 1);
     expect(testUnit.label, contains('实弹演习测试'));
-    expect(testUnit.label, contains('×2'));
+    expect(testUnit.label, isNot(contains('×2')));
     // Combat/test units MUST target the Red Hostile Test Bunker, NEVER our own codebase files!
     final hostile = world.resources.firstWhere(
       (r) => r.resourceKind == RtsResourceKind.hostileTarget,
@@ -842,7 +847,6 @@ void main() {
     final editUnit = world.units.firstWhere((u) => u.canonicalKey == 'edit:gateway.dart');
     expect(editUnit.defaultOrder, RtsOrderKind.repair);
     expect(world.units.any((u) => u.canonicalKey == 'cmd:build_apk'), isTrue);
-    expect(world.mergedOpCount, greaterThanOrEqualTo(2));
     // Healthy normal conversation MUST NOT falsely trigger low power!
     expect(world.isLowPower, isFalse);
 
@@ -1847,5 +1851,59 @@ void main() {
     expect(cacheOut.engine, 'cache');
 
     store.dispose();
+  });
+
+  test('Repeated ops unstack into fanned sibling units & spatial grid accelerates queries', () {
+    final army = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    ).armies.first;
+    final snap = ThreadSnapshotData(
+      threadId: army.threadId,
+      hostId: army.hostId,
+      title: army.title,
+      cwd: '/repos/pay',
+      projectId: 'p1',
+      status: 'completed',
+      more: false,
+      before: null,
+      items: [
+        for (var i = 0; i < 8; i++)
+          ChatItem(
+            id: 'git-$i',
+            kind: 'tool',
+            title: 'command_execution',
+            text: '',
+            detail: 'git status',
+            status: 'completed',
+          ),
+      ],
+    );
+    final skirmish = RtsBuilder.buildSkirmish(army: army, snapshot: snap);
+    final drones = skirmish.units
+        .where((u) => u.canonicalKey == 'cmd:git_inspect' || u.canonicalKey.startsWith('cmd:git_inspect#'))
+        .toList();
+    // 8 git status calls expand into 6 real fanned drones + lead overflow (+2)
+    expect(drones.length, 6);
+    final lead = drones.firstWhere((u) => u.canonicalKey == 'cmd:git_inspect');
+    expect(lead.label, contains('+2'));
+    expect(lead.stackCount, 3);
+    // All 6 drones occupy distinct spread positions (no pileup!)
+    for (var i = 0; i < drones.length; i++) {
+      for (var j = i + 1; j < drones.length; j++) {
+        expect((drones[i].position - drones[j].position).distance, greaterThan(18.0));
+      }
+    }
+    // Spatial nearestMatching agrees with world enemy count
+    expect(skirmish.enemyCount, 0);
+    final near = skirmish.nearestMatching(
+      lead.x,
+      lead.y,
+      (e) => e.id != lead.id && e.isUnit,
+      maxDist: 220,
+    );
+    expect(near, isNotNull);
+    expect(skirmish.spatialDirty, isFalse);
   });
 }

@@ -665,7 +665,7 @@ class RtsEntityInspector extends StatelessWidget {
               if (entity.hasSavedPose)
                 _StatChip('位置', '已存', color: const Color(0xFF4ADE80)),
               if (entity.stackCount > 1)
-                _StatChip('合并', '×${entity.stackCount}',
+                _StatChip('累计', '${entity.stackCount}次',
                     color: const Color(0xFFFDE047)),
               if (entity.spawnOrder > 0)
                 _StatChip('时间轴', '#${entity.spawnOrder}',
@@ -1849,7 +1849,7 @@ Future<void> showRtsEntitySuperDetailSheet(
                   _StatChip('经验', '${s.xp} XP', color: const Color(0xFF38BDF8)),
                   _StatChip('战果', '${s.kills}'),
                   _StatChip('编组', '×${entity.squadSize}'),
-                  _StatChip('合并', '×${entity.stackCount}'),
+                  _StatChip('累计', '${entity.stackCount}次'),
                   if (s.additions > 0 || s.deletions > 0)
                     _StatChip('差异', '+${s.additions}/-${s.deletions}',
                         color: const Color(0xFF34D399)),

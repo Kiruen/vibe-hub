@@ -96,6 +96,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   Size _viewportSize = const Size(400, 700);
   double _gestureStartZoom = 1.0;
   Offset _lastFocal = Offset.zero;
+  int _lastGestureMs = 0;
   Timer? _rebuildDebounce;
   final Set<String> _fetchingArenaKeys = {};
   final Set<String> _arenaFetchAttemptedKeys = {};
@@ -240,6 +241,12 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
       // Keep draining until every online conversation is expanded (or disposed).
       while (!_disposed && mounted) {
+        // Yield cleanly while the user is actively dragging/pinching/zooming!
+        final gestureIdleMs = DateTime.now().millisecondsSinceEpoch - _lastGestureMs;
+        if (gestureIdleMs < 450) {
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+          continue;
+        }
         final queue = _snapshot.armies.where((a) {
           if (_arenaFetchAttemptedKeys.contains(a.key)) return false;
           if (widget.client.getCachedSnapshot(a.hostId, a.threadId) != null) {
@@ -953,6 +960,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                     onLongPressStart: _handleLongPress,
                     onDoubleTap: _handleDoubleTap,
                     onScaleStart: (d) {
+                      _lastGestureMs = DateTime.now().millisecondsSinceEpoch;
                       _gestureStartZoom = _cam.zoom;
                       _lastFocal = d.localFocalPoint;
                       if (_followEntityId != null) {
@@ -978,6 +986,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       }
                     },
                     onScaleUpdate: (d) {
+                      _lastGestureMs = DateTime.now().millisecondsSinceEpoch;
                       final delta = d.localFocalPoint - _lastFocal;
                       _lastFocal = d.localFocalPoint;
                       if (_draggingEntityId != null && d.pointerCount == 1) {
@@ -1027,35 +1036,38 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         _bumpPaint();
                       }
                     },
-                    child: CustomPaint(
-                      size: size,
-                      painter: RtsPainter(
-                        world: _world,
-                        sim: _sim,
-                        camera: _cam,
-                        terrain: _terrain,
-                        settings: _settings,
-                        selectedEntityId: _selectedEntityId,
-                        followEntityId: _followEntityId,
-                        labelCache: _labelCache,
-                        arrangeMode: _arrangeMode,
-                        draggingEntityId: _draggingEntityId,
-                        repaint: _paintTick,
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        size: size,
+                        painter: RtsPainter(
+                          world: _world,
+                          sim: _sim,
+                          camera: _cam,
+                          terrain: _terrain,
+                          settings: _settings,
+                          selectedEntityId: _selectedEntityId,
+                          followEntityId: _followEntityId,
+                          labelCache: _labelCache,
+                          arrangeMode: _arrangeMode,
+                          draggingEntityId: _draggingEntityId,
+                          repaint: _paintTick,
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
 
-              // 2. Top Command Bar + Unified Mode Strip
+              // 2. Top Command Bar + Unified Mode Strip (isolated GPU layer)
               Positioned(
                 top: MediaQuery.paddingOf(context).top + 6,
                 left: 10,
                 right: 10,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
+                child: RepaintBoundary(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
                     RtsTopHudBar(
                       world: _world,
                       isSkirmish: false,
@@ -1132,15 +1144,17 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       hasReplayTimeline: _world.maxReplayStep > 0,
                     ),
                   ],
+                  ),
                 ),
               ),
 
-              // 3. Red Alert Live Radar Minimap
+              // 3. Red Alert Live Radar Minimap (isolated GPU layer)
               if (_settings.showMinimap)
                 Positioned(
                   right: 12,
                   bottom: minimapBottom,
-                  child: RtsMinimapWidget(
+                  child: RepaintBoundary(
+                    child: RtsMinimapWidget(
                     world: _world,
                     camera: _cam,
                     viewportSize: size,
@@ -1153,6 +1167,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       _bumpPaint();
                     },
                   ),
+                ),
                 ),
 
               // 3b. Chronological Replay Scrubber Bar
@@ -1187,13 +1202,14 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                   ),
                 ),
 
-              // 4. Entity Inspector Card (close button on LEFT, full RA2 API lifecycle!)
+              // 4. Entity Inspector Card (isolated GPU layer, close button on LEFT)
               if (selected != null)
                 Positioned(
                   left: 10,
                   right: 10,
                   bottom: 10 + bottomInset,
-                  child: RtsEntityInspector(
+                  child: RepaintBoundary(
+                    child: RtsEntityInspector(
                     entity: selected,
                     world: _world,
                     isFollowing: _followEntityId == selected.id,
@@ -1255,6 +1271,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       }, source: 'ui');
                       setState(() => _selectedEntityId = null);
                     },
+                  ),
                   ),
                 ),
             ],

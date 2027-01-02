@@ -54,6 +54,9 @@ class RtsSimulation {
   final List<RtsTrackMark> tracks = [];
   final List<RtsGroundPulse> pulses = [];
   final ListQueue<BattleLiveLog> liveLogs = ListQueue<BattleLiveLog>();
+  final List<RtsEntity> _buildingScratch = [];
+  final List<RtsEntity> _unitScratch = [];
+  bool _anyUnitMoved = false;
 
   final math.Random _rng = math.Random(20270102);
 
@@ -284,7 +287,7 @@ class RtsSimulation {
           isEntityVisible(u) &&
           u.stats.hp > 0 &&
           (!combatOnly || u.stats.attack > 0) &&
-          (u.position - anchor.position).distance <= 520));
+          (world.isSkirmish || (u.position - anchor.position).distance <= 720)));
     }
     inSector.sort((a, b) => (a.position - anchor.position)
         .distanceSquared
@@ -766,8 +769,11 @@ class RtsSimulation {
     }
 
     // 1. Buildings: mirror real state, ramp deploy, tick death fade, emit damage smoke/fire, auto-defend
-    final buildingSnap = List<RtsEntity>.of(world.buildings);
-    for (final b in buildingSnap) {
+    _buildingScratch
+      ..clear()
+      ..addAll(world.buildings);
+    for (var bi = 0; bi < _buildingScratch.length; bi++) {
+      final b = _buildingScratch[bi];
       if (!isEntityVisible(b)) continue;
       if (b.deployProgress < 1.0) {
         b.deployProgress = math.min(1.0, b.deployProgress + dt * 1.8);
@@ -824,15 +830,19 @@ class RtsSimulation {
       } else if (b.buildingKind == RtsBuildingKind.turret ||
           b.buildingKind == RtsBuildingKind.samSite) {
         b.cooldown = math.max(0, b.cooldown - dt);
-        final enemy = world.nearestMatching(
-          b.x,
-          b.y,
-          (e) =>
-              isEntityVisible(e) &&
-              e.stats.hp > 0 &&
-              (b.isEnemy ? !e.isEnemy && !e.isResource : e.isEnemy),
-          maxDist: b.stats.range > 0 ? b.stats.range : 255,
-        );
+        // Fast skip: allied turrets skip spatial scans completely when no enemies exist!
+        RtsEntity? enemy;
+        if (b.isEnemy || world.enemyCount > 0) {
+          enemy = world.nearestMatching(
+            b.x,
+            b.y,
+            (e) =>
+                isEntityVisible(e) &&
+                e.stats.hp > 0 &&
+                (b.isEnemy ? !e.isEnemy && !e.isResource : e.isEnemy),
+            maxDist: b.stats.range > 0 ? b.stats.range : 255,
+          );
+        }
         if (enemy != null) {
           final aim = math.atan2(enemy.y - b.y, enemy.x - b.x);
           b.turretAngle = _lerpAngle(b.turretAngle, aim, (dt * 7.0).clamp(0, 1));
@@ -854,8 +864,12 @@ class RtsSimulation {
 
     // 3. Units: calm garrison in ceasefire; smooth deploy rollout, retreat-to-edge on TTL, wreckage fade on death
     final powerMult = world.isLowPower ? 0.72 : 1.0;
-    final unitSnap = List<RtsEntity>.of(world.units);
-    for (final u in unitSnap) {
+    _anyUnitMoved = false;
+    _unitScratch
+      ..clear()
+      ..addAll(world.units);
+    for (var ui = 0; ui < _unitScratch.length; ui++) {
+      final u = _unitScratch[ui];
       if (!isEntityVisible(u)) continue;
       if (u.deployProgress < 1.0) {
         u.deployProgress = math.min(1.0, u.deployProgress + dt * 1.9);
@@ -934,10 +948,15 @@ class RtsSimulation {
       }
 
       u.animPhase += dt * (u.isAir ? 16.0 : 7.5);
+      final prevX = u.x;
+      final prevY = u.y;
       _stepActiveUnitAi(u, world, dt, settings, powerMult);
 
       u.x = u.x.clamp(world.bounds.left + 24, world.bounds.right - 24);
       u.y = u.y.clamp(world.bounds.top + 24, world.bounds.bottom - 24);
+      final mdx = u.x - prevX;
+      final mdy = u.y - prevY;
+      if (mdx * mdx + mdy * mdy > 0.04) _anyUnitMoved = true;
 
       if (!u.isAir &&
           !u.isNaval &&
@@ -964,7 +983,7 @@ class RtsSimulation {
     }
 
     _spatialRefreshTimer += dt;
-    if (_spatialRefreshTimer >= 0.16) {
+    if (world.spatialDirty || (_anyUnitMoved && _spatialRefreshTimer >= 0.16)) {
       _spatialRefreshTimer = 0;
       world.rebuildSpatial();
     }

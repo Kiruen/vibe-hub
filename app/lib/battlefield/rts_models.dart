@@ -568,37 +568,109 @@ class RtsTreeProp {
   final int seed;
 }
 
-/// Spatial hash grid providing O(1) hit-testing & nearest-target queries.
+/// Spatial hash grid providing O(1) hit-testing, zero-allocation rect queries,
+/// and O(local-radius) nearest-target searches even with 3,000+ entities.
 class RtsSpatialGrid {
   RtsSpatialGrid({required this.cellSize});
 
   final double cellSize;
   final Map<int, List<RtsEntity>> _buckets = {};
+  final List<List<RtsEntity>> _pool = [];
 
   int _cell(double v) => (v / cellSize).floor();
   int _pack(int cx, int cy) => ((cx + 32768) << 16) ^ (cy + 32768);
 
-  void rebuild(Iterable<RtsEntity> entities) {
+  void _clearAndPool() {
+    for (final list in _buckets.values) {
+      list.clear();
+      _pool.add(list);
+    }
     _buckets.clear();
+  }
+
+  void _insert(RtsEntity e) {
+    final k = _pack(_cell(e.x), _cell(e.y));
+    var bucket = _buckets[k];
+    if (bucket == null) {
+      bucket = _pool.isNotEmpty ? _pool.removeLast() : <RtsEntity>[];
+      _buckets[k] = bucket;
+    }
+    bucket.add(e);
+  }
+
+  void rebuild(Iterable<RtsEntity> entities) {
+    _clearAndPool();
     for (final e in entities) {
-      final k = _pack(_cell(e.x), _cell(e.y));
-      (_buckets[k] ??= <RtsEntity>[]).add(e);
+      _insert(e);
     }
   }
 
-  List<RtsEntity> queryRect(Rect rect) {
+  void rebuildLists(
+    List<RtsEntity> buildings,
+    List<RtsEntity> resources,
+    List<RtsEntity> units,
+  ) {
+    _clearAndPool();
+    for (var i = 0; i < buildings.length; i++) {
+      _insert(buildings[i]);
+    }
+    for (var i = 0; i < resources.length; i++) {
+      _insert(resources[i]);
+    }
+    for (var i = 0; i < units.length; i++) {
+      _insert(units[i]);
+    }
+  }
+
+  void queryRectInto(Rect rect, List<RtsEntity> out) {
+    out.clear();
     final minX = _cell(rect.left);
     final maxX = _cell(rect.right);
     final minY = _cell(rect.top);
     final maxY = _cell(rect.bottom);
-    final out = <RtsEntity>[];
     for (var cy = minY; cy <= maxY; cy++) {
       for (var cx = minX; cx <= maxX; cx++) {
         final b = _buckets[_pack(cx, cy)];
         if (b != null) out.addAll(b);
       }
     }
+  }
+
+  List<RtsEntity> queryRect(Rect rect) {
+    final out = <RtsEntity>[];
+    queryRectInto(rect, out);
     return out;
+  }
+
+  RtsEntity? nearestMatching(
+    double x,
+    double y,
+    bool Function(RtsEntity e) test, {
+    required double maxDist,
+  }) {
+    final minX = _cell(x - maxDist);
+    final maxX = _cell(x + maxDist);
+    final minY = _cell(y - maxDist);
+    final maxY = _cell(y + maxDist);
+    RtsEntity? best;
+    var bestD2 = maxDist * maxDist;
+    for (var cy = minY; cy <= maxY; cy++) {
+      for (var cx = minX; cx <= maxX; cx++) {
+        final b = _buckets[_pack(cx, cy)];
+        if (b == null) continue;
+        for (var i = 0; i < b.length; i++) {
+          final e = b[i];
+          final dx = e.x - x;
+          final dy = e.y - y;
+          final d2 = dx * dx + dy * dy;
+          if (d2 >= bestD2) continue;
+          if (!test(e)) continue;
+          bestD2 = d2;
+          best = e;
+        }
+      }
+    }
+    return best;
   }
 
   RtsEntity? hitTest(
@@ -702,6 +774,9 @@ class RtsWorld {
 
   final Map<String, RtsEntity> _byId = {};
   final RtsSpatialGrid _spatial;
+  bool spatialDirty = false;
+  int enemyCount = 0;
+  int sharedFileCount = 0;
 
   bool get isLowPower => powerUsed > powerProduced;
   double get powerRatio => powerProduced <= 0
@@ -722,7 +797,11 @@ class RtsWorld {
       units.add(entity);
     }
     _byId[entity.id] = entity;
-    if (rebuild) rebuildSpatial();
+    if (rebuild) {
+      rebuildSpatial();
+    } else {
+      spatialDirty = true;
+    }
   }
 
   /// Dynamically remove an entity by id (used by `destroy_structure` / `destroy_unit`).
@@ -745,26 +824,45 @@ class RtsWorld {
         powerUsed = math.max(0, powerUsed + pd);
       }
     }
-    if (rebuild) rebuildSpatial();
+    if (rebuild) {
+      rebuildSpatial();
+    } else {
+      spatialDirty = true;
+    }
     return removed;
   }
 
   void rebuildIndex() {
     _byId.clear();
-    for (final b in buildings) {
-      _byId[b.id] = b;
+    for (var i = 0; i < buildings.length; i++) {
+      _byId[buildings[i].id] = buildings[i];
     }
-    for (final u in units) {
-      _byId[u.id] = u;
+    for (var i = 0; i < units.length; i++) {
+      _byId[units[i].id] = units[i];
     }
-    for (final r in resources) {
-      _byId[r.id] = r;
+    for (var i = 0; i < resources.length; i++) {
+      _byId[resources[i].id] = resources[i];
     }
     rebuildSpatial();
   }
 
   void rebuildSpatial() {
-    _spatial.rebuild(allEntities);
+    _spatial.rebuildLists(buildings, resources, units);
+    var enemies = 0;
+    for (var i = 0; i < buildings.length; i++) {
+      if (buildings[i].isEnemy && buildings[i].stats.hp > 0) enemies++;
+    }
+    for (var i = 0; i < units.length; i++) {
+      if (units[i].isEnemy && units[i].stats.hp > 0) enemies++;
+    }
+    var shared = 0;
+    for (var i = 0; i < resources.length; i++) {
+      final r = resources[i];
+      if (r.id.startsWith('gfile:') && r.stackCount >= 2) shared++;
+    }
+    enemyCount = enemies;
+    sharedFileCount = shared;
+    spatialDirty = false;
   }
 
   Iterable<RtsEntity> get allEntities sync* {
@@ -790,23 +888,47 @@ class RtsWorld {
 
   List<RtsEntity> queryRect(Rect rect) => _spatial.queryRect(rect);
 
+  void queryRectInto(Rect rect, List<RtsEntity> out) =>
+      _spatial.queryRectInto(rect, out);
+
   RtsEntity? nearestMatching(
     double x,
     double y,
     bool Function(RtsEntity e) test, {
     double maxDist = 2000,
   }) {
+    // Use O(local-radius) spatial buckets whenever radius fits nicely inside the grid.
+    if (maxDist <= 900) {
+      return _spatial.nearestMatching(x, y, test, maxDist: maxDist);
+    }
     RtsEntity? best;
     var bestD2 = maxDist * maxDist;
-    for (final e in allEntities) {
-      if (!test(e)) continue;
+    for (var i = 0; i < units.length; i++) {
+      final e = units[i];
       final dx = e.x - x;
       final dy = e.y - y;
       final d2 = dx * dx + dy * dy;
-      if (d2 < bestD2) {
-        bestD2 = d2;
-        best = e;
-      }
+      if (d2 >= bestD2 || !test(e)) continue;
+      bestD2 = d2;
+      best = e;
+    }
+    for (var i = 0; i < buildings.length; i++) {
+      final e = buildings[i];
+      final dx = e.x - x;
+      final dy = e.y - y;
+      final d2 = dx * dx + dy * dy;
+      if (d2 >= bestD2 || !test(e)) continue;
+      bestD2 = d2;
+      best = e;
+    }
+    for (var i = 0; i < resources.length; i++) {
+      final e = resources[i];
+      final dx = e.x - x;
+      final dy = e.y - y;
+      final d2 = dx * dx + dy * dy;
+      if (d2 >= bestD2 || !test(e)) continue;
+      bestD2 = d2;
+      best = e;
     }
     return best;
   }

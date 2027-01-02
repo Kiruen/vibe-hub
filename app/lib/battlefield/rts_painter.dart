@@ -47,6 +47,39 @@ class RtsPainter extends CustomPainter {
   final bool arrangeMode;
   final String? draggingEntityId;
 
+  // Reusable zero-allocation Paint / Path / Scratch containers for locked 60 FPS!
+  static final Paint _fill = Paint()..style = PaintingStyle.fill;
+  static final Paint _stroke = Paint()..style = PaintingStyle.stroke;
+  static final Paint _line = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeCap = StrokeCap.round;
+  static final Paint _imgPaint = Paint()..filterQuality = FilterQuality.low;
+  static final Path _bunkerHex = Path()
+    ..moveTo(-12, -14)
+    ..lineTo(12, -14)
+    ..lineTo(18, -6)
+    ..lineTo(18, 6)
+    ..lineTo(12, 14)
+    ..lineTo(-12, 14)
+    ..lineTo(-18, 6)
+    ..lineTo(-18, -6)
+    ..close();
+  static final Path _destroyerHull = Path()
+    ..moveTo(20, 0)
+    ..lineTo(10, -8)
+    ..lineTo(-16, -8)
+    ..lineTo(-18, -4)
+    ..lineTo(-18, 4)
+    ..lineTo(-16, 8)
+    ..lineTo(10, 8)
+    ..close();
+  static final List<RtsEntity> _visibleScratch = [];
+  static final List<RtsEntity> _groundScratch = [];
+  static final List<RtsEntity> _airScratch = [];
+  static final List<RtsEntity> _labelCandScratch = [];
+  static final List<Rect> _placedScratch = [];
+  static final Map<int, TextPainter> _floatTextCache = {};
+
   @override
   void paint(Canvas canvas, Size size) {
     final timeMode = settings.timeOfDay.resolve(DateTime.now());
@@ -57,7 +90,8 @@ class RtsPainter extends CustomPainter {
             BattleTimeOfDay.dusk => const Color(0xFF21241E),
             _ => const Color(0xFF1E2920),
           };
-    canvas.drawRect(Offset.zero & size, Paint()..color = bgColor);
+    _fill.color = bgColor;
+    canvas.drawRect(Offset.zero & size, _fill);
 
     canvas.save();
     canvas.translate(size.width * 0.5, size.height * 0.5);
@@ -70,18 +104,16 @@ class RtsPainter extends CustomPainter {
     final img = terrain.image;
     if (img != null) {
       final src = Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble());
-      canvas.drawImageRect(
-        img,
-        src,
-        terrain.worldBounds,
-        Paint()..filterQuality = FilterQuality.low,
-      );
+      canvas.drawImageRect(img, src, terrain.worldBounds, _imgPaint);
     } else {
-      canvas.drawRect(world.bounds, Paint()..color = const Color(0xFF3E4D31));
+      _fill.color = const Color(0xFF3E4D31);
+      canvas.drawRect(world.bounds, _fill);
     }
 
     // 2. Tank tread tracks & blast craters
-    _drawTracksAndCraters(canvas, visible);
+    if (sim.tracks.isNotEmpty || sim.craters.isNotEmpty) {
+      _drawTracksAndCraters(canvas, visible);
+    }
 
     // 2b. Subtle Red Alert placement grid when in peacetime arrange mode!
     if (arrangeMode) {
@@ -128,35 +160,38 @@ class RtsPainter extends CustomPainter {
     // 4. Interactive ground command pulses (green move chevron / red attack reticle)
     _drawGroundPulses(canvas);
 
-    // 5. Gather visible entities & Y-sort for crisp 2.5D top-down depth
-    final visibleEntities = world
-        .queryRect(visible)
-        .where(sim.isEntityVisible)
-        .toList();
+    // 5. Gather visible entities into reusable scratch lists & Y-sort (zero GC!)
+    world.queryRectInto(visible, _visibleScratch);
     final replayBeatId = sim.currentReplayEntityId(world);
-    final groundItems = <RtsEntity>[];
-    final airItems = <RtsEntity>[];
-    for (final e in visibleEntities) {
+    _groundScratch.clear();
+    _airScratch.clear();
+    for (var i = 0; i < _visibleScratch.length; i++) {
+      final e = _visibleScratch[i];
+      if (!sim.isEntityVisible(e)) continue;
       if (e.isAir) {
-        airItems.add(e);
+        _airScratch.add(e);
       } else {
-        groundItems.add(e);
+        _groundScratch.add(e);
       }
     }
-    groundItems.sort((a, b) => a.y.compareTo(b.y));
-    airItems.sort((a, b) => a.y.compareTo(b.y));
+    _groundScratch.sort((a, b) => a.y.compareTo(b.y));
+    _airScratch.sort((a, b) => a.y.compareTo(b.y));
+    final visibleEntities = _visibleScratch;
+    final groundItems = _groundScratch;
+    final airItems = _airScratch;
 
     final isStrategic = camera.zoom < 0.42;
     final isUltraFar = camera.zoom < 0.22;
 
     if (isUltraFar) {
       // Ultra-fast strategic LOD for gigantic unified mega-maps (60fps even with 1000+ entities!)
-      for (final e in groundItems) {
+      for (var i = 0; i < groundItems.length; i++) {
+        final e = groundItems[i];
         if (e.isBuilding) {
-          final col = e.id == selectedEntityId ? const Color(0xFF4ADE80) : e.teamColor;
+          _fill.color = e.id == selectedEntityId ? const Color(0xFF4ADE80) : e.teamColor;
           canvas.drawRect(
             Rect.fromCenter(center: e.position, width: e.radius * 1.9, height: e.radius * 1.6),
-            Paint()..color = col,
+            _fill,
           );
           if (e.id == selectedEntityId) {
             canvas.save();
@@ -165,61 +200,70 @@ class RtsPainter extends CustomPainter {
             canvas.restore();
           }
         } else if (e.isResource) {
+          _fill.color = e.teamColor;
           canvas.drawRect(
             Rect.fromCenter(center: e.position, width: 18, height: 18),
-            Paint()..color = e.teamColor,
+            _fill,
           );
         } else {
-          final col = e.hasPendingPrompt
+          _fill.color = e.hasPendingPrompt
               ? const Color(0xFFFBBF24)
               : (e.isLiveActive ? const Color(0xFF4ADE80) : e.teamColor);
-          canvas.drawCircle(e.position, e.id == selectedEntityId ? 15 : 10, Paint()..color = col);
+          canvas.drawCircle(e.position, e.id == selectedEntityId ? 15 : 10, _fill);
         }
       }
-      for (final e in airItems) {
-        canvas.drawCircle(
-          e.position,
-          e.id == selectedEntityId ? 15 : 11,
-          Paint()..color = e.isLiveActive ? const Color(0xFF22D3EE) : e.teamColor,
-        );
+      for (var i = 0; i < airItems.length; i++) {
+        final e = airItems[i];
+        _fill.color = e.isLiveActive ? const Color(0xFF22D3EE) : e.teamColor;
+        canvas.drawCircle(e.position, e.id == selectedEntityId ? 15 : 11, _fill);
       }
-      _drawProjectiles(canvas);
+      if (sim.projectiles.isNotEmpty) _drawProjectiles(canvas);
       // Only draw top-priority HQ/selected labels when zoomed way out
-      final macroLabels = visibleEntities
-          .where((e) => e.id == selectedEntityId || (e.isBuilding && e.buildingKind == RtsBuildingKind.hqYard && e.labelPriority >= 60))
-          .toList();
-      _drawLabels(canvas, size, macroLabels, selected);
+      _labelCandScratch.clear();
+      for (var i = 0; i < visibleEntities.length; i++) {
+        final e = visibleEntities[i];
+        if (!sim.isEntityVisible(e)) continue;
+        if (e.id == selectedEntityId ||
+            (e.isBuilding && e.buildingKind == RtsBuildingKind.hqYard && e.labelPriority >= 60)) {
+          _labelCandScratch.add(e);
+        }
+      }
+      _drawLabels(canvas, size, _labelCandScratch, selected);
       if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
-        canvas.drawRect(visible, Paint()..color = const Color(0xFF0A192F).withValues(alpha: 0.24));
+        _fill.color = const Color(0xFF0A192F).withValues(alpha: 0.24);
+        canvas.drawRect(visible, _fill);
       } else if (!settings.einkFriendly && timeMode == BattleTimeOfDay.dusk) {
-        canvas.drawRect(visible, Paint()..color = const Color(0xFF451A03).withValues(alpha: 0.10));
+        _fill.color = const Color(0xFF451A03).withValues(alpha: 0.10);
+        canvas.drawRect(visible, _fill);
       }
       canvas.restore();
       return;
     }
 
-    // 5b. Cross-conversation shared-file convergence links (always visible
-    // when 2+ conversations interact with the exact same global `gfile:` node!).
-    for (final u in visibleEntities) {
-      if (!u.isUnit) continue;
-      final tid = u.targetEntityId;
-      if (tid == null || !tid.startsWith('gfile:')) continue;
-      final target = world.entityById(tid);
-      if (target == null || target.stackCount < 2 || !sim.isEntityVisible(target)) {
-        continue;
+    // 5b. Cross-conversation shared-file convergence links (skipped instantly when none exist!)
+    if (world.sharedFileCount > 0 && camera.zoom >= 0.35) {
+      for (var i = 0; i < groundItems.length; i++) {
+        final u = groundItems[i];
+        if (!u.isUnit) continue;
+        final tid = u.targetEntityId;
+        if (tid == null || !tid.startsWith('gfile:')) continue;
+        final target = world.entityById(tid);
+        if (target == null || target.stackCount < 2 || !sim.isEntityVisible(target)) {
+          continue;
+        }
+        final linkColor = target.isLiveActive && u.isLiveActive
+            ? const Color(0xFFF59E0B)
+            : (u.order == RtsOrderKind.harvest
+                ? const Color(0xFF34D399)
+                : const Color(0xFF38BDF8));
+        _drawDashedLine(
+          canvas,
+          u.position,
+          target.position,
+          linkColor.withValues(alpha: u.isLiveActive ? 0.72 : 0.34),
+          u.isLiveActive ? 2.0 : 1.2,
+        );
       }
-      final linkColor = target.isLiveActive && u.isLiveActive
-          ? const Color(0xFFF59E0B)
-          : (u.order == RtsOrderKind.harvest
-              ? const Color(0xFF34D399)
-              : const Color(0xFF38BDF8));
-      _drawDashedLine(
-        canvas,
-        u.position,
-        target.position,
-        linkColor.withValues(alpha: u.isLiveActive ? 0.72 : 0.34),
-        u.isLiveActive ? 2.0 : 1.2,
-      );
     }
 
     for (final e in groundItems) {
@@ -789,25 +833,13 @@ class RtsPainter extends CustomPainter {
           Rect.fromCenter(center: const Offset(3, 6), width: 38, height: 22),
           Paint()..color = Colors.black.withValues(alpha: 0.32),
         );
-        // Octagonal armored bunker base
-        final bunker = Path()
-          ..moveTo(-12, -14)
-          ..lineTo(12, -14)
-          ..lineTo(18, -6)
-          ..lineTo(18, 6)
-          ..lineTo(12, 14)
-          ..lineTo(-12, 14)
-          ..lineTo(-18, 6)
-          ..lineTo(-18, -6)
-          ..close();
-        canvas.drawPath(bunker, Paint()..color = const Color(0xFF3F3F46));
-        canvas.drawPath(
-          bunker,
-          Paint()
-            ..color = const Color(0xFFEF4444)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.0,
-        );
+        // Octagonal armored bunker base (reused static Path!)
+        _fill.color = const Color(0xFF3F3F46);
+        canvas.drawPath(_bunkerHex, _fill);
+        _stroke
+          ..color = const Color(0xFFEF4444)
+          ..strokeWidth = 2.0;
+        canvas.drawPath(_bunkerHex, _stroke);
         // Crosshair / anomaly core
         canvas.drawCircle(Offset.zero, 8, Paint()..color = const Color(0xFF7F1D1D));
         canvas.drawCircle(
@@ -1042,20 +1074,12 @@ class RtsPainter extends CustomPainter {
           const Offset(-10, 4),
           Paint()..color = const Color(0xFFE0F2FE).withValues(alpha: acting ? 0.55 : 0.25)..strokeWidth = 2,
         );
-        final hull = Path()
-          ..moveTo(20, 0)
-          ..lineTo(10, -8)
-          ..lineTo(-16, -8)
-          ..lineTo(-18, -4)
-          ..lineTo(-18, 4)
-          ..lineTo(-16, 8)
-          ..lineTo(10, 8)
-          ..close();
-        canvas.drawPath(hull, Paint()..color = const Color(0xFF64748B));
-        canvas.drawPath(
-          hull,
-          Paint()..color = const Color(0xFFCBD5E1)..style = PaintingStyle.stroke..strokeWidth = 1.0,
-        );
+        _fill.color = const Color(0xFF64748B);
+        canvas.drawPath(_destroyerHull, _fill);
+        _stroke
+          ..color = const Color(0xFFCBD5E1)
+          ..strokeWidth = 1.0;
+        canvas.drawPath(_destroyerHull, _stroke);
         canvas.drawRect(const Rect.fromLTWH(-12, -5, 16, 10), Paint()..color = team);
         canvas.drawRect(const Rect.fromLTWH(-9, -3.5, 8, 7), Paint()..color = const Color(0xFF0F172A));
         canvas.restore();
@@ -1185,9 +1209,9 @@ class RtsPainter extends CustomPainter {
       }
     }
 
-    // Subtle stack badge (×N) when repeated identical operations folded into 1 unique veteran unit
+    // Overflow badge (+N) shown ONLY when repeated ops exceed the squad expansion cap
     if (u.stackCount > 1 && (!compact || selected)) {
-      _drawStackBadge(canvas, '×${u.stackCount}', Offset(-u.radius - 4, -u.radius - 5));
+      _drawStackBadge(canvas, '+${u.stackCount - 1}', Offset(-u.radius - 4, -u.radius - 5));
     }
 
     canvas.restore();
@@ -1259,51 +1283,68 @@ class RtsPainter extends CustomPainter {
   }
 
   void _drawParticles(Canvas canvas) {
+    if (sim.activeParticleCount == 0) return;
     for (final p in sim.aliveParticles) {
       final t = (p.age / p.life).clamp(0.0, 1.0);
       final alpha = (1.0 - t).clamp(0.0, 1.0);
       if (p.isRing) {
+        _stroke
+          ..color = p.color.withValues(alpha: alpha * 0.78)
+          ..strokeWidth = 2.2 * (1 - t * 0.5);
         canvas.drawCircle(
           Offset(p.x, p.y),
           p.size * (0.4 + t * 1.15),
-          Paint()
-            ..color = p.color.withValues(alpha: alpha * 0.78)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.2 * (1 - t * 0.5),
+          _stroke,
         );
       } else {
+        _fill.color = p.color.withValues(alpha: alpha * 0.85);
         canvas.drawCircle(
           Offset(p.x, p.y),
           p.size * (1.0 - t * 0.45),
-          Paint()..color = p.color.withValues(alpha: alpha * 0.85),
+          _fill,
         );
       }
     }
   }
 
   void _drawFloatTexts(Canvas canvas) {
+    if (sim.activeTextCount == 0) return;
     for (final ft in sim.aliveFloatTexts) {
       final t = (ft.age / ft.life).clamp(0.0, 1.0);
       final alpha = (1.0 - t).clamp(0.0, 1.0);
-      final tp = TextPainter(
-        text: TextSpan(
-          text: ft.text,
-          style: TextStyle(
-            color: ft.color.withValues(alpha: alpha),
-            fontSize: 12,
-            fontWeight: FontWeight.w800,
-            shadows: [
-              Shadow(
-                color: Colors.black.withValues(alpha: alpha * 0.9),
-                blurRadius: 3,
-              ),
-            ],
+      // Quantize alpha into 5 buckets (0.2..1.0) so ZERO offscreen saveLayer
+      // targets and ZERO per-frame TextPainter allocations ever happen!
+      final bucket = (alpha * 5).ceil().clamp(1, 5);
+      final qa = bucket / 5.0;
+      final key = Object.hash(ft.text, ft.color.toARGB32(), bucket);
+      var tp = _floatTextCache[key];
+      if (tp == null) {
+        if (_floatTextCache.length > 96) {
+          for (final p in _floatTextCache.values) {
+            p.dispose();
+          }
+          _floatTextCache.clear();
+        }
+        tp = TextPainter(
+          text: TextSpan(
+            text: ft.text,
+            style: TextStyle(
+              color: ft.color.withValues(alpha: qa),
+              fontSize: 12,
+              fontWeight: FontWeight.w800,
+              shadows: [
+                Shadow(
+                  color: Colors.black.withValues(alpha: qa * 0.9),
+                  blurRadius: 3,
+                ),
+              ],
+            ),
           ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
+          textDirection: TextDirection.ltr,
+        )..layout();
+        _floatTextCache[key] = tp;
+      }
       tp.paint(canvas, Offset(ft.x - tp.width * 0.5, ft.y - tp.height * 0.5));
-      tp.dispose();
     }
   }
 
@@ -1360,24 +1401,31 @@ class RtsPainter extends CustomPainter {
     if (settings.labelDensity == BattleLabelDensity.minimal && selected == null) {
       return;
     }
-    final candidates = visible.where((e) {
-      if (e.id == selected?.id) return true;
-      if (settings.labelDensity == BattleLabelDensity.all) return e.isBuilding || e.isResource || e.active;
-      return e.showLabel || (camera.zoom > 1.05 && e.isBuilding);
-    }).toList()
-      ..sort((a, b) {
-        if (a.id == selected?.id) return -1;
-        if (b.id == selected?.id) return 1;
-        return b.labelPriority.compareTo(a.labelPriority);
-      });
+    _labelCandScratch.clear();
+    final densityAll = settings.labelDensity == BattleLabelDensity.all;
+    final zoomedIn = camera.zoom > 1.05;
+    for (var i = 0; i < visible.length; i++) {
+      final e = visible[i];
+      if (!sim.isEntityVisible(e)) continue;
+      if (e.id == selected?.id ||
+          (densityAll ? (e.isBuilding || e.isResource || e.active) : (e.showLabel || (zoomedIn && e.isBuilding)))) {
+        _labelCandScratch.add(e);
+      }
+    }
+    _labelCandScratch.sort((a, b) {
+      if (a.id == selected?.id) return -1;
+      if (b.id == selected?.id) return 1;
+      return b.labelPriority.compareTo(a.labelPriority);
+    });
 
-    final placed = <Rect>[];
-    final maxLabels = settings.labelDensity == BattleLabelDensity.all
+    _placedScratch.clear();
+    final maxLabels = densityAll
         ? 44
         : (world.isSkirmish ? 18 : 26);
 
-    for (final e in candidates) {
-      if (placed.length >= maxLabels && e.id != selected?.id) break;
+    for (var i = 0; i < _labelCandScratch.length; i++) {
+      final e = _labelCandScratch[i];
+      if (_placedScratch.length >= maxLabels && e.id != selected?.id) break;
       final isSel = e.id == selected?.id;
       final key = Object.hash(e.label, isSel, e.isBuilding, e.isEnemy);
       final tp = _cachedPainter(
@@ -1401,28 +1449,32 @@ class RtsPainter extends CustomPainter {
         width: tp.width + padX * 2,
         height: tp.height + padY * 2,
       );
-      if (!isSel && placed.any((r) => r.overlaps(rect))) continue;
-      placed.add(rect);
+      if (!isSel) {
+        var overlap = false;
+        for (var j = 0; j < _placedScratch.length; j++) {
+          if (_placedScratch[j].overlaps(rect)) {
+            overlap = true;
+            break;
+          }
+        }
+        if (overlap) continue;
+      }
+      _placedScratch.add(rect);
 
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(rect, const Radius.circular(4)),
-        Paint()
-          ..color = (isSel
-                  ? const Color(0xFF0F2F1F)
-                  : (e.isEnemy ? const Color(0xFF3F0D18) : const Color(0xFF0F172A)))
-              .withValues(alpha: 0.80),
-      );
+      _fill.color = (isSel
+              ? const Color(0xFF0F2F1F)
+              : (e.isEnemy ? const Color(0xFF3F0D18) : const Color(0xFF0F172A)))
+          .withValues(alpha: 0.80);
+      final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(4));
+      canvas.drawRRect(rrect, _fill);
       if (isSel || e.isBuilding || e.isEnemy) {
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(rect, const Radius.circular(4)),
-          Paint()
-            ..color = (isSel
-                    ? const Color(0xFF4ADE80)
-                    : (e.isEnemy ? const Color(0xFFF43F5E) : e.teamColor))
-                .withValues(alpha: 0.78)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.0,
-        );
+        _stroke
+          ..color = (isSel
+                  ? const Color(0xFF4ADE80)
+                  : (e.isEnemy ? const Color(0xFFF43F5E) : e.teamColor))
+              .withValues(alpha: 0.78)
+          ..strokeWidth = 1.0;
+        canvas.drawRRect(rrect, _stroke);
       }
       tp.paint(canvas, Offset(rect.left + padX, rect.top + padY));
     }
@@ -1449,20 +1501,19 @@ class RtsPainter extends CustomPainter {
   }
 
   void _drawSelectionBrackets(Canvas canvas, double r, Color color) {
-    final p = Paint()
+    _stroke
       ..color = color
-      ..strokeWidth = 2.2
-      ..style = PaintingStyle.stroke;
+      ..strokeWidth = 2.2;
     final len = math.max(6.0, r * 0.34);
     // 4 classic Red Alert corner brackets
-    canvas.drawLine(Offset(-r, -r), Offset(-r + len, -r), p);
-    canvas.drawLine(Offset(-r, -r), Offset(-r, -r + len), p);
-    canvas.drawLine(Offset(r, -r), Offset(r - len, -r), p);
-    canvas.drawLine(Offset(r, -r), Offset(r, -r + len), p);
-    canvas.drawLine(Offset(-r, r), Offset(-r + len, r), p);
-    canvas.drawLine(Offset(-r, r), Offset(-r, r - len), p);
-    canvas.drawLine(Offset(r, r), Offset(r - len, r), p);
-    canvas.drawLine(Offset(r, r), Offset(r, r - len), p);
+    canvas.drawLine(Offset(-r, -r), Offset(-r + len, -r), _stroke);
+    canvas.drawLine(Offset(-r, -r), Offset(-r, -r + len), _stroke);
+    canvas.drawLine(Offset(r, -r), Offset(r - len, -r), _stroke);
+    canvas.drawLine(Offset(r, -r), Offset(r, -r + len), _stroke);
+    canvas.drawLine(Offset(-r, r), Offset(-r + len, r), _stroke);
+    canvas.drawLine(Offset(-r, r), Offset(-r, r - len), _stroke);
+    canvas.drawLine(Offset(r, r), Offset(r - len, r), _stroke);
+    canvas.drawLine(Offset(r, r), Offset(r, r - len), _stroke);
   }
 
   void _drawHealthBar(
@@ -1481,8 +1532,10 @@ class RtsPainter extends CustomPainter {
             ? const Color(0xFF4ADE80)
             : (clamped > 0.3 ? const Color(0xFFFBBF24) : const Color(0xFFEF4444)));
     final bg = Rect.fromLTWH(-width * 0.5, yOffset, width, height);
-    canvas.drawRect(bg, Paint()..color = Colors.black.withValues(alpha: 0.72));
-    canvas.drawRect(Rect.fromLTWH(-width * 0.5, yOffset, width * clamped, height), Paint()..color = col);
+    _fill.color = Colors.black.withValues(alpha: 0.72);
+    canvas.drawRect(bg, _fill);
+    _fill.color = col;
+    canvas.drawRect(Rect.fromLTWH(-width * 0.5, yOffset, width * clamped, height), _fill);
   }
 
   void _drawDashedLine(Canvas canvas, Offset a, Offset b, Color color, double width) {
@@ -1492,13 +1545,13 @@ class RtsPainter extends CustomPainter {
     final dir = diff / len;
     const dash = 8.0;
     const gap = 6.0;
-    final paint = Paint()
+    _line
       ..color = color
       ..strokeWidth = width;
     for (var d = 0.0; d < len; d += dash + gap) {
       final p1 = a + dir * d;
       final p2 = a + dir * math.min(len, d + dash);
-      canvas.drawLine(p1, p2, paint);
+      canvas.drawLine(p1, p2, _line);
     }
   }
 

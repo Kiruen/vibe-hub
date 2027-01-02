@@ -1152,14 +1152,19 @@ class RtsBuilder {
       }
     }
 
-    // ---- 6. Place STRICTLY UNIQUE Mobile Units (1 per semantic operation!) ----
+    // ---- 6. Place Lively Expanded Squads (unstack repeated ops into real sibling units!) ----
     final sortedOps = mergedOps.values.toList()
       ..sort((a, b) => a.firstOrder.compareTo(b.firstOrder));
     var mergedDuplicateCount = 0;
+    const maxUnitsPerOp = 6;
+    const maxTotalSkirmishUnits = 48;
 
     for (var i = 0; i < sortedOps.length && i < 20; i++) {
       final op = sortedOps[i];
-      if (op.count > 1) mergedDuplicateCount += (op.count - 1);
+      if (units.length >= maxTotalSkirmishUnits) {
+        mergedDuplicateCount += op.count;
+        continue;
+      }
 
       // Semantically match unit class to the RIGHT target type!
       // - Combat/Test/Error units -> Red Hostile Target (NEVER our own code files!)
@@ -1206,24 +1211,15 @@ class RtsBuilder {
           ? resources.where((r) => r.id == targetId).firstOrNull
           : null;
 
-      // Park calmly in crisp tactical positions when completed/ceasefire;
-      // engage near target when actively running!
-      final Offset pos;
-      if (op.anyRunning && targetEnt != null) {
-        final ang = (i * 1.15) % (math.pi * 2);
-        pos = Offset(
-          (targetEnt.x + math.cos(ang) * 78).clamp(660, 1650),
-          (targetEnt.y + math.sin(ang) * 62).clamp(180, 1020),
-        );
-      } else {
-        // Neat staging formation outside the War Factory / Helipad / Barracks!
-        final col = i % 5;
-        final row = i ~/ 5;
-        pos = Offset(
-          685.0 + col * 68.0 + (row.isOdd ? 18 : 0),
-          455.0 + row * 78.0,
-        );
-      }
+      // Expand repeated identical ops into a lively multi-unit wing/platoon!
+      // Only fold excess beyond `maxUnitsPerOp` (or global cap) into the lead unit.
+      final remainingSlots = maxTotalSkirmishUnits - units.length;
+      final expandCount = math.min(
+        math.min(op.count, maxUnitsPerOp),
+        remainingSlots,
+      );
+      final overflowCount = op.count - expandCount;
+      if (overflowCount > 0) mergedDuplicateCount += overflowCount;
 
       final activeOrder = switch (kind) {
         RtsUnitKind.harvester => RtsOrderKind.harvest,
@@ -1244,8 +1240,6 @@ class RtsBuilder {
         RtsUnitKind.artillery || RtsUnitKind.chopper => 240.0,
         _ => 150.0,
       };
-      final maxHp = baseHp + (op.count - 1) * 55.0 + op.additions * 1.2;
-      final hp = op.lastFailed ? maxHp * 0.62 : maxHp;
       final rank = op.count >= 6
           ? 3
           : op.count >= 3
@@ -1254,56 +1248,97 @@ class RtsBuilder {
                   ? 1
                   : 0;
 
-      units.add(RtsEntity(
-        id: op.id,
-        canonicalKey: op.sem.canonicalKey,
-        category: RtsEntityCategory.unit,
-        faction: RtsFaction.allied,
-        unitKind: op.sem.unitKind,
-        label: op.count > 1 ? '${op.sem.label} ×${op.count}' : op.sem.label,
-        subtitle: '${op.sem.roleDesc}${op.anyRunning ? ' · 执行中' : ' · 已驻防'}',
-        detail: '最新指令：${op.rawCommand}\n累计执行：${op.count} 次${op.failCount > 0 ? '（失败 ${op.failCount} 次）' : ''}\n${op.detail.length > 180 ? op.detail.substring(0, 180) : op.detail}',
-        x: pos.dx,
-        y: pos.dy,
-        heading: targetEnt != null ? math.atan2(targetEnt.y - pos.dy, targetEnt.x - pos.dx) : 0,
-        turretAngle: targetEnt != null ? math.atan2(targetEnt.y - pos.dy, targetEnt.x - pos.dx) : 0,
-        radius: op.sem.unitKind == RtsUnitKind.apocalypse ? 18 : 15,
-        teamColor: op.lastFailed ? const Color(0xFFEF4444) : army.hostColor,
-        homeEntityId: op.sem.unitKind.isAir
-            ? 'bld:helipad'
-            : (op.sem.unitKind == RtsUnitKind.harvester ? 'bld:refinery' : 'bld:factory'),
-        targetEntityId: targetId,
-        order: op.anyRunning ? activeOrder : RtsOrderKind.idle,
-        defaultOrder: activeOrder,
-        patrolCenterX: pos.dx,
-        patrolCenterY: pos.dy,
-        patrolRadius: 68,
-        isLiveActive: op.anyRunning,
-        isCompleted: !op.anyRunning,
-        isFailed: op.lastFailed,
-        stackCount: op.count,
-        spawnOrder: op.firstOrder,
-        showLabel: op.anyRunning || op.count >= 2 || op.lastFailed || i < 6,
-        labelPriority: op.anyRunning ? 96 : (op.lastFailed ? 84 : 50),
-        seed: stableHash32(op.sem.canonicalKey),
-        stats: RtsStats(
-          hp: hp,
-          maxHp: maxHp,
-          armor: 14 + rank * 8,
-          attack: op.sem.unitKind == RtsUnitKind.harvester ? 0 : 28 + rank * 14,
-          range: op.sem.unitKind == RtsUnitKind.artillery ? 280 : (op.sem.unitKind.isAir ? 165 : 145),
-          speed: op.sem.unitKind.isAir ? 112 : 64,
-          ammo: 40 + op.count * 10,
-          maxAmmo: 40 + op.count * 10,
-          cargo: op.sem.unitKind == RtsUnitKind.harvester ? 120 : 0,
-          maxCargo: op.sem.unitKind == RtsUnitKind.harvester ? 160 : 0,
-          rank: rank,
-          kills: op.count,
-          additions: op.additions,
-          deletions: op.deletions,
-          fireRate: op.sem.unitKind == RtsUnitKind.artillery ? 2.4 : 1.35,
-        ),
-      ));
+      // Base anchor for this op's platoon (crisp staging lane or active combat arc)
+      final Offset basePos;
+      if (op.anyRunning && targetEnt != null) {
+        final ang = (i * 1.15) % (math.pi * 2);
+        basePos = Offset(
+          (targetEnt.x + math.cos(ang) * 90).clamp(660, 1650),
+          (targetEnt.y + math.sin(ang) * 72).clamp(180, 1020),
+        );
+      } else {
+        final col = i % 5;
+        final row = i ~/ 5;
+        basePos = Offset(
+          685.0 + col * 124.0 + (row.isOdd ? 28 : 0),
+          435.0 + row * 126.0,
+        );
+      }
+
+      for (var k = 0; k < expandCount; k++) {
+        final isLead = k == 0;
+        final leadOverflowStack = isLead && overflowCount > 0 ? overflowCount + 1 : 1;
+        // Spread sibling units in a crisp echelon/chevron arc so zero overlap!
+        final fanAngle = ((i * 0.7) + (k - (expandCount - 1) * 0.5) * 0.92);
+        final fanDist = isLead
+            ? 0.0
+            : (op.sem.unitKind.isAir ? 36.0 + (k ~/ 3) * 20.0 : 32.0 + (k ~/ 3) * 20.0);
+        final pos = Offset(
+          (basePos.dx + math.cos(fanAngle) * fanDist).clamp(640.0, 1710.0),
+          (basePos.dy + math.sin(fanAngle) * fanDist * 0.85).clamp(140.0, 1080.0),
+        );
+
+        final maxHp = baseHp + (leadOverflowStack - 1) * 55.0 + op.additions * 1.2;
+        final hp = op.lastFailed ? maxHp * 0.62 : maxHp;
+        final aim = targetEnt != null
+            ? math.atan2(targetEnt.y - pos.dy, targetEnt.x - pos.dx)
+            : 0.0;
+        final squadTag = expandCount > 1 ? ' · 编队 ${k + 1}/$expandCount' : '';
+        final displayLabel = isLead && overflowCount > 0
+            ? '${op.sem.label} +$overflowCount'
+            : op.sem.label;
+
+        units.add(RtsEntity(
+          id: isLead ? op.id : '${op.id}#$k',
+          canonicalKey: isLead ? op.sem.canonicalKey : '${op.sem.canonicalKey}#$k',
+          category: RtsEntityCategory.unit,
+          faction: RtsFaction.allied,
+          unitKind: op.sem.unitKind,
+          label: displayLabel,
+          subtitle: '${op.sem.roleDesc}$squadTag${op.anyRunning ? ' · 执行中' : ' · 已驻防'}',
+          detail: '最新指令：${op.rawCommand}\n累计执行：${op.count} 次（已展开 $expandCount 个实装单位${overflowCount > 0 ? '，领队折叠 +$overflowCount 次' : ''}）${op.failCount > 0 ? '（失败 ${op.failCount} 次）' : ''}\n${op.detail.length > 180 ? op.detail.substring(0, 180) : op.detail}',
+          x: pos.dx,
+          y: pos.dy,
+          heading: aim,
+          turretAngle: aim,
+          radius: op.sem.unitKind == RtsUnitKind.apocalypse ? 18 : 15,
+          teamColor: op.lastFailed ? const Color(0xFFEF4444) : army.hostColor,
+          homeEntityId: op.sem.unitKind.isAir
+              ? 'bld:helipad'
+              : (op.sem.unitKind == RtsUnitKind.harvester ? 'bld:refinery' : 'bld:factory'),
+          targetEntityId: targetId,
+          order: op.anyRunning ? activeOrder : RtsOrderKind.idle,
+          defaultOrder: activeOrder,
+          patrolCenterX: pos.dx,
+          patrolCenterY: pos.dy,
+          patrolRadius: 68,
+          isLiveActive: op.anyRunning,
+          isCompleted: !op.anyRunning,
+          isFailed: op.lastFailed,
+          stackCount: isLead ? (overflowCount > 0 ? overflowCount + 1 : 1) : 1,
+          spawnOrder: op.firstOrder,
+          showLabel: isLead && (op.anyRunning || op.count >= 2 || op.lastFailed || i < 6),
+          labelPriority: isLead ? (op.anyRunning ? 96 : (op.lastFailed ? 84 : 50)) : 20,
+          seed: stableHash32('${op.sem.canonicalKey}::$k'),
+          stats: RtsStats(
+            hp: hp,
+            maxHp: maxHp,
+            armor: 14 + rank * 8,
+            attack: op.sem.unitKind == RtsUnitKind.harvester ? 0 : 28 + rank * 14,
+            range: op.sem.unitKind == RtsUnitKind.artillery ? 280 : (op.sem.unitKind.isAir ? 165 : 145),
+            speed: op.sem.unitKind.isAir ? 112 : 64,
+            ammo: 40 + op.count * 4,
+            maxAmmo: 40 + op.count * 4,
+            cargo: op.sem.unitKind == RtsUnitKind.harvester ? 120 : 0,
+            maxCargo: op.sem.unitKind == RtsUnitKind.harvester ? 160 : 0,
+            rank: isLead ? rank : (rank > 0 ? rank - 1 : 0),
+            kills: isLead ? op.count : 1,
+            additions: isLead ? op.additions : 0,
+            deletions: isLead ? op.deletions : 0,
+            fireRate: op.sem.unitKind == RtsUnitKind.artillery ? 2.4 : 1.35,
+          ),
+        ));
+      }
     }
 
     // If a conversation has zero snapshot items yet, put its single unique MCV lead unit!
@@ -2336,17 +2371,17 @@ class RtsBuilder {
     final baseX = selfUnit?.x ?? (hq != null ? hq.x + 280.0 : world.bounds.center.dx);
     final baseY = selfUnit?.y ?? (hq != null ? hq.y - 120.0 : world.bounds.center.dy);
     final spreadAngle = ((army.seed % 360) * math.pi) / 180.0;
-    final anchorX = baseX + math.cos(spreadAngle) * (compactHistorical ? 10.0 : 18.0);
-    final anchorY = baseY + math.sin(spreadAngle) * (compactHistorical ? 8.0 : 14.0);
-    final localScale = compactHistorical ? 0.30 : 0.48;
+    final anchorX = baseX + math.cos(spreadAngle) * (compactHistorical ? 12.0 : 20.0);
+    final anchorY = baseY + math.sin(spreadAngle) * (compactHistorical ? 10.0 : 16.0);
+    final localScale = compactHistorical ? 0.36 : 0.58;
 
     // Center skirmish around its own tactical midpoint so deployed squads stay
     // neatly inside each conversation's dedicated cell without spilling onto neighbors.
     const srcOriginX = 1040.0;
     const srcOriginY = 580.0;
 
-    // Keep background/historical expansions snappy by capping low-priority nodes
-    // while ALWAYS keeping full detail when focused (`compactHistorical == false`).
+    // Keep background/historical expansions snappy while giving focused squads
+    // a lively, unstacked platoon feel right inside the unified mega-map!
     final resPool = compactHistorical && skirmish.resources.length > 6
         ? (List<RtsEntity>.of(skirmish.resources)
           ..sort((a, b) {
@@ -2357,14 +2392,15 @@ class RtsBuilder {
             .take(6)
             .toList()
         : skirmish.resources;
-    final unitPool = compactHistorical && skirmish.units.length > 8
+    final maxUnits = compactHistorical ? 12 : 36;
+    final unitPool = skirmish.units.length > maxUnits
         ? (List<RtsEntity>.of(skirmish.units)
           ..sort((a, b) {
-            final sa = (a.isLiveActive ? 100 : 0) + (a.isFailed ? 80 : 0) + a.stackCount * 10 + a.stats.rank * 8;
-            final sb = (b.isLiveActive ? 100 : 0) + (b.isFailed ? 80 : 0) + b.stackCount * 10 + b.stats.rank * 8;
+            final sa = (a.isLiveActive ? 100 : 0) + (a.isFailed ? 80 : 0) + (a.showLabel ? 30 : 0) + a.stackCount * 10 + a.stats.rank * 8;
+            final sb = (b.isLiveActive ? 100 : 0) + (b.isFailed ? 80 : 0) + (b.showLabel ? 30 : 0) + b.stackCount * 10 + b.stats.rank * 8;
             return sb.compareTo(sa);
           }))
-            .take(8)
+            .take(maxUnits)
             .toList()
         : skirmish.units;
 
