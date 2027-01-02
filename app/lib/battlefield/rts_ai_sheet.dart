@@ -1,0 +1,659 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'rts_ai_director.dart';
+import 'rts_command_api.dart';
+
+/// Opens the sleek **Command Console / AI Director** bottom sheet with 3 tabs:
+/// 1. **`指令与 AI`** — natural language order input (0-token local fast path
+///    first, permanent cache, compact LLM escalation), quick 1-tap RA2 action
+///    chips, battle briefing card, and optional LLM API settings with
+///    ultra-fast cheap model presets (`DeepSeek`, `Qwen Turbo`, `GLM-4-Flash`).
+/// 2. **`事件流`** — live append-only Red Alert event stream (`api.eventLog`).
+/// 3. **`API Schema`** — copyable JSON schema catalog + live world summary.
+Future<void> showRtsAiCommandSheet({
+  required BuildContext context,
+  required RtsCommandApi api,
+  required RtsAiDirector ai,
+  VoidCallback? onAfterMutate,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: const Color(0xFF0C1411),
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+    ),
+    builder: (ctx) => FractionallySizedBox(
+      heightFactor: 0.78,
+      child: _RtsAiCommandSheetBody(
+        api: api,
+        ai: ai,
+        onAfterMutate: onAfterMutate,
+      ),
+    ),
+  );
+}
+
+class _RtsAiCommandSheetBody extends StatefulWidget {
+  const _RtsAiCommandSheetBody({
+    required this.api,
+    required this.ai,
+    this.onAfterMutate,
+  });
+
+  final RtsCommandApi api;
+  final RtsAiDirector ai;
+  final VoidCallback? onAfterMutate;
+
+  @override
+  State<_RtsAiCommandSheetBody> createState() => _RtsAiCommandSheetBodyState();
+}
+
+class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabs = TabController(length: 3, vsync: this);
+  final TextEditingController _orderCtrl = TextEditingController();
+  late final TextEditingController _baseUrlCtrl;
+  late final TextEditingController _modelCtrl;
+  late final TextEditingController _apiKeyCtrl;
+
+  bool _llmEnabled = false;
+  bool _preferLocalFirst = true;
+  bool _busy = false;
+  bool _showLlmConfig = false;
+  String? _briefing;
+  String? _lastStatus;
+  String? _lastBadge;
+
+  @override
+  void initState() {
+    super.initState();
+    final cfg = widget.ai.config;
+    _llmEnabled = cfg.enabled;
+    _preferLocalFirst = cfg.preferLocalFirst;
+    _baseUrlCtrl = TextEditingController(text: cfg.baseUrl);
+    _modelCtrl = TextEditingController(text: cfg.model);
+    _apiKeyCtrl = TextEditingController(text: cfg.apiKey);
+  }
+
+  @override
+  void dispose() {
+    _tabs.dispose();
+    _orderCtrl.dispose();
+    _baseUrlCtrl.dispose();
+    _modelCtrl.dispose();
+    _apiKeyCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runNaturalOrder(String text, {bool forceLlm = false}) async {
+    final clean = text.trim();
+    if (clean.isEmpty || _busy) return;
+    setState(() => _busy = true);
+    try {
+      final outcome = await widget.ai.dispatchNaturalOrder(
+        clean,
+        widget.api,
+        forceLlm: forceLlm,
+      );
+      if (!mounted) return;
+      final okCount = outcome.results.where((r) => r.ok).length;
+      final summary = outcome.results.map((r) => r.message).join('；');
+      setState(() {
+        _lastBadge = outcome.badgeText;
+        _lastStatus = '已执行 $okCount/${outcome.results.length}：$summary';
+      });
+      widget.onAfterMutate?.call();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _runQuickApi(Map<String, dynamic> cmd) {
+    final res = widget.api.execute(cmd, source: 'ui');
+    setState(() {
+      _lastBadge = 'API 直调 · 0ms · 0 Token';
+      _lastStatus = res.message;
+    });
+    widget.onAfterMutate?.call();
+  }
+
+  Future<void> _loadBriefing({bool force = false}) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final text = await widget.ai.summarizeBattle(widget.api, forceRefresh: force);
+      if (mounted) setState(() => _briefing = text);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _saveLlmConfig() async {
+    await widget.ai.saveConfig(RtsAiConfig(
+      enabled: _llmEnabled,
+      preferLocalFirst: _preferLocalFirst,
+      baseUrl: _baseUrlCtrl.text.trim(),
+      model: _modelCtrl.text.trim().isEmpty ? 'gpt-4o-mini' : _modelCtrl.text.trim(),
+      apiKey: _apiKeyCtrl.text.trim(),
+    ));
+    if (!mounted) return;
+    setState(() {
+      _lastBadge = _llmEnabled ? 'LLM 已配置（本地优先极速）' : '已切换纯本地 0 Token';
+      _showLlmConfig = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Column(
+        children: [
+          const SizedBox(height: 8),
+          Container(
+            width: 38,
+            height: 4,
+            decoration: BoxDecoration(
+              color: const Color(0xFF33473A),
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 12, 4),
+            child: Row(
+              children: [
+                const Icon(Icons.terminal_rounded, color: Color(0xFFFDE047), size: 18),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '红警指挥台 · API / AI Director',
+                    style: TextStyle(
+                      color: Color(0xFFFDE047),
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                Text(
+                  '缓存 ${widget.ai.cachedRuleCount}',
+                  style: const TextStyle(color: Color(0xFF86EFAC), fontSize: 10.5),
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.close_rounded, color: Color(0xFFCBD5E1), size: 20),
+                ),
+              ],
+            ),
+          ),
+          TabBar(
+            controller: _tabs,
+            indicatorColor: const Color(0xFF4ADE80),
+            labelColor: const Color(0xFF4ADE80),
+            unselectedLabelColor: const Color(0xFF94A3B8),
+            labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+            tabs: [
+              const Tab(text: '指令与 AI'),
+              Tab(text: '事件流 (${widget.api.eventLog.length})'),
+              const Tab(text: 'API Schema'),
+            ],
+          ),
+          Expanded(
+            child: TabBarView(
+              controller: _tabs,
+              children: [
+                _buildAiTab(),
+                _buildEventLogTab(),
+                _buildSchemaTab(),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAiTab() {
+    final quickActions = <({String label, Color color, Map<String, dynamic> cmd})>[
+      (label: '建海军船坞', color: const Color(0xFF0EA5E9), cmd: {'cmd': 'build_structure', 'kind': 'navalYard'}),
+      (label: '造驱逐舰', color: const Color(0xFF38BDF8), cmd: {'cmd': 'train_unit', 'kind': 'destroyer', 'count': 1}),
+      (label: '造潜艇', color: const Color(0xFF0284C7), cmd: {'cmd': 'train_unit', 'kind': 'submarine', 'count': 1}),
+      (label: '造天启坦', color: const Color(0xFFFB923C), cmd: {'cmd': 'train_unit', 'kind': 'apocalypse', 'count': 1}),
+      (label: '造采矿车', color: const Color(0xFFFBBF24), cmd: {'cmd': 'train_unit', 'kind': 'harvester', 'count': 1}),
+      (label: '造直升机', color: const Color(0xFF22D3EE), cmd: {'cmd': 'train_unit', 'kind': 'chopper', 'count': 1}),
+      (label: '造兵营', color: const Color(0xFF4ADE80), cmd: {'cmd': 'build_structure', 'kind': 'barracks'}),
+      (label: '建实验室', color: const Color(0xFFE879F9), cmd: {'cmd': 'build_structure', 'kind': 'battleLab'}),
+      (label: '建靶堡', color: const Color(0xFFEF4444), cmd: {'cmd': 'spawn_resource', 'kind': 'hostileTarget'}),
+      (label: '扇形防线', color: const Color(0xFF34D399), cmd: {'cmd': 'arrange_formation', 'preset': 'perimeter'}),
+      (label: '全军停火', color: const Color(0xFF94A3B8), cmd: {'cmd': 'stop_unit', 'all': true}),
+    ];
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
+      children: [
+        // Natural language order bar
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: const Color(0xFF14201B),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFF33473A)),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _orderCtrl,
+                  style: const TextStyle(color: Color(0xFFF1F5F9), fontSize: 13),
+                  decoration: const InputDecoration(
+                    hintText: '输入指令，如：造2辆天启坦克和1艘驱逐舰 / 全军停火',
+                    hintStyle: TextStyle(color: Color(0xFF64748B), fontSize: 12),
+                    border: InputBorder.none,
+                    isDense: true,
+                  ),
+                  onSubmitted: (v) => _runNaturalOrder(v),
+                ),
+              ),
+              const SizedBox(width: 6),
+              ElevatedButton(
+                onPressed: _busy ? null : () => _runNaturalOrder(_orderCtrl.text),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF22C55E),
+                  foregroundColor: Colors.black,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  minimumSize: Size.zero,
+                  textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                ),
+                child: Text(_busy ? '执行中' : '执行'),
+              ),
+            ],
+          ),
+        ),
+        if (_lastStatus != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: const Color(0xFF11241B),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(color: const Color(0xFF22C55E).withValues(alpha: 0.45)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_lastBadge != null)
+                  Text(
+                    _lastBadge!,
+                    style: const TextStyle(
+                      color: Color(0xFF4ADE80),
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                const SizedBox(height: 2),
+                Text(
+                  _lastStatus!,
+                  style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.5),
+                ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
+        const Text(
+          '一键红警 API 指令（0ms / 0 Token）',
+          style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final a in quickActions)
+              GestureDetector(
+                onTap: () => _runQuickApi(a.cmd),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: a.color.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: a.color.withValues(alpha: 0.65)),
+                  ),
+                  child: Text(
+                    a.label,
+                    style: TextStyle(
+                      color: a.color,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        // Briefing card
+        Container(
+          padding: const EdgeInsets.all(11),
+          decoration: BoxDecoration(
+            color: const Color(0xFF131D22),
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(color: const Color(0xFF0EA5E9).withValues(alpha: 0.45)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.radar_rounded, color: Color(0xFF38BDF8), size: 16),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      '战区参谋简报（45s 状态哈希缓存）',
+                      style: TextStyle(
+                        color: Color(0xFF7DD3FC),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _busy ? null : () => _loadBriefing(force: _briefing != null),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      minimumSize: Size.zero,
+                    ),
+                    child: Text(
+                      _briefing == null ? '生成简报' : '刷新',
+                      style: const TextStyle(color: Color(0xFFFDE047), fontSize: 11.5),
+                    ),
+                  ),
+                ],
+              ),
+              if (_briefing != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  _briefing!,
+                  style: const TextStyle(
+                    color: Color(0xFFE2E8F0),
+                    fontSize: 11.5,
+                    height: 1.45,
+                  ),
+                ),
+              ] else
+                const Text(
+                  '点击生成当前红警大地图态势、补给风险与行动建议。',
+                  style: TextStyle(color: Color(0xFF64748B), fontSize: 11),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        // Expandable ultra-fast LLM config
+        InkWell(
+          onTap: () => setState(() => _showLlmConfig = !_showLlmConfig),
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+            decoration: BoxDecoration(
+              color: const Color(0xFF141D19),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFF33473A)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.bolt_rounded, color: Color(0xFFFBBF24), size: 17),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'LLM API 设置 · ${_llmEnabled ? widget.ai.config.model : "当前纯本地 0 Token"}',
+                    style: const TextStyle(
+                      color: Color(0xFFE2E8F0),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                Icon(
+                  _showLlmConfig ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                  color: const Color(0xFF94A3B8),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_showLlmConfig) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(11),
+            decoration: BoxDecoration(
+              color: const Color(0xFF111916),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFF33473A)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('启用轻量 LLM 兜底', style: TextStyle(color: Colors.white, fontSize: 12.5)),
+                  subtitle: const Text('默认关闭，不硬编码任何密钥', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5)),
+                  value: _llmEnabled,
+                  activeColor: const Color(0xFF4ADE80),
+                  onChanged: (v) => setState(() => _llmEnabled = v),
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('本地极速优先（推荐）', style: TextStyle(color: Colors.white, fontSize: 12.5)),
+                  subtitle: const Text('常规指令 0ms / 0 Token，仅模糊指令走 LLM', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5)),
+                  value: _preferLocalFirst,
+                  activeColor: const Color(0xFF4ADE80),
+                  onChanged: (v) => setState(() => _preferLocalFirst = v),
+                ),
+                const SizedBox(height: 4),
+                const Text('高性价比极速预设：', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5)),
+                const SizedBox(height: 5),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final p in RtsAiConfig.fastPresets)
+                      GestureDetector(
+                        onTap: () {
+                          _baseUrlCtrl.text = p.baseUrl;
+                          _modelCtrl.text = p.model;
+                          setState(() => _llmEnabled = true);
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1E2924),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: const Color(0xFF3F5243)),
+                          ),
+                          child: Text(
+                            p.label,
+                            style: const TextStyle(color: Color(0xFF86EFAC), fontSize: 10.5, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _cfgField(_baseUrlCtrl, 'Base URL（OpenAI 兼容）', 'https://api.deepseek.com/v1'),
+                const SizedBox(height: 6),
+                _cfgField(_modelCtrl, 'Model（建议 Flash / Turbo / Mini）', 'deepseek-chat'),
+                const SizedBox(height: 6),
+                _cfgField(_apiKeyCtrl, 'API Key（仅保存在本机）', 'sk-...', obscure: true),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    TextButton(
+                      onPressed: () async {
+                        await widget.ai.clearCache();
+                        if (mounted) {
+                          setState(() => _lastBadge = '已清空本地规则缓存');
+                        }
+                      },
+                      child: const Text('清缓存', style: TextStyle(color: Color(0xFFF87171), fontSize: 11.5)),
+                    ),
+                    const Spacer(),
+                    ElevatedButton(
+                      onPressed: _saveLlmConfig,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF4ADE80),
+                        foregroundColor: Colors.black,
+                      ),
+                      child: const Text('保存设置', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _cfgField(TextEditingController c, String label, String hint, {bool obscure = false}) {
+    return TextField(
+      controller: c,
+      obscureText: obscure,
+      style: const TextStyle(color: Colors.white, fontSize: 12),
+      decoration: InputDecoration(
+        labelText: label,
+        labelStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+        hintText: hint,
+        hintStyle: const TextStyle(color: Color(0xFF475569), fontSize: 11),
+        isDense: true,
+        filled: true,
+        fillColor: const Color(0xFF0A120F),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: const BorderSide(color: Color(0xFF33473A)),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEventLogTab() {
+    final logs = widget.api.eventLog.toList();
+    if (logs.isEmpty) {
+      return const Center(
+        child: Text(
+          '暂无事件记录，执行指令或等待实时同步后会显示在这里。',
+          style: TextStyle(color: Color(0xFF64748B), fontSize: 12),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 20),
+      itemCount: logs.length,
+      separatorBuilder: (_, __) => const Divider(color: Color(0xFF1F2D25), height: 1),
+      itemBuilder: (_, i) {
+        final ev = logs[i];
+        final dotColor = ev.ok ? const Color(0xFF4ADE80) : const Color(0xFFEF4444);
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 7),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Icon(Icons.circle, size: 7, color: dotColor),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          '#${ev.seq} ${ev.verb}',
+                          style: const TextStyle(
+                            color: Color(0xFFFDE047),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1E2924),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            ev.source,
+                            style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 9.5),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      ev.summary,
+                      style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.5),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildSchemaTab() {
+    final pretty = const JsonEncoder.withIndent('  ').convert({
+      'world': widget.api.queryWorldSummary(),
+      'commands': RtsCommandApi.schema(),
+    });
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '可被 UI / LLM / 自动化脚本统一调用的指令集',
+                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+                ),
+              ),
+              TextButton.icon(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: pretty));
+                  setState(() => _lastBadge = '已复制 API Schema JSON');
+                },
+                icon: const Icon(Icons.copy_rounded, size: 14, color: Color(0xFF4ADE80)),
+                label: const Text('复制 JSON', style: TextStyle(color: Color(0xFF4ADE80), fontSize: 11.5)),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(14, 4, 14, 24),
+            child: SelectableText(
+              pretty,
+              style: const TextStyle(
+                color: Color(0xFF86EFAC),
+                fontSize: 10.5,
+                fontFamily: 'monospace',
+                height: 1.38,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}

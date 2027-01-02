@@ -147,6 +147,53 @@ class RtsPainter extends CustomPainter {
     airItems.sort((a, b) => a.y.compareTo(b.y));
 
     final isStrategic = camera.zoom < 0.42;
+    final isUltraFar = camera.zoom < 0.22;
+
+    if (isUltraFar) {
+      // Ultra-fast strategic LOD for gigantic unified mega-maps (60fps even with 1000+ entities!)
+      for (final e in groundItems) {
+        if (e.isBuilding) {
+          final col = e.id == selectedEntityId ? const Color(0xFF4ADE80) : e.teamColor;
+          canvas.drawRect(
+            Rect.fromCenter(center: e.position, width: e.radius * 1.9, height: e.radius * 1.6),
+            Paint()..color = col,
+          );
+          if (e.id == selectedEntityId) {
+            _drawSelectionBrackets(canvas, e.radius * 1.4, const Color(0xFF4ADE80));
+          }
+        } else if (e.isResource) {
+          canvas.drawRect(
+            Rect.fromCenter(center: e.position, width: 18, height: 18),
+            Paint()..color = e.teamColor,
+          );
+        } else {
+          final col = e.hasPendingPrompt
+              ? const Color(0xFFFBBF24)
+              : (e.isLiveActive ? const Color(0xFF4ADE80) : e.teamColor);
+          canvas.drawCircle(e.position, e.id == selectedEntityId ? 15 : 10, Paint()..color = col);
+        }
+      }
+      for (final e in airItems) {
+        canvas.drawCircle(
+          e.position,
+          e.id == selectedEntityId ? 15 : 11,
+          Paint()..color = e.isLiveActive ? const Color(0xFF22D3EE) : e.teamColor,
+        );
+      }
+      _drawProjectiles(canvas);
+      // Only draw top-priority HQ/selected labels when zoomed way out
+      final macroLabels = visibleEntities
+          .where((e) => e.id == selectedEntityId || (e.isBuilding && e.buildingKind == RtsBuildingKind.hqYard && e.labelPriority >= 60))
+          .toList();
+      _drawLabels(canvas, size, macroLabels, selected);
+      if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
+        canvas.drawRect(visible, Paint()..color = const Color(0xFF0A192F).withValues(alpha: 0.24));
+      } else if (!settings.einkFriendly && timeMode == BattleTimeOfDay.dusk) {
+        canvas.drawRect(visible, Paint()..color = const Color(0xFF451A03).withValues(alpha: 0.10));
+      }
+      canvas.restore();
+      return;
+    }
 
     for (final e in groundItems) {
       final isBeat = replayBeatId != null && e.id == replayBeatId;
@@ -476,6 +523,29 @@ class RtsPainter extends CustomPainter {
         canvas.drawRect(Rect.fromLTWH(-11, -13, 4.5, 26), hPaint);
         canvas.drawRect(Rect.fromLTWH(6.5, -13, 4.5, 26), hPaint);
         canvas.drawRect(const Rect.fromLTWH(-11, -2.5, 22, 5), hPaint);
+        break;
+
+      case RtsBuildingKind.navalYard:
+        // Coastal concrete dock piers framing a water slipway + gantry crane
+        canvas.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 2.0, height: r * 1.5),
+            Paint()..color = const Color(0xFF0C4A6E).withValues(alpha: 0.85));
+        // Concrete left & top/bottom piers
+        canvas.drawRect(Rect.fromLTWH(-r * 0.98, -r * 0.72, r * 0.42, r * 1.44),
+            Paint()..color = const Color(0xFF64748B));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.98, -r * 0.72, r * 1.96, r * 0.28),
+            Paint()..color = const Color(0xFF475569));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.98, r * 0.44, r * 1.96, r * 0.28),
+            Paint()..color = const Color(0xFF475569));
+        // Slipway guide rails
+        canvas.drawLine(Offset(-r * 0.48, -r * 0.3), Offset(r * 0.86, -r * 0.3),
+            Paint()..color = const Color(0xFF38BDF8).withValues(alpha: 0.6)..strokeWidth = 2);
+        canvas.drawLine(Offset(-r * 0.48, r * 0.3), Offset(r * 0.86, r * 0.3),
+            Paint()..color = const Color(0xFF38BDF8).withValues(alpha: 0.6)..strokeWidth = 2);
+        // Yellow naval gantry crane bar
+        canvas.drawRect(Rect.fromLTWH(-r * 0.15, -r * 0.76, 8, r * 1.52),
+            Paint()..color = const Color(0xFFF59E0B));
+        canvas.drawRect(Rect.fromLTWH(-r * 0.94, -r * 0.68, r * 0.36, 6),
+            Paint()..color = team);
         break;
 
       case RtsBuildingKind.turret:
@@ -839,6 +909,68 @@ class RtsPainter extends CustomPainter {
           canvas.drawCircle(Offset(ox, oy - 3 + bobI), 2.8, Paint()..color = const Color(0xFFE5E7EB));
           canvas.drawRect(Rect.fromLTWH(ox - 2.6, oy - 0.5 + bobI, 5.2, 5.5), Paint()..color = team);
         }
+        break;
+
+      case RtsUnitKind.destroyer:
+        // Naval Aegis Destroyer with hull, wake, bridge tower, rotating dual turret
+        canvas.save();
+        canvas.rotate(u.heading);
+        // Gentle white water wake
+        canvas.drawLine(
+          const Offset(-22, -7),
+          const Offset(-10, -4),
+          Paint()..color = const Color(0xFFE0F2FE).withValues(alpha: acting ? 0.55 : 0.25)..strokeWidth = 2,
+        );
+        canvas.drawLine(
+          const Offset(-22, 7),
+          const Offset(-10, 4),
+          Paint()..color = const Color(0xFFE0F2FE).withValues(alpha: acting ? 0.55 : 0.25)..strokeWidth = 2,
+        );
+        final hull = Path()
+          ..moveTo(20, 0)
+          ..lineTo(10, -8)
+          ..lineTo(-16, -8)
+          ..lineTo(-18, -4)
+          ..lineTo(-18, 4)
+          ..lineTo(-16, 8)
+          ..lineTo(10, 8)
+          ..close();
+        canvas.drawPath(hull, Paint()..color = const Color(0xFF64748B));
+        canvas.drawPath(
+          hull,
+          Paint()..color = const Color(0xFFCBD5E1)..style = PaintingStyle.stroke..strokeWidth = 1.0,
+        );
+        canvas.drawRect(const Rect.fromLTWH(-12, -5, 16, 10), Paint()..color = team);
+        canvas.drawRect(const Rect.fromLTWH(-9, -3.5, 8, 7), Paint()..color = const Color(0xFF0F172A));
+        canvas.restore();
+        canvas.save();
+        canvas.rotate(u.turretAngle);
+        final off = -u.recoil * 2.5;
+        canvas.drawRect(Rect.fromLTWH(2 + off, -2.5, 12, 2.0), Paint()..color = const Color(0xFFE2E8F0));
+        canvas.drawRect(Rect.fromLTWH(2 + off, 0.5, 12, 2.0), Paint()..color = const Color(0xFFE2E8F0));
+        canvas.drawCircle(Offset.zero, 4.2, Paint()..color = const Color(0xFF334155));
+        canvas.restore();
+        break;
+
+      case RtsUnitKind.submarine:
+        // Stealth attack submarine with conning tower, periscope, faint wake
+        canvas.save();
+        canvas.rotate(u.heading);
+        canvas.drawLine(
+          const Offset(-20, 0),
+          const Offset(-12, 0),
+          Paint()..color = const Color(0xFF7DD3FC).withValues(alpha: acting ? 0.5 : 0.2)..strokeWidth = 3,
+        );
+        canvas.drawOval(const Rect.fromLTWH(-16, -5.5, 32, 11), Paint()..color = const Color(0xFF1E293B));
+        canvas.drawOval(const Rect.fromLTWH(-13, -4, 26, 8), Paint()..color = const Color(0xFF334155));
+        // Conning tower
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(const Rect.fromLTWH(-5, -2.8, 10, 5.6), const Radius.circular(2.5)),
+          Paint()..color = team,
+        );
+        // Periscope glint
+        canvas.drawCircle(const Offset(1, 0), 1.6, Paint()..color = const Color(0xFF38BDF8));
+        canvas.restore();
         break;
     }
 

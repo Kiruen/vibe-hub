@@ -1543,4 +1543,769 @@ class RtsBuilder {
       activeRunningCount: liveFightingCount,
     );
   }
+
+  /// Build **ONE GIGANTIC, ULTRA-SPACIOUS UNIFIED RED ALERT WORLD** containing
+  /// every Host continent, coastal ocean bay (`navalYard` + `destroyer` +
+  /// `submarine`), walled Project base complex, non-overlapping exterior
+  /// staging lanes for EVERY canonical conversation unit (`>= 64px` spacing,
+  /// NEVER overlapping HQ pads even for 330+ threads!), clean Prim's MST
+  /// supply roads, and ore/gem fields.
+  static RtsWorld buildUnifiedWorld(
+    BattleWorldSnapshot snapshot, {
+    Map<String, ThreadSnapshotData>? loadedSnapshots,
+  }) {
+    final rng = _RtsRng(snapshot.terrainSignature ^ 0x9e3779b9);
+    final buildings = <RtsEntity>[];
+    final units = <RtsEntity>[];
+    final resources = <RtsEntity>[];
+    final basePads = <RtsBasePad>[];
+    final roads = <RtsRoad>[];
+    final waterBodies = <RtsWaterBody>[];
+    final ridges = <RtsRidge>[];
+    final orePatches = <RtsOrePatch>[];
+    final trees = <RtsTreeProp>[];
+
+    var powerProduced = 0;
+    var powerUsed = 0;
+    var totalCredits = 0;
+    var liveFightingCount = 0;
+    var waitingCount = 0;
+    var failedCount = 0;
+
+    final hqByTownId = <String, String>{};
+    final armyByKey = <String, List<BattleArmy>>{};
+    for (final army in snapshot.armies) {
+      (armyByKey[army.townId] ??= <BattleArmy>[]).add(army);
+    }
+
+    const hostGap = 920.0;
+    const sectorGapX = 240.0;
+    const sectorGapY = 240.0;
+    const unitStepX = 68.0;
+    const unitStepY = 64.0;
+
+    var hostCursorX = 220.0;
+    var maxWorldY = 1400.0;
+
+    for (final island in snapshot.islands) {
+      final islandTowns = snapshot.towns
+          .where((t) => t.islandId == island.id)
+          .toList()
+        ..sort((a, b) => b.armyCount.compareTo(a.armyCount));
+      if (islandTowns.isEmpty) continue;
+
+      // 1. Measure non-overlapping sector footprint for EVERY project base
+      final sectors = <({
+        BattleTown town,
+        List<BattleArmy> armies,
+        bool isMajor,
+        double padW,
+        double padH,
+        int unitCols,
+        int unitRows,
+        double width,
+        double height,
+      })>[];
+
+      for (final town in islandTowns) {
+        final list = armyByKey[town.id] ?? const <BattleArmy>[];
+        final isMajor = list.length >= 6 || town.activeCount > 0 || town.pinned;
+        final padW = isMajor ? 460.0 : 320.0;
+        final padH = isMajor ? 330.0 : 250.0;
+        final n = list.length;
+        final unitCols = n == 0
+            ? 0
+            : math.max(5, math.min(26, math.sqrt(n * 1.65).ceil()));
+        final unitRows = n == 0 ? 0 : (n / unitCols).ceil();
+        final stagingW = unitCols * unitStepX;
+        final stagingH = unitRows == 0 ? 0.0 : (58.0 + unitRows * unitStepY);
+        final sectorW = math.max(padW + 140.0, stagingW + 80.0);
+        final sectorH = padH + stagingH + 60.0;
+        sectors.add((
+          town: town,
+          armies: list,
+          isMajor: isMajor,
+          padW: padW,
+          padH: padH,
+          unitCols: unitCols,
+          unitRows: unitRows,
+          width: sectorW,
+          height: sectorH,
+        ));
+      }
+
+      // 2. Shelf-pack project sectors cleanly with generous margins
+      final totalArea = sectors.fold<double>(
+        0.0,
+        (acc, s) => acc + (s.width + sectorGapX) * (s.height + sectorGapY),
+      );
+      final targetRowWidth = math.max(
+        sectors.first.width + 640.0,
+        math.sqrt(totalArea) * 1.22,
+      );
+
+      final placedPadCenters = <Offset>[];
+      var sx = hostCursorX;
+      var sy = 260.0;
+      var rowH = 0.0;
+      var hostMaxX = hostCursorX;
+      var hostMaxY = 260.0;
+
+      for (var sIdx = 0; sIdx < sectors.length; sIdx++) {
+        final sec = sectors[sIdx];
+        if (sx > hostCursorX && sx + sec.width > hostCursorX + targetRowWidth) {
+          sx = hostCursorX;
+          sy += rowH + sectorGapY;
+          rowH = 0.0;
+        }
+
+        final sectorLeft = sx;
+        final sectorTop = sy;
+        final padRect = Rect.fromLTWH(
+          sectorLeft + (sec.width - sec.padW) * 0.5,
+          sectorTop,
+          sec.padW,
+          sec.padH,
+        );
+        final town = sec.town;
+        placedPadCenters.add(padRect.center);
+
+        // Coastal ocean bay + Naval Yard + naval fleet for the host's main base!
+        if (sIdx == 0) {
+          final bayCenter = Offset(padRect.left - 245, padRect.center.dy);
+          waterBodies.add(RtsWaterBody(
+            center: bayCenter,
+            rx: 205,
+            ry: 145,
+            rotation: -0.06,
+          ));
+          final dockX = bayCenter.dx + 125;
+          final dockY = bayCenter.dy;
+          buildings.add(RtsEntity(
+            id: 'bld:naval:${town.id}',
+            canonicalKey: 'naval:${town.id}',
+            category: RtsEntityCategory.building,
+            faction: RtsFaction.allied,
+            buildingKind: RtsBuildingKind.navalYard,
+            label: '${town.label} 海军船坞',
+            subtitle: '沿海舰队基地 · ${island.label}',
+            detail: '为「${island.label}」提供宙斯盾驱逐舰与攻击潜艇支援。',
+            x: dockX,
+            y: dockY,
+            radius: 36,
+            teamColor: const Color(0xFF0EA5E9),
+            isLiveActive: island.online,
+            isCompleted: true,
+            showLabel: true,
+            labelPriority: 74,
+            townRef: town,
+            stats: RtsStats(hp: 860, maxHp: 860, armor: 34, powerDelta: -30),
+          ));
+          units.add(RtsEntity(
+            id: 'unit:destroyer:${island.id}',
+            canonicalKey: 'navy:destroyer:${island.id}',
+            category: RtsEntityCategory.unit,
+            faction: RtsFaction.allied,
+            unitKind: RtsUnitKind.destroyer,
+            label: '${island.label} 驱逐舰',
+            subtitle: '海空防御舰 · 巡航待命',
+            x: bayCenter.dx - 28,
+            y: bayCenter.dy - 34,
+            radius: 19,
+            teamColor: const Color(0xFF0EA5E9),
+            homeEntityId: 'bld:naval:${town.id}',
+            order: town.activeCount > 0 ? RtsOrderKind.patrol : RtsOrderKind.idle,
+            defaultOrder: RtsOrderKind.patrol,
+            patrolCenterX: bayCenter.dx - 28,
+            patrolCenterY: bayCenter.dy - 10,
+            patrolRadius: 72,
+            isLiveActive: town.activeCount > 0,
+            isCompleted: town.activeCount == 0,
+            showLabel: true,
+            labelPriority: 64,
+            stats: RtsStats(
+              hp: 640,
+              maxHp: 640,
+              armor: 34,
+              attack: 68,
+              range: 290,
+              speed: 54,
+              fireRate: 1.5,
+            ),
+          ));
+          units.add(RtsEntity(
+            id: 'unit:sub:${island.id}',
+            canonicalKey: 'navy:sub:${island.id}',
+            category: RtsEntityCategory.unit,
+            faction: RtsFaction.allied,
+            unitKind: RtsUnitKind.submarine,
+            label: '${island.label} 潜艇',
+            subtitle: '隐身潜航警戒',
+            x: bayCenter.dx - 46,
+            y: bayCenter.dy + 42,
+            radius: 16,
+            teamColor: const Color(0xFF0284C7),
+            homeEntityId: 'bld:naval:${town.id}',
+            order: town.activeCount > 0 ? RtsOrderKind.patrol : RtsOrderKind.idle,
+            defaultOrder: RtsOrderKind.patrol,
+            patrolCenterX: bayCenter.dx - 40,
+            patrolCenterY: bayCenter.dy + 34,
+            patrolRadius: 58,
+            isLiveActive: town.activeCount > 0,
+            isCompleted: town.activeCount == 0,
+            stats: RtsStats(
+              hp: 460,
+              maxHp: 460,
+              armor: 26,
+              attack: 58,
+              range: 230,
+              speed: 58,
+              fireRate: 1.7,
+            ),
+          ));
+        }
+
+        // Base concrete pad with Red Alert 2 perimeter walls
+        basePads.add(RtsBasePad(
+          rect: padRect,
+          accent: town.accent,
+          biome: town.biome,
+          label: town.label,
+          online: island.online,
+          drawPerimeterWalls: true,
+        ));
+
+        final cx = padRect.center.dx;
+        final cy = padRect.center.dy;
+        final pw = padRect.width;
+        final ph = padRect.height;
+
+        final hqId = 'hq:${town.id}';
+        hqByTownId[town.id] = hqId;
+        final maxHp = 1100.0 + sec.armies.length * 42.0;
+        buildings.add(RtsEntity(
+          id: hqId,
+          canonicalKey: 'base:${town.id}',
+          category: RtsEntityCategory.building,
+          faction: RtsFaction.allied,
+          buildingKind: RtsBuildingKind.hqYard,
+          label: town.label,
+          subtitle: '集团军基地 · ${sec.armies.length} 唯一对话',
+          detail: '主机：${island.label}\n项目集团军：${town.label}\n活跃激战 ${town.activeCount} · 未读 ${town.unreadCount}',
+          x: cx - pw * 0.14,
+          y: cy,
+          radius: sec.isMajor ? 38 : 32,
+          teamColor: town.accent,
+          isLiveActive: town.activeCount > 0,
+          isCompleted: town.activeCount == 0,
+          pinned: town.pinned,
+          showLabel: true,
+          labelPriority: town.activeCount > 0 ? 98 : (sec.armies.length >= 6 ? 86 : 62),
+          townRef: town,
+          seed: stableHash32(town.id),
+          stats: RtsStats(
+            hp: maxHp,
+            maxHp: maxHp,
+            armor: 46,
+            powerDelta: 80 + sec.armies.length * 3,
+            rank: (sec.armies.length ~/ 12).clamp(0, 3),
+            kills: sec.armies.length,
+          ),
+        ));
+
+        // Base support buildings cleanly spaced inside the walled pad
+        buildings.add(RtsEntity(
+          id: 'pwr:${town.id}',
+          canonicalKey: 'pwr:${town.id}',
+          category: RtsEntityCategory.building,
+          faction: RtsFaction.allied,
+          buildingKind: RtsBuildingKind.powerPlant,
+          label: '${town.label} 电厂',
+          subtitle: '基地电力保障',
+          x: cx - pw * 0.34,
+          y: cy - ph * 0.28,
+          radius: sec.isMajor ? 26 : 22,
+          teamColor: town.accent,
+          isLiveActive: island.online,
+          isCompleted: true,
+          townRef: town,
+          stats: RtsStats(hp: 520, maxHp: 520, armor: 22, powerDelta: 160),
+        ));
+
+        buildings.add(RtsEntity(
+          id: 'rad:${town.id}',
+          canonicalKey: 'rad:${town.id}',
+          category: RtsEntityCategory.building,
+          faction: RtsFaction.allied,
+          buildingKind: RtsBuildingKind.radarDome,
+          label: '${town.label} 雷达',
+          subtitle: '态势雷达监控',
+          x: cx + pw * 0.04,
+          y: cy - ph * 0.30,
+          radius: sec.isMajor ? 25 : 21,
+          teamColor: town.accent,
+          isLiveActive: town.activeCount > 0,
+          isCompleted: true,
+          townRef: town,
+          stats: RtsStats(hp: 460, maxHp: 460, armor: 20, range: 280, powerDelta: -25),
+        ));
+
+        if (sec.isMajor) {
+          buildings.add(RtsEntity(
+            id: 'ref:${town.id}',
+            canonicalKey: 'ref:${town.id}',
+            category: RtsEntityCategory.building,
+            faction: RtsFaction.allied,
+            buildingKind: RtsBuildingKind.refinery,
+            label: '${town.label} 矿厂',
+            subtitle: '产物与收益精炼',
+            x: cx + pw * 0.30,
+            y: cy - ph * 0.26,
+            radius: 30,
+            teamColor: town.accent,
+            isLiveActive: town.activeCount > 0,
+            isCompleted: true,
+            townRef: town,
+            stats: RtsStats(hp: 760, maxHp: 760, armor: 30, cargo: 240, maxCargo: 500, powerDelta: -30),
+          ));
+          buildings.add(RtsEntity(
+            id: 'fac:${town.id}',
+            canonicalKey: 'fac:${town.id}',
+            category: RtsEntityCategory.building,
+            faction: RtsFaction.allied,
+            buildingKind: RtsBuildingKind.warFactory,
+            label: '${town.label} 战车厂',
+            subtitle: '重甲与工具出车',
+            x: cx + pw * 0.28,
+            y: cy + ph * 0.22,
+            radius: 32,
+            teamColor: town.accent,
+            isLiveActive: town.activeCount > 0,
+            isCompleted: town.activeCount == 0,
+            townRef: town,
+            stats: RtsStats(hp: 820, maxHp: 820, armor: 34, powerDelta: -35),
+          ));
+          buildings.add(RtsEntity(
+            id: 'bar:${town.id}',
+            canonicalKey: 'bar:${town.id}',
+            category: RtsEntityCategory.building,
+            faction: RtsFaction.allied,
+            buildingKind: RtsBuildingKind.barracks,
+            label: '${town.label} 兵营',
+            subtitle: '兵力集结部署',
+            x: cx - pw * 0.32,
+            y: cy + ph * 0.26,
+            radius: 25,
+            teamColor: town.accent,
+            isLiveActive: town.activeCount > 0,
+            isCompleted: true,
+            townRef: town,
+            stats: RtsStats(hp: 540, maxHp: 540, armor: 24, powerDelta: -20),
+          ));
+          buildings.add(RtsEntity(
+            id: 'hlp:${town.id}',
+            canonicalKey: 'hlp:${town.id}',
+            category: RtsEntityCategory.building,
+            faction: RtsFaction.allied,
+            buildingKind: RtsBuildingKind.helipad,
+            label: '${town.label} 停机坪',
+            subtitle: '空军起降补给',
+            x: cx + pw * 0.01,
+            y: cy + ph * 0.28,
+            radius: 27,
+            teamColor: town.accent,
+            isLiveActive: town.activeCount > 0,
+            isCompleted: true,
+            townRef: town,
+            stats: RtsStats(hp: 560, maxHp: 560, armor: 24, powerDelta: -20),
+          ));
+          if (sec.armies.length >= 12 || town.activeCount > 0) {
+            buildings.add(RtsEntity(
+              id: 'lab:${town.id}',
+              canonicalKey: 'lab:${town.id}',
+              category: RtsEntityCategory.building,
+              faction: RtsFaction.allied,
+              buildingKind: RtsBuildingKind.battleLab,
+              label: '${town.label} 实验室',
+              subtitle: '高阶科技解锁',
+              x: cx + pw * 0.14,
+              y: cy + ph * 0.02,
+              radius: 24,
+              teamColor: const Color(0xFFE879F9),
+              isLiveActive: town.activeCount > 0,
+              isCompleted: true,
+              townRef: town,
+              stats: RtsStats(hp: 620, maxHp: 620, armor: 26, powerDelta: -40),
+            ));
+          }
+          // Eastern ore field for major bases
+          final orePos = Offset(padRect.right + 108, padRect.center.dy - 12);
+          orePatches.add(RtsOrePatch(
+            center: orePos,
+            radius: 54,
+            isGem: sIdx == 0,
+            seed: sIdx * 17 + 3,
+          ));
+          resources.add(RtsEntity(
+            id: 'ore:${town.id}',
+            canonicalKey: 'ore:${town.id}',
+            category: RtsEntityCategory.resource,
+            faction: RtsFaction.neutral,
+            resourceKind: sIdx == 0
+                ? RtsResourceKind.gemFinal
+                : RtsResourceKind.oreIntermediate,
+            label: sIdx == 0 ? '${town.label} 金矿' : '${town.label} 矿脉',
+            subtitle: '基地资源补给区',
+            x: orePos.dx,
+            y: orePos.dy,
+            radius: 24,
+            teamColor: sIdx == 0 ? const Color(0xFF34D399) : const Color(0xFFFBBF24),
+            isCompleted: true,
+            stats: RtsStats(hp: 800, maxHp: 800, cargo: 600, maxCargo: 800),
+          ));
+        }
+
+        // Corner defensive turret & SAM
+        buildings.add(RtsEntity(
+          id: 'tur:${town.id}',
+          canonicalKey: 'tur:${town.id}',
+          category: RtsEntityCategory.building,
+          faction: RtsFaction.allied,
+          buildingKind: RtsBuildingKind.turret,
+          label: '${town.label} 哨戒炮',
+          subtitle: '基地防卫',
+          x: padRect.right - 22,
+          y: padRect.top + 22,
+          radius: 17,
+          teamColor: town.accent,
+          isLiveActive: town.activeCount > 0,
+          isCompleted: true,
+          stats: RtsStats(hp: 380, maxHp: 380, armor: 28, attack: 36, range: 240, powerDelta: -15),
+        ));
+        buildings.add(RtsEntity(
+          id: 'sam:${town.id}',
+          canonicalKey: 'sam:${town.id}',
+          category: RtsEntityCategory.building,
+          faction: RtsFaction.allied,
+          buildingKind: RtsBuildingKind.samSite,
+          label: '${town.label} 防空',
+          subtitle: '空域警戒',
+          x: padRect.right - 22,
+          y: padRect.bottom - 22,
+          radius: 18,
+          teamColor: town.accent,
+          isLiveActive: town.activeCount > 0,
+          isCompleted: true,
+          stats: RtsStats(hp: 400, maxHp: 400, armor: 30, attack: 50, range: 265, powerDelta: -18),
+        ));
+
+        powerProduced += 240 + sec.armies.length * 4;
+        powerUsed += 75 + town.activeCount * 16 + sec.armies.length * 2;
+        totalCredits += sec.armies.length * 200;
+
+        // 3. Place EVERY canonical conversation unit strictly OUTSIDE the walled base pad!
+        final gridOriginX = sectorLeft +
+            (sec.width - (sec.unitCols * unitStepX)) * 0.5 +
+            unitStepX * 0.5;
+        final gridOriginY = padRect.bottom + 58.0;
+
+        for (var uIdx = 0; uIdx < sec.armies.length; uIdx++) {
+          final army = sec.armies[uIdx];
+          final isLive = army.stance == ArmyStance.fighting;
+          final isWait = army.hasPendingPrompt || army.stance == ArmyStance.waiting;
+          if (isLive) liveFightingCount++;
+          if (isWait) waitingCount++;
+          if (army.stance == ArmyStance.offline) failedCount++;
+
+          final col = uIdx % sec.unitCols;
+          final row = uIdx ~/ sec.unitCols;
+          final ux = gridOriginX + col * unitStepX;
+          final uy = gridOriginY + row * unitStepY;
+
+          final baseKind = RtsUnitKind.fromUnitClass(army.unitClass);
+          final leadKind = army.powerLevel >= 4 && baseKind == RtsUnitKind.tank
+              ? RtsUnitKind.apocalypse
+              : baseKind;
+          final leadHp = 220.0 + army.powerLevel * 85.0 + army.cachedTurns * 8.0;
+          final leadAtk = 28 + army.powerLevel * 12 + army.cachedTools ~/ 3;
+
+          units.add(RtsEntity(
+            id: 'army:${army.key}',
+            canonicalKey: 'legion:${army.key}',
+            category: RtsEntityCategory.unit,
+            faction: RtsFaction.allied,
+            unitKind: leadKind,
+            label: army.title,
+            subtitle: '${army.projectLabel} · ${army.stance.label}',
+            detail: '${army.rawTitle}\n兵种 ${army.unitClass.className} · 绑定子任务 ${army.satellites.length}\n战果 ${army.cachedTools} · +${army.cachedDiffAdd}/-${army.cachedDiffDel}',
+            x: ux,
+            y: uy,
+            radius: isLive || isWait ? 16 : 14,
+            teamColor: army.hostColor,
+            homeEntityId: hqId,
+            order: isLive
+                ? RtsOrderKind.patrol
+                : (isWait ? RtsOrderKind.guard : RtsOrderKind.idle),
+            defaultOrder: isLive ? RtsOrderKind.patrol : RtsOrderKind.idle,
+            patrolCenterX: ux,
+            patrolCenterY: uy,
+            patrolRadius: isLive ? 48 : 24,
+            isLiveActive: isLive,
+            isCompleted: !isLive && !isWait,
+            isFailed: army.stance == ArmyStance.offline,
+            pinned: army.pinned,
+            unread: army.unread,
+            hasPendingPrompt: isWait,
+            showLabel: isLive || isWait || army.pinned || army.unread || uIdx < 4,
+            labelPriority: isLive ? 94 : (isWait ? 88 : (army.unread ? 76 : (army.pinned ? 68 : 28))),
+            armyRef: army,
+            squadSize: (1 + army.satellites.length).clamp(1, 5),
+            seed: army.seed,
+            stats: RtsStats(
+              hp: leadHp,
+              maxHp: leadHp,
+              armor: 16 + army.powerLevel * 6,
+              attack: leadAtk,
+              range: leadKind.isAir ? 155 : 135,
+              speed: leadKind.isAir ? 78 : 54,
+              ammo: 60,
+              maxAmmo: 60,
+              rank: (army.powerLevel - 1).clamp(0, 3),
+              kills: army.cachedTools + army.cachedTurns,
+              additions: army.cachedDiffAdd,
+              deletions: army.cachedDiffDel,
+            ),
+          ));
+        }
+
+        // Subtle mountain ridge framing top-right of major sectors
+        if (sec.isMajor) {
+          ridges.add(RtsRidge(
+            rect: Rect.fromLTWH(padRect.right + 44, padRect.top - 52, 165, 58),
+            seed: stableHash32(town.id),
+          ));
+        }
+
+        sx += sec.width + sectorGapX;
+        rowH = math.max(rowH, sec.height);
+        hostMaxX = math.max(hostMaxX, sx);
+        hostMaxY = math.max(hostMaxY, sy + sec.height);
+      }
+
+      // 4. Clean Prim's MST supply roads between project bases inside this host (ZERO spaghetti!)
+      if (placedPadCenters.length >= 2) {
+        final inTree = <int>{0};
+        while (inTree.length < placedPadCenters.length) {
+          var bestDist = double.infinity;
+          var bestFrom = 0;
+          var bestTo = 0;
+          for (final i in inTree) {
+            for (var j = 0; j < placedPadCenters.length; j++) {
+              if (inTree.contains(j)) continue;
+              final d = (placedPadCenters[i] - placedPadCenters[j]).distance;
+              if (d < bestDist) {
+                bestDist = d;
+                bestFrom = i;
+                bestTo = j;
+              }
+            }
+          }
+          inTree.add(bestTo);
+          final a = placedPadCenters[bestFrom];
+          final b = placedPadCenters[bestTo];
+          final elbow = Offset(b.dx, a.dy);
+          roads.add(RtsRoad(points: [a, elbow, b], width: 22));
+        }
+      }
+
+      // Scatter sparse perimeter pine trees around host borders
+      for (var i = 0; i < 24; i++) {
+        final tx = rng.range(hostCursorX - 180, hostMaxX + 120);
+        final ty = i.isEven ? rng.range(80, 210) : rng.range(hostMaxY + 40, hostMaxY + 180);
+        trees.add(RtsTreeProp(x: tx, y: ty, scale: rng.range(0.9, 1.4), seed: i));
+      }
+
+      hostCursorX = hostMaxX + hostGap;
+      maxWorldY = math.max(maxWorldY, hostMaxY + 260.0);
+    }
+
+    final totalW = math.max(2400.0, hostCursorX - hostGap + 360.0);
+    final bounds = Rect.fromLTWH(0, 0, totalW, maxWorldY);
+
+    final liveState = liveFightingCount > 0
+        ? RtsLiveState.fighting
+        : (waitingCount > 0 ? RtsLiveState.waiting : RtsLiveState.ceasefire);
+
+    final world = RtsWorld(
+      isSkirmish: false,
+      title: '红警统一大地图',
+      bounds: bounds,
+      terrainSignature: Object.hash(snapshot.terrainSignature, 'unified-v3', snapshot.armies.length),
+      biome: BiomeType.oliveBase,
+      liveState: liveState,
+      buildings: buildings,
+      units: units,
+      resources: resources,
+      basePads: basePads,
+      roads: roads,
+      waterBodies: waterBodies,
+      ridges: ridges,
+      orePatches: orePatches,
+      trees: trees,
+      powerProduced: math.max(120, powerProduced),
+      powerUsed: powerUsed,
+      credits: totalCredits,
+      deduplicatedCount: snapshot.stats.deduplicatedCount,
+      totalProjectCount: snapshot.stats.towns,
+      totalLegionCount: snapshot.stats.armies,
+      activeRunningCount: liveFightingCount,
+      failedCount: failedCount,
+    );
+
+    // Pre-deploy any already-cached conversation snapshots inline!
+    if (loadedSnapshots != null) {
+      for (final army in snapshot.armies) {
+        final snap = loadedSnapshots[army.key];
+        if (snap != null && snap.items.isNotEmpty) {
+          deployConversationOps(world, army, snap);
+        }
+      }
+    }
+
+    return world;
+  }
+
+  /// Lazily deploy a single conversation's unique op units, artifact nodes, and
+  /// red hostile target bunker **inline right beside its project base inside
+  /// the SAME single unified mega-map** (never switches to a second map!).
+  ///
+  /// Returns the focal center [Offset] of the deployed conversation sector.
+  static Offset deployConversationOps(
+    RtsWorld world,
+    BattleArmy army,
+    ThreadSnapshotData snapshot, {
+    List<({String label, ThreadSnapshotData snapshot})> childSnapshots =
+        const [],
+  }) {
+    final prefix = 'inl:${army.key}:';
+    // Remove previous inline deployment for this exact conversation (strict 1:1!)
+    final staleIds = world.allEntities
+        .where((e) => e.id.startsWith(prefix))
+        .map((e) => e.id)
+        .toList();
+    for (final id in staleIds) {
+      world.removeEntity(id);
+    }
+
+    final skirmish = buildSkirmish(
+      army: army,
+      snapshot: snapshot,
+      childSnapshots: childSnapshots,
+    );
+
+    // Find anchor beside the conversation's project HQ or its own unit
+    final hq = world.entityById('hq:${army.townId}');
+    final selfUnit = world.entityById('army:${army.key}');
+    final anchorX = (hq != null ? hq.x + 340.0 : (selfUnit?.x ?? world.bounds.center.dx) + 120.0);
+    final anchorY = (hq != null ? hq.y - 160.0 : (selfUnit?.y ?? world.bounds.center.dy) - 80.0);
+
+    // Translate skirmish's op units & resource nodes neatly into the inline zone
+    const srcOriginX = 680.0;
+    const srcOriginY = 440.0;
+
+    for (final r in skirmish.resources) {
+      final nx = (anchorX + (r.x - srcOriginX) * 0.72)
+          .clamp(world.bounds.left + 48, world.bounds.right - 48);
+      final ny = (anchorY + (r.y - srcOriginY) * 0.72)
+          .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
+      world.addEntity(RtsEntity(
+        id: '$prefix${r.id}',
+        canonicalKey: '$prefix${r.canonicalKey}',
+        category: r.category,
+        faction: r.faction,
+        resourceKind: r.resourceKind,
+        label: r.label,
+        subtitle: '${army.title} · ${r.subtitle}',
+        detail: r.detail,
+        x: nx,
+        y: ny,
+        radius: r.radius,
+        teamColor: r.teamColor,
+        stats: r.stats,
+        isLiveActive: r.isLiveActive,
+        isCompleted: r.isCompleted,
+        isFailed: r.isFailed,
+        isFinal: r.isFinal,
+        stackCount: r.stackCount,
+        spawnOrder: r.spawnOrder,
+        showLabel: r.showLabel,
+        labelPriority: r.labelPriority,
+        armyRef: army,
+        seed: r.seed,
+      ));
+    }
+
+    for (final u in skirmish.units) {
+      final nx = (anchorX + (u.x - srcOriginX) * 0.72)
+          .clamp(world.bounds.left + 48, world.bounds.right - 48);
+      final ny = (anchorY + (u.y - srcOriginY) * 0.72)
+          .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
+      world.addEntity(RtsEntity(
+        id: '$prefix${u.id}',
+        canonicalKey: '$prefix${u.canonicalKey}',
+        category: u.category,
+        faction: u.faction,
+        unitKind: u.unitKind,
+        label: u.label,
+        subtitle: '${army.title} · ${u.subtitle}',
+        detail: u.detail,
+        x: nx,
+        y: ny,
+        radius: u.radius,
+        teamColor: u.teamColor,
+        stats: u.stats,
+        heading: u.heading,
+        turretAngle: u.turretAngle,
+        order: u.order,
+        defaultOrder: u.defaultOrder,
+        homeEntityId: hq?.id ?? selfUnit?.id,
+        targetEntityId: u.targetEntityId != null ? '$prefix${u.targetEntityId}' : null,
+        patrolCenterX: nx,
+        patrolCenterY: ny,
+        patrolRadius: 56,
+        isLiveActive: u.isLiveActive,
+        isCompleted: u.isCompleted,
+        isFailed: u.isFailed,
+        stackCount: u.stackCount,
+        spawnOrder: u.spawnOrder,
+        showLabel: u.showLabel,
+        labelPriority: u.labelPriority,
+        armyRef: army,
+        squadSize: u.squadSize,
+        seed: u.seed,
+      ));
+    }
+
+    world.replayTimeline = [
+      for (final ev in skirmish.replayTimeline)
+        RtsReplayEvent(
+          step: ev.step,
+          entityId: '$prefix${ev.entityId}',
+          label: ev.label,
+          kindLabel: ev.kindLabel,
+          accent: ev.accent,
+          isBuild: ev.isBuild,
+          failed: ev.failed,
+        ),
+    ];
+    world.arenaSnapshot = skirmish.arenaSnapshot;
+    world.focusArmy = army;
+    world.mergedOpCount = skirmish.mergedOpCount;
+    world.rebuildSpatial();
+
+    return Offset(
+      (anchorX + 120).clamp(world.bounds.left + 80, world.bounds.right - 80),
+      (anchorY + 80).clamp(world.bounds.top + 80, world.bounds.bottom - 80),
+    );
+  }
 }

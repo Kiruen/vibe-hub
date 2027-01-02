@@ -11,7 +11,9 @@ import 'package:vibe_hub/battlefield/battlefield_models.dart';
 import 'package:vibe_hub/battlefield/battlefield_screen.dart';
 import 'package:vibe_hub/battlefield/battlefield_settings.dart';
 import 'package:vibe_hub/battlefield/battlefield_simulation.dart';
+import 'package:vibe_hub/battlefield/rts_ai_director.dart';
 import 'package:vibe_hub/battlefield/rts_builder.dart';
+import 'package:vibe_hub/battlefield/rts_command_api.dart';
 import 'package:vibe_hub/battlefield/rts_models.dart';
 import 'package:vibe_hub/battlefield/rts_persistence.dart';
 import 'package:vibe_hub/battlefield/rts_simulation.dart';
@@ -522,7 +524,7 @@ void main() {
     }
   });
 
-  testWidgets('BattlefieldScreen mounts, switches layout, opens settings',
+  testWidgets('BattlefieldScreen mounts unified mega-map, opens AI console & settings',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final client = CodexClient();
@@ -533,12 +535,20 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 50));
 
-    expect(find.text('现代战场'), findsOneWidget);
-    expect(find.text('战区 · 集团军'), findsOneWidget);
-    expect(find.text('情报领地'), findsOneWidget);
+    expect(find.text('红警战场'), findsOneWidget);
+    expect(find.text('指挥台/AI'), findsOneWidget);
+    expect(find.text('定位全图'), findsOneWidget);
 
-    await tester.tap(find.text('情报领地'));
-    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.text('指挥台/AI'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('红警指挥台 · API / AI Director'), findsOneWidget);
+    expect(find.text('建海军船坞'), findsOneWidget);
+    await tester.tap(find.text('建海军船坞'));
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.textContaining('API 直调'), findsOneWidget);
+    Navigator.of(tester.element(find.text('红警指挥台 · API / AI Director'))).pop();
+    await tester.pump(const Duration(milliseconds: 300));
 
     await tester.tap(find.byTooltip('战场设置'));
     await tester.pump();
@@ -555,7 +565,7 @@ void main() {
     expect(find.text('渲染引擎：自研零依赖 Flutter 微引擎'), findsOneWidget);
   });
 
-  testWidgets('BattlefieldScreen opens Arena Diorama & detailed combat sheet',
+  testWidgets('BattlefieldScreen flies inline inside unified mega-map & opens Arena sheet',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final client = CodexClient();
@@ -628,8 +638,8 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 50));
 
-    expect(find.text('红警沙盘'), findsOneWidget);
-    expect(find.text('← 返回全局战区'), findsOneWidget);
+    expect(find.text('红警战场'), findsOneWidget);
+    expect(find.text('指挥台/AI'), findsOneWidget);
     expect(find.text('实时'), findsOneWidget);
     expect(find.text('回放'), findsOneWidget);
     expect(find.text('战况明细'), findsWidgets);
@@ -642,7 +652,10 @@ void main() {
     await tester.tap(find.text('实时'));
     await tester.pump(const Duration(milliseconds: 120));
 
-    await tester.tap(find.text('战况明细').first);
+    final detailsChip = find.text('战况明细').first;
+    await tester.ensureVisible(detailsChip);
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.tap(detailsChip);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
 
@@ -959,5 +972,180 @@ void main() {
     );
     await tester.tap(find.text('进入对话'));
     expect(opened, isTrue);
+  });
+
+  test('Unified Mega-Map guarantees zero unit-on-base overlap even with 330+ threads & includes navy', () {
+    final threads = <String, CodexThread>{};
+    for (var i = 0; i < 330; i++) {
+      threads['t-$i'] = CodexThread(
+        id: 't-$i',
+        hostId: 'h1',
+        title: '军团 $i',
+        preview: '',
+        cwd: '/repos/capable',
+        projectId: 'p1',
+        pinned: i < 2,
+        status: i == 0 ? 'active' : 'idle',
+        updatedAt: 1735800000 - i * 30,
+        createdAt: 1735700000,
+        provider: 'codex',
+      );
+    }
+    final input = BattlefieldInput(
+      hosts: [
+        CodexHost(
+          id: 'h1',
+          name: 'Host-168',
+          online: true,
+          projects: const [
+            CodexProject(id: 'p1', name: 'Capable', path: '/repos/capable'),
+          ],
+          threads: threads,
+        ),
+      ],
+      threadMeta: (_, __) => const ThreadMeta(),
+      projectMeta: (_, __) => const ProjectMeta(),
+      hostMeta: (_) => null,
+      isHostAvailable: (_) => true,
+      isThreadUnread: (_) => false,
+      getCachedSnapshot: (_, __) => null,
+      favoriteKeys: const {},
+      draftKeys: const {},
+      noteKeys: const {},
+      hostShortLabel: (_) => '168',
+      hostColor: (_) => const Color(0xFFA78BFA),
+      transportKindForHost: (_) => 'direct',
+    );
+    final snap = BattlefieldMapper.build(
+      input,
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final unified = RtsBuilder.buildUnifiedWorld(snap);
+
+    // Must contain coastal naval yard + destroyer + submarine
+    expect(unified.buildings.any((b) => b.buildingKind == RtsBuildingKind.navalYard), isTrue);
+    expect(unified.units.any((u) => u.unitKind == RtsUnitKind.destroyer), isTrue);
+    expect(unified.units.any((u) => u.unitKind == RtsUnitKind.submarine), isTrue);
+
+    // ZERO conversation units may sit on top of ANY walled base pad!
+    final convUnits = unified.units.where((u) => u.id.startsWith('army:')).toList();
+    expect(convUnits.length, 330);
+    for (final u in convUnits) {
+      for (final pad in unified.basePads) {
+        expect(pad.rect.contains(u.position), isFalse,
+            reason: 'unit ${u.id} overlapped base pad ${pad.label}');
+      }
+    }
+    // Check clean spacing across staging yard units
+    for (var i = 0; i < convUnits.length; i++) {
+      for (var j = i + 1; j < convUnits.length; j++) {
+        expect((convUnits[i].position - convUnits[j].position).distance,
+            greaterThanOrEqualTo(56.0));
+      }
+    }
+
+    // Inline conversation deployment inserts ops inside the SAME unified mega-map!
+    final sampleSnap = ThreadSnapshotData(
+      threadId: 't-0',
+      hostId: 'h1',
+      title: '军团 0',
+      cwd: '/repos/capable',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: [
+        ChatItem(
+          id: 'cmd-1',
+          kind: 'tool',
+          title: 'command_execution',
+          text: 'test',
+          detail: r'$ flutter test',
+          status: 'inProgress',
+        ),
+      ],
+    );
+    final focusPt = RtsBuilder.deployConversationOps(
+      unified,
+      snap.armies.first,
+      sampleSnap,
+    );
+    expect(unified.bounds.contains(focusPt), isTrue);
+    expect(unified.units.any((u) => u.id.startsWith('inl:')), isTrue);
+    expect(unified.replayTimeline, isNotEmpty);
+  });
+
+  test('RtsCommandApi full lifecycle & ultra-fast 0-token RtsAiDirector routing', () async {
+    SharedPreferences.setMockInitialValues({});
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    final store = RtsPersistence();
+    final api = RtsCommandApi(
+      getWorld: () => world,
+      sim: sim,
+      getSettings: () => const BattlefieldSettings(),
+      persistence: store,
+    );
+    final ai = RtsAiDirector();
+    await ai.load();
+
+    // 1. Schema & query
+    expect(RtsCommandApi.schema().length, greaterThanOrEqualTo(14));
+    expect(api.queryWorldSummary()['projects'], greaterThan(0));
+
+    // 2. Build navalYard -> damage -> repair -> destroy
+    final built = api.execute({'cmd': 'build_structure', 'kind': 'navalYard', 'label': '试验船坞'});
+    expect(built.ok, isTrue);
+    final nyId = built.entityId!;
+    final dmg = api.execute({'cmd': 'damage_structure', 'entityId': nyId, 'amount': 200});
+    expect(dmg.ok, isTrue);
+    expect(world.entityById(nyId)!.stats.hp, closeTo(650, 0.1));
+    final rep = api.execute({'cmd': 'repair_structure', 'entityId': nyId});
+    expect(rep.ok, isTrue);
+    expect(world.entityById(nyId)!.stats.hp, closeTo(850, 0.1));
+    final del = api.execute({'cmd': 'destroy_structure', 'entityId': nyId});
+    expect(del.ok, isTrue);
+    expect(world.entityById(nyId), isNull);
+
+    // 3. Train navy / armor / air / harvester
+    final tr = api.execute({'cmd': 'train_unit', 'kind': 'destroyer', 'count': 2});
+    expect(tr.ok, isTrue);
+    final dest = world.entityById(tr.entityId!)!;
+    expect(dest.isNaval, isTrue);
+    expect(api.execute({'cmd': 'train_unit', 'kind': 'apocalypse'}).ok, isTrue);
+    expect(api.execute({'cmd': 'train_unit', 'kind': 'chopper'}).ok, isTrue);
+    expect(api.execute({'cmd': 'train_unit', 'kind': 'harvester'}).ok, isTrue);
+
+    // 4. Move, spawn hostile target, attack, stop
+    expect(api.execute({'cmd': 'move_unit', 'entityId': dest.id, 'x': 600, 'y': 500}).ok, isTrue);
+    final tgt = api.execute({'cmd': 'spawn_resource', 'kind': 'hostileTarget'});
+    expect(tgt.ok, isTrue);
+    expect(api.execute({'cmd': 'attack_target', 'entityId': dest.id, 'targetId': tgt.entityId}).ok, isTrue);
+    expect(api.execute({'cmd': 'stop_unit', 'all': true}).ok, isTrue);
+    expect(api.eventLog.length, greaterThanOrEqualTo(10));
+
+    // 5. Ultra-fast 0-token local AI natural-language order + briefing + cached classify
+    final outcome = await ai.dispatchNaturalOrder('造2艘驱逐舰和1辆天启坦克', api);
+    expect(outcome.engine, 'local');
+    expect(outcome.estimatedTokens, 0);
+    expect(outcome.results.every((r) => r.ok), isTrue);
+
+    final briefing = await ai.summarizeBattle(api);
+    expect(briefing, contains('态势'));
+    final cachedBriefing = await ai.summarizeBattle(api);
+    expect(cachedBriefing, briefing);
+
+    final cls1 = await ai.classifyCommand('docker compose up -d');
+    final cls2 = await ai.classifyCommand('DOCKER COMPOSE UP -D');
+    expect(cls1['unitKind'], 'destroyer');
+    expect(cls2['label'], cls1['label']);
+
+    store.dispose();
   });
 }

@@ -220,7 +220,7 @@ class RtsPersistence {
     RtsFormationPreset preset,
   ) {
     if (preset == RtsFormationPreset.reset) return;
-    final units = world.units;
+    final units = world.units.where((u) => !u.isNaval).toList();
     if (units.isEmpty) return;
 
     // Anchor around HQ in Skirmish, or world center / main base in Theater.
@@ -240,7 +240,9 @@ class RtsPersistence {
           RtsUnitKind.engineer => 7,
           RtsUnitKind.infantry => 8,
           RtsUnitKind.harvester => 9,
-          null => 10,
+          RtsUnitKind.destroyer => 10,
+          RtsUnitKind.submarine => 11,
+          null => 12,
         };
 
     final ordered = [...units]

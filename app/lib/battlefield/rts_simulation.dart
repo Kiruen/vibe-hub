@@ -204,6 +204,38 @@ class RtsSimulation {
     }
   }
 
+  /// Public helper allowing [RtsCommandApi] and UI tools to trigger a clean
+  /// expanding ring + optional floating text without exposing private pools.
+  void spawnEffectRing(
+    double x,
+    double y,
+    Color color,
+    BattlefieldSettings settings, {
+    String? text,
+  }) {
+    _spawnRing(x, y, color, size: 34, settings: settings);
+    if (text != null && text.isNotEmpty && settings.showFloatingText) {
+      _spawnFloat(x, y - 22, text, color);
+    }
+  }
+
+  /// Public helper allowing [RtsCommandApi] to trigger an impact explosion,
+  /// crater, shockwave ring, and optional floating label.
+  void spawnExplosion(
+    double x,
+    double y,
+    BattlefieldSettings settings, {
+    String? text,
+  }) {
+    _spawnBurst(x, y, const Color(0xFFFB923C), count: 14, speed: 66, settings: settings);
+    _spawnRing(x, y, const Color(0xFFFBBF24), size: 32, settings: settings);
+    craters.add(RtsCrater(x: x, y: y, radius: _rng.range(8, 14)));
+    if (craters.length > 32) craters.removeAt(0);
+    if (text != null && text.isNotEmpty && settings.showFloatingText) {
+      _spawnFloat(x, y - 24, text, const Color(0xFFF87171));
+    }
+  }
+
   /// Explicit manual test fire ("演练开火") triggered ONLY by user button tap.
   void triggerDemoSalvo(RtsEntity entity, RtsWorld world, BattlefieldSettings settings) {
     final target = world.nearestMatching(
@@ -423,6 +455,7 @@ class RtsSimulation {
       u.y = u.y.clamp(world.bounds.top + 24, world.bounds.bottom - 24);
 
       if (!u.isAir &&
+          !u.isNaval &&
           (u.unitKind == RtsUnitKind.tank ||
               u.unitKind == RtsUnitKind.apocalypse ||
               u.unitKind == RtsUnitKind.artillery ||
@@ -433,6 +466,14 @@ class RtsSimulation {
           u.trailTimer = 0;
           tracks.add(RtsTrackMark(x: u.x, y: u.y + 4, angle: u.heading, life: 7.0));
           if (tracks.length > 96) tracks.removeAt(0);
+        }
+      } else if (u.isNaval &&
+          settings.showParticles &&
+          (u.vx * u.vx + u.vy * u.vy) > 40) {
+        u.trailTimer += dt;
+        if (u.trailTimer >= 0.34) {
+          u.trailTimer = 0;
+          _spawnRing(u.x, u.y, const Color(0xFFE0F2FE), size: 12, settings: settings);
         }
       }
     }
@@ -676,6 +717,8 @@ class RtsSimulation {
 
     final kind = switch (shooter.unitKind) {
       RtsUnitKind.artillery => RtsProjectileKind.shell,
+      RtsUnitKind.destroyer => RtsProjectileKind.shell,
+      RtsUnitKind.submarine => RtsProjectileKind.rocket,
       RtsUnitKind.samVehicle => RtsProjectileKind.samMissile,
       RtsUnitKind.chopper => RtsProjectileKind.rocket,
       RtsUnitKind.drone => RtsProjectileKind.reconPing,

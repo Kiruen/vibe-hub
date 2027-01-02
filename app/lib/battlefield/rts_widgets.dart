@@ -43,7 +43,12 @@ class RtsTopHudBar extends StatelessWidget {
         : world.liveState.color;
     final syncLabel = isReplay
         ? '回放 $replayStep/${world.maxReplayStep}'
-        : '实时·${world.liveState.label}';
+        : switch (world.liveState) {
+            RtsLiveState.fighting => '实时·激战',
+            RtsLiveState.waiting => '实时·待令',
+            RtsLiveState.errorAlert => '实时·告警',
+            RtsLiveState.ceasefire => '实时·停火',
+          };
     final uniqueCount = world.units.length;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
@@ -84,7 +89,7 @@ class RtsTopHudBar extends StatelessWidget {
                   children: [
                     Flexible(
                       child: Text(
-                        isSkirmish ? '红警沙盘' : '现代战场',
+                        isSkirmish ? '红警沙盘' : '红警战场',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -136,7 +141,7 @@ class RtsTopHudBar extends StatelessWidget {
                   ],
                 ),
                 Text(
-                  '\$${world.credits} · 电${world.powerProduced}/${world.powerUsed} · $uniqueCount唯一实体',
+                  '\$${world.credits} · 电${world.powerProduced}/${world.powerUsed} · ${world.totalProjectCount}基地 · $uniqueCount单位',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -403,6 +408,9 @@ class RtsEntityInspector extends StatelessWidget {
     this.onEnterSkirmish,
     this.onOpenDetails,
     this.onOpenChat,
+    this.onDamageEntity,
+    this.onRepairEntity,
+    this.onDestroyEntity,
   });
 
   final RtsEntity entity;
@@ -416,6 +424,9 @@ class RtsEntityInspector extends StatelessWidget {
   final VoidCallback? onEnterSkirmish;
   final VoidCallback? onOpenDetails;
   final VoidCallback? onOpenChat;
+  final VoidCallback? onDamageEntity;
+  final VoidCallback? onRepairEntity;
+  final VoidCallback? onDestroyEntity;
 
   @override
   Widget build(BuildContext context) {
@@ -628,6 +639,33 @@ class RtsEntityInspector extends StatelessWidget {
                     onTap: onOpenChat!,
                   ),
                 ],
+                if (onDamageEntity != null) ...[
+                  const SizedBox(width: 6),
+                  _ActionBtn(
+                    label: '破坏-150',
+                    icon: Icons.local_fire_department_rounded,
+                    color: const Color(0xFFFB923C),
+                    onTap: onDamageEntity!,
+                  ),
+                ],
+                if (onRepairEntity != null) ...[
+                  const SizedBox(width: 6),
+                  _ActionBtn(
+                    label: '维修',
+                    icon: Icons.build_rounded,
+                    color: const Color(0xFF34D399),
+                    onTap: onRepairEntity!,
+                  ),
+                ],
+                if (onDestroyEntity != null) ...[
+                  const SizedBox(width: 6),
+                  _ActionBtn(
+                    label: '销毁',
+                    icon: Icons.delete_forever_rounded,
+                    color: const Color(0xFFEF4444),
+                    onTap: onDestroyEntity!,
+                  ),
+                ],
               ],
             ),
           ),
@@ -784,6 +822,9 @@ class RtsModeStrip extends StatelessWidget {
     this.arrangeMode = false,
     this.onToggleArrangeMode,
     this.onAutoArrange,
+    this.onOpenAiConsole,
+    this.onFitAll,
+    this.unifiedMode = false,
     this.deduplicatedCount = 0,
     this.mergedOpCount = 0,
     this.hasReplayTimeline = false,
@@ -801,6 +842,9 @@ class RtsModeStrip extends StatelessWidget {
   final bool arrangeMode;
   final VoidCallback? onToggleArrangeMode;
   final VoidCallback? onAutoArrange;
+  final VoidCallback? onOpenAiConsole;
+  final VoidCallback? onFitAll;
+  final bool unifiedMode;
   final int deduplicatedCount;
   final int mergedOpCount;
   final bool hasReplayTimeline;
@@ -810,7 +854,86 @@ class RtsModeStrip extends StatelessWidget {
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(
-        children: isSkirmish
+        children: unifiedMode
+            ? [
+                if (onOpenAiConsole != null) ...[
+                  _ModeChip(
+                    label: '指挥台/AI',
+                    selected: true,
+                    accent: const Color(0xFF4ADE80),
+                    onTap: onOpenAiConsole!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                _SessionTogglePill(
+                  mode: sessionMode,
+                  replayEnabled: hasReplayTimeline,
+                  onChanged: onSelectSessionMode,
+                ),
+                const SizedBox(width: 6),
+                if (onFitAll != null) ...[
+                  _ModeChip(
+                    label: '定位全图',
+                    selected: false,
+                    accent: const Color(0xFFFDE047),
+                    onTap: onFitAll!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                if (onToggleArrangeMode != null &&
+                    sessionMode == RtsSessionMode.live) ...[
+                  _ModeChip(
+                    label: arrangeMode ? '排布中(拖单位)' : '自由布阵',
+                    selected: arrangeMode,
+                    accent: const Color(0xFFFBBF24),
+                    onTap: onToggleArrangeMode!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                if (onAutoArrange != null &&
+                    sessionMode == RtsSessionMode.live) ...[
+                  _ModeChip(
+                    label: '自动布阵',
+                    selected: false,
+                    accent: const Color(0xFF34D399),
+                    onTap: onAutoArrange!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                _ModeChip(
+                  label: commandMode ? '点击地面发令中' : '机动指令模式',
+                  selected: commandMode,
+                  accent: const Color(0xFF38BDF8),
+                  onTap: onToggleCommandHint,
+                ),
+                const SizedBox(width: 6),
+                _ModeChip(
+                  label: '战况明细',
+                  selected: false,
+                  accent: const Color(0xFF7DD3FC),
+                  onTap: onOpenDetails,
+                ),
+                if (deduplicatedCount > 0) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0F1714).withValues(alpha: 0.85),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFF33473A)),
+                    ),
+                    child: Text(
+                      '已去重 $deduplicatedCount',
+                      style: const TextStyle(
+                        color: Color(0xFF86EFAC),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ]
+            : isSkirmish
             ? [
                 _ModeChip(
                   label: '← 返回全局战区',

@@ -55,6 +55,7 @@ enum RtsBuildingKind {
   warFactory('战车工厂', Color(0xFFFB923C)),
   barracks('兵营', Color(0xFF4ADE80)),
   refinery('矿石精炼厂', Color(0xFFFBBF24)),
+  navalYard('海军船坞', Color(0xFF0EA5E9)),
   turret('哨戒炮', Color(0xFFF87171)),
   samSite('防空阵地', Color(0xFFEF4444)),
   helipad('空军停机坪', Color(0xFF2DD4BF));
@@ -76,7 +77,9 @@ enum RtsUnitKind {
   drone('火箭飞行兵', Color(0xFF34D399)),
   engineer('战地工程师', Color(0xFFFDE047)),
   infantry('突击步兵', Color(0xFF4ADE80)),
-  samVehicle('防空履带车', Color(0xFF60A5FA));
+  samVehicle('防空履带车', Color(0xFF60A5FA)),
+  destroyer('宙斯盾驱逐舰', Color(0xFF0EA5E9)),
+  submarine('攻击潜艇', Color(0xFF0284C7));
 
   const RtsUnitKind(this.label, this.accent);
   final String label;
@@ -85,11 +88,15 @@ enum RtsUnitKind {
   bool get isAir =>
       this == RtsUnitKind.chopper || this == RtsUnitKind.drone;
 
+  bool get isNaval =>
+      this == RtsUnitKind.destroyer || this == RtsUnitKind.submarine;
+
   bool get hasTurret =>
       this == RtsUnitKind.tank ||
       this == RtsUnitKind.apocalypse ||
       this == RtsUnitKind.artillery ||
-      this == RtsUnitKind.samVehicle;
+      this == RtsUnitKind.samVehicle ||
+      this == RtsUnitKind.destroyer;
 
   static RtsUnitKind fromUnitClass(UnitClass cls) {
     return switch (cls) {
@@ -343,6 +350,7 @@ class RtsEntity {
   bool get isUnit => category == RtsEntityCategory.unit;
   bool get isResource => category == RtsEntityCategory.resource;
   bool get isAir => unitKind?.isAir ?? false;
+  bool get isNaval => unitKind?.isNaval ?? false;
 
   String get typeLabel {
     if (buildingKind != null) return buildingKind!.label;
@@ -632,16 +640,16 @@ class RtsWorld {
   final List<RtsTreeProp> trees;
 
   /// Chronological replay timeline (real conversation sequence).
-  final List<RtsReplayEvent> replayTimeline;
+  List<RtsReplayEvent> replayTimeline;
 
   int powerProduced;
   int powerUsed;
   int credits;
 
-  final BattleArmy? focusArmy;
-  final BattleArenaSnapshot? arenaSnapshot;
+  BattleArmy? focusArmy;
+  BattleArenaSnapshot? arenaSnapshot;
   final int deduplicatedCount;
-  final int mergedOpCount;
+  int mergedOpCount;
   final int totalProjectCount;
   final int totalLegionCount;
   final int activeRunningCount;
@@ -656,6 +664,31 @@ class RtsWorld {
       : (powerProduced / math.max(1, powerUsed)).clamp(0.0, 2.0);
   int get maxReplayStep =>
       replayTimeline.isEmpty ? 0 : replayTimeline.last.step;
+
+  /// Dynamically add a new unique entity (used by `RtsCommandApi` & inline op deployment).
+  void addEntity(RtsEntity entity) {
+    removeEntity(entity.id);
+    if (entity.isBuilding) {
+      buildings.add(entity);
+    } else if (entity.isResource) {
+      resources.add(entity);
+    } else {
+      units.add(entity);
+    }
+    _byId[entity.id] = entity;
+    rebuildSpatial();
+  }
+
+  /// Dynamically remove an entity by id (used by `destroy_structure` / `destroy_unit`).
+  RtsEntity? removeEntity(String id) {
+    final removed = _byId.remove(id);
+    if (removed == null) return null;
+    buildings.removeWhere((e) => e.id == id);
+    units.removeWhere((e) => e.id == id);
+    resources.removeWhere((e) => e.id == id);
+    rebuildSpatial();
+    return removed;
+  }
 
   void rebuildIndex() {
     _byId.clear();

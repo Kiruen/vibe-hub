@@ -13,7 +13,10 @@ import 'battlefield_mapper.dart';
 import 'battlefield_models.dart';
 import 'battlefield_settings.dart';
 import 'battlefield_settings_sheet.dart';
+import 'rts_ai_director.dart';
+import 'rts_ai_sheet.dart';
 import 'rts_builder.dart';
+import 'rts_command_api.dart';
 import 'rts_models.dart';
 import 'rts_painter.dart';
 import 'rts_persistence.dart';
@@ -21,10 +24,17 @@ import 'rts_simulation.dart';
 import 'rts_terrain.dart';
 import 'rts_widgets.dart';
 
-/// **Command & Conquer: Red Alert–style 2D RTS Battlefield** visualizing every
-/// VibeHub host, project, conversation, operation, and artifact as independent
-/// entities with real numeric stats moving, harvesting, building, patrolling,
-/// and fighting across an open continental/valley terrain map.
+/// **Unified Single Mega-Map Red Alert 2D RTS Battlefield**.
+///
+/// Every Host continent, coastal ocean bay (`navalYard`, `destroyer`,
+/// `submarine`), walled Project base complex, unique canonical conversation
+/// unit (in wide non-overlapping exterior staging lanes!), and lazily deployed
+/// conversation op/artifact/hostile-target cluster lives inside **ONE gigantic
+/// continuous world** — zero two-layer map switching!
+///
+/// Every controllable RTS action is exposed via [RtsCommandApi] and powered by
+/// [RtsAiDirector] (0-token local fast path first, permanent cache, compact
+/// optional LLM fallback with hard 4s timeout).
 class BattlefieldScreen extends StatefulWidget {
   const BattlefieldScreen({
     super.key,
@@ -41,7 +51,8 @@ class BattlefieldScreen extends StatefulWidget {
   final Set<String> noteKeys;
 
   /// Optional `hostId::threadId` when opened from a conversation screen.
-  /// Launches directly into that conversation's open **Red Alert Skirmish**.
+  /// Smoothly flies & zooms the camera onto that project/unit inside the
+  /// **same unified mega-map** and deploys its ops inline!
   final String? initialFocusThreadKey;
 
   @override
@@ -52,18 +63,17 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final BattlefieldSettingsController _settingsCtrl =
       BattlefieldSettingsController();
-  final BattlefieldCamera _theaterCam = BattlefieldCamera();
-  final BattlefieldCamera _skirmishCam = BattlefieldCamera();
+  final BattlefieldCamera _cam = BattlefieldCamera();
   final RtsSimulation _sim = RtsSimulation();
   final BattlefieldAudio _audio = BattlefieldAudio();
   final RtsTerrainCache _terrain = RtsTerrainCache();
   final RtsPersistence _persistence = RtsPersistence();
+  final RtsAiDirector _ai = RtsAiDirector();
   final Map<int, TextPainter> _labelCache = {};
 
+  late final RtsCommandApi _api;
   late BattleWorldSnapshot _snapshot;
-  late RtsWorld _theaterWorld;
-  RtsWorld? _skirmishWorld;
-  bool _isSkirmish = false;
+  late RtsWorld _world;
   BattleLayoutMode _layoutMode = BattleLayoutMode.project;
   String? _selectedEntityId;
   String? _followEntityId;
@@ -87,14 +97,34 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   final Set<String> _arenaFetchAttemptedKeys = {};
 
   BattlefieldSettings get _settings => _settingsCtrl.value;
-  RtsWorld get _activeWorld =>
-      _isSkirmish && _skirmishWorld != null ? _skirmishWorld! : _theaterWorld;
-  BattlefieldCamera get _activeCam => _isSkirmish ? _skirmishCam : _theaterCam;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+
+    _api = RtsCommandApi(
+      getWorld: () => _world,
+      sim: _sim,
+      getSettings: () => _settings,
+      persistence: _persistence,
+      onFocusCamera: (x, y, {zoom}) {
+        _cam.focusOn(x, y, targetZoom: zoom);
+        _bumpPaint();
+      },
+      onSetSessionMode: _selectSessionMode,
+      onResetLayout: () => _applyFormation(RtsFormationPreset.reset),
+      onSfx: (k) => _audio.play(k, _settings),
+      onEvent: (_) {
+        if (!_disposed && mounted) _bumpPaint();
+      },
+      onWorldMutated: () {
+        if (!_disposed && mounted) {
+          setState(() {});
+          _bumpPaint();
+        }
+      },
+    );
 
     _sim.onSfx = (kind) => _audio.play(kind, _settings);
     _sim.onReplayStepChanged = (_) {
@@ -104,17 +134,17 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       }
     };
     _sim.onEntitySettled = (ent) {
-      final scope = RtsPersistence.scopeForWorld(_activeWorld);
-      _persistence.saveEntity(_activeWorld, scope, ent);
+      final scope = RtsPersistence.scopeForWorld(_world);
+      _persistence.saveEntity(_world, scope, ent);
     };
 
     _snapshot = _compileSnapshot();
-    _theaterWorld = RtsBuilder.buildTheater(_snapshot);
-
-    final focusArmy = _snapshot.armyByKey(widget.initialFocusThreadKey);
-    if (focusArmy != null) {
-      _enterSkirmish(focusArmy, fitInstant: true, silent: true);
-    }
+    _world = _buildUnified();
+    _api.recordEvent(
+      verb: 'init_world',
+      summary: '已展开统一大地图：${_world.totalProjectCount} 个基地，${_world.units.length} 个独立单位',
+      source: 'live',
+    );
 
     widget.client.addListener(_scheduleWorldRebuild);
     widget.client.addThreadEventListener(_onThreadEvent);
@@ -125,21 +155,34 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     unawaited(_initAsync());
   }
 
+  RtsWorld _buildUnified() {
+    final loaded = <String, ThreadSnapshotData>{};
+    for (final army in _snapshot.armies) {
+      final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+      if (snap != null && snap.items.isNotEmpty) {
+        loaded[army.key] = snap;
+      }
+    }
+    return RtsBuilder.buildUnifiedWorld(_snapshot, loadedSnapshots: loaded);
+  }
+
   Future<void> _initAsync() async {
     await _settingsCtrl.load();
+    await _ai.load();
     if (_disposed) return;
-    if (_settings.defaultLayout != _layoutMode &&
-        widget.initialFocusThreadKey == null) {
-      _layoutMode = _settings.defaultLayout;
-      _snapshot = _compileSnapshot();
-      _theaterWorld = RtsBuilder.buildTheater(_snapshot);
-      _didInitialFit = false;
-    }
+
     await _ensureTerrainBaked();
-    final scope = RtsPersistence.scopeForWorld(_activeWorld);
+    final scope = RtsPersistence.scopeForWorld(_world);
     await _persistence.loadScope(scope);
     if (_disposed) return;
-    _persistence.applyToWorld(_activeWorld, scope);
+    _persistence.applyToWorld(_world, scope);
+
+    // If opened from a conversation, fly smoothly onto it inside the SAME map!
+    final focusArmy = _snapshot.armyByKey(widget.initialFocusThreadKey);
+    if (focusArmy != null) {
+      _focusAndDeployArmy(focusArmy, instant: true);
+    }
+
     if (mounted) {
       setState(() {});
       _bumpPaint();
@@ -163,30 +206,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     );
   }
 
-  RtsWorld _compileSkirmish(BattleArmy army) {
-    final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
-    final childSnaps = <({String label, ThreadSnapshotData snapshot})>[];
-    for (final childKey in _snapshot.boundChildKeysOf(army.key)) {
-      final sep = childKey.indexOf('::');
-      if (sep <= 0) continue;
-      final chHost = childKey.substring(0, sep);
-      final chId = childKey.substring(sep + 2);
-      final cs = widget.client.getCachedSnapshot(chHost, chId);
-      if (cs != null) {
-        childSnaps.add((label: cs.title.isNotEmpty ? cs.title : chId, snapshot: cs));
-      }
-    }
-    return RtsBuilder.buildSkirmish(
-      army: army,
-      snapshot: snap,
-      childSnapshots: childSnaps,
-    );
-  }
-
   Future<void> _ensureTerrainBaked() async {
     try {
       await _terrain.ensureBuilt(
-        world: _activeWorld,
+        world: _world,
         quality: _settings.quality,
         einkFriendly: _settings.einkFriendly,
       );
@@ -194,7 +217,64 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     } catch (_) {}
   }
 
-  /// Lazily load full conversation snapshot via read-only `thread.read` RPC.
+  List<({String label, ThreadSnapshotData snapshot})> _childSnapshotsFor(
+    BattleArmy army,
+  ) {
+    final out = <({String label, ThreadSnapshotData snapshot})>[];
+    for (final childKey in _snapshot.boundChildKeysOf(army.key)) {
+      final sep = childKey.indexOf('::');
+      if (sep <= 0) continue;
+      final cs = widget.client.getCachedSnapshot(
+        childKey.substring(0, sep),
+        childKey.substring(sep + 2),
+      );
+      if (cs != null) {
+        out.add((label: cs.title.isNotEmpty ? cs.title : childKey, snapshot: cs));
+      }
+    }
+    return out;
+  }
+
+  /// Lazily deploy a conversation's unique op/artifact/target units **inline**
+  /// beside its project base and fly the camera right onto it!
+  void _focusAndDeployArmy(BattleArmy army, {bool instant = false}) {
+    final cached = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+    Offset? target;
+    if (cached != null) {
+      target = RtsBuilder.deployConversationOps(
+        _world,
+        army,
+        cached,
+        childSnapshots: _childSnapshotsFor(army),
+      );
+    }
+    final selfUnit = _world.entityById('army:${army.key}');
+    final hq = _world.entityById('hq:${army.townId}');
+    final focusPt = target ?? selfUnit?.position ?? hq?.position ?? _world.bounds.center;
+
+    _selectedEntityId = selfUnit?.id ?? hq?.id;
+    _followEntityId = null;
+    _commandMode = false;
+    _cam.focusOn(focusPt.dx, focusPt.dy, targetZoom: 0.92);
+    if (instant) {
+      _cam.step(1.0);
+    }
+    _didInitialFit = true;
+    unawaited(_ensureArenaLoaded(army));
+    _api.recordEvent(
+      verb: 'focus_conversation',
+      summary: '已定位「${army.title}」（同一大地图内展开）',
+      entityId: _selectedEntityId,
+      source: 'ui',
+    );
+    if (mounted) {
+      setState(() {});
+      _bumpPaint();
+    }
+  }
+
+  /// Lazily fetch full conversation snapshot via read-only `thread.read` RPC
+  /// and deploy inline into the SAME unified mega-map.
   Future<void> _ensureArenaLoaded(BattleArmy army) async {
     if (widget.client.demoMode) return;
     final key = army.key;
@@ -217,92 +297,42 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       );
       widget.client.decodeSnapshot(army.hostId, army.threadId, res);
     } catch (_) {
-      // Keep live skirmish map running cleanly if offline.
+      // Keep map running cleanly if offline.
     } finally {
       _fetchingArenaKeys.remove(key);
-      if (!_disposed && mounted && _isSkirmish && _skirmishWorld?.focusArmy?.key == key) {
-        final updated = _compileSkirmish(army);
-        _persistence.applyToWorld(updated, RtsPersistence.scopeForWorld(updated));
-        _skirmishWorld = updated;
-        if (_sim.sessionMode == RtsSessionMode.replay) {
-          _sim.replayStep = _sim.replayStep.clamp(0, updated.maxReplayStep);
-        } else {
-          _sim.resetTransient();
-        }
-        unawaited(_ensureTerrainBaked());
-        setState(() {});
-        _bumpPaint();
-      }
-    }
-  }
-
-  void _enterSkirmish(
-    BattleArmy army, {
-    bool fitInstant = false,
-    bool silent = false,
-  }) {
-    if (!silent) {
-      HapticFeedback.selectionClick();
-      _audio.play(BattleSfxKind.switchMode, _settings);
-    }
-    final next = _compileSkirmish(army);
-    final scope = RtsPersistence.scopeForWorld(next);
-    _persistence.applyToWorld(next, scope);
-    _skirmishWorld = next;
-    _isSkirmish = true;
-    _selectedEntityId = 'bld:hq';
-    _followEntityId = null;
-    _commandMode = false;
-    _arrangeMode = false;
-    _draggingEntityId = null;
-    _sim.enterLiveMode();
-    _sim.resetTransient();
-    if (_viewportSize.width > 0) {
-      _skirmishCam.fitWorld(next.bounds, _viewportSize, instant: fitInstant);
-    }
-    _didInitialFit = true;
-    unawaited(_ensureTerrainBaked());
-    unawaited(_ensureArenaLoaded(army));
-    unawaited(_persistence.loadScope(scope).then((_) {
-      if (_disposed || !mounted || !_isSkirmish) return;
-      if (_skirmishWorld?.focusArmy?.key == army.key) {
-        final n = _persistence.applyToWorld(_skirmishWorld!, scope);
-        if (n > 0) {
+      if (!_disposed && mounted) {
+        final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+        if (snap != null) {
+          final focusPt = RtsBuilder.deployConversationOps(
+            _world,
+            army,
+            snap,
+            childSnapshots: _childSnapshotsFor(army),
+          );
+          _api.recordEvent(
+            verb: 'deploy_ops',
+            summary: '已内联展开「${army.title}」的作战单位与产物',
+            source: 'live',
+          );
+          if (_world.focusArmy?.key == key) {
+            _cam.focusOn(focusPt.dx, focusPt.dy, targetZoom: 0.92);
+          }
           setState(() {});
           _bumpPaint();
         }
       }
-    }));
-    if (mounted) {
-      setState(() {});
-      _bumpPaint();
     }
-  }
-
-  void _returnToTheater() {
-    HapticFeedback.selectionClick();
-    _audio.play(BattleSfxKind.switchMode, _settings);
-    _isSkirmish = false;
-    _selectedEntityId = null;
-    _followEntityId = null;
-    _commandMode = false;
-    _arrangeMode = false;
-    _draggingEntityId = null;
-    _persistence.applyToWorld(_theaterWorld, 'theater');
-    _sim.enterLiveMode();
-    _sim.resetTransient();
-    if (_viewportSize.width > 0) {
-      _theaterCam.fitWorld(_theaterWorld.bounds, _viewportSize, instant: false);
-    }
-    unawaited(_ensureTerrainBaked());
-    setState(() {});
-    _bumpPaint();
   }
 
   void _openDetailsFor(BattleArmy army) {
-    final arena = _isSkirmish && _skirmishWorld?.focusArmy?.key == army.key
-        ? _skirmishWorld?.arenaSnapshot
-        : _compileSkirmish(army).arenaSnapshot;
+    final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+    final arena = _world.focusArmy?.key == army.key && _world.arenaSnapshot != null
+        ? _world.arenaSnapshot!
+        : RtsBuilder.buildSkirmish(
+            army: army,
+            snapshot: snap,
+            childSnapshots: _childSnapshotsFor(army),
+          ).arenaSnapshot;
     if (arena == null) return;
     _audio.play(BattleSfxKind.tap, _settings);
     showBattlefieldArenaSheet(
@@ -327,23 +357,29 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     );
   }
 
+  void _openAiConsole() {
+    _audio.play(BattleSfxKind.tap, _settings);
+    showRtsAiCommandSheet(
+      context: context,
+      api: _api,
+      ai: _ai,
+      onAfterMutate: () {
+        if (!_disposed && mounted) {
+          setState(() {});
+          _bumpPaint();
+        }
+      },
+    );
+  }
+
   void _scheduleWorldRebuild() {
     if (_disposed) return;
     _rebuildDebounce?.cancel();
-    _rebuildDebounce = Timer(const Duration(milliseconds: 350), () {
+    _rebuildDebounce = Timer(const Duration(milliseconds: 450), () {
       if (_disposed || !mounted) return;
       _snapshot = _compileSnapshot();
-      _theaterWorld = RtsBuilder.buildTheater(_snapshot);
-      _persistence.applyToWorld(_theaterWorld, 'theater');
-      if (_isSkirmish && _skirmishWorld?.focusArmy != null) {
-        final refreshed = _snapshot.armyByKey(_skirmishWorld!.focusArmy!.key);
-        if (refreshed != null &&
-            _skirmishWorld!.focusArmy!.stance != refreshed.stance) {
-          final nextSk = _compileSkirmish(refreshed);
-          _persistence.applyToWorld(nextSk, RtsPersistence.scopeForWorld(nextSk));
-          _skirmishWorld = nextSk;
-        }
-      }
+      _world = _buildUnified();
+      _persistence.applyToWorld(_world, RtsPersistence.scopeForWorld(_world));
       unawaited(_ensureTerrainBaked());
       setState(() {});
       _bumpPaint();
@@ -387,11 +423,17 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     final key = '$hostId::$threadId';
     final army = _snapshot.armyByKey(key);
     final sfx = _sim.triggerThreadEvent(
-      world: _activeWorld,
+      world: _world,
       armyKey: army?.key ?? key,
       armyTitle: army?.title ?? threadId,
       kind: kind,
       settings: _settings,
+    );
+    _api.recordEvent(
+      verb: 'live_${kind.name}',
+      summary: '${army?.title ?? threadId} · ${rawKind.isEmpty ? kind.name : rawKind}',
+      entityId: army != null ? 'army:${army.key}' : null,
+      source: 'live',
     );
     if (sfx != null) {
       _audio.play(sfx, _settings);
@@ -423,11 +465,11 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     if (rawDt <= 0) return;
 
     final hasFollow = _followEntityId != null;
-    final camBusy = _activeCam.step(rawDt) || hasFollow;
+    final camBusy = _cam.step(rawDt) || hasFollow;
     if (hasFollow) {
-      final followed = _activeWorld.entityById(_followEntityId);
+      final followed = _world.entityById(_followEntityId);
       if (followed != null) {
-        _activeCam.focusOn(followed.x, followed.y);
+        _cam.focusOn(followed.x, followed.y);
       } else {
         _followEntityId = null;
       }
@@ -435,7 +477,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
     final targetFps = (camBusy ||
             _sim.hasLiveFx ||
-            _activeWorld.liveState == RtsLiveState.fighting)
+            _world.liveState == RtsLiveState.fighting)
         ? _settings.activeFps
         : _settings.idleFps;
     final minFrameInterval = 1.0 / targetFps;
@@ -444,7 +486,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     final stepDt = _frameAccum;
     _frameAccum = 0;
 
-    _sim.step(rawDt: stepDt, world: _activeWorld, settings: _settings);
+    _sim.step(rawDt: stepDt, world: _world, settings: _settings);
     _bumpPaint();
   }
 
@@ -453,24 +495,34 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   }
 
   void _handleTapUp(TapUpDetails d) {
-    final worldPt = _activeCam.screenToWorld(d.localPosition, _viewportSize);
-    final hit = _activeWorld.hitTest(
+    final worldPt = _cam.screenToWorld(d.localPosition, _viewportSize);
+    final hit = _world.hitTest(
       worldPt.dx,
       worldPt.dy,
       extraPadding: 14,
       visibleFilter: _sim.isEntityVisible,
     );
-    final selected = _activeWorld.entityById(_selectedEntityId);
+    final selected = _world.entityById(_selectedEntityId);
 
-    // Interactive Red Alert Command Mode: tap ground or target to command selected unit!
     if (_commandMode && selected != null && selected.isUnit) {
       if (hit != null && hit.id != selected.id) {
         _sim.issueTargetOrder(selected, hit);
-        _audio.play(BattleSfxKind.orderMove, _settings);
+        _api.recordEvent(
+          verb: 'target_order',
+          summary: '「${selected.label}」锁定「${hit.label}」',
+          entityId: selected.id,
+          source: 'ui',
+        );
       } else {
-        _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _activeWorld.bounds);
-        _audio.play(BattleSfxKind.orderMove, _settings);
+        _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds);
+        _api.recordEvent(
+          verb: 'move_unit',
+          summary: '调度「${selected.label}」至 (${worldPt.dx.round()}, ${worldPt.dy.round()})',
+          entityId: selected.id,
+          source: 'ui',
+        );
       }
+      _audio.play(BattleSfxKind.orderMove, _settings);
       setState(() => _commandMode = false);
       _bumpPaint();
       return;
@@ -495,10 +547,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   }
 
   void _handleLongPress(LongPressStartDetails d) {
-    final selected = _activeWorld.entityById(_selectedEntityId);
+    final selected = _world.entityById(_selectedEntityId);
     if (selected == null || !selected.isUnit) return;
-    final worldPt = _activeCam.screenToWorld(d.localPosition, _viewportSize);
-    final hit = _activeWorld.hitTest(
+    final worldPt = _cam.screenToWorld(d.localPosition, _viewportSize);
+    final hit = _world.hitTest(
       worldPt.dx,
       worldPt.dy,
       extraPadding: 14,
@@ -508,18 +560,18 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     if (hit != null && hit.id != selected.id) {
       _sim.issueTargetOrder(selected, hit);
     } else {
-      _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _activeWorld.bounds);
+      _sim.issueMoveOrder(selected, worldPt.dx, worldPt.dy, _world.bounds);
     }
     _audio.play(BattleSfxKind.orderMove, _settings);
     _bumpPaint();
   }
 
   void _handleDoubleTap() {
-    final sel = _activeWorld.entityById(_selectedEntityId);
+    final sel = _world.entityById(_selectedEntityId);
     if (sel != null) {
-      _activeCam.focusOn(sel.x, sel.y, targetZoom: _isSkirmish ? 1.15 : 1.0);
+      _cam.focusOn(sel.x, sel.y, targetZoom: 1.0);
     } else {
-      _activeCam.fitWorld(_activeWorld.bounds, _viewportSize, instant: false);
+      _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
     }
     _audio.play(BattleSfxKind.tap, _settings);
   }
@@ -575,7 +627,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       switch (preset) {
                         RtsFormationPreset.perimeter => '重甲/炮台朝东扇形展开，保护基地核心',
                         RtsFormationPreset.parade => '按兵种整齐列队，适合检阅与盘点',
-                        RtsFormationPreset.reset => '清除已保存坐标，恢复默认战区生成位置',
+                        RtsFormationPreset.reset => '清除已保存坐标，恢复默认大地图布局',
                       },
                       style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11.2),
                     ),
@@ -593,20 +645,22 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   }
 
   Future<void> _applyFormation(RtsFormationPreset preset) async {
-    final scope = RtsPersistence.scopeForWorld(_activeWorld);
+    final scope = RtsPersistence.scopeForWorld(_world);
     if (preset == RtsFormationPreset.reset) {
       await _persistence.clearScope(scope);
-      if (_isSkirmish && _skirmishWorld?.focusArmy != null) {
-        _skirmishWorld = _compileSkirmish(_skirmishWorld!.focusArmy!);
-      } else {
-        _theaterWorld = RtsBuilder.buildTheater(_snapshot);
-      }
+      _world = _buildUnified();
+      unawaited(_ensureTerrainBaked());
       _audio.play(BattleSfxKind.switchMode, _settings);
     } else {
-      RtsPersistence.applyAutoFormation(_activeWorld, preset);
-      await _persistence.saveWorld(_activeWorld, scope);
+      RtsPersistence.applyAutoFormation(_world, preset);
+      await _persistence.saveWorld(_world, scope);
       _audio.play(BattleSfxKind.confirm, _settings);
     }
+    _api.recordEvent(
+      verb: 'arrange_formation',
+      summary: '已应用「${preset.label}」',
+      source: 'ui',
+    );
     if (mounted) {
       setState(() => _arrangeMode = false);
       _bumpPaint();
@@ -620,8 +674,8 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       _sim.enterLiveMode();
       _audio.play(BattleSfxKind.switchMode, _settings);
     } else {
-      if (_activeWorld.maxReplayStep <= 0) return;
-      _sim.enterReplayMode(_activeWorld, startStep: 0, autoPlay: true);
+      if (_world.maxReplayStep <= 0) return;
+      _sim.enterReplayMode(_world, startStep: 0, autoPlay: true);
       _audio.play(BattleSfxKind.confirm, _settings);
     }
     setState(() => _commandMode = false);
@@ -643,10 +697,10 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
       _selectedEntityId = null;
       _followEntityId = null;
       _snapshot = _compileSnapshot();
-      _theaterWorld = RtsBuilder.buildTheater(_snapshot);
-      _persistence.applyToWorld(_theaterWorld, 'theater');
+      _world = _buildUnified();
+      _persistence.applyToWorld(_world, RtsPersistence.scopeForWorld(_world));
     });
-    _theaterCam.fitWorld(_theaterWorld.bounds, _viewportSize, instant: false);
+    _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
     unawaited(_ensureTerrainBaked());
     _bumpPaint();
   }
@@ -688,9 +742,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
   @override
   Widget build(BuildContext context) {
-    final selected = _activeWorld.entityById(_selectedEntityId);
+    final selected = _world.entityById(_selectedEntityId);
     final bottomInset = MediaQuery.paddingOf(context).bottom;
-    final focusArmy = _skirmishWorld?.focusArmy;
+    final focusArmy = _world.focusArmy;
     final isReplay = _sim.sessionMode == RtsSessionMode.replay;
     final minimapBottom = (isReplay
             ? (selected != null ? 242 : 84)
@@ -705,19 +759,28 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
           _viewportSize = size;
           if (!_didInitialFit && size.width > 0 && size.height > 0) {
             _didInitialFit = true;
-            _activeCam.fitWorld(_activeWorld.bounds, size, instant: true);
+            final focusTarget = _snapshot.armyByKey(widget.initialFocusThreadKey);
+            if (focusTarget != null) {
+              final unit = _world.entityById('army:${focusTarget.key}');
+              final hq = _world.entityById('hq:${focusTarget.townId}');
+              final pt = unit?.position ?? hq?.position ?? _world.bounds.center;
+              _cam.focusOn(pt.dx, pt.dy, targetZoom: 0.9);
+              _cam.step(1.0);
+            } else {
+              _cam.fitWorld(_world.bounds, size, instant: true);
+            }
           }
 
           return Stack(
             children: [
-              // 1. Unified Open-Map Red Alert Canvas
+              // 1. Single Gigantic Unified Open-Map Red Alert Canvas
               Positioned.fill(
                 child: Listener(
                   onPointerSignal: (event) {
                     if (event is PointerScrollEvent) {
                       final factor = event.scrollDelta.dy > 0 ? 0.88 : 1.14;
-                      _activeCam.zoomAround(factor, event.localPosition, size);
-                      _activeCam.clampTo(_activeWorld.bounds);
+                      _cam.zoomAround(factor, event.localPosition, size);
+                      _cam.clampTo(_world.bounds);
                       _bumpPaint();
                     }
                   },
@@ -727,7 +790,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                     onLongPressStart: _handleLongPress,
                     onDoubleTap: _handleDoubleTap,
                     onScaleStart: (d) {
-                      _gestureStartZoom = _activeCam.zoom;
+                      _gestureStartZoom = _cam.zoom;
                       _lastFocal = d.localFocalPoint;
                       if (_followEntityId != null) {
                         setState(() => _followEntityId = null);
@@ -735,8 +798,8 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       if (_arrangeMode &&
                           d.pointerCount == 1 &&
                           _sim.sessionMode == RtsSessionMode.live) {
-                        final wp = _activeCam.screenToWorld(d.localFocalPoint, size);
-                        final hit = _activeWorld.hitTest(
+                        final wp = _cam.screenToWorld(d.localFocalPoint, size);
+                        final hit = _world.hitTest(
                           wp.dx,
                           wp.dy,
                           extraPadding: 16,
@@ -755,16 +818,16 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       final delta = d.localFocalPoint - _lastFocal;
                       _lastFocal = d.localFocalPoint;
                       if (_draggingEntityId != null && d.pointerCount == 1) {
-                        final ent = _activeWorld.entityById(_draggingEntityId);
+                        final ent = _world.entityById(_draggingEntityId);
                         if (ent != null) {
-                          final wp = _activeCam.screenToWorld(d.localFocalPoint, size);
+                          final wp = _cam.screenToWorld(d.localFocalPoint, size);
                           ent.x = wp.dx.clamp(
-                            _activeWorld.bounds.left + 24,
-                            _activeWorld.bounds.right - 24,
+                            _world.bounds.left + 24,
+                            _world.bounds.right - 24,
                           );
                           ent.y = wp.dy.clamp(
-                            _activeWorld.bounds.top + 24,
-                            _activeWorld.bounds.bottom - 24,
+                            _world.bounds.top + 24,
+                            _world.bounds.bottom - 24,
                           );
                           ent.patrolCenterX = ent.x;
                           ent.patrolCenterY = ent.y;
@@ -777,24 +840,24 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       if ((d.scale - 1.0).abs() > 0.015) {
                         final targetZoom = (_gestureStartZoom * d.scale)
                             .clamp(BattlefieldCamera.minZoom, BattlefieldCamera.maxZoom);
-                        _activeCam.zoomAround(
-                          targetZoom / _activeCam.zoom,
+                        _cam.zoomAround(
+                          targetZoom / _cam.zoom,
                           d.localFocalPoint,
                           size,
                         );
                       } else {
-                        _activeCam.panByScreenDelta(delta);
+                        _cam.panByScreenDelta(delta);
                       }
-                      _activeCam.clampTo(_activeWorld.bounds);
+                      _cam.clampTo(_world.bounds);
                       _bumpPaint();
                     },
                     onScaleEnd: (_) {
                       if (_draggingEntityId != null) {
-                        final ent = _activeWorld.entityById(_draggingEntityId);
+                        final ent = _world.entityById(_draggingEntityId);
                         if (ent != null) {
-                          _activeWorld.rebuildSpatial();
-                          final scope = RtsPersistence.scopeForWorld(_activeWorld);
-                          _persistence.saveEntity(_activeWorld, scope, ent, immediate: true);
+                          _world.rebuildSpatial();
+                          final scope = RtsPersistence.scopeForWorld(_world);
+                          _persistence.saveEntity(_world, scope, ent, immediate: true);
                           _audio.play(BattleSfxKind.confirm, _settings);
                         }
                         setState(() => _draggingEntityId = null);
@@ -804,9 +867,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                     child: CustomPaint(
                       size: size,
                       painter: RtsPainter(
-                        world: _activeWorld,
+                        world: _world,
                         sim: _sim,
-                        camera: _activeCam,
+                        camera: _cam,
                         terrain: _terrain,
                         settings: _settings,
                         selectedEntityId: _selectedEntityId,
@@ -821,7 +884,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                 ),
               ),
 
-              // 2. Top Command Bar + Mode Strip
+              // 2. Top Command Bar + Unified Mode Strip
               Positioned(
                 top: MediaQuery.paddingOf(context).top + 6,
                 left: 10,
@@ -831,49 +894,51 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     RtsTopHudBar(
-                      world: _activeWorld,
-                      isSkirmish: _isSkirmish,
+                      world: _world,
+                      isSkirmish: false,
                       sfxEnabled: _settings.sfxEnabled,
                       sessionMode: _sim.sessionMode,
                       replayStep: _sim.replayStep,
                       loadingArena: focusArmy != null &&
                           _fetchingArenaKeys.contains(focusArmy.key),
-                      onBack: () {
-                        if (_isSkirmish && widget.initialFocusThreadKey == null) {
-                          _returnToTheater();
-                        } else {
-                          Navigator.of(context).pop();
-                        }
-                      },
+                      onBack: () => Navigator.of(context).pop(),
                       onToggleSfx: () {
                         final next = !_settings.sfxEnabled;
                         _settingsCtrl.update(_settings.copyWith(sfxEnabled: next));
-                        if (next) _audio.play(BattleSfxKind.confirm, _settings.copyWith(sfxEnabled: true));
+                        if (next) {
+                          _audio.play(BattleSfxKind.confirm, _settings.copyWith(sfxEnabled: true));
+                        }
                       },
                       onCycleTime: _cycleTimeOfDay,
                       onFitWorld: () {
-                        _activeCam.fitWorld(_activeWorld.bounds, _viewportSize, instant: false);
+                        _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
                         _audio.play(BattleSfxKind.tap, _settings);
                       },
                       onOpenSettings: _openSettings,
                     ),
                     const SizedBox(height: 6),
                     RtsModeStrip(
-                      isSkirmish: _isSkirmish,
+                      unifiedMode: true,
+                      isSkirmish: false,
                       layoutMode: _layoutMode,
                       sessionMode: _sim.sessionMode,
                       onSelectLayout: _selectLayout,
                       onSelectSessionMode: _selectSessionMode,
-                      onReturnTheater: _returnToTheater,
+                      onReturnTheater: () => _cam.fitWorld(_world.bounds, _viewportSize, instant: false),
+                      onOpenAiConsole: _openAiConsole,
+                      onFitAll: () {
+                        _cam.fitWorld(_world.bounds, _viewportSize, instant: false);
+                        _audio.play(BattleSfxKind.tap, _settings);
+                      },
                       onOpenDetails: () {
-                        if (focusArmy != null) _openDetailsFor(focusArmy);
+                        final army = selected?.armyRef ?? focusArmy ?? _snapshot.armies.firstOrNull;
+                        if (army != null) _openDetailsFor(army);
                       },
                       onToggleCommandHint: () {
                         if (selected == null || !selected.isUnit) {
-                          // Auto-select a lively mobile unit if none is selected
-                          final candidate = _activeWorld.units.firstWhere(
+                          final candidate = _world.units.firstWhere(
                             (u) => u.active && _sim.isEntityVisible(u),
-                            orElse: () => _activeWorld.units.first,
+                            orElse: () => _world.units.first,
                           );
                           setState(() {
                             _selectedEntityId = candidate.id;
@@ -896,50 +961,50 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                         _bumpPaint();
                       },
                       onAutoArrange: _showAutoArrangeSheet,
-                      deduplicatedCount: _theaterWorld.deduplicatedCount,
-                      mergedOpCount: _activeWorld.mergedOpCount,
-                      hasReplayTimeline: _activeWorld.maxReplayStep > 0,
+                      deduplicatedCount: _world.deduplicatedCount,
+                      mergedOpCount: _world.mergedOpCount,
+                      hasReplayTimeline: _world.maxReplayStep > 0,
                     ),
                   ],
                 ),
               ),
 
-              // 3. Red Alert Live Radar Minimap (above bottom inspector / replay bar)
+              // 3. Red Alert Live Radar Minimap
               if (_settings.showMinimap)
                 Positioned(
                   right: 12,
                   bottom: minimapBottom,
                   child: RtsMinimapWidget(
-                    world: _activeWorld,
-                    camera: _activeCam,
+                    world: _world,
+                    camera: _cam,
                     viewportSize: size,
                     selectedEntityId: _selectedEntityId,
                     visibleFilter: _sim.isEntityVisible,
                     repaint: _paintTick,
                     onJumpToWorld: (wx, wy) {
                       setState(() => _followEntityId = null);
-                      _activeCam.focusOn(wx, wy);
+                      _cam.focusOn(wx, wy);
                       _bumpPaint();
                     },
                   ),
                 ),
 
-              // 3b. Chronological Replay Scrubber Bar (shown ONLY in Replay mode)
+              // 3b. Chronological Replay Scrubber Bar
               if (isReplay)
                 Positioned(
                   left: 10,
                   right: 10,
                   bottom: (selected != null ? 174 : 10) + bottomInset,
                   child: RtsReplayBar(
-                    world: _activeWorld,
+                    world: _world,
                     currentStep: _sim.replayStep,
                     playing: _sim.replayPlaying,
                     speed: _sim.replaySpeed,
                     onTogglePlay: () {
                       setState(() {
-                        if (_sim.replayStep >= _activeWorld.maxReplayStep &&
+                        if (_sim.replayStep >= _world.maxReplayStep &&
                             !_sim.replayPlaying) {
-                          _sim.seekReplay(_activeWorld, 0, _settings);
+                          _sim.seekReplay(_world, 0, _settings);
                         }
                         _sim.replayPlaying = !_sim.replayPlaying;
                       });
@@ -948,7 +1013,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                     },
                     onCycleSpeed: _cycleReplaySpeed,
                     onSeek: (step) {
-                      _sim.seekReplay(_activeWorld, step, _settings);
+                      _sim.seekReplay(_world, step, _settings);
                       setState(() => _sim.replayPlaying = false);
                       _bumpPaint();
                     },
@@ -956,7 +1021,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                   ),
                 ),
 
-              // 4. Entity Inspector Card (when any building / unit / resource selected)
+              // 4. Entity Inspector Card (close button on LEFT, full RA2 API lifecycle!)
               if (selected != null)
                 Positioned(
                   left: 10,
@@ -965,7 +1030,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                   child: RtsEntityInspector(
                     entity: selected,
                     isFollowing: _followEntityId == selected.id,
-                    isSkirmish: _isSkirmish,
+                    isSkirmish: false,
                     commandMode: _commandMode,
                     onToggleFollow: () {
                       setState(() {
@@ -979,7 +1044,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       _audio.play(BattleSfxKind.selectUnit, _settings);
                     },
                     onDemoSalvo: () {
-                      _sim.triggerDemoSalvo(selected, _activeWorld, _settings);
+                      _sim.triggerDemoSalvo(selected, _world, _settings);
                       _audio.play(BattleSfxKind.sword, _settings);
                       _bumpPaint();
                     },
@@ -992,7 +1057,7 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       _bumpPaint();
                     },
                     onEnterSkirmish: selected.armyRef != null
-                        ? () => _enterSkirmish(selected.armyRef!)
+                        ? () => _focusAndDeployArmy(selected.armyRef!)
                         : null,
                     onOpenDetails: (selected.armyRef ?? focusArmy) != null
                         ? () => _openDetailsFor(selected.armyRef ?? focusArmy!)
@@ -1000,32 +1065,29 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                     onOpenChat: (selected.armyRef ?? focusArmy) != null
                         ? () => _openArmyChat(selected.armyRef ?? focusArmy!)
                         : null,
-                  ),
-                ),
-
-              // 5. Subtle floating hint pill when nothing is selected in Skirmish
-              if (selected == null && !isReplay && _isSkirmish && focusArmy != null)
-                Positioned(
-                  left: 12,
-                  right: 140,
-                  bottom: 14 + bottomInset,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0E1713).withValues(alpha: 0.88),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: const Color(0xFF33473A)),
-                    ),
-                    child: Text(
-                      '点选建筑/单位/矿脉查看属性 · 长按地面发令机动',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Color(0xFFCBD5E1),
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                    onDamageEntity: () {
+                      _api.execute({
+                        'cmd': selected.isBuilding ? 'damage_structure' : 'damage_unit',
+                        'entityId': selected.id,
+                        'amount': 150,
+                      }, source: 'ui');
+                      if (_world.entityById(selected.id) == null) {
+                        setState(() => _selectedEntityId = null);
+                      }
+                    },
+                    onRepairEntity: () {
+                      _api.execute({
+                        'cmd': selected.isBuilding ? 'repair_structure' : 'repair_unit',
+                        'entityId': selected.id,
+                      }, source: 'ui');
+                    },
+                    onDestroyEntity: () {
+                      _api.execute({
+                        'cmd': selected.isBuilding ? 'destroy_structure' : 'destroy_unit',
+                        'entityId': selected.id,
+                      }, source: 'ui');
+                      setState(() => _selectedEntityId = null);
+                    },
                   ),
                 ),
             ],
