@@ -66,6 +66,7 @@ class RtsSimulation {
   bool replayPlaying = false;
   double replaySpeed = 1.0; // 0.5 | 1.0 | 2.0 | 4.0
   double _replayAccum = 0;
+  String? _replayFocusArmyKey;
 
   double worldTime = 0;
   double _spatialRefreshTimer = 0;
@@ -88,8 +89,14 @@ class RtsSimulation {
       (sessionMode == RtsSessionMode.replay && replayPlaying);
 
   /// Whether [e] has been built/deployed yet at the current live/replay clock.
+  /// In unified mega-map replay, only the focused conversation's own inline
+  /// items are step-filtered so sibling conversations remain visible on canvas.
   bool isEntityVisible(RtsEntity e) {
     if (sessionMode == RtsSessionMode.live) return true;
+    final focusKey = _replayFocusArmyKey;
+    if (focusKey != null && e.id.startsWith('inl:') && !e.id.startsWith('inl:$focusKey:')) {
+      return true;
+    }
     return e.spawnOrder <= replayStep;
   }
 
@@ -125,11 +132,13 @@ class RtsSimulation {
     sessionMode = RtsSessionMode.live;
     replayPlaying = false;
     _replayAccum = 0;
+    _replayFocusArmyKey = null;
     projectiles.clear();
   }
 
   void enterReplayMode(RtsWorld world, {int startStep = 0, bool autoPlay = true}) {
     sessionMode = RtsSessionMode.replay;
+    _replayFocusArmyKey = world.isSkirmish ? null : world.focusArmy?.key;
     replayStep = startStep.clamp(0, world.maxReplayStep);
     replayPlaying = autoPlay && world.maxReplayStep > 0;
     _replayAccum = 0;
@@ -246,13 +255,24 @@ class RtsSimulation {
   }
 
   /// Explicit manual test fire ("演练开火") triggered ONLY by user button tap.
+  /// Prefers real enemy units or hostile firing-range bunkers over allied bases.
   void triggerDemoSalvo(RtsEntity entity, RtsWorld world, BattlefieldSettings settings) {
     final target = world.nearestMatching(
-      entity.x,
-      entity.y,
-      (e) => e.id != entity.id && isEntityVisible(e) && (e.isResource || e.isBuilding),
-      maxDist: 560,
-    );
+          entity.x,
+          entity.y,
+          (e) =>
+              e.id != entity.id &&
+              !e.isDying &&
+              isEntityVisible(e) &&
+              (e.isEnemy || e.resourceKind == RtsResourceKind.hostileTarget),
+          maxDist: 640,
+        ) ??
+        world.nearestMatching(
+          entity.x,
+          entity.y,
+          (e) => e.id != entity.id && !e.isDying && isEntityVisible(e) && e.isResource,
+          maxDist: 560,
+        );
     // Trigger authentic combat SFX when engineer/tank/artillery fires during demo!
     if (target != null && entity.isUnit && entity.stats.attack > 0) {
       _fireWeapon(entity, target, settings, force: true);
@@ -301,6 +321,7 @@ class RtsSimulation {
     required String armyTitle,
     required BattleEventKind kind,
     required BattlefieldSettings settings,
+    String? detail,
   }) {
     if (sessionMode == RtsSessionMode.replay) return null;
     if (world.units.isEmpty && world.buildings.isEmpty) return null;
@@ -308,7 +329,27 @@ class RtsSimulation {
       (u) => u.armyRef?.key == armyKey || u.canonicalKey == 'legion:$armyKey',
       orElse: () => world.buildings.isNotEmpty ? world.buildings.first : world.units.first,
     );
-    final label = _eventLabel(kind);
+    // Keep unit active/ceasefire flags immediately in sync with real live events!
+    if (kind == BattleEventKind.turnStart ||
+        kind == BattleEventKind.toolStrike ||
+        kind == BattleEventKind.fileDiff ||
+        kind == BattleEventKind.reasoning) {
+      anchor.isLiveActive = true;
+      for (final u in world.units) {
+        if (u.id.startsWith('inl:$armyKey:')) u.isLiveActive = true;
+      }
+    } else if (kind == BattleEventKind.turnComplete ||
+        kind == BattleEventKind.promptAlert) {
+      anchor.isLiveActive = false;
+      for (final u in world.units) {
+        if (u.id.startsWith('inl:$armyKey:')) u.isLiveActive = false;
+      }
+    }
+    final baseLabel = _eventLabel(kind);
+    final cleanDetail = detail?.replaceAll(RegExp(r'\s+'), ' ').trim() ?? '';
+    final label = cleanDetail.isEmpty
+        ? baseLabel
+        : '$baseLabel · ${cleanDetail.length > 26 ? '${cleanDetail.substring(0, 26)}…' : cleanDetail}';
     liveLogs.addFirst(BattleLiveLog(
       armyKey: armyKey,
       armyTitle: armyTitle,
@@ -437,12 +478,17 @@ class RtsSimulation {
         _spawnBurst(anchor.x, anchor.y, const Color(0xFFEF4444), count: 14, speed: 64, settings: settings);
         final liveEnemies = world.units.where((u) => u.isEnemy).length;
         if (liveEnemies < 14) {
+          final causeNote = cleanDetail.isNotEmpty
+              ? '触发依据：$cleanDetail（来自「$armyTitle」）'
+              : '来自「$armyTitle」的实时失败事件（第 $errCount 次）';
           spawnEnemyUnit(
             world,
             kind: RtsUnitKind.drone,
             x: anchor.x + _rng.range(95, 165) * (_rng.nextBool() ? 1 : -1),
             y: anchor.y + _rng.range(-90, 90),
             label: '异常突袭机',
+            subtitle: causeNote,
+            detail: causeNote,
             ttlSeconds: 90,
             settings: settings,
           );
@@ -453,6 +499,8 @@ class RtsSimulation {
               x: anchor.x + _rng.range(110, 185) * (_rng.nextBool() ? 1 : -1),
               y: anchor.y + _rng.range(-100, 100),
               label: '异常突击班',
+              subtitle: causeNote,
+              detail: causeNote,
               ttlSeconds: 95,
               settings: settings,
             );
@@ -464,6 +512,8 @@ class RtsSimulation {
               x: anchor.x + _rng.range(130, 210) * (_rng.nextBool() ? 1 : -1),
               y: anchor.y + _rng.range(-110, 110),
               label: '异常磁暴坦克',
+              subtitle: causeNote,
+              detail: causeNote,
               ttlSeconds: 110,
               settings: settings,
             );
@@ -518,6 +568,8 @@ class RtsSimulation {
     double? x,
     double? y,
     String? label,
+    String? subtitle,
+    String? detail,
     double? ttlSeconds,
     BattlefieldSettings? settings,
   }) {
@@ -562,8 +614,8 @@ class RtsSimulation {
       faction: RtsFaction.enemy,
       unitKind: kind,
       label: label ?? '敌军${kind.label} #$_enemySpawnSeq',
-      subtitle: '敌对突袭单位 · 机动进场',
-      detail: '敌方突袭单位（从战区外缘机动进场，主动攻击我方建筑与部队，被摧毁后奖励经费与经验）。',
+      subtitle: subtitle ?? '敌对突袭单位 · 机动进场',
+      detail: detail ?? '敌方突袭单位（从战区外缘机动进场，主动攻击我方建筑与部队，被摧毁后奖励经费与经验）。',
       x: sx,
       y: sy,
       heading: entryHeading,
@@ -613,8 +665,9 @@ class RtsSimulation {
     double rawDamage,
     BattlefieldSettings settings,
   ) {
-    if (rawDamage <= 0 || target.stats.hp <= 0) return;
+    if (rawDamage <= 0 || target.stats.hp <= 0 || target.isDying) return;
     target.hitFlash = 0.34;
+    target.lastHitTime = worldTime;
 
     var remaining = rawDamage;
     // 1. Shield absorbs first
@@ -794,8 +847,10 @@ class RtsSimulation {
       if (b.hitFlash > 0) b.hitFlash = math.max(0, b.hitFlash - dt * 2.4);
       if (b.recoil > 0) b.recoil = math.max(0, b.recoil - dt * 4.0);
 
-      // Gentle shield regeneration while out of combat
-      if (b.stats.maxShield > 0 && b.hitFlash <= 0 && b.stats.shield < b.stats.maxShield) {
+      // Shield regenerates only after 3.5s out of combat (never mid-firefight!)
+      if (b.stats.maxShield > 0 &&
+          worldTime - b.lastHitTime >= 3.5 &&
+          b.stats.shield < b.stats.maxShield) {
         b.stats.shield = math.min(b.stats.maxShield, b.stats.shield + dt * 2.5);
       }
 
@@ -891,8 +946,10 @@ class RtsSimulation {
       if (u.recoil > 0) u.recoil = math.max(0, u.recoil - dt * 4.2);
       if (u.cooldown > 0) u.cooldown = math.max(0, u.cooldown - dt * powerMult);
 
-      // Gentle shield regeneration while not under fire
-      if (u.stats.maxShield > 0 && u.hitFlash <= 0 && u.stats.shield < u.stats.maxShield) {
+      // Shield regenerates only after 3.5s out of combat (never mid-firefight!)
+      if (u.stats.maxShield > 0 &&
+          worldTime - u.lastHitTime >= 3.5 &&
+          u.stats.shield < u.stats.maxShield) {
         u.stats.shield = math.min(u.stats.maxShield, u.stats.shield + dt * 2.2);
       }
 
@@ -1210,13 +1267,18 @@ class RtsSimulation {
 
       case RtsOrderKind.attack:
         var target = world.entityById(u.targetEntityId);
-        // Auto-acquire hostile enemy or allied target when current target is missing/destroyed
-        if (target == null || target.stats.hp <= 0) {
+        // Auto-acquire hostile enemy or allied target when current target is missing/dying/destroyed
+        if (target == null || target.stats.hp <= 0 || target.isDying) {
           if (u.isEnemy) {
             target = world.nearestMatching(
               u.x,
               u.y,
-              (e) => !e.isEnemy && !e.isResource && e.stats.hp > 0 && isEntityVisible(e),
+              (e) =>
+                  !e.isEnemy &&
+                  !e.isResource &&
+                  !e.isDying &&
+                  e.stats.hp > 0 &&
+                  isEntityVisible(e),
               maxDist: 1400,
             );
           } else {
@@ -1225,6 +1287,7 @@ class RtsSimulation {
               u.y,
               (e) =>
                   (e.isEnemy || e.resourceKind == RtsResourceKind.hostileTarget) &&
+                  !e.isDying &&
                   e.stats.hp > 0 &&
                   isEntityVisible(e),
               maxDist: math.max(240.0, u.stats.range * 1.4),
@@ -1403,7 +1466,7 @@ class RtsSimulation {
         }
         final shooter = world.entityById(p.sourceId);
         final target = world.entityById(p.targetId);
-        if (target != null && p.damage > 0) {
+        if (target != null && !target.isDying && p.damage > 0) {
           _applyCombatDamage(world, shooter, target, p.damage, settings);
           // Hostile/failed bunkers return defensive crimson counter-fire when hit!
           if (target.stats.hp > 0 &&

@@ -292,7 +292,7 @@ class RtsEntity {
   final RtsEntityCategory category;
   final RtsFaction faction;
   final String label;
-  final String subtitle;
+  String subtitle;
   final String detail;
   final String? sourceId;
 
@@ -335,7 +335,7 @@ class RtsEntity {
 
   final bool pinned;
   final bool unread;
-  final bool hasPendingPrompt;
+  bool hasPendingPrompt;
   final bool isFinal;
   final bool showLabel;
   final int labelPriority;
@@ -346,6 +346,7 @@ class RtsEntity {
   // Dynamic runtime animation states
   double cooldown = 0;
   double hitFlash = 0;
+  double lastHitTime = -99;
   double recoil = 0;
   double animPhase = 0;
   double orbitAngle = 0;
@@ -702,6 +703,51 @@ class RtsSpatialGrid {
   }
 }
 
+/// High-level semantic task stage inferred from a conversation's real items.
+enum RtsTaskPhase {
+  planning('方案规划', '规划', Color(0xFF93C5FD)),
+  recon('情报侦察', '侦察', Color(0xFF38BDF8)),
+  editing('代码施工', '施工', Color(0xFFFBBF24)),
+  building('总装构建', '构建', Color(0xFFA78BFA)),
+  testing('实弹测试', '测试', Color(0xFFFB923C)),
+  debugging('异常排障', '排障', Color(0xFFEF4444)),
+  shipping('推送部署', '交付', Color(0xFF34D399)),
+  waiting('等待确认', '待令', Color(0xFFFDE047)),
+  completed('已完工停火', '完工', Color(0xFF94A3B8));
+
+  const RtsTaskPhase(this.label, this.shortLabel, this.color);
+  final String label;
+  final String shortLabel;
+  final Color color;
+}
+
+/// Concise task-phase & live-action summary attached to each conversation.
+class RtsConversationPhaseInfo {
+  const RtsConversationPhaseInfo({
+    required this.armyKey,
+    required this.armyTitle,
+    required this.phase,
+    required this.progress,
+    required this.currentAction,
+    this.recentActions = const [],
+    this.completedSteps = 0,
+    this.totalSteps = 0,
+    this.turnCount = 0,
+    this.updatedAtMs = 0,
+  });
+
+  final String armyKey;
+  final String armyTitle;
+  final RtsTaskPhase phase;
+  final double progress;
+  final String currentAction;
+  final List<String> recentActions;
+  final int completedSteps;
+  final int totalSteps;
+  final int turnCount;
+  final int updatedAtMs;
+}
+
 /// Complete open-map Red Alert 2 RTS world snapshot.
 class RtsWorld {
   RtsWorld({
@@ -771,6 +817,13 @@ class RtsWorld {
   final int totalLegionCount;
   final int activeRunningCount;
   final int failedCount;
+
+  /// Latest inferred task phase & concrete action snippet per conversation key.
+  final Map<String, RtsConversationPhaseInfo> phaseByArmyKey = {};
+
+  /// Conversations whose local battlefield has been expanded at full scale.
+  /// Once expanded, background refreshes never shrink them back to compact mode.
+  final Set<String> expandedArmyKeys = {};
 
   final Map<String, RtsEntity> _byId = {};
   final RtsSpatialGrid _spatial;

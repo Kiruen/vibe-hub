@@ -74,6 +74,7 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
 
   bool _llmEnabled = false;
   bool _preferLocalFirst = true;
+  bool _autoScheduleEnabled = true;
   bool _busy = false;
   bool _showLlmConfig = false;
   bool _showBlackboxLogs = true;
@@ -87,6 +88,7 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
     final cfg = widget.ai.config;
     _llmEnabled = cfg.enabled;
     _preferLocalFirst = widget.ai.preferLocalFirst;
+    _autoScheduleEnabled = widget.ai.autoScheduleEnabled;
     _baseUrlCtrl = TextEditingController(text: cfg.baseUrl);
     _modelCtrl = TextEditingController(text: cfg.model);
     _apiKeyCtrl = TextEditingController(text: cfg.apiKey);
@@ -256,6 +258,71 @@ class _RtsAiCommandSheetBodyState extends State<_RtsAiCommandSheetBody>
     return ListView(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
       children: [
+        // Live event-stream AI auto-orchestration toggle & telemetry
+        Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.fromLTRB(11, 8, 8, 8),
+          decoration: BoxDecoration(
+            color: _autoScheduleEnabled
+                ? const Color(0xFF0E2219)
+                : const Color(0xFF161C19),
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(
+              color: _autoScheduleEnabled
+                  ? const Color(0xFF22C55E).withValues(alpha: 0.55)
+                  : const Color(0xFF33473A),
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                Icons.auto_awesome_rounded,
+                color: _autoScheduleEnabled
+                    ? const Color(0xFF4ADE80)
+                    : const Color(0xFF64748B),
+                size: 16,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'AI 实时事件流自动调度（${widget.ai.activeEngineLabel}）',
+                      style: TextStyle(
+                        color: _autoScheduleEnabled
+                            ? const Color(0xFF86EFAC)
+                            : const Color(0xFF94A3B8),
+                        fontSize: 11.2,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '本地 ${widget.ai.autoLocalHits} · 缓存 ${widget.ai.autoCacheHits} · LLM ${widget.ai.autoLlmCalls}'
+                      '${widget.ai.lastAutoDecision != null ? ' · 最近：${widget.ai.lastAutoDecision}' : ' · 待监听事件'}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Color(0xFFCBD5E1),
+                        fontSize: 10,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Switch(
+                value: _autoScheduleEnabled,
+                activeColor: const Color(0xFF4ADE80),
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                onChanged: (v) async {
+                  setState(() => _autoScheduleEnabled = v);
+                  await widget.ai.setAutoScheduleEnabled(v);
+                },
+              ),
+            ],
+          ),
+        ),
         // Natural language order bar
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),

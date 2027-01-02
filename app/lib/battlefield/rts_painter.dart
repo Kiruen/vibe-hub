@@ -319,28 +319,31 @@ class RtsPainter extends CustomPainter {
   }
 
   void _drawTracksAndCraters(Canvas canvas, Rect visible) {
-    final trackPaint = Paint()..color = Colors.black.withValues(alpha: 0.18);
-    for (final tr in sim.tracks) {
+    for (var i = 0; i < sim.tracks.length; i++) {
+      final tr = sim.tracks[i];
       if (!visible.contains(Offset(tr.x, tr.y))) continue;
       final a = (tr.life / 7.0).clamp(0.0, 1.0) * 0.22;
-      trackPaint.color = Colors.black.withValues(alpha: a);
+      _fill.color = Colors.black.withValues(alpha: a);
       canvas.save();
       canvas.translate(tr.x, tr.y);
       canvas.rotate(tr.angle);
-      canvas.drawRect(const Rect.fromLTWH(-4, -5, 5, 2.5), trackPaint);
-      canvas.drawRect(const Rect.fromLTWH(-4, 2.5, 5, 2.5), trackPaint);
+      canvas.drawRect(const Rect.fromLTWH(-4, -5, 5, 2.5), _fill);
+      canvas.drawRect(const Rect.fromLTWH(-4, 2.5, 5, 2.5), _fill);
       canvas.restore();
     }
 
-    for (final c in sim.craters) {
+    for (var i = 0; i < sim.craters.length; i++) {
+      final c = sim.craters[i];
       if (!visible.contains(Offset(c.x, c.y))) continue;
+      _fill.color = const Color(0xFF1F1A14).withValues(alpha: c.alpha * 0.72);
       canvas.drawOval(
         Rect.fromCenter(center: Offset(c.x, c.y), width: c.radius * 2.2, height: c.radius * 1.4),
-        Paint()..color = const Color(0xFF1F1A14).withValues(alpha: c.alpha * 0.72),
+        _fill,
       );
+      _fill.color = Colors.black.withValues(alpha: c.alpha * 0.65);
       canvas.drawOval(
         Rect.fromCenter(center: Offset(c.x, c.y), width: c.radius * 1.2, height: c.radius * 0.75),
-        Paint()..color = Colors.black.withValues(alpha: c.alpha * 0.65),
+        _fill,
       );
     }
   }
@@ -377,11 +380,14 @@ class RtsPainter extends CustomPainter {
       final t = world.entityById(e.targetEntityId);
       if (t != null && sim.isEntityVisible(t)) {
         targetPos = t.position;
-        lineColor = e.order == RtsOrderKind.attack
-            ? const Color(0xFFF87171)
-            : (e.order == RtsOrderKind.harvest
-                ? const Color(0xFFFBBF24)
-                : const Color(0xFF38BDF8));
+        final isActiveOrder = sim.isEntityActing(e, world) || e.isPlayerOrdered;
+        lineColor = !isActiveOrder
+            ? const Color(0xFF94A3B8)
+            : (e.order == RtsOrderKind.attack
+                ? const Color(0xFFF87171)
+                : (e.order == RtsOrderKind.harvest
+                    ? const Color(0xFFFBBF24)
+                    : const Color(0xFF38BDF8)));
       }
     }
     if (targetPos != null) {
@@ -1406,7 +1412,7 @@ class RtsPainter extends CustomPainter {
     final zoomedIn = camera.zoom > 1.05;
     for (var i = 0; i < visible.length; i++) {
       final e = visible[i];
-      if (!sim.isEntityVisible(e)) continue;
+      if (e.isDying || !sim.isEntityVisible(e)) continue;
       if (e.id == selected?.id ||
           (densityAll ? (e.isBuilding || e.isResource || e.active) : (e.showLabel || (zoomedIn && e.isBuilding)))) {
         _labelCandScratch.add(e);
@@ -1427,11 +1433,20 @@ class RtsPainter extends CustomPainter {
       final e = _labelCandScratch[i];
       if (_placedScratch.length >= maxLabels && e.id != selected?.id) break;
       final isSel = e.id == selected?.id;
-      final key = Object.hash(e.label, isSel, e.isBuilding, e.isEnemy);
+      final phaseInfo = (camera.zoom >= 0.35 && e.id.startsWith('army:') && e.armyRef != null)
+          ? world.phaseByArmyKey[e.armyRef!.key]
+          : null;
+      final showPhasePrefix = phaseInfo != null &&
+          (isSel || e.isLiveActive || e.hasPendingPrompt || phaseInfo.phase == RtsTaskPhase.debugging);
+      final rawText = e.label.length > 16 ? '${e.label.substring(0, 15)}…' : e.label;
+      final displayText = showPhasePrefix
+          ? '[${phaseInfo.phase.shortLabel}] $rawText'
+          : rawText;
+      final key = Object.hash(displayText, isSel, e.isBuilding, e.isEnemy, showPhasePrefix ? phaseInfo.phase.index : -1);
       final tp = _cachedPainter(
         key,
         TextSpan(
-          text: e.label.length > 16 ? '${e.label.substring(0, 15)}…' : e.label,
+          text: displayText,
           style: TextStyle(
             color: isSel
                 ? const Color(0xFFFEF08A)

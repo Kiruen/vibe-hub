@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../jarvis/gateway.dart';
+import 'battlefield_models.dart';
 import 'rts_command_api.dart';
+import 'rts_models.dart';
 
 /// User-supplied optional OpenAI-compatible LLM API config.
 /// ZERO secrets are bundled in the app; defaults cleanly to ultra-fast offline
@@ -109,9 +112,22 @@ class RtsAiOrderOutcome {
 ///   rules on timeout or error so the UI never stalls.
 class RtsAiDirector {
   static const String _cfgKey = 'vibe_hub_rts_ai_cfg_v1';
+  static const String _autoCfgKey = 'vibe_hub_rts_ai_auto_v1';
   static const String _clsCacheKey = 'vibe_hub_rts_ai_cls_cache_v1';
   static const String _orderCacheKey = 'vibe_hub_rts_ai_order_cache_v1';
   static const int _maxOrderCacheEntries = 120;
+  static const int _minLiveLlmIntervalMs = 12000;
+  static const int _minArmyLlmIntervalMs = 25000;
+  static const Set<String> _safeAutoCommands = {
+    'repair_structure',
+    'repair_unit',
+    'attack_target',
+    'move_unit',
+    'harvest_resource',
+    'stop_unit',
+    'arrange_formation',
+    'train_unit',
+  };
 
   /// Compact one-line command catalog (~115 tokens vs ~700 tokens verbose JSON).
   static const String _compactSchema =
@@ -125,12 +141,39 @@ class RtsAiDirector {
   RtsAiConfig config = const RtsAiConfig();
   Gateway? Function()? _gatewayProvider;
   bool _preferLocalFirst = true;
+  bool _autoScheduleEnabled = true;
+  int _autoLocalHits = 0;
+  int _autoCacheHits = 0;
+  int _autoLlmCalls = 0;
+  int _lastLiveLlmMs = 0;
+  String? _lastAutoDecision;
+  String _lastAutoEngine = 'local';
+  int _lastAutoAtMs = 0;
+  final Map<String, int> _lastArmyLlmMs = {};
+  final Set<String> _inFlightAutoKeys = {};
+  void Function(String summary)? onAutoEvent;
+
   final Map<String, Map<String, dynamic>> _classifyCache = {};
   final Map<String, List<Map<String, dynamic>>> _orderCache = {};
   String? _cachedBriefing;
   String? _cachedBriefingSig;
   int _cachedBriefingTs = 0;
   bool _loaded = false;
+
+  bool get autoScheduleEnabled => _autoScheduleEnabled;
+  int get autoLocalHits => _autoLocalHits;
+  int get autoCacheHits => _autoCacheHits;
+  int get autoLlmCalls => _autoLlmCalls;
+  int get totalAutoActions => _autoLocalHits + _autoCacheHits + _autoLlmCalls;
+  String? get lastAutoDecision => _lastAutoDecision;
+  String get lastAutoEngine => _lastAutoEngine;
+  int get lastAutoAtMs => _lastAutoAtMs;
+
+  Future<void> setAutoScheduleEnabled(bool enabled) async {
+    _autoScheduleEnabled = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_autoCfgKey, enabled);
+  }
 
   /// Attach the app's shared Jarvis [Gateway] (`JarvisSession.of(client).d.ai`)
   /// so the battlefield commander automatically shares the exact same endpoint,
@@ -181,6 +224,8 @@ class RtsAiDirector {
     if (_loaded) return;
     _loaded = true;
     final prefs = await SharedPreferences.getInstance();
+    final savedAuto = prefs.getBool(_autoCfgKey);
+    if (savedAuto != null) _autoScheduleEnabled = savedAuto;
     final rawCfg = prefs.getString(_cfgKey);
     if (rawCfg != null && rawCfg.isNotEmpty) {
       try {
@@ -239,6 +284,291 @@ class RtsAiDirector {
   }
 
   int get cachedRuleCount => _classifyCache.length + _orderCache.length;
+
+  /// ④ Active **Event-Stream AI Scheduler** — called asynchronously on live
+  /// thread events so the AI Director genuinely participates in battlefield
+  /// orchestration (Tier 0 instant 0-token rules -> Tier 1 permanent cache ->
+  /// Tier 2 rate-limited compact Jarvis LLM calls).
+  ///
+  /// Never throws and never blocks frame rendering.
+  Future<void> scheduleLiveEvent({
+    required BattleEventKind kind,
+    required String armyKey,
+    required String armyTitle,
+    required RtsCommandApi api,
+    String? commandSnippet,
+    bool isFailed = false,
+    bool allowLlm = true,
+  }) async {
+    if (!_autoScheduleEnabled) return;
+    await load();
+    final world = api.getWorld();
+    final prefix = 'inl:$armyKey:';
+    final anchor = world.entityById('army:$armyKey');
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final cleanCmd = (commandSnippet ?? '').trim();
+
+    // 1. Tier 0: Error / failed item -> auto repair or rally nearest idle unit
+    if (kind == BattleEventKind.error || isFailed) {
+      final damaged = world.allEntities
+          .where((e) =>
+              !e.isEnemy &&
+              !e.isDying &&
+              e.stats.hp > 0 &&
+              e.stats.hp < e.stats.maxHp * 0.85 &&
+              (e.id.startsWith(prefix) || e.id == 'army:$armyKey'))
+          .firstOrNull;
+      if (damaged != null) {
+        api.execute(
+          {
+            'cmd': 'repair_structure',
+            'entityId': damaged.id,
+            'amount': (damaged.stats.maxHp * 0.25).round().clamp(15, 160),
+          },
+          source: 'ai',
+        );
+        _recordAuto('local', '抢修受损「${damaged.label}」', nowMs, api);
+      } else {
+        final threat = world.nearestMatching(
+          anchor?.x ?? world.bounds.center.dx,
+          anchor?.y ?? world.bounds.center.dy,
+          (e) =>
+              !e.isDying &&
+              e.stats.hp > 0 &&
+              (e.isEnemy || e.resourceKind == RtsResourceKind.hostileTarget),
+          maxDist: 1600,
+        );
+        final defender = world.units
+            .where((u) =>
+                !u.isEnemy &&
+                !u.isDying &&
+                u.stats.attack > 0 &&
+                (u.id.startsWith(prefix) || u.id == 'army:$armyKey'))
+            .firstOrNull;
+        if (threat != null && defender != null) {
+          api.execute(
+            {
+              'cmd': 'attack_target',
+              'entityId': defender.id,
+              'targetId': threat.id,
+            },
+            source: 'ai',
+          );
+          _recordAuto('local', '调度「${defender.label}」迎击「${threat.label}」', nowMs, api);
+        }
+      }
+
+      // Tier 2 LLM tactical escalation (strictly rate-limited & allowlisted)
+      if (allowLlm &&
+          hasActiveLlm &&
+          nowMs - _lastLiveLlmMs >= _minLiveLlmIntervalMs &&
+          nowMs - (_lastArmyLlmMs[armyKey] ?? 0) >= _minArmyLlmIntervalMs) {
+        final dedupKey = 'err:$armyKey:${_normKey(cleanCmd)}';
+        if (_inFlightAutoKeys.add(dedupKey)) {
+          _lastLiveLlmMs = nowMs;
+          _lastArmyLlmMs[armyKey] = nowMs;
+          try {
+            final summary = api.queryWorldSummary();
+            final cause = cleanCmd.isEmpty ? armyTitle : cleanCmd;
+            final sys =
+                '红警AI自动调度器。仅输出1-2条安全JSON指令数组。允许:repair_structure/attack_target/move_unit/harvest_resource/stop_unit/arrange_formation/train_unit(count=1)。禁止destroy。状态:${_compactState(summary)}';
+            final reply = await _chatCompletion(
+              system: sys,
+              user: '军团=$armyTitle 异常=$cause',
+              maxTokens: 120,
+            );
+            final parsed = _extractJsonArray(reply);
+            if (parsed != null && parsed.isNotEmpty) {
+              final safe = _filterSafeAutoCommands(parsed);
+              if (safe.isNotEmpty) {
+                api.executeBatch(safe, source: 'ai');
+                final engine = isUsingJarvisGateway
+                    ? '贾维斯:$activeModelLabel'
+                    : activeModelLabel;
+                _recordAuto(
+                  engine,
+                  'AI排障调度 ${safe.map((c) => c['cmd']).join('+')}（$armyTitle）',
+                  DateTime.now().millisecondsSinceEpoch,
+                  api,
+                  isLlm: true,
+                );
+              }
+            }
+          } finally {
+            _inFlightAutoKeys.remove(dedupKey);
+          }
+        }
+      }
+      return;
+    }
+
+    // 2. Tier 0: Turn completed -> send idle harvesters back to ore / disengage
+    if (kind == BattleEventKind.turnComplete) {
+      final harvesters = world.units
+          .where((u) =>
+              !u.isEnemy &&
+              !u.isDying &&
+              u.unitKind == RtsUnitKind.harvester &&
+              u.id.startsWith(prefix))
+          .take(2)
+          .toList();
+      final vein = world.nearestMatching(
+        anchor?.x ?? world.bounds.center.dx,
+        anchor?.y ?? world.bounds.center.dy,
+        (e) =>
+            e.isResource &&
+            (e.resourceKind == RtsResourceKind.oreIntermediate ||
+                e.resourceKind == RtsResourceKind.gemFinal),
+        maxDist: 1600,
+      );
+      if (harvesters.isNotEmpty && vein != null) {
+        for (final h in harvesters) {
+          api.execute(
+            {
+              'cmd': 'harvest_resource',
+              'entityId': h.id,
+              'targetId': vein.id,
+            },
+            source: 'ai',
+          );
+        }
+        _recordAuto('local', '回合结束：派 ${harvesters.length} 辆采矿车返矿（$armyTitle）', nowMs, api);
+      } else {
+        api.recordEvent(
+          verb: 'ai_turn_wrap',
+          summary: 'AI 收尾调度：「$armyTitle」本轮完成，待命警戒',
+          entityId: anchor?.id,
+          source: 'ai',
+        );
+        _recordAuto('local', '「$armyTitle」收尾停火待命', nowMs, api, logApi: false);
+      }
+      return;
+    }
+
+    // 3. Tier 0: User prompt waiting -> AI triage marker
+    if (kind == BattleEventKind.promptAlert) {
+      api.recordEvent(
+        verb: 'ai_triage',
+        summary: 'AI 态势提醒：「$armyTitle」等待指令，已挂起警戒',
+        entityId: anchor?.id,
+        source: 'ai',
+      );
+      _recordAuto('local', '等待人工决策：「$armyTitle」', nowMs, api, logApi: false);
+      return;
+    }
+
+    // 4. Tier 1 / Tier 2: Tool command classification & live labeling
+    if (kind == BattleEventKind.toolStrike && cleanCmd.isNotEmpty) {
+      final norm = _normKey(cleanCmd);
+      final cached = _classifyCache[norm];
+      if (cached != null) {
+        final label = cached['label']?.toString() ?? '';
+        if (label.isNotEmpty) {
+          _applySemanticLabelToArmy(world, prefix, label);
+          _autoCacheHits++;
+          _lastAutoEngine = 'cache';
+          _lastAutoDecision = '缓存归类：$label';
+          _lastAutoAtMs = nowMs;
+          api.recordEvent(
+            verb: 'ai_classify_cache',
+            summary: 'AI 缓存归类：$cleanCmd -> $label',
+            entityId: anchor?.id,
+            source: 'ai',
+          );
+          onAutoEvent?.call(_lastAutoDecision!);
+        }
+        return;
+      }
+
+      final local = _localClassify(cleanCmd);
+      final isGenericFallback = local['label'] == '战术指令炮火';
+      if (isGenericFallback &&
+          allowLlm &&
+          hasActiveLlm &&
+          nowMs - _lastLiveLlmMs >= _minLiveLlmIntervalMs) {
+        final dedupKey = 'cls:$norm';
+        if (_inFlightAutoKeys.add(dedupKey)) {
+          _lastLiveLlmMs = nowMs;
+          try {
+            final res = await classifyCommand(cleanCmd);
+            final label = res['label']?.toString() ?? '';
+            if (label.isNotEmpty) {
+              _applySemanticLabelToArmy(world, prefix, label);
+              final engine = isUsingJarvisGateway
+                  ? '贾维斯:$activeModelLabel'
+                  : activeModelLabel;
+              _recordAuto(
+                engine,
+                '语义归类：$cleanCmd -> $label',
+                DateTime.now().millisecondsSinceEpoch,
+                api,
+                isLlm: true,
+              );
+            }
+          } finally {
+            _inFlightAutoKeys.remove(dedupKey);
+          }
+        }
+      }
+    }
+  }
+
+  List<Map<String, dynamic>> _filterSafeAutoCommands(
+    List<Map<String, dynamic>> raw,
+  ) {
+    final out = <Map<String, dynamic>>[];
+    for (final c in raw) {
+      final verb = (c['cmd'] ?? c['verb'] ?? c['action'] ?? '').toString().trim();
+      if (!_safeAutoCommands.contains(verb)) continue;
+      final copy = Map<String, dynamic>.from(c)..['cmd'] = verb;
+      if (verb == 'train_unit') {
+        final cnt = (copy['count'] is num) ? (copy['count'] as num).toInt() : 1;
+        copy['count'] = cnt.clamp(1, 1);
+      }
+      out.add(copy);
+      if (out.length >= 2) break;
+    }
+    return out;
+  }
+
+  void _applySemanticLabelToArmy(RtsWorld world, String prefix, String label) {
+    for (final u in world.units) {
+      if (u.id.startsWith(prefix) &&
+          !u.isEnemy &&
+          (u.label.contains('战术指令') || u.subtitle.contains('通用'))) {
+        u.subtitle = 'AI 归类：$label';
+        break;
+      }
+    }
+  }
+
+  void _recordAuto(
+    String engine,
+    String summary,
+    int tsMs,
+    RtsCommandApi api, {
+    bool isLlm = false,
+    bool logApi = true,
+  }) {
+    if (isLlm) {
+      _autoLlmCalls++;
+    } else if (engine == 'cache') {
+      _autoCacheHits++;
+    } else {
+      _autoLocalHits++;
+    }
+    _lastAutoEngine = engine;
+    _lastAutoDecision = summary;
+    _lastAutoAtMs = tsMs;
+    if (logApi) {
+      api.recordEvent(
+        verb: isLlm ? 'ai_auto_llm' : 'ai_auto_local',
+        summary: 'AI[$engine] $summary',
+        source: 'ai',
+      );
+    }
+    onAutoEvent?.call(summary);
+  }
 
   /// ① Classify an unknown raw shell command into a clean semantic RA2 role.
   /// Permanently cached by normalized command text so each command hits LLM at most once.

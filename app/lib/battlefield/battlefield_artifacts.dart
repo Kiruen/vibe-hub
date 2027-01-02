@@ -77,7 +77,8 @@ class BattlefieldArtifacts {
 
   static String shortLabel(String raw, [int maxLen = 16]) {
     final cleaned = raw.trim().replaceAll(RegExp(r'[\\/]'), '/');
-    final base = cleaned.contains('/')
+    final isPathOnly = cleaned.contains('/') && !RegExp(r'\s').hasMatch(cleaned);
+    final base = isPathOnly
         ? cleaned.split('/').where((s) => s.isNotEmpty).lastOrNull ?? cleaned
         : cleaned;
     final flat = base.replaceAll(RegExp(r'\s+'), ' ').trim();

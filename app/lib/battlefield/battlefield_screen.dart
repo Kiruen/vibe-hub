@@ -97,6 +97,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
   double _gestureStartZoom = 1.0;
   Offset _lastFocal = Offset.zero;
   int _lastGestureMs = 0;
+  bool _lastRecorderEnabled = true;
+  String _structuralSig = '';
+  final Map<String, int> _deployedItemCounts = {};
   Timer? _rebuildDebounce;
   final Set<String> _fetchingArenaKeys = {};
   final Set<String> _arenaFetchAttemptedKeys = {};
@@ -110,6 +113,12 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
     _jarvis = JarvisSession.of(widget.client);
     _ai.attachGateway(() => _jarvis.d.ai);
+    _ai.onAutoEvent = (_) {
+      if (!_disposed && mounted) {
+        _bumpPaint();
+        setState(() {});
+      }
+    };
 
     _api = RtsCommandApi(
       getWorld: () => _world,
@@ -157,7 +166,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     };
 
     _snapshot = _compileSnapshot();
-    _world = _buildUnified();
+    _world = _buildUnified(focusedArmyKey: widget.initialFocusThreadKey);
+    _structuralSig = _computeStructuralSig(_snapshot);
+    _lastRecorderEnabled = RtsBlackboxRecorder.instance.enabled;
     _api.recordEvent(
       verb: 'init_world',
       summary: '已展开统一大地图：${_world.totalProjectCount} 个基地，${_world.units.length} 个独立单位',
@@ -176,15 +187,83 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     unawaited(_initAsync());
   }
 
-  RtsWorld _buildUnified() {
+  String _computeStructuralSig(BattleWorldSnapshot snap) {
+    final buf = StringBuffer(_layoutMode.name)..write('|');
+    for (final t in snap.towns) {
+      buf
+        ..write(t.id)
+        ..write(',');
+    }
+    buf.write('|');
+    for (final a in snap.armies) {
+      buf
+        ..write(a.key)
+        ..write(',');
+    }
+    return buf.toString();
+  }
+
+  RtsWorld _buildUnified({
+    String? focusedArmyKey,
+    Set<String>? expandedArmyKeys,
+  }) {
     final loaded = <String, ThreadSnapshotData>{};
     for (final army in _snapshot.armies) {
       final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
       if (snap != null && snap.items.isNotEmpty) {
         loaded[army.key] = snap;
+        _deployedItemCounts[army.key] = snap.items.length;
       }
     }
-    return RtsBuilder.buildUnifiedWorld(_snapshot, loadedSnapshots: loaded);
+    return RtsBuilder.buildUnifiedWorld(
+      _snapshot,
+      loadedSnapshots: loaded,
+      focusedArmyKey: focusedArmyKey,
+      expandedArmyKeys: expandedArmyKeys,
+    );
+  }
+
+  /// Patches the live [RtsWorld] IN PLACE when town/army membership hasn't
+  /// changed — ZERO teleportation, ZERO disappearing inline battles, and
+  /// ZERO HP resets while watching live combat!
+  void _patchWorldInPlace(BattleWorldSnapshot nextSnap) {
+    for (final army in nextSnap.armies) {
+      final snap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+      _world.phaseByArmyKey[army.key] =
+          RtsBuilder.inferConversationPhase(army, snap);
+      final isLive = army.stance == ArmyStance.fighting;
+
+      final anchor = _world.entityById('army:${army.key}');
+      if (anchor != null) {
+        anchor.isLiveActive = isLive;
+        anchor.hasPendingPrompt = army.hasPendingPrompt;
+      }
+      final prevItems = _deployedItemCounts[army.key] ?? 0;
+      if (snap != null &&
+          snap.items.isNotEmpty &&
+          snap.items.length != prevItems) {
+        _deployedItemCounts[army.key] = snap.items.length;
+        final isFocus = army.key == _world.focusArmy?.key;
+        final keepFull =
+            isFocus || _world.expandedArmyKeys.contains(army.key);
+        RtsBuilder.deployConversationOps(
+          _world,
+          army,
+          snap,
+          childSnapshots: _childSnapshotsFor(army),
+          compactHistorical: !keepFull,
+          updateFocus: isFocus,
+        );
+      } else if (snap != null && !isLive && !army.hasPendingPrompt) {
+        final prefix = 'inl:${army.key}:';
+        for (final u in _world.units) {
+          if (u.id.startsWith(prefix) && !u.isEnemy) {
+            u.isLiveActive = false;
+          }
+        }
+      }
+    }
+    _world.rebuildSpatial();
   }
 
   Future<void> _initAsync() async {
@@ -289,12 +368,15 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
             if (_disposed || !mounted) break;
 
             final isFocused = army.key == _world.focusArmy?.key;
+            final keepFull =
+                isFocused || _world.expandedArmyKeys.contains(army.key);
+            _deployedItemCounts[army.key] = snap.items.length;
             RtsBuilder.deployConversationOps(
               _world,
               army,
               snap,
               childSnapshots: _childSnapshotsFor(army),
-              compactHistorical: !isFocused,
+              compactHistorical: !keepFull,
               updateFocus: isFocused,
             );
             dirtySincePaint = true;
@@ -519,8 +601,24 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
     _rebuildDebounce?.cancel();
     _rebuildDebounce = Timer(const Duration(milliseconds: 450), () {
       if (_disposed || !mounted) return;
-      _snapshot = _compileSnapshot();
-      _world = _buildUnified();
+      final nextSnap = _compileSnapshot();
+      final nextSig = _computeStructuralSig(nextSnap);
+      _snapshot = nextSnap;
+      if (nextSig == _structuralSig) {
+        // Topology unchanged: patch live status, phases & changed snapshots IN PLACE
+        // so watched battles NEVER vanish, heal, or teleport across the map!
+        _patchWorldInPlace(nextSnap);
+        _bumpPaint();
+        return;
+      }
+      _structuralSig = nextSig;
+      final prevWorld = _world;
+      final nextWorld = _buildUnified(
+        focusedArmyKey: prevWorld.focusArmy?.key,
+        expandedArmyKeys: prevWorld.expandedArmyKeys,
+      );
+      RtsBuilder.preserveLiveState(prevWorld, nextWorld);
+      _world = nextWorld;
       _persistence.applyToWorld(_world, RtsPersistence.scopeForWorld(_world));
       unawaited(_ensureTerrainBaked());
       setState(() {});
@@ -545,6 +643,9 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
   void _onRecorderChanged() {
     if (_disposed || !mounted) return;
+    final enabled = RtsBlackboxRecorder.instance.enabled;
+    if (enabled == _lastRecorderEnabled) return;
+    _lastRecorderEnabled = enabled;
     setState(() {});
   }
 
@@ -591,22 +692,68 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
 
     final key = '$hostId::$threadId';
     final army = _snapshot.armyByKey(key);
+    String? detailSnippet;
+    final rawItem = ev['item'];
+    if (rawItem is Map) {
+      final rawTitle = (rawItem['title'] ?? rawItem['command'] ?? rawItem['name'] ?? '')
+          .toString()
+          .trim();
+      final det = rawItem['detail']?.toString().trim() ?? '';
+      final firstDet = det
+          .split(RegExp(r'\r?\n'))
+          .map((s) => s.trim())
+          .firstWhere((s) => s.isNotEmpty, orElse: () => '');
+      if (rawTitle.isEmpty ||
+          rawTitle == 'command_execution' ||
+          rawTitle == 'dynamic_tool') {
+        detailSnippet = firstDet.replaceFirst(RegExp(r'^\$\s*'), '');
+      } else {
+        detailSnippet = rawTitle;
+      }
+      if (detailSnippet.isEmpty && rawItem['changes'] is List) {
+        final changes = (rawItem['changes'] as List).whereType<Map>().toList();
+        if (changes.isNotEmpty) {
+          detailSnippet = '改 ${changes.first['path'] ?? ''}'.trim();
+        }
+      }
+    }
+    if (army != null) {
+      final cachedSnap = widget.client.getCachedSnapshot(army.hostId, army.threadId);
+      _world.phaseByArmyKey[army.key] =
+          RtsBuilder.inferConversationPhase(army, cachedSnap);
+    }
     final sfx = _sim.triggerThreadEvent(
       world: _world,
       armyKey: army?.key ?? key,
       armyTitle: army?.title ?? threadId,
       kind: kind,
       settings: _settings,
+      detail: detailSnippet,
     );
     _api.recordEvent(
       verb: 'live_${kind.name}',
-      summary: '${army?.title ?? threadId} · ${rawKind.isEmpty ? kind.name : rawKind}',
+      summary: '${army?.title ?? threadId} · ${(detailSnippet != null && detailSnippet.isNotEmpty) ? detailSnippet : (rawKind.isEmpty ? kind.name : rawKind)}',
       entityId: army != null ? 'army:${army.key}' : null,
       source: 'live',
     );
     if (sfx != null) {
       _audio.play(sfx, _settings);
     }
+    final rawItemMap = rawItem is Map ? rawItem : null;
+    final itemStatus = rawItemMap?['status']?.toString() ?? '';
+    final isFailed = kind == BattleEventKind.error ||
+        itemStatus == 'failed' ||
+        itemStatus == 'error';
+    unawaited(
+      _ai.scheduleLiveEvent(
+        kind: kind,
+        armyKey: army?.key ?? key,
+        armyTitle: army?.title ?? threadId,
+        api: _api,
+        commandSnippet: detailSnippet,
+        isFailed: isFailed,
+      ),
+    );
     _bumpPaint();
   }
 
@@ -1143,6 +1290,26 @@ class _BattlefieldScreenState extends State<BattlefieldScreen>
                       mergedOpCount: _world.mergedOpCount,
                       hasReplayTimeline: _world.maxReplayStep > 0,
                     ),
+                    Builder(builder: (_) {
+                      final phaseArmy = selected?.armyRef ?? focusArmy;
+                      if (phaseArmy == null) return const SizedBox.shrink();
+                      final phaseInfo = _world.phaseByArmyKey[phaseArmy.key];
+                      if (phaseInfo == null) return const SizedBox.shrink();
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 5),
+                        child: RtsPhaseBanner(
+                          info: phaseInfo,
+                          aiBadgeText: _ai.autoScheduleEnabled
+                              ? (_ai.totalAutoActions > 0
+                                  ? 'AI ${_ai.totalAutoActions}'
+                                  : 'AI就绪')
+                              : null,
+                          onFocus: () => _focusAndDeployArmy(phaseArmy),
+                          onOpenDetails: () => _openDetailsFor(phaseArmy),
+                          onOpenChat: () => _openArmyChat(phaseArmy),
+                        ),
+                      );
+                    }),
                   ],
                   ),
                 ),

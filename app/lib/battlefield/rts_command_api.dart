@@ -271,6 +271,7 @@ class RtsCommandApi {
         }
         ent.stats.hp = math.max(0, ent.stats.hp - remaining);
         ent.hitFlash = 0.5;
+        ent.lastHitTime = sim.worldTime;
         sim.spawnExplosion(
           ent.x,
           ent.y,
@@ -683,6 +684,7 @@ class RtsCommandApi {
           buildingKind: ent.buildingKind,
           unitKind: ent.unitKind,
           resourceKind: ent.resourceKind,
+          sourceId: ent.sourceId,
           heading: ent.heading,
           turretAngle: ent.turretAngle,
           order: ent.order,
@@ -721,6 +723,7 @@ class RtsCommandApi {
           ..vy = ent.vy
           ..cooldown = ent.cooldown
           ..hitFlash = ent.hitFlash
+          ..lastHitTime = ent.lastHitTime
           ..recoil = ent.recoil
           ..animPhase = ent.animPhase
           ..orbitAngle = ent.orbitAngle
@@ -752,6 +755,7 @@ class RtsCommandApi {
   /// Compact JSON snapshot of the battlefield tailored for LLM / MCP tools.
   Map<String, dynamic> queryWorldSummary() {
     final w = getWorld();
+    if (w.spatialDirty) w.rebuildSpatial();
     final byBuilding = <String, int>{};
     for (final b in w.buildings) {
       final k = b.buildingKind?.name ?? 'hq';
@@ -775,8 +779,8 @@ class RtsCommandApi {
       'buildings': byBuilding,
       'units': byUnit,
       'resources': w.resources.length,
-      'enemyCount': w.allEntities.where((e) => e.isEnemy).length,
-      'sharedFileCount': w.resources.where((r) => r.id.startsWith('gfile:') && r.stackCount >= 2).length,
+      'enemyCount': w.enemyCount,
+      'sharedFileCount': w.sharedFileCount,
       'dyingCount': w.allEntities.where((e) => e.isDying).length,
       'recentEvents': eventLog.take(8).map((e) => e.toJson()).toList(),
     };

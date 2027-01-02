@@ -118,6 +118,7 @@ class RtsPersistence {
     if (saved == null || saved.isEmpty) return 0;
     var restored = 0;
     for (final e in world.allEntities) {
+      if (e.isDying) continue;
       final st = saved[e.canonicalKey];
       if (st == null) continue;
       e.x = st.x.clamp(world.bounds.left + 24, world.bounds.right - 24);
@@ -166,6 +167,7 @@ class RtsPersistence {
   Future<void> saveWorld(RtsWorld world, String scopeKey) async {
     final map = _cache.putIfAbsent(scopeKey, () => <String, SavedRtsEntityState>{});
     for (final e in world.allEntities) {
+      if (e.isDying || e.isEphemeral || e.isEnemy) continue;
       map[e.canonicalKey] = SavedRtsEntityState(
         x: e.x,
         y: e.y,

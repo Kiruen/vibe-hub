@@ -188,6 +188,165 @@ class RtsTopHudBar extends StatelessWidget {
   }
 }
 
+/// Compact single-line live phase & concrete action strip shown right under
+/// [RtsModeStrip] so you can instantly tell what stage the focused conversation
+/// is in and what concrete operation it just executed.
+class RtsPhaseBanner extends StatelessWidget {
+  const RtsPhaseBanner({
+    super.key,
+    required this.info,
+    this.aiBadgeText,
+    this.onFocus,
+    this.onOpenDetails,
+    this.onOpenChat,
+  });
+
+  final RtsConversationPhaseInfo info;
+  final String? aiBadgeText;
+  final VoidCallback? onFocus;
+  final VoidCallback? onOpenDetails;
+  final VoidCallback? onOpenChat;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = info.phase.color;
+    final stepText = info.totalSteps > 0
+        ? '${info.completedSteps}/${info.totalSteps}'
+        : (info.turnCount > 0 ? '${info.turnCount}轮' : '待命');
+    return Material(
+      color: const Color(0xFF0C1512).withValues(alpha: 0.90),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        onTap: onFocus ?? onOpenDetails,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(8, 5, 6, 4),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: c.withValues(alpha: 0.45), width: 1.0),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                    decoration: BoxDecoration(
+                      color: c.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(color: c.withValues(alpha: 0.72), width: 0.8),
+                    ),
+                    child: Text(
+                      info.phase.shortLabel,
+                      style: TextStyle(
+                        color: c,
+                        fontSize: 9.8,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    flex: 0,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 112),
+                      child: Text(
+                        info.armyTitle,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFFF8FAFC),
+                          fontSize: 10.6,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const Text(
+                    ' · ',
+                    style: TextStyle(color: Color(0xFF64748B), fontSize: 10.5),
+                  ),
+                  Expanded(
+                    child: _RtsMarqueeText(
+                      text: info.currentAction,
+                      style: const TextStyle(
+                        color: Color(0xFFCBD5E1),
+                        fontSize: 10.2,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  if (aiBadgeText != null && aiBadgeText!.isNotEmpty) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF10B981).withValues(alpha: 0.18),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: const Color(0xFF34D399).withValues(alpha: 0.6),
+                          width: 0.7,
+                        ),
+                      ),
+                      child: Text(
+                        aiBadgeText!,
+                        style: const TextStyle(
+                          color: Color(0xFF6EE7B7),
+                          fontSize: 9.0,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                  ],
+                  Text(
+                    stepText,
+                    style: TextStyle(
+                      color: c,
+                      fontSize: 9.8,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  if (onOpenDetails != null)
+                    InkWell(
+                      onTap: onOpenDetails,
+                      borderRadius: BorderRadius.circular(6),
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                        child: Icon(Icons.list_alt_rounded, size: 14, color: Color(0xFF7DD3FC)),
+                      ),
+                    ),
+                  if (onOpenChat != null)
+                    InkWell(
+                      onTap: onOpenChat,
+                      borderRadius: BorderRadius.circular(6),
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                        child: Icon(Icons.chat_bubble_outline_rounded, size: 13.5, color: Color(0xFF4ADE80)),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 3.5),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: SizedBox(
+                  height: 2.5,
+                  child: LinearProgressIndicator(
+                    value: info.progress.clamp(0.0, 1.0),
+                    backgroundColor: const Color(0xFF1F2937),
+                    valueColor: AlwaysStoppedAnimation<Color>(c),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _HudIconBtn extends StatelessWidget {
   const _HudIconBtn({
     required this.tooltip,
@@ -564,47 +723,95 @@ class RtsEntityInspector extends StatelessWidget {
               borderRadius: BorderRadius.circular(5),
               child: Padding(
                 padding: const EdgeInsets.only(top: 3, bottom: 1, left: 2),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                      decoration: BoxDecoration(
-                        color: role.color.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(
-                          color: role.color.withValues(alpha: 0.45),
-                          width: 0.7,
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: role.color.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: role.color.withValues(alpha: 0.45),
+                              width: 0.7,
+                            ),
+                          ),
+                          child: Text(
+                            role.badge,
+                            style: TextStyle(
+                              color: role.color,
+                              fontSize: 9.2,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
                         ),
-                      ),
-                      child: Text(
-                        role.badge,
-                        style: TextStyle(
-                          color: role.color,
-                          fontSize: 9.2,
-                          fontWeight: FontWeight.w800,
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: _RtsMarqueeText(
+                            text: role.summary,
+                            style: const TextStyle(
+                              color: Color(0xFFCBD5E1),
+                              fontSize: 10.2,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: _RtsMarqueeText(
-                        text: role.summary,
-                        style: const TextStyle(
-                          color: Color(0xFFCBD5E1),
-                          fontSize: 10.2,
-                          fontWeight: FontWeight.w600,
+                        const SizedBox(width: 4),
+                        const Text(
+                          '点此看全貌',
+                          style: TextStyle(
+                            color: Color(0xFF64748B),
+                            fontSize: 9.0,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
+                      ],
                     ),
-                    const SizedBox(width: 4),
-                    const Text(
-                      '点此看全貌',
-                      style: TextStyle(
-                        color: Color(0xFF64748B),
-                        fontSize: 9.0,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                    if (entity.armyRef != null)
+                      Builder(builder: (_) {
+                        final phaseInfo = world?.phaseByArmyKey[entity.armyRef!.key];
+                        if (phaseInfo == null) return const SizedBox.shrink();
+                        final pc = phaseInfo.phase.color;
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 3),
+                          child: Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 0.5),
+                                decoration: BoxDecoration(
+                                  color: pc.withValues(alpha: 0.18),
+                                  borderRadius: BorderRadius.circular(3.5),
+                                  border: Border.all(color: pc.withValues(alpha: 0.55), width: 0.6),
+                                ),
+                                child: Text(
+                                  '阶段·${phaseInfo.phase.shortLabel}',
+                                  style: TextStyle(
+                                    color: pc,
+                                    fontSize: 8.8,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Expanded(
+                                child: _RtsMarqueeText(
+                                  text: phaseInfo.recentActions.isNotEmpty
+                                      ? phaseInfo.recentActions.join(' ← ')
+                                      : phaseInfo.currentAction,
+                                  style: const TextStyle(
+                                    color: Color(0xFF94A3B8),
+                                    fontSize: 9.4,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
                   ],
                 ),
               ),
@@ -1656,7 +1863,12 @@ Future<void> showRtsEntitySuperDetailSheet(
   final homeEnt = world?.entityById(entity.homeEntityId);
   final subUnits = (world != null && entity.id.startsWith('army:') && army != null)
       ? world.units
-          .where((u) => u.id.startsWith('inl:${army.key}:'))
+          .where((u) => !u.isEnemy && !u.isDying && u.id.startsWith('inl:${army.key}:'))
+          .toList()
+      : const <RtsEntity>[];
+  final enemyUnits = (world != null && entity.id.startsWith('army:') && army != null)
+      ? world.units
+          .where((u) => u.isEnemy && !u.isDying && u.id.startsWith('inl:${army.key}:'))
           .toList()
       : const <RtsEntity>[];
   final rankStars = s.rank > 0 ? ' ${'★' * s.rank.clamp(0, 3)}' : '';
@@ -1794,7 +2006,7 @@ Future<void> showRtsEntitySuperDetailSheet(
                     if (subUnits.isNotEmpty) ...[
                       const SizedBox(height: 7),
                       Text(
-                        '当前已展开的所属操作小队（${subUnits.length} 个兵种）：',
+                        '我方操作小队（${subUnits.length} 个兵种）：',
                         style: const TextStyle(
                           color: Color(0xFFFDE047),
                           fontSize: 11,
@@ -1809,6 +2021,45 @@ Future<void> showRtsEntitySuperDetailSheet(
                           for (final u in subUnits.take(16))
                             _StatChip(u.typeLabel, u.label, color: u.accentColor),
                         ],
+                      ),
+                    ],
+                    if (enemyUnits.isNotEmpty) ...[
+                      const SizedBox(height: 9),
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF2B0E14).withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: const Color(0xFFEF4444).withValues(alpha: 0.55),
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '敌方异常威胁（${enemyUnits.length} 个 · 由真实失败/异常触发）：',
+                              style: const TextStyle(
+                                color: Color(0xFFFCA5A5),
+                                fontSize: 10.6,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            for (final eu in enemyUnits.take(6))
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 3),
+                                child: Text(
+                                  '• ${eu.label}（${eu.typeLabel}）— ${eu.subtitle}',
+                                  style: const TextStyle(
+                                    color: Color(0xFFFECDD3),
+                                    fontSize: 10.2,
+                                    height: 1.32,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ],
                   ],

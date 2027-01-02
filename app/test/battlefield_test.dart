@@ -664,7 +664,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
 
     expect(find.textContaining('战况明细 · 战场视图调试'), findsOneWidget);
-    expect(find.textContaining('scripts/build_apk.ps1'), findsOneWidget);
+    // Visible both inside the live RtsPhaseBanner and inside the Arena sheet.
+    expect(find.textContaining('scripts/build_apk.ps1'), findsAtLeastNWidgets(1));
     expect(find.text('运行中'), findsOneWidget);
 
     final finalTab = find.descendant(
@@ -1905,5 +1906,413 @@ void main() {
     );
     expect(near, isNotNull);
     expect(skirmish.spatialDirty, isFalse);
+  });
+
+  test('preserveLiveState & deployConversationOps preserve HP, pose, expandedArmyKeys & API entities', () {
+    final snap1 = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = snap1.armies.first;
+    final items = <ChatItem>[
+      for (var i = 0; i < 18; i++)
+        ChatItem(
+          id: 't-$i',
+          kind: 'tool',
+          title: 'edit_file',
+          text: '',
+          detail: 'edit app/lib/mod_$i.dart',
+          status: 'completed',
+          changes: [
+            FileDiffEntry(
+              path: 'app/lib/mod_$i.dart',
+              name: 'mod_$i.dart',
+              additions: 5,
+              deletions: 2,
+              diff: '',
+            ),
+          ],
+        ),
+    ];
+    final threadSnap = ThreadSnapshotData(
+      threadId: army.threadId,
+      hostId: army.hostId,
+      title: army.title,
+      cwd: '/repos/pay',
+      projectId: 'p1',
+      status: 'active',
+      more: false,
+      before: null,
+      items: items,
+    );
+
+    final prev = RtsBuilder.buildUnifiedWorld(
+      snap1,
+      loadedSnapshots: {army.key: threadSnap},
+      focusedArmyKey: army.key,
+    );
+    expect(prev.expandedArmyKeys, contains(army.key));
+
+    final inlineUnits = prev.units.where((u) => u.id.startsWith('inl:${army.key}:')).toList();
+    expect(inlineUnits, isNotEmpty);
+    final target = inlineUnits.first;
+    final savedX = target.x + 17.5;
+    final savedY = target.y - 12.25;
+    target.x = savedX;
+    target.y = savedY;
+    target.stats.hp = target.stats.maxHp * 0.4;
+    target.stats.shield = 5;
+    target.lastHitTime = 42.0;
+    target.deployProgress = 1.0;
+
+    // Simulate damaged shared gfile and API-spawned structure
+    final shared = prev.resources.where((r) => r.id.startsWith('gfile:')).firstOrNull;
+    final savedSharedHp = shared != null ? shared.stats.hp * 0.5 : 0.0;
+    final savedSharedCargo = shared?.stats.cargo ?? 0.0;
+    if (shared != null) {
+      shared.stats.hp = savedSharedHp;
+      shared.lastHitTime = 40.0;
+    }
+    prev.addEntity(
+      RtsEntity(
+        id: 'bld:api:turret:99',
+        canonicalKey: 'api:turret:99',
+        category: RtsEntityCategory.building,
+        faction: RtsFaction.allied,
+        buildingKind: RtsBuildingKind.turret,
+        label: 'API炮台',
+        subtitle: '测试',
+        detail: '测试',
+        x: 500,
+        y: 500,
+        radius: 21,
+        teamColor: const Color(0xFF4ADE80),
+        stats: RtsStats(hp: 100, maxHp: 100),
+      ),
+    );
+
+    // Background deploy with compactHistorical: true MUST NOT collapse expanded army or heal!
+    RtsBuilder.deployConversationOps(
+      prev,
+      army,
+      threadSnap,
+      compactHistorical: true,
+    );
+    final afterDeploy = prev.entityById(target.id)!;
+    expect(afterDeploy.stats.hp, closeTo(target.stats.hp, 0.01));
+    expect(afterDeploy.lastHitTime, 42.0);
+    expect(afterDeploy.deployProgress, 1.0);
+    expect(afterDeploy.x, closeTo(savedX, 0.01));
+    expect(afterDeploy.y, closeTo(savedY, 0.01));
+    if (shared != null) {
+      final afterShared = prev.entityById(shared.id)!;
+      expect(afterShared.stats.hp, closeTo(savedSharedHp, 0.01));
+      expect(afterShared.stats.cargo, closeTo(savedSharedCargo, 0.01));
+    }
+
+    // preserveLiveState preserves HP, pose, expandedArmyKeys, and API entity
+    final next = RtsBuilder.buildUnifiedWorld(
+      snap1,
+      loadedSnapshots: {army.key: threadSnap},
+    );
+    RtsBuilder.preserveLiveState(prev, next);
+    expect(next.expandedArmyKeys, contains(army.key));
+    expect(next.entityById('bld:api:turret:99'), isNotNull);
+    final migrated = next.entityById(target.id)!;
+    expect(migrated.stats.hp, closeTo(target.stats.hp, 0.01));
+    expect(migrated.x, closeTo(savedX, 0.01));
+    expect(migrated.y, closeTo(savedY, 0.01));
+    expect(migrated.lastHitTime, 42.0);
+  });
+
+  test('inferConversationPhase classifies phases and guards tool headers + enemy causal causes', () {
+    final army = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    ).armies.first;
+
+    ThreadSnapshotData snapWith(List<ChatItem> items, {String status = 'active'}) =>
+        ThreadSnapshotData(
+          threadId: army.threadId,
+          hostId: army.hostId,
+          title: army.title,
+          cwd: '/repos/pay',
+          projectId: 'p1',
+          status: status,
+          more: false,
+          before: null,
+          items: items,
+        );
+
+    expect(
+      RtsBuilder.inferConversationPhase(
+        army,
+        snapWith([
+          ChatItem(id: '1', kind: 'tool', title: 'read_file', text: '', detail: 'read a.dart', status: 'completed'),
+        ]),
+      ).phase,
+      RtsTaskPhase.recon,
+    );
+    expect(
+      RtsBuilder.inferConversationPhase(
+        army,
+        snapWith([
+          ChatItem(id: '2', kind: 'tool', title: 'edit_file', text: '', detail: 'edit a.dart', status: 'completed'),
+        ]),
+      ).phase,
+      RtsTaskPhase.editing,
+    );
+    expect(
+      RtsBuilder.inferConversationPhase(
+        army,
+        snapWith([
+          ChatItem(id: '3', kind: 'tool', title: 'command_execution', text: '', detail: 'flutter build apk', status: 'completed'),
+        ]),
+      ).phase,
+      RtsTaskPhase.building,
+    );
+    expect(
+      RtsBuilder.inferConversationPhase(
+        army,
+        snapWith([
+          ChatItem(id: '4', kind: 'tool', title: 'command_execution', text: '', detail: 'flutter test', status: 'completed'),
+        ]),
+      ).phase,
+      RtsTaskPhase.testing,
+    );
+    expect(
+      RtsBuilder.inferConversationPhase(
+        army,
+        snapWith([
+          ChatItem(id: '5', kind: 'tool', title: 'command_execution', text: '', detail: 'git push origin main', status: 'completed'),
+        ]),
+      ).phase,
+      RtsTaskPhase.shipping,
+    );
+    expect(
+      RtsBuilder.inferConversationPhase(
+        army,
+        snapWith([
+          ChatItem(id: '6', kind: 'tool', title: 'command_execution', text: '', detail: 'flutter analyze', status: 'failed'),
+        ]),
+      ).phase,
+      RtsTaskPhase.debugging,
+    );
+
+    // Tool-output headers & reasoning MUST NOT become artillery (V3火箭车)!
+    final messySnap = snapWith([
+      ChatItem(id: 'r1', kind: 'reasoning', title: '思考', text: '分析布局', detail: '分析布局', status: 'completed'),
+      ChatItem(id: 'h1', kind: 'tool', title: '[Earlier output truncated]', text: '', detail: '[Earlier output truncated]', status: 'completed'),
+      ChatItem(id: 'h2', kind: 'tool', title: 'Showing lines 1-40 of 200', text: '', detail: 'Showing lines 1-40 of 200', status: 'completed'),
+      ChatItem(id: 'h3', kind: 'tool', title: 'Changed file lib/a.dart', text: '', detail: 'Changed file lib/a.dart', status: 'completed'),
+      ChatItem(id: 'f1', kind: 'tool', title: 'command_execution', text: '', detail: 'flutter analyze lib/battlefield/', status: 'failed'),
+    ]);
+    final skirmish = RtsBuilder.buildSkirmish(army: army, snapshot: messySnap);
+    final bogusArtillery = skirmish.units.where((u) => !u.isEnemy && u.unitKind == RtsUnitKind.artillery);
+    expect(bogusArtillery, isEmpty);
+
+    // Enemy escorts and hostile bunker carry exact causal failure text
+    final escorts = skirmish.units.where((u) => u.id.startsWith('enemy:escort-')).toList();
+    expect(escorts, isNotEmpty);
+    for (final e in escorts) {
+      expect(e.subtitle, contains('flutter analyze'));
+      expect(e.detail, contains('flutter analyze'));
+    }
+    final bunker = skirmish.entityById('tgt:firing-range');
+    expect(bunker, isNotNull);
+    expect(bunker!.detail, contains('flutter analyze'));
+  });
+
+  test('Shield regen stays blocked during combat until 3.5s after lastHitTime', () {
+    final sim = RtsSimulation();
+    final world = RtsWorld(
+      isSkirmish: false,
+      title: 'Shield Test',
+      bounds: const Rect.fromLTWH(0, 0, 800, 600),
+      terrainSignature: 1,
+      biome: BiomeType.oliveBase,
+      liveState: RtsLiveState.fighting,
+      buildings: [],
+      units: [],
+      resources: [],
+      basePads: const [],
+      roads: const [],
+      waterBodies: const [],
+      ridges: const [],
+      orePatches: const [],
+      trees: const [],
+      powerProduced: 100,
+      powerUsed: 50,
+      credits: 1000,
+    );
+    final unit = RtsEntity(
+      id: 'u1',
+      canonicalKey: 'u1',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.allied,
+      unitKind: RtsUnitKind.drone,
+      label: '无人机',
+      subtitle: 'test',
+      detail: 'test',
+      x: 200,
+      y: 200,
+      radius: 14,
+      teamColor: const Color(0xFF38BDF8),
+      stats: RtsStats(hp: 100, maxHp: 100, shield: 10, maxShield: 50),
+    );
+    unit.lastHitTime = 10.0;
+    world.addEntity(unit);
+    sim.worldTime = 11.0; // only 1s since hit
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+    sim.step(rawDt: 0.05, world: world, settings: settings);
+    expect(unit.stats.shield, closeTo(10.0, 0.01));
+
+    sim.worldTime = 14.0; // > 3.5s since hit
+    sim.step(rawDt: 0.05, world: world, settings: settings);
+    expect(unit.stats.shield, greaterThan(10.0));
+  });
+
+  test('RtsBlackboxRecorder extracts real command_execution detail and diff summary', () {
+    final rec = RtsBlackboxRecorder(maxMemoryEntries: 20, flushBatchSize: 20);
+    rec.handleThreadEventForTest('h1', 't1', {
+      'kind': 'item.completed',
+      'item': {
+        'kind': 'tool',
+        'title': 'command_execution',
+        'detail': r'$ flutter test test/battlefield_test.dart\nAll tests passed!',
+        'status': 'completed',
+        'changes': [
+          {'path': 'a.dart', 'additions': 12, 'deletions': 3},
+          {'path': 'b.dart', 'additions': 4, 'deletions': 1},
+        ],
+      },
+    });
+    final entry = rec.recentEntries().first;
+    expect(entry.summary, contains('flutter test test/battlefield_test.dart'));
+    expect(entry.summary, contains('(+16/-4, 2文件)'));
+    rec.dispose();
+  });
+
+  test('RtsAiDirector.scheduleLiveEvent actively orchestrates error, turnComplete & unknown tool via Jarvis Gateway', () async {
+    SharedPreferences.setMockInitialValues({});
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final army = snap.armies.first;
+    final world = RtsBuilder.buildUnifiedWorld(snap);
+    final sim = RtsSimulation();
+    final store = RtsPersistence();
+    const settings = BattlefieldSettings(quality: BattleQuality.balanced);
+    final api = RtsCommandApi(
+      getWorld: () => world,
+      sim: sim,
+      persistence: store,
+      getSettings: () => settings,
+    );
+
+    // Put a damaged allied anchor & an idle harvester
+    final anchor = world.entityById('army:${army.key}')!;
+    anchor.stats.hp = anchor.stats.maxHp * 0.5;
+    world.addEntity(
+      RtsEntity(
+        id: 'inl:${army.key}:harv1',
+        canonicalKey: 'harv1',
+        category: RtsEntityCategory.unit,
+        faction: RtsFaction.allied,
+        unitKind: RtsUnitKind.harvester,
+        label: '采矿车',
+        subtitle: '',
+        detail: '',
+        x: anchor.x + 40,
+        y: anchor.y,
+        radius: 14,
+        teamColor: const Color(0xFFFBBF24),
+        stats: RtsStats(hp: 200, maxHp: 200, speed: 60),
+      ),
+    );
+    world.addEntity(
+      RtsEntity(
+        id: 'res:test-ore',
+        canonicalKey: 'res:test-ore',
+        category: RtsEntityCategory.resource,
+        faction: RtsFaction.neutral,
+        resourceKind: RtsResourceKind.oreIntermediate,
+        label: '测试矿脉',
+        subtitle: '',
+        detail: '',
+        x: anchor.x + 120,
+        y: anchor.y,
+        radius: 18,
+        teamColor: const Color(0xFFFBBF24),
+        stats: RtsStats(hp: 100, maxHp: 100, cargo: 100, maxCargo: 100),
+      ),
+    );
+
+    var proxyCalls = 0;
+    final gw = Gateway()
+      ..provider = 'auto'
+      ..base = 'https://jarvis-proxy.local/v1'
+      ..proxyBase = 'https://jarvis-proxy.local/v1'
+      ..model = 'deepseek-flash'
+      ..proxy = (path, body) async {
+        proxyCalls++;
+        // Deliberately try to slip in a dangerous destroy_structure command — must be blocked!
+        return {
+          'choices': [
+            {
+              'message': {
+                'content': '[{"cmd":"destroy_structure","entityId":"${anchor.id}"},{"cmd":"arrange_formation","preset":"perimeter"}]',
+              },
+            },
+          ],
+        };
+      };
+
+    final director = RtsAiDirector()..attachGateway(() => gw);
+    expect(director.autoScheduleEnabled, isTrue);
+
+    // 1. Live error auto-repairs damaged unit AND executes safe allowlisted LLM command
+    final hpBefore = anchor.stats.hp;
+    await director.scheduleLiveEvent(
+      kind: BattleEventKind.error,
+      armyKey: army.key,
+      armyTitle: army.title,
+      api: api,
+      commandSnippet: 'flutter analyze failed',
+      isFailed: true,
+    );
+    expect(anchor.stats.hp, greaterThan(hpBefore));
+    expect(proxyCalls, 1);
+    expect(director.autoLocalHits, greaterThanOrEqualTo(1));
+    expect(director.autoLlmCalls, 1);
+    // destroy_structure was strictly blocked by allowlist!
+    expect(api.eventLog.any((e) => e.verb == 'destroy_structure'), isFalse);
+    expect(api.eventLog.any((e) => e.verb == 'arrange_formation'), isTrue);
+
+    // 2. Turn complete auto-sends idle harvester back to ore
+    await director.scheduleLiveEvent(
+      kind: BattleEventKind.turnComplete,
+      armyKey: army.key,
+      armyTitle: army.title,
+      api: api,
+    );
+    expect(world.entityById('inl:${army.key}:harv1')!.order, RtsOrderKind.harvest);
+
+    // 3. Respects toggle off
+    await director.setAutoScheduleEnabled(false);
+    final beforeCount = director.totalAutoActions;
+    await director.scheduleLiveEvent(
+      kind: BattleEventKind.promptAlert,
+      armyKey: army.key,
+      armyTitle: army.title,
+      api: api,
+    );
+    expect(director.totalAutoActions, beforeCount);
+
+    store.dispose();
   });
 }

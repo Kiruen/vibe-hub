@@ -213,12 +213,63 @@ class RtsBuilder {
     }
 
     // 2. Semantic handling for structured item kinds & file changes
+    if (lower.contains('flutter') || lower.contains('gradle') || lower.contains('dart ')) {
+      if (lower.contains('analyze')) {
+        return const _OpSemantics(
+          label: '雷达静态检查',
+          canonicalKey: 'cmd:static_analyze',
+          unitKind: RtsUnitKind.drone,
+          roleDesc: '全线代码规范与类型扫描',
+          preferResourceKind: RtsResourceKind.intelBeacon,
+        );
+      }
+      if (lower.contains('test')) {
+        return const _OpSemantics(
+          label: '实弹演习测试',
+          canonicalKey: 'cmd:run_tests',
+          unitKind: RtsUnitKind.artillery,
+          roleDesc: '自动化测试火力验收',
+          preferResourceKind: RtsResourceKind.oreIntermediate,
+        );
+      }
+    }
+    if (lower.contains('python') || lower.contains('pytest')) {
+      return const _OpSemantics(
+        label: '脚本演算兵团',
+        canonicalKey: 'cmd:python_exec',
+        unitKind: RtsUnitKind.artillery,
+        roleDesc: 'Python 自动化脚本执行',
+      );
+    }
+    if (lower.contains('curl ') || lower.contains('ssh ')) {
+      return _OpSemantics(
+        label: lower.contains('ssh ') ? '远端桥接突击' : '接口信标探测',
+        canonicalKey: lower.contains('ssh ') ? 'cmd:ssh_remote' : 'cmd:http_probe',
+        unitKind: lower.contains('ssh ') ? RtsUnitKind.chopper : RtsUnitKind.drone,
+        roleDesc: lower.contains('ssh ') ? '跨主机远端指令调度' : 'HTTP/API 连通性探测',
+        preferResourceKind: lower.contains('ssh ') ? null : RtsResourceKind.intelBeacon,
+      );
+    }
+    if (titleLower.contains('mcp_')) {
+      final shortMcp = BattlefieldArtifacts.shortLabel(
+        it.title!.replaceFirst('mcp_', ''),
+        12,
+      );
+      return _OpSemantics(
+        label: '外联:$shortMcp',
+        canonicalKey: 'cmd:mcp:${shortMcp.toLowerCase()}',
+        unitKind: RtsUnitKind.drone,
+        roleDesc: '外部 MCP 工具协同调度',
+        preferResourceKind: RtsResourceKind.intelBeacon,
+      );
+    }
     if (it.kind == 'reasoning') {
       return const _OpSemantics(
         label: '参谋部推演',
         canonicalKey: 'op:reasoning',
-        unitKind: RtsUnitKind.mcv,
-        roleDesc: '模型思考分析与方案推演',
+        unitKind: RtsUnitKind.drone,
+        roleDesc: '模型思考分析与情报推演',
+        preferResourceKind: RtsResourceKind.intelBeacon,
       );
     }
     if (it.kind == 'plan') {
@@ -274,24 +325,53 @@ class RtsBuilder {
       );
     }
 
-    if (opKind == TacticalOpKind.write || titleLower.contains('write_file')) {
+    if (opKind == TacticalOpKind.write ||
+        titleLower.contains('write_file') ||
+        titleLower.contains('edit_file')) {
       final m = RegExp(r'([A-Za-z0-9_.\-]+\.[A-Za-z0-9]+)').firstMatch(raw);
       final target = m != null ? BattlefieldArtifacts.shortLabel(m.group(1)!, 14) : '新文件';
       return _OpSemantics(
         label: '写:$target',
         canonicalKey: 'write:${target.toLowerCase()}',
         unitKind: RtsUnitKind.engineer,
-        roleDesc: '创建/写入文件目标',
+        roleDesc: '创建/修改文件目标',
+        preferResourceKind: RtsResourceKind.constructionSite,
+      );
+    }
+
+    // Guard against tool-output headers accidentally falling through as V3 artillery!
+    if (lower.startsWith('[earlier output') ||
+        lower.startsWith('earlier output') ||
+        lower.startsWith('showing lines') ||
+        lower.startsWith('showing ')) {
+      return const _OpSemantics(
+        label: '档案切片侦察',
+        canonicalKey: 'read:output_slice',
+        unitKind: RtsUnitKind.drone,
+        roleDesc: '读取/查看工具输出切片',
+        preferResourceKind: RtsResourceKind.intelBeacon,
+      );
+    }
+    if (lower.startsWith('changed file') ||
+        lower.startsWith('applied ') ||
+        lower.startsWith('made ') && lower.contains('replacement')) {
+      return const _OpSemantics(
+        label: '代码差异施工',
+        canonicalKey: 'edit:diff_summary',
+        unitKind: RtsUnitKind.engineer,
+        roleDesc: '代码文件变更与补丁应用',
         preferResourceKind: RtsResourceKind.constructionSite,
       );
     }
 
     if (opKind == TacticalOpKind.error || it.status == 'failed') {
-      return const _OpSemantics(
-        label: '异常战损排查',
-        canonicalKey: 'op:error_check',
+      final errSrc = strippedOrFallback(it, raw);
+      final shortErr = BattlefieldArtifacts.shortLabel(errSrc, 10);
+      return _OpSemantics(
+        label: shortErr.isNotEmpty ? '排障:$shortErr' : '异常排障单位',
+        canonicalKey: 'op:error_check:${shortErr.toLowerCase()}',
         unitKind: RtsUnitKind.samVehicle,
-        roleDesc: '异常拦截与故障告警',
+        roleDesc: '真实失败/异常触发的排障单位',
       );
     }
 
@@ -313,6 +393,22 @@ class RtsBuilder {
       unitKind: RtsUnitKind.artillery,
       roleDesc: '终端指令执行',
     );
+  }
+
+  static String strippedOrFallback(ChatItem it, String raw) {
+    final t = (it.title ?? '').trim();
+    if (t.isNotEmpty && t != 'command_execution' && t != 'dynamic_tool') {
+      return t;
+    }
+    final cleaned = raw
+        .replaceFirst(
+          RegExp(r'^(?:"?C:[^"]*pwsh\.exe"?|pwsh(?:\.exe)?|powershell(?:\.exe)?|cmd(?:\.exe)?)\s*(?:-[A-Za-z]+\s+)*', caseSensitive: false),
+          '',
+        )
+        .replaceAll(RegExp("^[\"'\\s]+|[\"'\\s]+\$"), '')
+        .trim();
+    if (cleaned.isNotEmpty) return cleaned;
+    return it.kind == 'error' ? '错误' : '异常';
   }
 
   static String _extractCleanCommand(ChatItem it) {
@@ -401,6 +497,7 @@ class RtsBuilder {
     var stepIdx = 1; // step 0 = HQ Construction Yard deployed!
     var liveRunningCount = 0;
     var failedOpCount = 0;
+    final failedCauses = <String>[];
     var totalAdd = 0;
     var totalDel = 0;
 
@@ -414,7 +511,25 @@ class RtsBuilder {
       final isRun = it.isRunning;
       final isFail = it.status == 'failed' || it.kind == 'error';
       if (isRun) liveRunningCount++;
-      if (isFail) failedOpCount++;
+      if (isFail) {
+        failedOpCount++;
+        final cmdRaw = _extractCleanCommand(it)
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        final errTitle = (it.title ?? it.kind).trim();
+        final isGenericErrTitle = errTitle.isEmpty ||
+            errTitle == 'command_execution' ||
+            errTitle == 'dynamic_tool' ||
+            errTitle == 'tool';
+        final cause = cmdRaw.isNotEmpty && (isGenericErrTitle || cmdRaw == errTitle)
+            ? (cmdRaw.length > 48 ? '${cmdRaw.substring(0, 48)}…' : cmdRaw)
+            : (cmdRaw.isNotEmpty
+                ? '$errTitle: ${cmdRaw.length > 48 ? '${cmdRaw.substring(0, 48)}…' : cmdRaw}'
+                : errTitle);
+        if (failedCauses.length < 12 && !failedCauses.contains(cause)) {
+          failedCauses.add(cause);
+        }
+      }
 
       // Deduplicate artifacts by normalized path (NEVER duplicate the same file!)
       String? primaryArtKey;
@@ -1042,6 +1157,9 @@ class RtsBuilder {
     if (hasCombatUnits || failedOpCount > 0) {
       hostileTargetId = 'tgt:firing-range';
       final tp = pickSpot(1320, 1620, 420, 740, 110);
+      final causeSummary = failedCauses.isEmpty
+          ? '累计发生 $failedOpCount 次失败/异常。'
+          : '触发因果依据（共 $failedOpCount 次真实失败/异常，列出前 ${failedCauses.length} 条）：\n${[for (var idx = 0; idx < failedCauses.length; idx++) '${idx + 1}. ${failedCauses[idx]}'].join('\n')}';
       resources.add(RtsEntity(
         id: hostileTargetId,
         canonicalKey: 'tgt:firing-range',
@@ -1049,9 +1167,11 @@ class RtsBuilder {
         faction: RtsFaction.objective,
         resourceKind: RtsResourceKind.hostileTarget,
         label: failedOpCount > 0 ? '异常告警堡垒 ($failedOpCount)' : '实弹演习靶堡',
-        subtitle: failedOpCount > 0 ? '待排除构建/命令异常' : '测试与构建验证目标',
+        subtitle: failedOpCount > 0
+            ? '由 $failedOpCount 次真实失败触发${failedCauses.isNotEmpty ? ' · ${BattlefieldArtifacts.shortLabel(failedCauses.first, 22)}' : ''}'
+            : '测试与构建验证目标',
         detail: failedOpCount > 0
-            ? '累计发生 $failedOpCount 次失败/异常，按异常次数强化堡垒护盾并伴随护卫编队，主力炮火与防空单位正在锁定压制。'
+            ? '$causeSummary\n\n按真实失败次数强化堡垒护盾并伴随护卫编队，主力炮火与防空单位正在锁定压制。'
             : '前线靶场掩体，用于承载测试、打包与验收命令的火力验证（不会攻击己方代码文件）。',
         x: tp.dx,
         y: tp.dy,
@@ -1107,6 +1227,9 @@ class RtsBuilder {
         ];
         for (var k = 0; k < escorts.length; k++) {
           final eSpec = escorts[k];
+          final specificCause = failedCauses.isNotEmpty
+              ? failedCauses[k % failedCauses.length]
+              : '未记录具体错误明细（累计失败 $failedOpCount 次）';
           final ang = -math.pi * 0.65 + k * 1.15;
           final ex = (tp.dx + math.cos(ang) * 76.0).clamp(660.0, 1710.0);
           final ey = (tp.dy + math.sin(ang) * 62.0).clamp(150.0, 1060.0);
@@ -1117,8 +1240,8 @@ class RtsBuilder {
             faction: RtsFaction.enemy,
             unitKind: eSpec.kind,
             label: eSpec.label,
-            subtitle: '异常伴随护卫 · 交战中',
-            detail: '因当前对话累计出现 $failedOpCount 次失败/异常而部署的红方护卫单位，会在战区内主动迎击我方单位。',
+            subtitle: '因果：${BattlefieldArtifacts.shortLabel(specificCause, 24)}',
+            detail: '【敌方异常威胁 · 生成依据】\n因本对话发生真实失败/异常（累计 $failedOpCount 次）而生成，用于可视化待解决的错误阻力：\n• $specificCause\n\n完整失败清单：\n${failedCauses.map((c) => '• $c').join('\n')}',
             x: ex,
             y: ey,
             heading: math.atan2(560 - ey, 720 - ex),
@@ -1173,9 +1296,10 @@ class RtsBuilder {
       // - Harvesters -> Ore/Gem Mines (gathering, NOT shooting!)
       String? targetId;
       final kind = op.sem.unitKind;
+      final isReasoningOp = op.sem.canonicalKey == 'op:reasoning';
       final isEditOp = op.sem.preferResourceKind == RtsResourceKind.constructionSite ||
           kind == RtsUnitKind.engineer;
-      final isReconOp = kind == RtsUnitKind.drone;
+      final isReconOp = isReasoningOp || kind == RtsUnitKind.drone;
       final isHarvestOp = kind == RtsUnitKind.harvester;
 
       if (isEditOp) {
@@ -1227,11 +1351,14 @@ class RtsBuilder {
         RtsUnitKind.drone => RtsOrderKind.recon,
         RtsUnitKind.chopper => RtsOrderKind.patrol,
         RtsUnitKind.infantry => RtsOrderKind.guard,
-        _ => isEditOp
-            ? RtsOrderKind.repair
-            : (targetEnt?.resourceKind == RtsResourceKind.hostileTarget
-                ? RtsOrderKind.attack
-                : RtsOrderKind.guard),
+        RtsUnitKind.mcv => RtsOrderKind.guard,
+        _ => isReasoningOp
+            ? RtsOrderKind.recon
+            : (isEditOp
+                ? RtsOrderKind.repair
+                : (targetEnt?.resourceKind == RtsResourceKind.hostileTarget
+                    ? RtsOrderKind.attack
+                    : RtsOrderKind.guard)),
       };
 
       final baseHp = switch (op.sem.unitKind) {
@@ -1296,7 +1423,7 @@ class RtsBuilder {
           unitKind: op.sem.unitKind,
           label: displayLabel,
           subtitle: '${op.sem.roleDesc}$squadTag${op.anyRunning ? ' · 执行中' : ' · 已驻防'}',
-          detail: '最新指令：${op.rawCommand}\n累计执行：${op.count} 次（已展开 $expandCount 个实装单位${overflowCount > 0 ? '，领队折叠 +$overflowCount 次' : ''}）${op.failCount > 0 ? '（失败 ${op.failCount} 次）' : ''}\n${op.detail.length > 180 ? op.detail.substring(0, 180) : op.detail}',
+          detail: '最新指令：${op.rawCommand}\n累计执行：${op.count} 次（已展开 $expandCount 个实装单位${overflowCount > 0 ? '，领队折叠 +$overflowCount 次' : ''}）${op.failCount > 0 ? '（失败 ${op.failCount} 次）' : ''}\n${op.detail.length > 180 ? '${op.detail.substring(0, 180)}…' : op.detail}',
           x: pos.dx,
           y: pos.dy,
           heading: aim,
@@ -1324,7 +1451,12 @@ class RtsBuilder {
             hp: hp,
             maxHp: maxHp,
             armor: 14 + rank * 8,
-            attack: op.sem.unitKind == RtsUnitKind.harvester ? 0 : 28 + rank * 14,
+            attack: (op.sem.unitKind == RtsUnitKind.harvester ||
+                    op.sem.unitKind == RtsUnitKind.engineer ||
+                    op.sem.unitKind == RtsUnitKind.mcv ||
+                    isReasoningOp)
+                ? 0
+                : 28 + rank * 14,
             range: op.sem.unitKind == RtsUnitKind.artillery ? 280 : (op.sem.unitKind.isAir ? 165 : 145),
             speed: op.sem.unitKind.isAir ? 112 : 64,
             ammo: 40 + op.count * 4,
@@ -1395,7 +1527,7 @@ class RtsBuilder {
         sum.finalCount * 350 +
         totalAdd * 4;
 
-    return RtsWorld(
+    final world = RtsWorld(
       isSkirmish: true,
       title: army.title,
       bounds: bounds,
@@ -1423,6 +1555,8 @@ class RtsBuilder {
       activeRunningCount: liveRunningCount,
       failedCount: failedOpCount,
     );
+    world.phaseByArmyKey[army.key] = inferConversationPhase(army, snapshot);
+    return world;
   }
 
   /// Build the **Global Unified Red Alert Theater** where EVERY project is a
@@ -1668,6 +1802,8 @@ class RtsBuilder {
   static RtsWorld buildUnifiedWorld(
     BattleWorldSnapshot snapshot, {
     Map<String, ThreadSnapshotData>? loadedSnapshots,
+    String? focusedArmyKey,
+    Set<String>? expandedArmyKeys,
   }) {
     final rng = _RtsRng(snapshot.terrainSignature ^ 0x9e3779b9);
     final buildings = <RtsEntity>[];
@@ -2277,23 +2413,305 @@ class RtsBuilder {
       failedCount: failedCount,
     );
 
-    // Pre-deploy any already-cached conversation snapshots inline (compact for speed)!
-    if (loadedSnapshots != null) {
-      for (final army in snapshot.armies) {
-        final snap = loadedSnapshots[army.key];
-        if (snap != null && snap.items.isNotEmpty) {
-          deployConversationOps(
-            world,
-            army,
-            snap,
-            compactHistorical: true,
-            updateFocus: false,
-          );
+    if (expandedArmyKeys != null && expandedArmyKeys.isNotEmpty) {
+      world.expandedArmyKeys.addAll(expandedArmyKeys);
+    }
+    if (focusedArmyKey != null && focusedArmyKey.isNotEmpty) {
+      world.expandedArmyKeys.add(focusedArmyKey);
+    }
+
+    // Populate phase info for every conversation & auto-select best default focusArmy
+    // so Replay timeline works right out of the box even from Lobby.
+    BattleArmy? defaultFocus;
+    int defaultScore = -1;
+    for (final army in snapshot.armies) {
+      final snap = loadedSnapshots?[army.key];
+      world.phaseByArmyKey[army.key] = inferConversationPhase(army, snap);
+      if (snap != null && snap.items.isNotEmpty) {
+        final isFull = army.key == focusedArmyKey ||
+            world.expandedArmyKeys.contains(army.key);
+        deployConversationOps(
+          world,
+          army,
+          snap,
+          compactHistorical: !isFull,
+          updateFocus: army.key == focusedArmyKey,
+        );
+        final score = (army.isFighting ? 10000 : 0) +
+            (army.hasPendingPrompt ? 5000 : 0) +
+            (snap.items.length.clamp(0, 500));
+        if (score > defaultScore) {
+          defaultScore = score;
+          defaultFocus = army;
         }
+      }
+    }
+    if (defaultFocus != null && world.focusArmy == null) {
+      final snap = loadedSnapshots?[defaultFocus.key];
+      if (snap != null && snap.items.isNotEmpty) {
+        final sk = buildSkirmish(army: defaultFocus, snapshot: snap);
+        final prefix = 'inl:${defaultFocus.key}:';
+        world.focusArmy = defaultFocus;
+        world.arenaSnapshot = sk.arenaSnapshot;
+        world.replayTimeline = [
+          for (final ev in sk.replayTimeline)
+            RtsReplayEvent(
+              step: ev.step,
+              entityId: world.entityById('$prefix${ev.entityId}') != null
+                  ? '$prefix${ev.entityId}'
+                  : ev.entityId,
+              label: ev.label,
+              kindLabel: ev.kindLabel,
+              accent: ev.accent,
+              isBuild: ev.isBuild,
+              failed: ev.failed,
+            ),
+        ];
       }
     }
 
     return world;
+  }
+
+  /// Infers a conversation's real task stage, completion progress, and latest
+  /// concrete operations from live snapshot items.
+  static RtsConversationPhaseInfo inferConversationPhase(
+    BattleArmy army,
+    ThreadSnapshotData? snapshot,
+  ) {
+    final items = snapshot?.items ?? const <ChatItem>[];
+    final relevant = items
+        .where((it) =>
+            it.kind == 'tool' ||
+            it.kind == 'reasoning' ||
+            it.kind == 'plan' ||
+            it.kind == 'subagent' ||
+            it.kind == 'error' ||
+            it.changes.isNotEmpty)
+        .toList();
+
+    var completedSteps = 0;
+    var failedSteps = 0;
+    var turnCount = army.cachedTurns;
+    for (final it in items) {
+      if (it.kind == 'user') turnCount = math.max(turnCount, 1);
+    }
+    for (final it in relevant) {
+      if (it.status == 'failed' || it.status == 'error' || it.kind == 'error') {
+        failedSteps++;
+      } else if (it.status != 'inProgress' && it.status != 'running') {
+        completedSteps++;
+      }
+    }
+
+    String describeItem(ChatItem it) {
+      final raw = _extractCleanCommand(it);
+      final opKind = BattlefieldArtifacts.classifyItem(it);
+      final sem = _classifyOpSemantics(it, opKind);
+      final cleanRaw = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (cleanRaw.isNotEmpty &&
+          cleanRaw != sem.label &&
+          it.kind == 'tool' &&
+          cleanRaw.length <= 36) {
+        return '${sem.label} · $cleanRaw';
+      }
+      if (it.changes.isNotEmpty) {
+        final add = it.changes.fold<int>(0, (a, c) => a + c.additions);
+        final del = it.changes.fold<int>(0, (a, c) => a + c.deletions);
+        return '${sem.label} (+$add/-$del)';
+      }
+      return sem.label;
+    }
+
+    final recent = <String>[];
+    for (var i = relevant.length - 1; i >= 0 && recent.length < 3; i--) {
+      final desc = describeItem(relevant[i]);
+      if (recent.isEmpty || recent.last != desc) {
+        recent.add(desc);
+      }
+    }
+
+    RtsTaskPhase phase;
+    if (army.hasPendingPrompt) {
+      phase = RtsTaskPhase.waiting;
+    } else if (!army.isFighting &&
+        relevant.every((it) => it.status != 'inProgress' && it.status != 'running')) {
+      final lastFailed = relevant.isNotEmpty &&
+          (relevant.last.status == 'failed' ||
+              relevant.last.status == 'error' ||
+              relevant.last.kind == 'error');
+      phase = (failedSteps > 0 && lastFailed)
+          ? RtsTaskPhase.debugging
+          : RtsTaskPhase.completed;
+    } else if (relevant.isEmpty) {
+      phase = army.isFighting ? RtsTaskPhase.planning : RtsTaskPhase.completed;
+    } else {
+      final latest = relevant.last;
+      final cmd = _extractCleanCommand(latest).toLowerCase();
+      final title = (latest.title ?? '').toLowerCase();
+      if (latest.status == 'failed' ||
+          latest.status == 'error' ||
+          latest.kind == 'error') {
+        phase = RtsTaskPhase.debugging;
+      } else if (cmd.contains('git push') ||
+          cmd.contains('adb install') ||
+          cmd.contains('am start') ||
+          cmd.contains('monkey')) {
+        phase = RtsTaskPhase.shipping;
+      } else if (cmd.contains('build_apk') ||
+          cmd.contains('assemblerelease') ||
+          cmd.contains('flutter build') ||
+          cmd.contains('gradle')) {
+        phase = RtsTaskPhase.building;
+      } else if (cmd.contains('flutter test') ||
+          cmd.contains('pytest') ||
+          cmd.contains('npm test') ||
+          cmd.contains('flutter analyze')) {
+        phase = RtsTaskPhase.testing;
+      } else if (latest.changes.isNotEmpty ||
+          title.contains('edit_file') ||
+          title.contains('write_file')) {
+        phase = RtsTaskPhase.editing;
+      } else if (latest.kind == 'plan') {
+        phase = RtsTaskPhase.planning;
+      } else if (latest.kind == 'reasoning' ||
+          title.contains('read_file') ||
+          cmd.contains('git status') ||
+          cmd.contains('git diff') ||
+          cmd.contains('select-string') ||
+          cmd.contains('grep')) {
+        phase = RtsTaskPhase.recon;
+      } else {
+        phase = RtsTaskPhase.editing;
+      }
+    }
+
+    final total = relevant.length;
+    final progress = total == 0
+        ? (army.isFighting ? 0.15 : 1.0)
+        : (phase == RtsTaskPhase.completed
+            ? 1.0
+            : (completedSteps / math.max(1, total)).clamp(0.08, 0.98));
+
+    final currentAction = recent.isNotEmpty
+        ? recent.first
+        : (army.isFighting ? '正在推进当前回合…' : '已驻防待命');
+
+    return RtsConversationPhaseInfo(
+      armyKey: army.key,
+      armyTitle: army.title,
+      phase: phase,
+      progress: progress,
+      currentAction: currentAction,
+      recentActions: recent,
+      completedSteps: completedSteps,
+      totalSteps: total,
+      turnCount: turnCount,
+      updatedAtMs: army.updatedAtMs,
+    );
+  }
+
+  /// Copies live combat & placement state from [prev] into a freshly rebuilt
+  /// [next] world so `CodexClient.notifyListeners()` rebuilds NEVER reset
+  /// damaged HP, shields, `deployProgress`, kills/rank, poses, or API entities!
+  static void preserveLiveState(RtsWorld prev, RtsWorld next) {
+    final prevById = <String, RtsEntity>{};
+    for (final e in prev.allEntities) {
+      prevById[e.id] = e;
+    }
+
+    void copyEntityState(RtsEntity oldE, RtsEntity newE) {
+      final deltaMaxHp = newE.stats.maxHp - oldE.stats.maxHp;
+      if (deltaMaxHp > 0 && oldE.stats.hp > 0) {
+        newE.stats.hp = (oldE.stats.hp + deltaMaxHp).clamp(1.0, newE.stats.maxHp);
+      } else {
+        newE.stats.hp = oldE.stats.hp.clamp(0.0, newE.stats.maxHp);
+      }
+      newE.stats.shield = oldE.stats.shield.clamp(0.0, newE.stats.maxShield);
+      newE.lastHitTime = oldE.lastHitTime;
+      newE.deployProgress = math.max(oldE.deployProgress, newE.deployProgress);
+      newE.deathTimer = oldE.deathTimer;
+      newE.isRetreating = oldE.isRetreating;
+      newE.retreatElapsed = oldE.retreatElapsed;
+      newE.ageSeconds = oldE.ageSeconds;
+      if (oldE.stats.xp > newE.stats.xp) newE.stats.xp = oldE.stats.xp;
+      if (oldE.stats.rank > newE.stats.rank) newE.stats.rank = oldE.stats.rank;
+      if (oldE.stats.kills > newE.stats.kills) newE.stats.kills = oldE.stats.kills;
+      if (oldE.hasSavedPose ||
+          oldE.isPlayerOrdered ||
+          oldE.isRetreating ||
+          oldE.order == RtsOrderKind.move ||
+          oldE.id.startsWith('inl:') ||
+          oldE.id.startsWith('gfile:')) {
+        if (next.bounds.contains(Offset(oldE.x, oldE.y))) {
+          newE.x = oldE.x;
+          newE.y = oldE.y;
+        }
+        newE.vx = oldE.vx;
+        newE.vy = oldE.vy;
+        newE.heading = oldE.heading;
+        newE.turretAngle = oldE.turretAngle;
+        newE.goalX = oldE.goalX;
+        newE.goalY = oldE.goalY;
+        newE.patrolCenterX = oldE.patrolCenterX;
+        newE.patrolCenterY = oldE.patrolCenterY;
+        newE.isPlayerOrdered = oldE.isPlayerOrdered;
+        newE.hasSavedPose = oldE.hasSavedPose;
+        if (oldE.isPlayerOrdered || oldE.order == RtsOrderKind.move) {
+          newE.order = oldE.order;
+          newE.targetEntityId = oldE.targetEntityId;
+        }
+      }
+      // Keep live combat target if the old target still exists in next
+      if (oldE.isEnemy && oldE.targetEntityId != null) {
+        newE.targetEntityId = oldE.targetEntityId;
+      }
+    }
+
+    for (final e in next.allEntities) {
+      final oldE = prevById[e.id];
+      if (oldE != null) {
+        copyEntityState(oldE, e);
+      }
+    }
+
+    // Preserve dynamic API-spawned structures/units/resources, live enemy raiders,
+    // and any inline local-combat entities that weren't regenerated in `next`
+    // (so a transient rebuild never makes a watched battle vanish!).
+    for (final oldE in prev.allEntities) {
+      if (next.entityById(oldE.id) != null) continue;
+      if (oldE.id.startsWith('bld:api:') ||
+          oldE.id.startsWith('unit:api:') ||
+          oldE.id.startsWith('res:api:') ||
+          oldE.id.startsWith('enemy:') ||
+          oldE.id.startsWith('inl:') ||
+          oldE.id.startsWith('gfile:')) {
+        if (oldE.isDying) continue;
+        next.addEntity(oldE, rebuild: false);
+        if (oldE.isBuilding && !oldE.isEnemy) {
+          final pd = oldE.stats.powerDelta;
+          if (pd > 0) {
+            next.powerProduced += pd;
+          } else if (pd < 0) {
+            next.powerUsed -= pd;
+          }
+        }
+      }
+    }
+
+    next.expandedArmyKeys.addAll(prev.expandedArmyKeys);
+    if (prev.focusArmy != null) {
+      next.focusArmy = prev.focusArmy;
+      if (next.replayTimeline.isEmpty && prev.replayTimeline.isNotEmpty) {
+        next.replayTimeline = prev.replayTimeline;
+      }
+      next.arenaSnapshot ??= prev.arenaSnapshot;
+    }
+    for (final entry in prev.phaseByArmyKey.entries) {
+      next.phaseByArmyKey.putIfAbsent(entry.key, () => entry.value);
+    }
+    next.credits = math.max(next.credits, prev.credits);
+    next.rebuildSpatial();
   }
 
   /// Extracts a stable global canonical key for a shared file/artifact node so
@@ -2348,11 +2766,26 @@ class RtsBuilder {
     bool updateFocus = true,
   }) {
     final prefix = 'inl:${army.key}:';
-    // Remove previous inline deployment for this exact conversation (strict 1:1, batched!)
-    final staleIds = world.allEntities
-        .where((e) => e.id.startsWith(prefix))
-        .map((e) => e.id)
-        .toList();
+    // Once a conversation is expanded at full scale (or currently focused),
+    // never shrink it back to compact mode on background refreshes!
+    final effectiveCompact = compactHistorical &&
+        !updateFocus &&
+        !world.expandedArmyKeys.contains(army.key) &&
+        world.focusArmy?.key != army.key;
+    if (!effectiveCompact) {
+      world.expandedArmyKeys.add(army.key);
+    }
+
+    // Snapshot prior live state (HP, shield, lastHitTime, deployProgress, XP, pose)
+    // BEFORE replacing inline deployment so re-hydration NEVER heals or teleports units!
+    final prevInline = <String, RtsEntity>{};
+    final staleIds = <String>[];
+    for (final e in world.allEntities) {
+      if (e.id.startsWith(prefix)) {
+        prevInline[e.id] = e;
+        staleIds.add(e.id);
+      }
+    }
     for (final id in staleIds) {
       world.removeEntity(id, rebuild: false);
     }
@@ -2371,9 +2804,9 @@ class RtsBuilder {
     final baseX = selfUnit?.x ?? (hq != null ? hq.x + 280.0 : world.bounds.center.dx);
     final baseY = selfUnit?.y ?? (hq != null ? hq.y - 120.0 : world.bounds.center.dy);
     final spreadAngle = ((army.seed % 360) * math.pi) / 180.0;
-    final anchorX = baseX + math.cos(spreadAngle) * (compactHistorical ? 12.0 : 20.0);
-    final anchorY = baseY + math.sin(spreadAngle) * (compactHistorical ? 10.0 : 16.0);
-    final localScale = compactHistorical ? 0.36 : 0.58;
+    final anchorX = baseX + math.cos(spreadAngle) * (effectiveCompact ? 12.0 : 20.0);
+    final anchorY = baseY + math.sin(spreadAngle) * (effectiveCompact ? 10.0 : 16.0);
+    final localScale = effectiveCompact ? 0.36 : 0.58;
 
     // Center skirmish around its own tactical midpoint so deployed squads stay
     // neatly inside each conversation's dedicated cell without spilling onto neighbors.
@@ -2382,7 +2815,7 @@ class RtsBuilder {
 
     // Keep background/historical expansions snappy while giving focused squads
     // a lively, unstacked platoon feel right inside the unified mega-map!
-    final resPool = compactHistorical && skirmish.resources.length > 6
+    final resPool = effectiveCompact && skirmish.resources.length > 6
         ? (List<RtsEntity>.of(skirmish.resources)
           ..sort((a, b) {
             final sa = (a.isFailed ? 100 : 0) + (a.isFinal ? 60 : 0) + (a.isLiveActive ? 40 : 0) + a.stackCount * 5;
@@ -2392,7 +2825,7 @@ class RtsBuilder {
             .take(6)
             .toList()
         : skirmish.resources;
-    final maxUnits = compactHistorical ? 12 : 36;
+    final maxUnits = effectiveCompact ? 12 : 36;
     final unitPool = skirmish.units.length > maxUnits
         ? (List<RtsEntity>.of(skirmish.units)
           ..sort((a, b) {
@@ -2415,7 +2848,6 @@ class RtsBuilder {
         final existing = world.entityById(globalKey);
         if (existing != null) {
           resolvedResId[r.id] = existing.id;
-          sharedMerged++;
           final alreadyMentioned = existing.detail.contains(army.key);
           final nextCount = alreadyMentioned ? existing.stackCount : existing.stackCount + 1;
           final nextActive = existing.isLiveActive || r.isLiveActive;
@@ -2423,6 +2855,24 @@ class RtsBuilder {
           final mergedDetail = alreadyMentioned
               ? existing.detail
               : '${existing.detail}\n• ${army.title} (${army.key})';
+          final nextMaxHp = math.max(existing.stats.maxHp, r.stats.maxHp);
+          final hpGrow = math.max(0.0, nextMaxHp - existing.stats.maxHp);
+          final preservedHp = existing.stats.hp > 0
+              ? (existing.stats.hp + (alreadyMentioned ? 0.0 : hpGrow)).clamp(1.0, nextMaxHp)
+              : existing.stats.hp;
+          final nextCargo = alreadyMentioned
+              ? existing.stats.cargo
+              : existing.stats.cargo + r.stats.cargo;
+          final nextMaxCargo = alreadyMentioned
+              ? existing.stats.maxCargo
+              : existing.stats.maxCargo + r.stats.maxCargo;
+          final nextAdd = alreadyMentioned
+              ? existing.stats.additions
+              : existing.stats.additions + r.stats.additions;
+          final nextDel = alreadyMentioned
+              ? existing.stats.deletions
+              : existing.stats.deletions + r.stats.deletions;
+          if (!alreadyMentioned) sharedMerged++;
           world.addEntity(
             RtsEntity(
               id: existing.id,
@@ -2444,13 +2894,15 @@ class RtsBuilder {
                   ? const Color(0xFFF59E0B)
                   : (r.isFinal ? const Color(0xFF34D399) : existing.teamColor),
               stats: RtsStats(
-                hp: math.max(existing.stats.hp, r.stats.hp),
-                maxHp: math.max(existing.stats.maxHp, r.stats.maxHp),
+                hp: preservedHp,
+                maxHp: nextMaxHp,
                 armor: existing.stats.armor,
-                cargo: existing.stats.cargo + r.stats.cargo,
-                maxCargo: existing.stats.maxCargo + r.stats.maxCargo,
-                additions: existing.stats.additions + r.stats.additions,
-                deletions: existing.stats.deletions + r.stats.deletions,
+                shield: existing.stats.shield,
+                maxShield: math.max(existing.stats.maxShield, r.stats.maxShield),
+                cargo: nextCargo,
+                maxCargo: nextMaxCargo,
+                additions: nextAdd,
+                deletions: nextDel,
                 rank: (nextCount - 1).clamp(0, 3),
               ),
               isLiveActive: nextActive,
@@ -2463,7 +2915,7 @@ class RtsBuilder {
               labelPriority: contested ? 99 : 92,
               armyRef: existing.armyRef ?? army,
               seed: existing.seed,
-            ),
+            )..lastHitTime = existing.lastHitTime,
             rebuild: false,
           );
           continue;
@@ -2495,7 +2947,7 @@ class RtsBuilder {
             isFinal: r.isFinal,
             stackCount: 1,
             spawnOrder: r.spawnOrder,
-            showLabel: !compactHistorical || r.isFinal || r.isFailed,
+            showLabel: !effectiveCompact || r.isFinal || r.isFailed,
             labelPriority: 90,
             armyRef: army,
             seed: r.seed,
@@ -2510,35 +2962,46 @@ class RtsBuilder {
       final ny = (anchorY + (r.y - srcOriginY) * localScale)
           .clamp(world.bounds.top + 48, world.bounds.bottom - 48);
       final localId = '$prefix${r.id}';
-      resolvedResId[r.id] = localId;
-      world.addEntity(
-        RtsEntity(
-          id: localId,
-          canonicalKey: localId,
-          category: r.category,
-          faction: r.faction,
-          resourceKind: r.resourceKind,
-          label: r.label,
-          subtitle: '${army.title} · ${r.subtitle}',
-          detail: r.detail,
-          x: nx,
-          y: ny,
-          radius: compactHistorical ? r.radius * 0.88 : r.radius,
-          teamColor: r.teamColor,
-          stats: r.stats,
-          isLiveActive: r.isLiveActive,
-          isCompleted: r.isCompleted,
-          isFailed: r.isFailed,
-          isFinal: r.isFinal,
-          stackCount: r.stackCount,
-          spawnOrder: r.spawnOrder,
-          showLabel: !compactHistorical && r.showLabel,
-          labelPriority: compactHistorical ? 60 : r.labelPriority,
-          armyRef: army,
-          seed: r.seed,
-        ),
-        rebuild: false,
+          resolvedResId[r.id] = localId;
+      final prevR = prevInline[localId];
+      final resEnt = RtsEntity(
+        id: localId,
+        canonicalKey: localId,
+        category: r.category,
+        faction: r.faction,
+        resourceKind: r.resourceKind,
+        label: r.label,
+        subtitle: '${army.title} · ${r.subtitle}',
+        detail: r.detail,
+        x: nx,
+        y: ny,
+        radius: effectiveCompact ? r.radius * 0.88 : r.radius,
+        teamColor: r.teamColor,
+        stats: r.stats,
+        isLiveActive: r.isLiveActive,
+        isCompleted: r.isCompleted,
+        isFailed: r.isFailed,
+        isFinal: r.isFinal,
+        stackCount: r.stackCount,
+        spawnOrder: r.spawnOrder,
+        showLabel: !effectiveCompact && r.showLabel,
+        labelPriority: effectiveCompact ? 60 : r.labelPriority,
+        armyRef: army,
+        seed: r.seed,
       );
+      if (prevR != null) {
+        final grow = math.max(0.0, resEnt.stats.maxHp - prevR.stats.maxHp);
+        resEnt.stats.hp = prevR.stats.hp > 0
+            ? (prevR.stats.hp + grow).clamp(1.0, resEnt.stats.maxHp)
+            : 0;
+        resEnt.stats.shield = prevR.stats.shield.clamp(0.0, resEnt.stats.maxShield);
+        resEnt.lastHitTime = prevR.lastHitTime;
+        resEnt.deathTimer = prevR.deathTimer;
+        // Keep existing resource anchor so bunkers/files never teleport on refresh!
+        resEnt.x = prevR.x;
+        resEnt.y = prevR.y;
+      }
+      world.addEntity(resEnt, rebuild: false);
     }
 
     for (final u in unitPool) {
@@ -2549,45 +3012,90 @@ class RtsBuilder {
       final mappedTarget = u.targetEntityId != null
           ? (resolvedResId[u.targetEntityId!] ?? '$prefix${u.targetEntityId}')
           : null;
-      world.addEntity(
-        RtsEntity(
-          id: '$prefix${u.id}',
-          canonicalKey: '$prefix${u.canonicalKey}',
-          category: u.category,
-          faction: u.faction,
-          unitKind: u.unitKind,
-          label: u.label,
-          subtitle: '${army.title} · ${u.subtitle}',
-          detail: u.detail,
-          x: nx,
-          y: ny,
-          radius: compactHistorical ? u.radius * 0.88 : u.radius,
-          teamColor: u.teamColor,
-          stats: u.stats,
-          heading: u.heading,
-          turretAngle: u.turretAngle,
-          order: u.order,
-          defaultOrder: u.defaultOrder,
-          homeEntityId: u.isEnemy ? null : (hq?.id ?? selfUnit?.id),
-          targetEntityId: mappedTarget,
-          patrolCenterX: nx,
-          patrolCenterY: ny,
-          patrolRadius: compactHistorical ? 18 : 34,
-          isLiveActive: u.isLiveActive,
-          isCompleted: u.isCompleted,
-          isFailed: u.isFailed,
-          stackCount: u.stackCount,
-          spawnOrder: u.spawnOrder,
-          showLabel: !compactHistorical && u.showLabel,
-          labelPriority: compactHistorical ? 55 : u.labelPriority,
-          armyRef: army,
-          squadSize: u.squadSize,
-          deployProgress: compactHistorical ? 0.55 : (u.isEnemy ? u.deployProgress : 0.2),
-          seed: u.seed,
-        ),
-        rebuild: false,
+      final unitId = '$prefix${u.id}';
+      final prevU = prevInline[unitId];
+      final unitEnt = RtsEntity(
+        id: unitId,
+        canonicalKey: '$prefix${u.canonicalKey}',
+        category: u.category,
+        faction: u.faction,
+        unitKind: u.unitKind,
+        label: u.label,
+        subtitle: '${army.title} · ${u.subtitle}',
+        detail: u.detail,
+        x: nx,
+        y: ny,
+        radius: effectiveCompact ? u.radius * 0.88 : u.radius,
+        teamColor: u.teamColor,
+        stats: u.stats,
+        heading: u.heading,
+        turretAngle: u.turretAngle,
+        order: u.order,
+        defaultOrder: u.defaultOrder,
+        homeEntityId: u.isEnemy ? null : (hq?.id ?? selfUnit?.id),
+        targetEntityId: mappedTarget,
+        patrolCenterX: nx,
+        patrolCenterY: ny,
+        patrolRadius: effectiveCompact ? 18 : 34,
+        isLiveActive: u.isLiveActive,
+        isCompleted: u.isCompleted,
+        isFailed: u.isFailed,
+        stackCount: u.stackCount,
+        spawnOrder: u.spawnOrder,
+        showLabel: !effectiveCompact && u.showLabel,
+        labelPriority: effectiveCompact ? 55 : u.labelPriority,
+        armyRef: army,
+        squadSize: u.squadSize,
+        deployProgress: prevU != null
+            ? prevU.deployProgress
+            : (effectiveCompact ? 0.85 : (u.isEnemy ? u.deployProgress : 0.45)),
+        seed: u.seed,
       );
+      if (prevU != null) {
+        final grow = math.max(0.0, unitEnt.stats.maxHp - prevU.stats.maxHp);
+        unitEnt.stats.hp = prevU.stats.hp > 0
+            ? (prevU.stats.hp + grow).clamp(1.0, unitEnt.stats.maxHp)
+            : 0;
+        unitEnt.stats.shield = prevU.stats.shield.clamp(0.0, unitEnt.stats.maxShield);
+        unitEnt.lastHitTime = prevU.lastHitTime;
+        unitEnt.deathTimer = prevU.deathTimer;
+        if (prevU.stats.xp > unitEnt.stats.xp) unitEnt.stats.xp = prevU.stats.xp;
+        if (prevU.stats.rank > unitEnt.stats.rank) unitEnt.stats.rank = prevU.stats.rank;
+        if (prevU.stats.kills > unitEnt.stats.kills) unitEnt.stats.kills = prevU.stats.kills;
+        // Preserve existing live pose & momentum so moving/fighting units never teleport!
+        unitEnt.x = prevU.x;
+        unitEnt.y = prevU.y;
+        unitEnt.vx = prevU.vx;
+        unitEnt.vy = prevU.vy;
+        unitEnt.heading = prevU.heading;
+        unitEnt.turretAngle = prevU.turretAngle;
+        unitEnt.goalX = prevU.goalX;
+        unitEnt.goalY = prevU.goalY;
+        unitEnt.patrolCenterX = prevU.patrolCenterX;
+        unitEnt.patrolCenterY = prevU.patrolCenterY;
+        unitEnt.hasSavedPose = prevU.hasSavedPose;
+        unitEnt.isPlayerOrdered = prevU.isPlayerOrdered;
+        if (prevU.isPlayerOrdered || prevU.order == RtsOrderKind.move) {
+          unitEnt.order = prevU.order;
+          unitEnt.targetEntityId = prevU.targetEntityId;
+        }
+      }
+      world.addEntity(unitEnt, rebuild: false);
     }
+
+    // Keep surviving/retreating/dying inline units that already existed on screen
+    // instead of abruptly popping them out when a new priority sort runs!
+    for (final entry in prevInline.entries) {
+      final oldE = entry.value;
+      if (world.entityById(oldE.id) != null) continue;
+      if (oldE.isUnit &&
+          oldE.stats.hp > 0 &&
+          (oldE.isDying || oldE.isRetreating || oldE.isEnemy || oldE.isPlayerOrdered)) {
+        world.addEntity(oldE, rebuild: false);
+      }
+    }
+
+    world.phaseByArmyKey[army.key] = inferConversationPhase(army, snapshot);
 
     if (updateFocus) {
       world.replayTimeline = [
@@ -2605,7 +3113,7 @@ class RtsBuilder {
       world.arenaSnapshot = skirmish.arenaSnapshot;
       world.focusArmy = army;
       world.mergedOpCount = skirmish.mergedOpCount + sharedMerged;
-    } else {
+    } else if (sharedMerged > 0) {
       world.mergedOpCount += sharedMerged;
     }
     world.rebuildSpatial();

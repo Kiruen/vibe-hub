@@ -274,6 +274,14 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     _clientHandler = null;
   }
 
+  @visibleForTesting
+  void handleThreadEventForTest(
+    String hostId,
+    String threadId,
+    Map<String, dynamic> ev,
+  ) =>
+      _handleClientThreadEvent(hostId, threadId, ev);
+
   void _handleClientThreadEvent(
     String hostId,
     String threadId,
@@ -289,21 +297,43 @@ class RtsBlackboxRecorder extends ChangeNotifier {
     if (item is Map) {
       final itemKind = item['kind']?.toString() ?? 'item';
       final itemStatus = item['status']?.toString() ?? '';
-      final fullTitle = (item['title'] ?? item['command'] ?? item['name'] ?? '')
+      final rawTitle = (item['title'] ?? item['command'] ?? item['name'] ?? '')
           .toString()
           .replaceAll(RegExp(r'\s+'), ' ')
           .trim();
       final detailText = item['detail']?.toString().trim() ?? '';
-      summary = fullTitle.isEmpty
-          ? '$rawKind · $itemKind${itemStatus.isNotEmpty ? " ($itemStatus)" : ""}'
-          : '$rawKind · $itemKind · $fullTitle';
+      final firstDetailLine = detailText
+          .split(RegExp(r'\r?\n'))
+          .map((s) => s.trim())
+          .firstWhere((s) => s.isNotEmpty, orElse: () => '');
+      final cleanTitle = (rawTitle.isEmpty ||
+              rawTitle == 'command_execution' ||
+              rawTitle == 'dynamic_tool')
+          ? (firstDetailLine.isNotEmpty
+              ? _truncate(firstDetailLine.replaceFirst(RegExp(r'^\$\s*'), ''), 60)
+              : rawTitle)
+          : rawTitle;
+      final rawChanges = item['changes'];
+      var diffSummary = '';
+      if (rawChanges is List && rawChanges.isNotEmpty) {
+        var totalAdd = 0;
+        var totalDel = 0;
+        for (final c in rawChanges.whereType<Map>()) {
+          totalAdd += (c['additions'] as num?)?.toInt() ?? 0;
+          totalDel += (c['deletions'] as num?)?.toInt() ?? 0;
+        }
+        diffSummary = ' (+$totalAdd/-$totalDel, ${rawChanges.length}文件)';
+      }
+      summary = cleanTitle.isEmpty
+          ? '$rawKind · $itemKind${itemStatus.isNotEmpty ? " ($itemStatus)" : ""}$diffSummary'
+          : '$rawKind · $itemKind · $cleanTitle$diffSummary';
       ok = itemStatus != 'failed' && itemStatus != 'error';
       payload = {
         'itemKind': itemKind,
         if (itemStatus.isNotEmpty) 'status': itemStatus,
         if (detailText.isNotEmpty) 'detail': detailText,
-        if (item['changes'] is List && (item['changes'] as List).isNotEmpty)
-          'changes': (item['changes'] as List)
+        if (rawChanges is List && rawChanges.isNotEmpty)
+          'changes': rawChanges
               .whereType<Map>()
               .map((c) => {
                     'path': c['path']?.toString() ?? '',
@@ -452,7 +482,13 @@ class RtsBlackboxRecorder extends ChangeNotifier {
       } finally {
         if (identical(_flushInFlight, future)) _flushInFlight = null;
       }
-      if (!ok) break;
+      if (!ok) {
+        _flushTimer ??= Timer(const Duration(seconds: 5), () {
+          _flushTimer = null;
+          if (_dirty.isNotEmpty) unawaited(flushNow());
+        });
+        break;
+      }
     }
   }
 
