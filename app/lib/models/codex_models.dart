@@ -509,9 +509,17 @@ class ContextUsageData {
   final int percent;
   final int input;
   final int cachedInput;
+  final int cacheWrite;
   final int output;
   final int reasoning;
   final int sessionTotal;
+  final int sessionInput;
+  final int sessionCachedInput;
+  final int sessionCacheWrite;
+  final int sessionOutput;
+  final int sessionReasoning;
+  final int turnCount;
+  final String usageScope;
   final String source;
   final bool estimated;
 
@@ -521,14 +529,36 @@ class ContextUsageData {
     required this.percent,
     this.input = 0,
     this.cachedInput = 0,
+    this.cacheWrite = 0,
     this.output = 0,
     this.reasoning = 0,
     this.sessionTotal = 0,
+    this.sessionInput = 0,
+    this.sessionCachedInput = 0,
+    this.sessionCacheWrite = 0,
+    this.sessionOutput = 0,
+    this.sessionReasoning = 0,
+    this.turnCount = 0,
+    this.usageScope = '',
     this.source = '',
     this.estimated = false,
   });
 
   double get ratio => limit > 0 ? (used / limit).clamp(0.0, 1.0) : 0.0;
+
+  bool get isTurnScope =>
+      usageScope == 'turn' || (usageScope.isEmpty && source == 't3-native');
+
+  int get uncachedInput => input > cachedInput ? input - cachedInput : 0;
+
+  double? get cacheHitRate =>
+      input > 0 ? (cachedInput.clamp(0, input) * 100.0 / input) : null;
+
+  double? get sessionCacheHitRate => sessionInput > 0
+      ? (sessionCachedInput.clamp(0, sessionInput) * 100.0 / sessionInput)
+      : null;
+
+  bool get hasSessionBreakdown => sessionInput > 0 || sessionOutput > 0;
 
   static ContextUsageData? fromJson(dynamic raw) {
     if (raw is! Map) return null;
@@ -546,11 +576,160 @@ class ContextUsageData {
       percent: percent,
       input: toSafeInt(raw['input']),
       cachedInput: toSafeInt(raw['cachedInput']),
+      cacheWrite: toSafeInt(raw['cacheWrite']),
       output: toSafeInt(raw['output']),
       reasoning: toSafeInt(raw['reasoning']),
       sessionTotal: toSafeInt(raw['sessionTotal']),
+      sessionInput: toSafeInt(raw['sessionInput']),
+      sessionCachedInput: toSafeInt(raw['sessionCachedInput']),
+      sessionCacheWrite: toSafeInt(raw['sessionCacheWrite']),
+      sessionOutput: toSafeInt(raw['sessionOutput']),
+      sessionReasoning: toSafeInt(raw['sessionReasoning']),
+      turnCount: toSafeInt(raw['turnCount']),
+      usageScope: (raw['usageScope'] ?? '').toString(),
       source: (raw['source'] ?? '').toString(),
       estimated: raw['estimated'] == true,
+    );
+  }
+}
+
+class ScheduledTaskData {
+  final String id;
+  final String title;
+  final String prompt;
+  final bool enabled;
+  final String scope; // 'thread' | 'project'
+  final String threadId;
+  final String scheduleType; // 'interval' | 'fixed_time' | 'once' | 'webhook'
+  final int? everyMs;
+  final String? timeOfDay;
+  final List<int> weekdays;
+  final String? runAt;
+  final String threadMode;
+  final String sendMode;
+  final int? nextRunAt; // unix seconds
+  final int? lastRunAt; // unix seconds
+  final String lastRunStatus;
+  final String lastRunError;
+  final bool lastRunQueued;
+  final int runCount;
+
+  const ScheduledTaskData({
+    required this.id,
+    required this.title,
+    this.prompt = '',
+    this.enabled = true,
+    this.scope = 'project',
+    this.threadId = '',
+    this.scheduleType = '',
+    this.everyMs,
+    this.timeOfDay,
+    this.weekdays = const [],
+    this.runAt,
+    this.threadMode = '',
+    this.sendMode = '',
+    this.nextRunAt,
+    this.lastRunAt,
+    this.lastRunStatus = '',
+    this.lastRunError = '',
+    this.lastRunQueued = false,
+    this.runCount = 0,
+  });
+
+  bool get isThreadScoped => scope == 'thread';
+
+  bool get lastRunFailed =>
+      lastRunStatus.toLowerCase() == 'failed' ||
+      lastRunStatus.toLowerCase() == 'error' ||
+      lastRunError.isNotEmpty;
+
+  String get scheduleLabel {
+    switch (scheduleType) {
+      case 'interval':
+        final ms = everyMs ?? 0;
+        if (ms <= 0) return '周期巡检';
+        final sec = (ms / 1000).round();
+        if (sec >= 86400 && sec % 86400 == 0) return '每 ${sec ~/ 86400} 天';
+        if (sec >= 3600 && sec % 3600 == 0) return '每 ${sec ~/ 3600} 小时';
+        if (sec >= 60 && sec % 60 == 0) return '每 ${sec ~/ 60} 分钟';
+        return '每 ${sec}s';
+      case 'fixed_time':
+        final tod = (timeOfDay ?? '').trim();
+        if (weekdays.isEmpty || weekdays.length == 7) {
+          return tod.isEmpty ? '每日定时' : '每天 $tod';
+        }
+        const names = ['日', '一', '二', '三', '四', '五', '六'];
+        final dayStr = weekdays
+            .where((d) => d >= 0 && d <= 6)
+            .map((d) => names[d])
+            .join('/');
+        return tod.isEmpty ? '每周$dayStr' : '每周$dayStr $tod';
+      case 'once':
+        return '单次定时';
+      case 'webhook':
+        return 'Webhook 触发';
+      default:
+        return scheduleType.isEmpty ? '定时任务' : scheduleType;
+    }
+  }
+
+  String countdownLabel(DateTime now) {
+    if (!enabled) return '已暂停';
+    if (scheduleType == 'webhook') return '等待触发';
+    final next = nextRunAt;
+    if (next == null || next <= 0) return '待调度';
+    final diffSec = DateTime.fromMillisecondsSinceEpoch(next * 1000)
+        .difference(now)
+        .inSeconds;
+    if (diffSec <= 0) return '即将执行';
+    if (diffSec < 60) return '${diffSec}s 后';
+    if (diffSec < 3600) {
+      final m = diffSec ~/ 60;
+      final s = diffSec % 60;
+      return s > 0 ? '${m}m ${s}s 后' : '$m 分钟后';
+    }
+    if (diffSec < 86400) {
+      final h = diffSec ~/ 3600;
+      final m = (diffSec % 3600) ~/ 60;
+      return m > 0 ? '${h}h ${m}m 后' : '$h 小时后';
+    }
+    final d = diffSec ~/ 86400;
+    final h = (diffSec % 86400) ~/ 3600;
+    return h > 0 ? '${d}d ${h}h 后' : '$d 天后';
+  }
+
+  static ScheduledTaskData? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final id = (raw['id'] ?? '').toString().trim();
+    if (id.isEmpty) return null;
+    final sched = raw['schedule'] is Map
+        ? Map<String, dynamic>.from(raw['schedule'] as Map)
+        : const <String, dynamic>{};
+    int? safeInt(dynamic v) => (v is num && v.isFinite) ? v.toInt() : null;
+    final rawDays = sched['weekdays'];
+    final weekdays = rawDays is List
+        ? rawDays.whereType<num>().map((e) => e.toInt()).toList()
+        : const <int>[];
+    return ScheduledTaskData(
+      id: id,
+      title: (raw['title'] ?? '未命名定时任务').toString(),
+      prompt: (raw['prompt'] ?? '').toString(),
+      enabled: raw['enabled'] != false,
+      scope: (raw['scope'] ?? 'project').toString(),
+      threadId: (raw['threadId'] ?? '').toString(),
+      scheduleType: (raw['scheduleType'] ?? sched['type'] ?? '').toString(),
+      everyMs: safeInt(sched['everyMs']),
+      timeOfDay: sched['timeOfDay']?.toString(),
+      weekdays: weekdays,
+      runAt: sched['runAt']?.toString(),
+      threadMode: (raw['threadMode'] ?? '').toString(),
+      sendMode: (raw['sendMode'] ?? '').toString(),
+      nextRunAt: safeInt(raw['nextRunAt']),
+      lastRunAt: safeInt(raw['lastRunAt']),
+      lastRunStatus: (raw['lastRunStatus'] ?? '').toString(),
+      lastRunError: (raw['lastRunError'] ?? '').toString(),
+      lastRunQueued: raw['lastRunQueued'] == true,
+      runCount: safeInt(raw['runCount']) ?? 0,
     );
   }
 }
@@ -571,6 +750,7 @@ class ThreadSnapshotData {
   final BranchOrigin? forkedFrom;
   final List<ChatItem> items;
   final List<PromptRequest> prompts;
+  final List<ScheduledTaskData> scheduledTasks;
   final bool more;
   final int? before;
 
@@ -590,6 +770,7 @@ class ThreadSnapshotData {
     this.forkedFrom,
     required this.items,
     this.prompts = const [],
+    this.scheduledTasks = const [],
     required this.more,
     required this.before,
   });

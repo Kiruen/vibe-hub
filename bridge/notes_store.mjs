@@ -65,6 +65,7 @@ function normalizeRecord(raw) {
     attachmentCount: deletedAt !== null ? 0 : attachmentCount,
     sourceItemId: deletedAt !== null ? null : optStr(raw.sourceItemId, 256),
     sourceExcerpt: deletedAt !== null ? null : optStr(raw.sourceExcerpt, MAX_EXCERPT_LEN),
+    sourceContext: deletedAt !== null ? null : optStr(raw.sourceContext, 512),
     sourceOrdinal: deletedAt !== null ? null : optInt(raw.sourceOrdinal),
     sourceCreatedAt: deletedAt !== null ? null : optInt(raw.sourceCreatedAt),
     sourceRole: deletedAt !== null ? null : optStr(raw.sourceRole, 64),
@@ -84,6 +85,7 @@ function rowToRecord(row) {
     attachmentCount: row.attachment_count ?? 0,
     sourceItemId: row.source_item_id ?? null,
     sourceExcerpt: row.source_excerpt ?? null,
+    sourceContext: row.source_context ?? null,
     sourceOrdinal: row.source_ordinal ?? null,
     sourceCreatedAt: row.source_created_at ?? null,
     sourceRole: row.source_role ?? null,
@@ -130,6 +132,7 @@ export function createNotesStore(directory) {
         attachment_count INTEGER NOT NULL DEFAULT 0,
         source_item_id TEXT,
         source_excerpt TEXT,
+        source_context TEXT,
         source_ordinal INTEGER,
         source_created_at INTEGER,
         source_role TEXT,
@@ -148,6 +151,11 @@ export function createNotesStore(directory) {
         v TEXT NOT NULL
       );
     `);
+    try {
+      db.exec('ALTER TABLE notes ADD COLUMN source_context TEXT');
+    } catch {
+      // Column already exists on upgraded databases.
+    }
     return db;
   }
 
@@ -201,8 +209,8 @@ export function createNotesStore(directory) {
       INSERT INTO notes (
         kind, scope_key, id, text, created_at, updated_at, deleted_at,
         media_key, attachment_count, source_item_id, source_excerpt,
-        source_ordinal, source_created_at, source_role, rev
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        source_context, source_ordinal, source_created_at, source_role, rev
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(kind, scope_key, id) DO UPDATE SET
         text = excluded.text,
         created_at = excluded.created_at,
@@ -212,6 +220,7 @@ export function createNotesStore(directory) {
         attachment_count = excluded.attachment_count,
         source_item_id = excluded.source_item_id,
         source_excerpt = excluded.source_excerpt,
+        source_context = excluded.source_context,
         source_ordinal = excluded.source_ordinal,
         source_created_at = excluded.source_created_at,
         source_role = excluded.source_role,
@@ -238,7 +247,10 @@ export function createNotesStore(directory) {
           existing.updated_at === rec.updatedAt &&
           existing.text === rec.text &&
           existing.media_key === rec.mediaKey &&
-          existing.attachment_count === rec.attachmentCount
+          existing.attachment_count === rec.attachmentCount &&
+          (existing.source_item_id ?? null) === rec.sourceItemId &&
+          (existing.source_excerpt ?? null) === rec.sourceExcerpt &&
+          (existing.source_context ?? null) === rec.sourceContext
         ) {
           continue;
         }
@@ -261,6 +273,7 @@ export function createNotesStore(directory) {
           rec.attachmentCount,
           rec.sourceItemId,
           rec.sourceExcerpt,
+          rec.sourceContext,
           rec.sourceOrdinal,
           rec.sourceCreatedAt,
           rec.sourceRole,

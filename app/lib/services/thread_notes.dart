@@ -46,6 +46,7 @@ class ChatInlineAnnotation {
 
   String get id => note.id;
   String get excerpt => (note.sourceExcerpt ?? '').trim();
+  String get context => (note.sourceContext ?? '').trim();
   String get itemId => (note.sourceItemId ?? '').trim();
 }
 
@@ -169,6 +170,7 @@ class ThreadNote {
     this.attachmentCount = 0,
     this.sourceItemId,
     this.sourceExcerpt,
+    this.sourceContext,
     this.sourceOrdinal,
     this.sourceCreatedAt,
     this.sourceRole,
@@ -182,6 +184,7 @@ class ThreadNote {
   final int attachmentCount;
   final String? sourceItemId;
   final String? sourceExcerpt;
+  final String? sourceContext;
   final int? sourceOrdinal;
   final int? sourceCreatedAt;
   final String? sourceRole;
@@ -204,6 +207,9 @@ class ThreadNote {
         : null,
     sourceExcerpt: json['sourceExcerpt'] is String && (json['sourceExcerpt'] as String).isNotEmpty
         ? json['sourceExcerpt'] as String
+        : null,
+    sourceContext: json['sourceContext'] is String && (json['sourceContext'] as String).isNotEmpty
+        ? json['sourceContext'] as String
         : null,
     sourceOrdinal: json['sourceOrdinal'] is num && (json['sourceOrdinal'] as num).isFinite
         ? (json['sourceOrdinal'] as num).toInt()
@@ -228,6 +234,7 @@ class ThreadNote {
     if (attachmentCount > 0) 'attachmentCount': attachmentCount,
     if (sourceItemId != null) 'sourceItemId': sourceItemId,
     if (sourceExcerpt != null) 'sourceExcerpt': sourceExcerpt,
+    if (sourceContext != null) 'sourceContext': sourceContext,
     if (sourceOrdinal != null) 'sourceOrdinal': sourceOrdinal,
     if (sourceCreatedAt != null) 'sourceCreatedAt': sourceCreatedAt,
     if (sourceRole != null) 'sourceRole': sourceRole,
@@ -482,6 +489,7 @@ class ThreadNotesStore {
               attachmentCount: nextNote.attachmentCount,
               sourceItemId: nextNote.sourceItemId,
               sourceExcerpt: nextNote.sourceExcerpt,
+              sourceContext: nextNote.sourceContext ?? cur.sourceContext,
               sourceOrdinal: nextNote.sourceOrdinal,
               sourceCreatedAt: nextNote.sourceCreatedAt,
               sourceRole: nextNote.sourceRole,
@@ -687,6 +695,7 @@ class ThreadNotesStore {
     List<PendingAttachment> attachments = const [],
     String? sourceItemId,
     String? sourceExcerpt,
+    String? sourceContext,
     int? sourceOrdinal,
     int? sourceCreatedAt,
     String? sourceRole,
@@ -706,6 +715,9 @@ class ThreadNotesStore {
         sourceItemId: (sourceItemId?.isNotEmpty ?? false) ? sourceItemId : null,
         sourceExcerpt: (sourceExcerpt?.trim().isNotEmpty ?? false)
             ? sourceExcerpt!.trim()
+            : null,
+        sourceContext: (sourceContext?.trim().isNotEmpty ?? false)
+            ? sourceContext!.trim()
             : null,
         sourceOrdinal: sourceOrdinal,
         sourceCreatedAt: sourceCreatedAt,

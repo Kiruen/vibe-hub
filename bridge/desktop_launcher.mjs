@@ -21,11 +21,12 @@ function logEvent(message) {
 }
 // Preserve the desktop's startup arguments and environment, including its
 // dynamic MCP bindings. Only intercept its ordinary stdio app-server.
-const FLAGS_WITH_VALUE = new Set(['--config', '-c', '--profile', '-p', '--model', '-m', '--cd', '-C', '--sandbox', '-s', '--ask-for-approval', '-a', '--listen']);
+const FLAGS_WITH_VALUE = new Set(['--config', '-c', '--profile', '-p', '--model', '-m', '--cd', '-C', '--sandbox', '-s', '--ask-for-approval', '-a', '--listen', '--startup-client-info']);
+const ONE_SHOT_FLAGS = new Set(['--help', '-h', '--version', '-V', '--print-startup-config', '--startup-oauth']);
 const index = args.findIndex((arg, i) => arg === 'app-server' && (i === 0 || !FLAGS_WITH_VALUE.has(args[i - 1])));
 const subcommand = args[index + 1];
 const stdio = index >= 0 && (!subcommand || subcommand.startsWith('-')) &&
-  !args.some(arg => ['--help', '-h', '--version', '-V'].includes(arg)) &&
+  !args.some((arg, i) => ONE_SHOT_FLAGS.has(arg) && (i === 0 || !FLAGS_WITH_VALUE.has(args[i - 1]))) &&
   !args.some((arg, i) => arg === '--listen' && args[i + 1] !== 'stdio://' ||
     arg.startsWith('--listen=') && arg !== '--listen=stdio://');
 const env = { ...process.env, CODEX_CLI_PATH: binary };

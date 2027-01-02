@@ -11,3 +11,4 @@ app/.flutter-plugins*
 dist/
 __pycache__/
 *.pyc
+tray/*.exe

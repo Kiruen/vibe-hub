@@ -317,5 +317,323 @@ Bad chart: \uE200genui\uE202{not valid json}\uE201
         expect(tapped, ['f1', 'n1']);
       },
     );
+
+    testWidgets(
+      'aligns inline annotations to code-span boundaries and never leaks sentinel glyphs',
+      (tester) async {
+        const leakChars = ['\uE300', '\uE301', '\uE302'];
+        String extractAllText(WidgetTester t) {
+          final buf = StringBuffer();
+          for (final w in t.allWidgets) {
+            if (w is RichText) buf.write(w.text.toPlainText());
+          }
+          return buf.toString();
+        }
+
+        // Exact screenshot case: excerpt starts right after opening backtick of `.202`.
+        final annStartInCode = ChatInlineAnnotation(
+          kind: NoteKind.favorite,
+          note: const ThreadNote(
+            id: '1798687050149-1033772804',
+            text: '关键匹配',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: '.202 匹配到实例 948ab10e...。临时测试脚本只输出样本编号、耗时和结果类型。',
+          ),
+        );
+        const md1 =
+            '`.202` 匹配到实例 `948ab10e...`。临时测试脚本只输出样本编号、耗时和结果类型。';
+        final res1 = injectInlineAnnotations(md1, [annStartInCode]);
+        expect(res1.matchedIds, contains('1798687050149-1033772804'));
+        expect(res1.markdown, startsWith('\uE300'));
+        await tester.pumpWidget(_wrap(RichMarkdownView(
+          data: md1,
+          selectable: false,
+          annotations: [annStartInCode],
+        )));
+        await tester.pump();
+        final rendered1 = extractAllText(tester);
+        for (final c in leakChars) {
+          expect(rendered1.contains(c), isFalse, reason: 'leaked sentinel $c');
+        }
+        expect(find.byIcon(Icons.star_rounded), findsOneWidget);
+
+        // Partial slice strictly inside a longer code span wraps externally and
+        // highlights only the inner substring without leaking sentinel glyphs.
+        final annInnerCode = ChatInlineAnnotation(
+          kind: NoteKind.note,
+          note: const ThreadNote(
+            id: 'n-inner',
+            text: 'IP 后缀',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: '.202',
+          ),
+        );
+        const md2 = '地址是 `10.1.0.202` 结束。';
+        final res2 = injectInlineAnnotations(md2, [annInnerCode]);
+        expect(res2.matchedIds, contains('n-inner'));
+        expect(res2.markdown, contains('\uE300'));
+        await tester.pumpWidget(_wrap(RichMarkdownView(
+          data: md2,
+          selectable: false,
+          annotations: [annInnerCode],
+        )));
+        await tester.pump();
+        final rendered2 = extractAllText(tester);
+        for (final c in leakChars) {
+          expect(rendered2.contains(c), isFalse, reason: 'leaked sentinel $c');
+        }
+        expect(find.byIcon(Icons.menu_book_rounded), findsOneWidget);
+        expect(
+          tester.allWidgets.whereType<RichText>().any((w) {
+            final spans = <TextSpan>[];
+            w.text.visitChildren((s) {
+              if (s is TextSpan) spans.add(s);
+              return true;
+            });
+            return spans.any((s) =>
+                s.text == '.202' &&
+                s.style?.decoration == TextDecoration.underline &&
+                (s.style?.decorationThickness ?? 0) >= 2.5 &&
+                s.style?.backgroundColor != null);
+          }),
+          isTrue,
+          reason: 'inner code target must have vivid underline + background tint',
+        );
+
+        // Full inner content of a code span expands to wrap the backticks cleanly.
+        final annWholeCode = ChatInlineAnnotation(
+          kind: NoteKind.favorite,
+          note: const ThreadNote(
+            id: 'f-whole',
+            text: '文件名',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: 'abc.mjs',
+          ),
+        );
+        const md3 = '修改 `abc.mjs` 即可。';
+        final res3 = injectInlineAnnotations(md3, [annWholeCode]);
+        expect(res3.matchedIds, contains('f-whole'));
+        await tester.pumpWidget(_wrap(RichMarkdownView(
+          data: md3,
+          selectable: false,
+          annotations: [annWholeCode],
+        )));
+        await tester.pump();
+        final rendered3 = extractAllText(tester);
+        for (final c in leakChars) {
+          expect(rendered3.contains(c), isFalse, reason: 'leaked sentinel $c');
+        }
+        expect(find.byIcon(Icons.star_rounded), findsOneWidget);
+
+        // Excerpt ending strictly inside a trailing code span expands to closing backtick.
+        final annEndInCode = ChatInlineAnnotation(
+          kind: NoteKind.note,
+          note: const ThreadNote(
+            id: 'n-end',
+            text: '实例前缀',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: '匹配到 948ab',
+          ),
+        );
+        const md4 = '已匹配到 `948ab10e` 完成。';
+        final res4 = injectInlineAnnotations(md4, [annEndInCode]);
+        expect(res4.matchedIds, contains('n-end'));
+        await tester.pumpWidget(_wrap(RichMarkdownView(
+          data: md4,
+          selectable: false,
+          annotations: [annEndInCode],
+        )));
+        await tester.pump();
+        final rendered4 = extractAllText(tester);
+        for (final c in leakChars) {
+          expect(rendered4.contains(c), isFalse, reason: 'leaked sentinel $c');
+        }
+        expect(find.byIcon(Icons.menu_book_rounded), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'keeps markdown links intact, places star cleanly, and disambiguates using sourceContext',
+      (tester) async {
+        // Exact screenshot case: partial selection inside a markdown link must
+        // NEVER split the link into `rich_markdown_widget_test ★ .dart`.
+        final annLinkPart = ChatInlineAnnotation(
+          kind: NoteKind.favorite,
+          note: const ThreadNote(
+            id: 'f-link',
+            text: '测试文件',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: 'rich_markdown_widget_test',
+          ),
+        );
+        const mdLink =
+            '在 [rich_markdown_widget_test.dart](file:///tmp/rich_markdown_widget_test.dart) 新增回归测试。';
+        final resLink = injectInlineAnnotations(mdLink, [annLinkPart]);
+        expect(resLink.matchedIds, contains('f-link'));
+        // Marker must wrap the full link externally, not sit inside `[ ... ]`.
+        expect(
+          resLink.markdown,
+          contains('\uE300f-link\uE302f\uE3021\uE302[rich_markdown_widget_test.dart](file:///tmp/rich_markdown_widget_test.dart)\uE301'),
+        );
+        await tester.pumpWidget(_wrap(RichMarkdownView(
+          data: mdLink,
+          selectable: false,
+          annotations: [annLinkPart],
+        )));
+        await tester.pump();
+        expect(find.byIcon(Icons.star_rounded), findsOneWidget);
+        // Star WidgetSpan must be right after the FULL `rich_markdown_widget_test.dart`
+        // label, never between `test` and `.dart`.
+        final allPlain = tester.allWidgets
+            .whereType<RichText>()
+            .map((w) => w.text.toPlainText())
+            .toList();
+        expect(
+          allPlain.any((t) => t.contains('rich_markdown_widget_test.dart')),
+          isTrue,
+          reason: 'plain texts were: $allPlain',
+        );
+        final linkRich = tester.allWidgets.whereType<RichText>().firstWhere(
+          (w) => w.text.toPlainText().contains('rich_markdown_widget_test.dart'),
+        );
+        final renderedLinkPlain = linkRich.text.toPlainText();
+        expect(
+          renderedLinkPlain,
+          contains('rich_markdown_widget_test.dart\uFFFC 新增回归测试。'),
+          reason: 'allPlain=$allPlain',
+        );
+        expect(
+          tester.allWidgets.whereType<RichText>().any((w) {
+            final spans = <TextSpan>[];
+            w.text.visitChildren((s) {
+              if (s is TextSpan) spans.add(s);
+              return true;
+            });
+            return spans.any((s) =>
+                s.text == 'rich_markdown_widget_test' &&
+                s.style?.decoration == TextDecoration.underline &&
+                (s.style?.decorationThickness ?? 0) >= 2.5 &&
+                s.style?.backgroundColor != null);
+          }),
+          isTrue,
+          reason: 'annotated link target must render vivid underline + tint',
+        );
+
+        // Multi-token inline code span: icon must sit right after the matched token,
+        // NOT after trailing flags/commands.
+        final annCodeTok = ChatInlineAnnotation(
+          kind: NoteKind.favorite,
+          note: const ThreadNote(
+            id: 'f-tok',
+            text: '目标文件',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: 'rich_markdown_widget_test.dart',
+            sourceContext: 'activity_usage.test.mjs rich_markdown_widget_test.dart: 14/14 通过',
+          ),
+        );
+        const mdDup =
+            '在 [rich_markdown_widget_test.dart](file:///tmp/a.dart) 新增回归测试。\n\n'
+            '验证结果：\n'
+            '- `node --test bridge/test/activity_usage.test.mjs rich_markdown_widget_test.dart --reporter=dot`: 14/14 通过';
+        final resDup = injectInlineAnnotations(mdDup, [annCodeTok]);
+        expect(resDup.matchedIds, contains('f-tok'));
+        // Must pick the second line (matching sourceContext), NOT the first link line!
+        final lines = resDup.markdown.split('\n');
+        expect(lines.first.contains('\uE300'), isFalse,
+            reason: 'must not match the prose link when sourceContext points to 验证结果');
+        expect(lines.last.contains('\uE300'), isTrue);
+        await tester.pumpWidget(_wrap(RichMarkdownView(
+          data: mdDup,
+          selectable: false,
+          annotations: [annCodeTok],
+        )));
+        await tester.pump();
+        final codeRich = tester.allWidgets.whereType<RichText>().firstWhere(
+          (w) => w.text.toPlainText().contains('--reporter=dot'),
+        );
+        final codeSpans = <InlineSpan>[];
+        codeRich.text.visitChildren((s) {
+          if (s is TextSpan || s is WidgetSpan) codeSpans.add(s);
+          return true;
+        });
+        final iconIdx = codeSpans.indexWhere((s) => s is WidgetSpan);
+        expect(iconIdx, greaterThan(0));
+        expect((codeSpans[iconIdx - 1] as TextSpan).text, 'rich_markdown_widget_test.dart');
+        expect((codeSpans[iconIdx + 1] as TextSpan).text, contains('--reporter=dot'));
+
+        // Fenced code block disambiguation via sourceContext: prose mention must be skipped.
+        final annFence = ChatInlineAnnotation(
+          kind: NoteKind.note,
+          note: const ThreadNote(
+            id: 'n-fence',
+            text: '代码块里的测试',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt: 'rich_markdown_widget_test.dart',
+            sourceContext: 'flutter test test/rich_markdown_widget_test.dart --no-pub',
+          ),
+        );
+        const mdFence =
+            '先改 rich_markdown_widget_test.dart。\n\n'
+            '```sh\nflutter test test/rich_markdown_widget_test.dart --no-pub\n```';
+        final resFence = injectInlineAnnotations(mdFence, [annFence]);
+        expect(resFence.matchedIds, isEmpty,
+            reason: 'prose match must yield to fenced code block when sourceContext matches the code block');
+      },
+    );
+
+    testWidgets(
+      'matches cross-block flattened note excerpts while preserving ordered list markers',
+      (tester) async {
+        const md =
+            '### 改为稳妥方案（不 OOM，同样达标「1.4 MP + 16.5s」）\n\n'
+            '因为 `124` 帧（~5.2s）已经实测零 OOM 稳跑：\n\n'
+            '1. 先跑第 1 段（5.2s）完整两阶段：`544×992` 一采 →**896×1632 (1.4 MP) 3D Latent 放大二采**（`euler` 6 步）';
+        final noteAnn = ChatInlineAnnotation(
+          kind: NoteKind.note,
+          note: const ThreadNote(
+            id: 'n-cross',
+            text: '稳妥方案',
+            createdAt: 1,
+            updatedAt: 1,
+            sourceItemId: 'm1',
+            sourceExcerpt:
+                '为稳妥方案（不 OOM，同样达标「1.4 MP + 16.5s」）因为 124 帧（~5.2s）已经实测零 OOM 稳跑：1.先跑第 1 段（5.2s）完整两阶段：544×992 一采 →896×1632 (1.4 MP) 3D Latent 放大二采（euler 6',
+          ),
+        );
+        final res = injectInlineAnnotations(md, [noteAnn]);
+        expect(res.matchedIds, contains('n-cross'));
+        final outLines = res.markdown.split('\n');
+        expect(outLines.last.startsWith('1. \uE300'), isTrue,
+            reason: 'ordered list marker must stay outside the sentinel token');
+
+        await tester.pumpWidget(_wrap(RichMarkdownView(
+          data: md,
+          selectable: false,
+          annotations: [noteAnn],
+        )));
+        await tester.pump();
+        expect(find.byIcon(Icons.menu_book_rounded), findsOneWidget);
+        for (final w in tester.allWidgets.whereType<RichText>()) {
+          final plain = w.text.toPlainText();
+          expect(plain.contains('\uE300'), isFalse);
+          expect(plain.contains('\uE301'), isFalse);
+          expect(plain.contains('\uE302'), isFalse);
+        }
+      },
+    );
   });
 }

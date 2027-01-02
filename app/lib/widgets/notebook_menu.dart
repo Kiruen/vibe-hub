@@ -30,6 +30,7 @@ Future<ThreadNote?> addNote(
   String text, {
   String? sourceItemId,
   String? sourceExcerpt,
+  String? sourceContext,
   int? sourceOrdinal,
   int? sourceCreatedAt,
   String? sourceRole,
@@ -48,6 +49,7 @@ Future<ThreadNote?> addNote(
       text,
       sourceItemId: sourceItemId,
       sourceExcerpt: sourceExcerpt,
+      sourceContext: sourceContext,
       sourceOrdinal: sourceOrdinal,
       sourceCreatedAt: sourceCreatedAt,
       sourceRole: sourceRole,
@@ -893,9 +895,22 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     if (mounted && saved) await _load(changed: true);
   }
 
+  Future<void> _openDetail(NoteScope group, ThreadNote note) async {
+    final canJumpAnchor = _canJumpToAnchor(group, note);
+    await showAnnotationDetailSheet(
+      context,
+      kind: kind,
+      scope: group,
+      note: note,
+      onJumpToSource: canJumpAnchor ? () => _jumpToAnchor(group, note) : null,
+      onChanged: () => _load(changed: true),
+    );
+  }
+
   Future<void> _actions(NoteScope group, ThreadNote note) async {
     final thread = _threadFor(group);
     final canJumpAnchor = _canJumpToAnchor(group, note);
+    final accent = isFav ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA);
     final action = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: const Color(0xff1c1c1f),
@@ -904,11 +919,19 @@ class _NotebookSheetState extends State<_NotebookSheet> {
         child: ListView(
           shrinkWrap: true,
           children: [
+            ListTile(
+              leading: Icon(
+                isFav ? Icons.star_rounded : Icons.menu_book_rounded,
+                color: accent,
+              ),
+              title: Text('查看$noun详情'),
+              onTap: () => Navigator.pop(ctx, 'detail'),
+            ),
             if (canJumpAnchor)
               ListTile(
                 leading: Icon(
                   Icons.my_location_rounded,
-                  color: isFav ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA),
+                  color: accent,
                 ),
                 title: const Text('跳到对应位置'),
                 onTap: () => Navigator.pop(ctx, 'jump_anchor'),
@@ -954,6 +977,8 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     );
     if (!mounted) return;
     switch (action) {
+      case 'detail':
+        await _openDetail(group, note);
       case 'jump_anchor':
         _jumpToAnchor(group, note);
       case 'restore':
@@ -1023,6 +1048,8 @@ class _NotebookSheetState extends State<_NotebookSheet> {
   }
 
   Widget _row(NoteScope group, ThreadNote note) {
+    final eink = EinkScope.isEnabled(context);
+    final accent = annotationAccentColor(kind, eink: eink);
     final cleanText = note.text.replaceAll(_noteAttachmentMarker, '📎').trim();
     final canJumpAnchor = _canJumpToAnchor(group, note);
     final metaParts = <String>[
@@ -1032,9 +1059,11 @@ class _NotebookSheetState extends State<_NotebookSheet> {
     ];
     return ListTile(
       key: ValueKey(note.id),
-      leading: isFav
-          ? const Icon(Icons.star_rounded, size: 17, color: Color(0xFFFBBF24))
-          : null,
+      leading: Icon(
+        isFav ? Icons.star_rounded : Icons.menu_book_rounded,
+        size: 17,
+        color: accent,
+      ),
       title: Text(
         cleanText.isEmpty ? '${note.attachmentCount} 个附件' : cleanText,
         maxLines: 5,
@@ -1047,9 +1076,7 @@ class _NotebookSheetState extends State<_NotebookSheet> {
               style: const TextStyle(fontSize: 11, color: Colors.white38),
             )
           : null,
-      onTap: isFav && canJumpAnchor
-          ? () => _jumpToAnchor(group, note)
-          : () => _editNote(group, note),
+      onTap: () => _openDetail(group, note),
       onLongPress: () => _actions(group, note),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1060,7 +1087,7 @@ class _NotebookSheetState extends State<_NotebookSheet> {
               icon: Icon(
                 Icons.my_location_rounded,
                 size: 18,
-                color: isFav ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA),
+                color: accent,
               ),
               onPressed: () => _jumpToAnchor(group, note),
             ),
