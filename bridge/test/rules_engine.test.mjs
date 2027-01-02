@@ -342,6 +342,31 @@ test('quota.primary_reset fires once on recovery and does not double-fire', asyn
   }
 });
 
+test('quota.primary_reset still fires when latest poll transiently omits resetAt after capture', async () => {
+  const h = makeHarness();
+  try {
+    const resetAtSec = Math.floor((h.getNow() + 60_000) / 1000);
+    h.setQuota({ limitReached: false, allowed: true, primaryResetAt: resetAtSec });
+    h.engine.createRule({
+      name: '5h恢复后发送(空值兜底)',
+      scope: 'global',
+      oneShot: true,
+      trigger: { type: 'quota.primary_reset', config: { bufferSeconds: 30, requirePreviouslyLimited: false } },
+      actions: [{ type: 'chat.new_thread', config: { cwd: 'C:/repo', text: 'resume fallback' } }],
+    });
+
+    // Baseline captures lastResetPrimaryMs
+    assert.equal((await h.engine.tick()).length, 0);
+    // Past due AND latest poll returns null primaryResetAt
+    h.advance(95_000);
+    h.setQuota({ limitReached: false, allowed: true, primaryResetAt: null });
+    assert.equal((await h.engine.tick()).length, 1);
+    assert.equal(h.calls.newThreads.length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('LLM judge, intent classify, score threshold, and extract_json actions', async () => {
   const h = makeHarness({
     llmReply: ({ prompt }) => {

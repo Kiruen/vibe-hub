@@ -13,6 +13,8 @@ import 'package:vibe_hub/battlefield/battlefield_screen.dart';
 import 'package:vibe_hub/battlefield/battlefield_settings.dart';
 import 'package:vibe_hub/battlefield/battlefield_simulation.dart';
 import 'package:vibe_hub/battlefield/rts_ai_director.dart';
+import 'package:vibe_hub/battlefield/rts_asset_index.dart';
+import 'package:vibe_hub/battlefield/rts_asset_sheet.dart';
 import 'package:vibe_hub/battlefield/rts_builder.dart';
 import 'package:vibe_hub/battlefield/rts_command_api.dart';
 import 'package:vibe_hub/battlefield/rts_enemy_extractor.dart';
@@ -26,6 +28,7 @@ import 'package:vibe_hub/battlefield/rts_widgets.dart';
 import 'package:vibe_hub/jarvis/gateway.dart';
 import 'package:vibe_hub/models/codex_models.dart';
 import 'package:vibe_hub/models/meta_models.dart';
+import 'package:vibe_hub/models/rule_models.dart';
 import 'package:vibe_hub/services/codex_client.dart';
 
 BattlefieldInput _sampleInput({
@@ -1540,9 +1543,9 @@ void main() {
             .map((o) => (u.position - o.position).distance)
             .reduce((a, b) => a < b ? a : b))
         .reduce((a, b) => a < b ? a : b);
-    expect(minNeighborDist, greaterThanOrEqualTo(320.0),
-        reason: '20% sparser squad spacing must give neighboring units generous room');
-    expect(minNeighborDist, lessThan(370.0),
+    expect(minNeighborDist, greaterThanOrEqualTo(400.0),
+        reason: '+50% sparser squad spacing must give neighboring squads generous room');
+    expect(minNeighborDist, lessThan(540.0),
         reason: 'sweet-spot spacing must not leave overly sparse empty fields');
 
     // 2. Active fighting skirmish with 5 errors scales bunker shield/HP & spawns escorts
@@ -3477,5 +3480,352 @@ void main() {
     // Selecting a host HQ does NOT trigger squad spotlight
     expect(RtsPainter.squadKeyForEntity(hostHq), isNull);
     expect(RtsPainter.isEntityInSelectedSquad(mcvA, hostHq), isFalse);
+  });
+
+  test('RtsPainter multi-select box highlights ALL touched squads across teams', () {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final armyA = snap.armies[0];
+    final armyB = snap.armies[1];
+
+    RtsEntity mk(String id, {BattleArmy? armyRef, String detail = ''}) => RtsEntity(
+          id: id,
+          canonicalKey: id,
+          category: RtsEntityCategory.unit,
+          faction: RtsFaction.allied,
+          unitKind: RtsUnitKind.tank,
+          label: id,
+          subtitle: '',
+          detail: detail,
+          x: 0,
+          y: 0,
+          radius: 14,
+          teamColor: const Color(0xFF4ADE80),
+          armyRef: armyRef,
+          stats: RtsStats(hp: 100, maxHp: 100),
+        );
+
+    final opA = mk('inl:${armyA.key}:op:a', armyRef: armyA);
+    final mcvA = mk('army:${armyA.key}', armyRef: armyA);
+    final opB = mk('inl:${armyB.key}:op:b', armyRef: armyB);
+    final mcvB = mk('army:${armyB.key}', armyRef: armyB);
+    final unrelated = mk('hq:other');
+    final world = RtsWorld(
+      isSkirmish: false,
+      title: 'test',
+      bounds: const Rect.fromLTWH(0, 0, 1000, 1000),
+      terrainSignature: 1,
+      biome: BiomeType.values.first,
+      liveState: RtsLiveState.fighting,
+      buildings: const [],
+      units: [opA, mcvA, opB, mcvB, unrelated],
+      resources: const [],
+      basePads: const [],
+      roads: const [],
+      waterBodies: const [],
+      ridges: const [],
+      orePatches: const [],
+      trees: const [],
+      powerProduced: 0,
+      powerUsed: 0,
+      credits: 0,
+    );
+
+    final multi = {opA.id, opB.id};
+    final squadKeys = RtsPainter.squadKeysForSelection(world, opA.id, multi);
+    expect(squadKeys, containsAll([armyA.key, armyB.key]));
+    expect(
+      RtsPainter.isEntityInAnySquad(mcvA, squadKeys, selectedEntityId: opA.id, multiSelectedIds: multi),
+      isTrue,
+    );
+    expect(
+      RtsPainter.isEntityInAnySquad(mcvB, squadKeys, selectedEntityId: opA.id, multiSelectedIds: multi),
+      isTrue,
+    );
+    expect(
+      RtsPainter.isEntityInAnySquad(unrelated, squadKeys, selectedEntityId: opA.id, multiSelectedIds: multi),
+      isFalse,
+    );
+  });
+
+  testWidgets('RtsEntityInspector shows select-leader button and multi-select badge', (tester) async {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final armyA = snap.armies.first;
+    final member = RtsEntity(
+      id: 'inl:${armyA.key}:op:build',
+      canonicalKey: 'inl:${armyA.key}:op:build',
+      category: RtsEntityCategory.unit,
+      faction: RtsFaction.allied,
+      unitKind: RtsUnitKind.tank,
+      label: '编译兵种',
+      subtitle: 'test',
+      detail: '',
+      x: 100,
+      y: 100,
+      radius: 14,
+      teamColor: const Color(0xFF4ADE80),
+      armyRef: armyA,
+      stats: RtsStats(hp: 100, maxHp: 100),
+    );
+    var leaderTapped = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RtsEntityInspector(
+            entity: member,
+            isFollowing: false,
+            isSkirmish: false,
+            commandMode: true,
+            multiSelectedCount: 3,
+            onToggleFollow: () {},
+            onToggleCommandMode: () {},
+            onDemoSalvo: () {},
+            onClose: () {},
+            onSelectLeader: () => leaderTapped = true,
+          ),
+        ),
+      ),
+    );
+    expect(find.text('框选 3'), findsOneWidget);
+    expect(find.text('选中领队'), findsOneWidget);
+    await tester.tap(find.text('选中领队'));
+    await tester.pump();
+    expect(leaderTapped, isTrue);
+  });
+
+  test('RtsAssetIndex 4-table sync, graph traversal, search, and disk roundtrip', () async {
+    final tmpDir = await Directory.systemTemp.createTemp('rts_asset_idx_test_');
+    try {
+      final snap = BattlefieldMapper.build(
+        _sampleInput(),
+        layoutMode: BattleLayoutMode.project,
+        version: 1,
+      );
+      final armyA = snap.armies[0];
+      final armyB = snap.armies[1];
+      final world = RtsBuilder.buildUnifiedWorld(snap);
+
+      final idx = RtsAssetIndex();
+      idx.rebuildFrom(world: world, armies: snap.armies);
+
+      final sharedPath = 'lib/shared/router.dart';
+      final snapA = ThreadSnapshotData(
+        threadId: armyA.threadId,
+        hostId: armyA.hostId,
+        title: armyA.title,
+        cwd: '/repos/pay',
+        projectId: 'p1',
+        status: 'active',
+        more: false,
+        before: null,
+        items: [
+          ChatItem(
+            id: 'a-1',
+            kind: 'tool',
+            text: 'edit router',
+            status: 'completed',
+            changes: [
+              FileDiffEntry(
+                path: sharedPath,
+                name: 'router.dart',
+                additions: 12,
+                deletions: 3,
+                diff: '',
+              ),
+            ],
+          ),
+          ChatItem(
+            id: 'a-2',
+            kind: 'error',
+            text: 'Assertion failed in router test',
+            status: 'failed',
+          ),
+        ],
+      );
+      final snapB = ThreadSnapshotData(
+        threadId: armyB.threadId,
+        hostId: armyB.hostId,
+        title: armyB.title,
+        cwd: '/repos/pay',
+        projectId: 'p1',
+        status: 'idle',
+        more: false,
+        before: null,
+        items: [
+          ChatItem(
+            id: 'b-1',
+            kind: 'tool',
+            title: 'read_file $sharedPath',
+            text: 'read_file $sharedPath',
+            status: 'completed',
+          ),
+        ],
+      );
+
+      idx.syncConversation(army: armyA, snapshot: snapA, world: world, persist: false);
+      idx.syncConversation(army: armyB, snapshot: snapB, world: world, persist: false);
+
+      final files = idx.listFiles(sharedOnly: true);
+      expect(files.any((f) => f.displayName.contains('router.dart')), isTrue);
+      final routerFile = files.firstWhere((f) => f.displayName.contains('router.dart'));
+      final refs = idx.threadsForFile(routerFile.fileKey);
+      expect(refs.map((r) => r.thread?.armyKey), containsAll([armyA.key, armyB.key]));
+      expect(idx.filesForThread(armyA.key).map((f) => f.fileKey), contains(routerFile.fileKey));
+
+      final search = idx.searchAll('router');
+      expect(search.files, isNotEmpty);
+
+      // Graph traversal connects t:<A> -> f:<shared> -> t:<B> in 2 hops!
+      final edgesA = idx.edgesOf('t:${armyA.key}');
+      expect(edgesA.any((e) => e.toId == 'f:${routerFile.fileKey}'), isTrue);
+      final related = idx.relatedNodes('t:${armyA.key}', maxHops: 2);
+      expect(related, contains('t:${armyB.key}'));
+      final path = idx.shortestPath('t:${armyA.key}', 't:${armyB.key}', maxHops: 3);
+      expect(path, isNotNull);
+      expect(path!.edges.length, 2);
+
+      // Disk persistence roundtrip
+      await idx.flushToDisk(directory: tmpDir);
+      final restored = RtsAssetIndex();
+      final loaded = await restored.loadFromDisk(directory: tmpDir);
+      expect(loaded, isTrue);
+      expect(restored.stats.fileCount, idx.stats.fileCount);
+      expect(restored.threadsForFile(routerFile.fileKey).length, 2);
+    } finally {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    }
+  });
+
+  testWidgets('RtsAssetIndexSheet switches tabs, searches, and expands file reverse refs', (tester) async {
+    final snap = BattlefieldMapper.build(
+      _sampleInput(),
+      layoutMode: BattleLayoutMode.project,
+      version: 1,
+    );
+    final armyA = snap.armies[0];
+    final armyB = snap.armies[1];
+    final idx = RtsAssetIndex();
+    idx.syncConversation(
+      army: armyA,
+      snapshot: ThreadSnapshotData(
+        threadId: armyA.threadId,
+        hostId: armyA.hostId,
+        title: armyA.title,
+        cwd: '/repos/pay',
+        projectId: 'p1',
+        status: 'active',
+        more: false,
+        before: null,
+        items: [
+          ChatItem(
+            id: 'item-edit-1',
+            kind: 'tool',
+            text: 'edit shared',
+            status: 'completed',
+            changes: const [
+              FileDiffEntry(
+                path: 'lib/core/engine.dart',
+                name: 'engine.dart',
+                additions: 20,
+                deletions: 4,
+                diff: '',
+              ),
+            ],
+          ),
+        ],
+      ),
+      persist: false,
+    );
+    idx.syncConversation(
+      army: armyB,
+      snapshot: ThreadSnapshotData(
+        threadId: armyB.threadId,
+        hostId: armyB.hostId,
+        title: armyB.title,
+        cwd: '/repos/pay',
+        projectId: 'p1',
+        status: 'idle',
+        more: false,
+        before: null,
+        items: [
+          ChatItem(
+            id: 'item-read-1',
+            kind: 'tool',
+            title: 'read_file lib/core/engine.dart',
+            text: 'read_file lib/core/engine.dart',
+            status: 'completed',
+          ),
+        ],
+      ),
+      persist: false,
+    );
+
+    String? openedFile;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RtsAssetIndexSheet(
+            index: idx,
+            onOpenFile: (path, _) => openedFile = path,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('资产总览与全局检索'), findsOneWidget);
+    expect(find.textContaining('engine.dart'), findsWidgets);
+    await tester.tap(find.textContaining('文件').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('engine.dart').first);
+    await tester.pumpAndSettle();
+    if (find.text('打开文件').evaluate().isNotEmpty) {
+      await tester.tap(find.text('打开文件').first);
+      await tester.pump();
+      expect(openedFile, contains('engine.dart'));
+    }
+  });
+
+  test('AutomationRule.nextTriggerAtMs computes exact ETA for time and quota triggers', () {
+    final base = AutomationRule.fromJson({
+      'id': 'r1',
+      'name': '5h reset',
+      'trigger': {
+        'type': 'quota.primary_reset',
+        'config': {'bufferSeconds': 30},
+      },
+      'runtime': {'lastResetPrimaryMs': 1798900760000},
+      'createdAtMs': 1798897294000,
+    });
+    expect(base.nextTriggerAtMs, 1798900790000);
+
+    final delayRule = AutomationRule.fromJson({
+      'id': 'r2',
+      'name': 'delay',
+      'trigger': {
+        'type': 'time.delay',
+        'config': {'delaySeconds': 120},
+      },
+      'createdAtMs': 1000000,
+    });
+    expect(delayRule.nextTriggerAtMs, 1120000);
+
+    final atRule = AutomationRule.fromJson({
+      'id': 'r3',
+      'name': 'at',
+      'trigger': {
+        'type': 'time.at',
+        'config': {'runAt': 2000000, 'bufferSeconds': 5},
+      },
+      'createdAtMs': 1000000,
+    });
+    expect(atRule.nextTriggerAtMs, 2005000);
   });
 }

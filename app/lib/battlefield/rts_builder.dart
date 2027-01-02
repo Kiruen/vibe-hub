@@ -2064,11 +2064,11 @@ class RtsBuilder {
       (armyByKey[army.townId] ??= <BattleArmy>[]).add(army);
     }
 
-    const hostGap = 1460.0;
-    const sectorGapX = 444.0;
-    const sectorGapY = 408.0;
-    const unitStepX = 332.0;
-    const unitStepY = 269.0;
+    const hostGap = 2190.0;
+    const sectorGapX = 666.0;
+    const sectorGapY = 612.0;
+    const unitStepX = 498.0;
+    const unitStepY = 404.0;
 
     var hostCursorX = 260.0;
     var maxWorldY = 1400.0;

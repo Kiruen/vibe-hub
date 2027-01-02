@@ -8372,42 +8372,112 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 child: maxLines > 1
                     ? LayoutBuilder(
                         builder: (context, constraints) {
+                          // LayoutBuilder is INSIDE Padding, so maxWidth is exact usable text width.
                           final maxW = constraints.maxWidth.isFinite
                               ? constraints.maxWidth
                               : 160.0;
                           final scaler = MediaQuery.textScalerOf(context);
-                          double fs = 10.0;
-                          bool fits = false;
-                          while (fs >= 7.0) {
+                          final baseStyle = DefaultTextStyle.of(context).style;
+                          final sepIdx = label.indexOf(' · ');
+
+                          bool fitsOneLine(double fs) {
                             final tp = TextPainter(
                               text: TextSpan(
                                 text: label,
-                                style: TextStyle(
+                                style: baseStyle.copyWith(
                                   fontSize: fs,
-                                  height: 1.1,
+                                  height: 1.08,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
-                              maxLines: maxLines,
+                              maxLines: 1,
                               textDirection: TextDirection.ltr,
                               textScaler: scaler,
-                            )..layout(maxWidth: maxW);
-                            if (!tp.didExceedMaxLines) {
-                              fits = true;
-                              break;
-                            }
-                            fs -= 0.5;
+                            )..layout(maxWidth: double.infinity);
+                            return tp.width <= maxW - 0.5;
                           }
-                          final widgetText = buildText(fs < 7.0 ? 7.0 : fs);
-                          return fits
-                              ? widgetText
-                              : FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  child: ConstrainedBox(
-                                    constraints: BoxConstraints(maxWidth: maxW * 1.6),
-                                    child: widgetText,
+
+                          // Prefer crisp single-line label when it fits comfortably (10pt -> 7.5pt).
+                          for (double fs = 10.0; fs >= 7.5; fs -= 0.5) {
+                            if (fitsOneLine(fs)) {
+                              return Text(
+                                label,
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.clip,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: textColor,
+                                  fontSize: fs,
+                                  height: 1.08,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              );
+                            }
+                          }
+
+                          // Split "model · tier" onto two dedicated centered lines so the tier
+                          // suffix can NEVER wrap to a clipped 3rd line on narrow phones/CJK fonts.
+                          if (sepIdx > 0 && sepIdx + 3 < label.length) {
+                            final topText = label.substring(0, sepIdx).trim();
+                            final subText = label.substring(sepIdx + 3).trim();
+                            return ConstrainedBox(
+                              constraints: BoxConstraints(maxWidth: maxW),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      topText,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: TextStyle(
+                                        color: textColor,
+                                        fontSize: 9.0,
+                                        height: 1.06,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
                                   ),
-                                );
+                                  const SizedBox(height: 1),
+                                  FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      subText,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: TextStyle(
+                                        color: textColor.withValues(alpha: 0.92),
+                                        fontSize: 8.2,
+                                        height: 1.05,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          }
+
+                          return FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.center,
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: TextStyle(
+                                color: textColor,
+                                fontSize: 8.5,
+                                height: 1.08,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          );
                         },
                       )
                     : buildText(10),

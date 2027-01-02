@@ -228,6 +228,7 @@ class AutomationRule {
   final String lastError;
   final int? lastTriggeredAtMs;
   final int createdAtMs;
+  final Map<String, dynamic> runtime;
 
   const AutomationRule({
     required this.id,
@@ -252,6 +253,7 @@ class AutomationRule {
     required this.lastError,
     required this.lastTriggeredAtMs,
     required this.createdAtMs,
+    this.runtime = const {},
   });
 
   factory AutomationRule.fromJson(Map<String, dynamic> json) => AutomationRule(
@@ -282,9 +284,38 @@ class AutomationRule {
         lastError: (json['lastError'] ?? '').toString(),
         lastTriggeredAtMs: _safeRuleNullableInt(json['lastTriggeredAtMs']),
         createdAtMs: _safeRuleInt(json['createdAtMs']),
+        runtime: json['runtime'] is Map
+            ? Map<String, dynamic>.from(json['runtime'] as Map)
+            : const {},
       );
 
   String get triggerType => (trigger['type'] ?? '').toString();
+
+  /// Estimated next scheduled fire time (ms since epoch) for countdown UX.
+  int? get nextTriggerAtMs {
+    final cfg = trigger['config'] is Map
+        ? Map<String, dynamic>.from(trigger['config'] as Map)
+        : const <String, dynamic>{};
+    final bufferMs = _safeRuleInt(cfg['bufferSeconds']) * 1000;
+    switch (triggerType) {
+      case 'time.at':
+        final runAt = _safeRuleNullableInt(cfg['runAt']);
+        return runAt != null && runAt > 0 ? runAt + bufferMs : null;
+      case 'time.delay':
+        final target = _safeRuleNullableInt(cfg['targetAtMs']);
+        if (target != null && target > 0) return target;
+        final delaySec = _safeRuleInt(cfg['delaySeconds'], 60);
+        return createdAtMs > 0 ? createdAtMs + delaySec * 1000 : null;
+      case 'quota.primary_reset':
+        final reset = _safeRuleNullableInt(runtime['lastResetPrimaryMs']);
+        return reset != null && reset > 0 ? reset + bufferMs : null;
+      case 'quota.secondary_reset':
+        final reset = _safeRuleNullableInt(runtime['lastResetSecondaryMs']);
+        return reset != null && reset > 0 ? reset + bufferMs : null;
+      default:
+        return null;
+    }
+  }
 }
 
 class RuleLogEntry {

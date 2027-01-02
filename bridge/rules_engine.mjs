@@ -918,44 +918,45 @@ export function createRulesEngine({
         }
         case 'quota.primary_reset': {
           const resetMs = toMs(q.primaryResetAt);
-          if (!resetMs) return { matched: false };
           const bufferMs = Number(cfg.bufferSeconds || 0) * 1000;
           if (q.limitReached) rt.quotaLimitedSeen = true;
           if (cfg.requirePreviouslyLimited && !rt.quotaLimitedSeen) return { matched: false };
           if (rt.lastResetPrimaryMs === null) {
+            if (!resetMs) return { matched: false };
             rt.lastResetPrimaryMs = resetMs;
             return { matched: false };
           }
           const targetMs = rt.lastResetPrimaryMs;
+          // Fire even if the latest quota poll transiently returned null once the captured reset timestamp has passed.
           if (now >= targetMs + bufferMs && rt.firedForResetPrimaryMs !== targetMs) {
             rt.firedForResetPrimaryMs = targetMs;
-            rt.lastResetPrimaryMs = resetMs > targetMs ? resetMs : targetMs;
+            rt.lastResetPrimaryMs = resetMs && resetMs > targetMs ? resetMs : targetMs;
             rt.quotaLimitedSeen = false;
             return { matched: true };
           }
-          if (resetMs > targetMs && rt.firedForResetPrimaryMs === targetMs) {
+          if (resetMs && resetMs > targetMs && rt.firedForResetPrimaryMs === targetMs) {
             rt.lastResetPrimaryMs = resetMs;
           }
           return { matched: false };
         }
         case 'quota.secondary_reset': {
           const resetMs = toMs(q.secondaryResetAt);
-          if (!resetMs) return { matched: false };
           const bufferMs = Number(cfg.bufferSeconds || 0) * 1000;
           if (q.limitReached) rt.quotaLimitedSeen = true;
           if (cfg.requirePreviouslyLimited && !rt.quotaLimitedSeen) return { matched: false };
           if (rt.lastResetSecondaryMs === null) {
+            if (!resetMs) return { matched: false };
             rt.lastResetSecondaryMs = resetMs;
             return { matched: false };
           }
           const targetMs = rt.lastResetSecondaryMs;
           if (now >= targetMs + bufferMs && rt.firedForResetSecondaryMs !== targetMs) {
             rt.firedForResetSecondaryMs = targetMs;
-            rt.lastResetSecondaryMs = resetMs > targetMs ? resetMs : targetMs;
+            rt.lastResetSecondaryMs = resetMs && resetMs > targetMs ? resetMs : targetMs;
             rt.quotaLimitedSeen = false;
             return { matched: true };
           }
-          if (resetMs > targetMs && rt.firedForResetSecondaryMs === targetMs) {
+          if (resetMs && resetMs > targetMs && rt.firedForResetSecondaryMs === targetMs) {
             rt.lastResetSecondaryMs = resetMs;
           }
           return { matched: false };

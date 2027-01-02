@@ -1011,6 +1011,41 @@ class _AutomationRulesSheetState extends State<AutomationRulesSheet>
                 style:
                     const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
               ),
+              if (r.enabled && r.nextTriggerAtMs != null) ...[
+                const SizedBox(height: 4),
+                Builder(builder: (_) {
+                  final targetMs = r.nextTriggerAtMs!;
+                  final dt = DateTime.fromMillisecondsSinceEpoch(targetMs).toLocal();
+                  final hh = dt.hour.toString().padLeft(2, '0');
+                  final mm = dt.minute.toString().padLeft(2, '0');
+                  final ss = dt.second.toString().padLeft(2, '0');
+                  final diffSec = ((targetMs - DateTime.now().millisecondsSinceEpoch) / 1000).round();
+                  final etaText = diffSec <= 0
+                      ? '已到点，等待轮询触发'
+                      : (diffSec < 60
+                          ? '约 ${diffSec}s 后'
+                          : (diffSec < 3600
+                              ? '约 ${(diffSec / 60).ceil()} 分钟后'
+                              : '约 ${(diffSec / 3600).toStringAsFixed(1)} 小时后'));
+                  return Text(
+                    '预计触发：$hh:$mm:$ss（$etaText）',
+                    style: const TextStyle(
+                      color: Color(0xFF65DCBA),
+                      fontSize: 11.8,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  );
+                }),
+              ],
+              if (r.draftText.trim().isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(
+                  '待发内容：${r.draftText.trim()}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Color(0xFF71717A), fontSize: 11.5),
+                ),
+              ],
               const SizedBox(height: 6),
               Wrap(
                 spacing: 8,

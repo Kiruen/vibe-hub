@@ -32,6 +32,8 @@ class RtsPainter extends CustomPainter {
     required this.selectedEntityId,
     required this.followEntityId,
     required this.labelCache,
+    this.multiSelectedIds = const <String>{},
+    this.selectionBoxWorld,
     this.arrangeMode = false,
     this.draggingEntityId,
     required Listenable repaint,
@@ -43,6 +45,8 @@ class RtsPainter extends CustomPainter {
   final RtsTerrainCache terrain;
   final BattlefieldSettings settings;
   final String? selectedEntityId;
+  final Set<String> multiSelectedIds;
+  final Rect? selectionBoxWorld;
   final String? followEntityId;
   final Map<int, TextPainter> labelCache;
   final bool arrangeMode;
@@ -127,6 +131,61 @@ class RtsPainter extends CustomPainter {
     return false;
   }
 
+  /// Compute the set of all owning squad keys touched by [selectedEntityId] and
+  /// [multiSelectedIds]. Returns an empty set when nothing is selected.
+  static Set<String> squadKeysForSelection(
+    RtsWorld world,
+    String? selectedEntityId,
+    Set<String> multiSelectedIds,
+  ) {
+    final keys = <String>{};
+    if (selectedEntityId != null) {
+      final k = squadKeyForEntity(world.entityById(selectedEntityId));
+      if (k != null && k.isNotEmpty) keys.add(k);
+    }
+    for (final id in multiSelectedIds) {
+      final k = squadKeyForEntity(world.entityById(id));
+      if (k != null && k.isNotEmpty) keys.add(k);
+    }
+    return keys;
+  }
+
+  /// True when [e] belongs to ANY squad in [squadKeys] (or is explicitly selected).
+  static bool isEntityInAnySquad(
+    RtsEntity e,
+    Set<String> squadKeys, {
+    String? selectedEntityId,
+    Set<String> multiSelectedIds = const <String>{},
+  }) {
+    if (e.id == selectedEntityId || multiSelectedIds.contains(e.id)) return true;
+    if (squadKeys.isEmpty) return false;
+    final refKey = e.armyRef?.key;
+    if (refKey != null && squadKeys.contains(refKey)) return true;
+    if (e.id.startsWith('army:')) {
+      return squadKeys.contains(e.id.substring(5));
+    }
+    if (e.id.startsWith('inl:')) {
+      final body = e.id.substring(4);
+      final m = _inlLocalPrefix.firstMatch(body);
+      final k = m != null && m.start > 0
+          ? body.substring(0, m.start)
+          : (() {
+              final sep = body.lastIndexOf(':');
+              return sep > 0 ? body.substring(0, sep) : body;
+            })();
+      return squadKeys.contains(k);
+    }
+    if (e.id.startsWith('gfile:')) {
+      for (final k in squadKeys) {
+        if (e.detail.contains(k)) return true;
+      }
+    }
+    return false;
+  }
+
+  bool _isExplicitlySelected(String id) =>
+      id == selectedEntityId || multiSelectedIds.contains(id);
+
   @override
   void paint(Canvas canvas, Size size) {
     final timeMode = settings.timeOfDay.resolve(DateTime.now());
@@ -202,12 +261,21 @@ class RtsPainter extends CustomPainter {
       }
     }
 
-    // 3. Selected entity range ring & order waypoint line
+    // 3. Selected entity range ring & order waypoint line (supports single + multi-select!)
     final selected = world.entityById(selectedEntityId);
-    final selectedSquadKey = squadKeyForEntity(selected);
-    final hasSquadSpotlight = selected != null && selectedSquadKey != null;
+    final selectedSquadKeys = squadKeysForSelection(world, selectedEntityId, multiSelectedIds);
+    final hasSquadSpotlight = selectedSquadKeys.isNotEmpty || multiSelectedIds.isNotEmpty || selected != null;
     if (selected != null && sim.isEntityVisible(selected)) {
       _drawSelectionUnderlay(canvas, selected);
+    }
+    if (multiSelectedIds.length > 1) {
+      for (final id in multiSelectedIds) {
+        if (id == selectedEntityId) continue;
+        final me = world.entityById(id);
+        if (me != null && sim.isEntityVisible(me)) {
+          _drawSelectionUnderlay(canvas, me);
+        }
+      }
     }
 
     // 4. Interactive ground command pulses (green move chevron / red attack reticle)
@@ -242,12 +310,25 @@ class RtsPainter extends CustomPainter {
       for (var i = 0; i < groundItems.length; i++) {
         final e = groundItems[i];
         final edgeA = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer);
+        final isExp = _isExplicitlySelected(e.id);
         final inSquad = hasSquadSpotlight &&
-            isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
+            isEntityInAnySquad(
+              e,
+              selectedSquadKeys,
+              selectedEntityId: selectedEntityId,
+              multiSelectedIds: multiSelectedIds,
+            );
         final dimMul = hasSquadSpotlight && !inSquad ? 0.28 : 1.0;
         final a = edgeA * dotAlpha * dimMul;
         if (a <= 0.02) continue;
-        if (inSquad) {
+        if (isExp) {
+          _fill.color = const Color(0xFF22D3EE).withValues(alpha: 0.42 * edgeA * dotAlpha);
+          canvas.drawCircle(e.position, (e.isBuilding ? e.radius * 1.75 : 22.0), _fill);
+          _stroke
+            ..color = const Color(0xFFFEF08A).withValues(alpha: 0.95 * edgeA * dotAlpha)
+            ..strokeWidth = 2.6;
+          canvas.drawCircle(e.position, (e.isBuilding ? e.radius * 1.55 : 18.0), _stroke);
+        } else if (inSquad) {
           final haloCol = e.isEnemy
               ? const Color(0xFFFDA4AF)
               : (e.id.startsWith('gfile:') ? const Color(0xFF67E8F9) : const Color(0xFFFEF08A));
@@ -255,7 +336,7 @@ class RtsPainter extends CustomPainter {
           canvas.drawCircle(e.position, (e.isBuilding ? e.radius * 1.45 : 16.5), _fill);
         }
         if (e.isBuilding) {
-          final baseCol = e.id == selectedEntityId
+          final baseCol = isExp
               ? const Color(0xFF4ADE80)
               : (inSquad ? Color.lerp(e.teamColor, Colors.white, 0.28)! : e.teamColor);
           _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
@@ -265,10 +346,10 @@ class RtsPainter extends CustomPainter {
             Rect.fromCenter(center: e.position, width: rw, height: rh),
             _fill,
           );
-          if (e.id == selectedEntityId) {
+          if (isExp) {
             canvas.save();
             canvas.translate(e.x, e.y);
-            _drawSelectionBrackets(canvas, e.radius * 1.4, const Color(0xFF4ADE80));
+            _drawSelectionBrackets(canvas, e.radius * 1.45, const Color(0xFFFEF08A));
             canvas.restore();
           }
         } else if (e.isResource) {
@@ -283,11 +364,13 @@ class RtsPainter extends CustomPainter {
           final rawCol = e.hasPendingPrompt
               ? const Color(0xFFFBBF24)
               : (e.isLiveActive ? const Color(0xFF4ADE80) : e.teamColor);
-          final baseCol = inSquad ? Color.lerp(rawCol, Colors.white, 0.30)! : rawCol;
+          final baseCol = isExp
+              ? Color.lerp(rawCol, const Color(0xFFFEF08A), 0.45)!
+              : (inSquad ? Color.lerp(rawCol, Colors.white, 0.30)! : rawCol);
           _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
           canvas.drawCircle(
             e.position,
-            e.id == selectedEntityId ? 16 : (inSquad ? 13 : 10),
+            isExp ? 17 : (inSquad ? 13 : 10),
             _fill,
           );
         }
@@ -295,22 +378,37 @@ class RtsPainter extends CustomPainter {
       for (var i = 0; i < airItems.length; i++) {
         final e = airItems[i];
         final edgeA = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer);
+        final isExp = _isExplicitlySelected(e.id);
         final inSquad = hasSquadSpotlight &&
-            isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
+            isEntityInAnySquad(
+              e,
+              selectedSquadKeys,
+              selectedEntityId: selectedEntityId,
+              multiSelectedIds: multiSelectedIds,
+            );
         final dimMul = hasSquadSpotlight && !inSquad ? 0.28 : 1.0;
         final a = edgeA * dotAlpha * dimMul;
         if (a <= 0.02) continue;
-        if (inSquad) {
+        if (isExp) {
+          _fill.color = const Color(0xFF22D3EE).withValues(alpha: 0.42 * edgeA * dotAlpha);
+          canvas.drawCircle(e.position, 22.0, _fill);
+          _stroke
+            ..color = const Color(0xFFFEF08A).withValues(alpha: 0.95 * edgeA * dotAlpha)
+            ..strokeWidth = 2.6;
+          canvas.drawCircle(e.position, 18.0, _stroke);
+        } else if (inSquad) {
           final haloCol = e.isEnemy ? const Color(0xFFFDA4AF) : const Color(0xFFFEF08A);
           _fill.color = haloCol.withValues(alpha: 0.34 * edgeA * dotAlpha);
           canvas.drawCircle(e.position, 17.5, _fill);
         }
         final rawCol = e.isLiveActive ? const Color(0xFF22D3EE) : e.teamColor;
-        final baseCol = inSquad ? Color.lerp(rawCol, Colors.white, 0.30)! : rawCol;
+        final baseCol = isExp
+            ? Color.lerp(rawCol, const Color(0xFFFEF08A), 0.45)!
+            : (inSquad ? Color.lerp(rawCol, Colors.white, 0.30)! : rawCol);
         _fill.color = a >= 0.98 ? baseCol : baseCol.withValues(alpha: baseCol.a * a);
         canvas.drawCircle(
           e.position,
-          e.id == selectedEntityId ? 16 : (inSquad ? 13.5 : 11),
+          isExp ? 17 : (inSquad ? 13.5 : 11),
           _fill,
         );
       }
@@ -319,14 +417,22 @@ class RtsPainter extends CustomPainter {
     if (isPureStrategicDots) {
       // Ultra-fast strategic LOD for gigantic unified mega-maps (60fps even with 1000+ entities!)
       drawStrategicDotLayer(1.0);
+      if (selectionBoxWorld != null) {
+        _drawSelectionBox(canvas, selectionBoxWorld!, groundItems, airItems);
+      }
       if (sim.projectiles.isNotEmpty) _drawProjectiles(canvas);
       _labelCandScratch.clear();
       for (var i = 0; i < visibleEntities.length; i++) {
         final e = visibleEntities[i];
         if (!sim.isEntityVisible(e)) continue;
         final inSquad = hasSquadSpotlight &&
-            isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
-        if (e.id == selectedEntityId ||
+            isEntityInAnySquad(
+              e,
+              selectedSquadKeys,
+              selectedEntityId: selectedEntityId,
+              multiSelectedIds: multiSelectedIds,
+            );
+        if (_isExplicitlySelected(e.id) ||
             inSquad ||
             (e.isBuilding && e.buildingKind == RtsBuildingKind.hqYard && e.labelPriority >= 60)) {
           _labelCandScratch.add(e);
@@ -339,7 +445,7 @@ class RtsPainter extends CustomPainter {
         selected,
         cull.inner,
         cull.outer,
-        selectedSquadKey: selectedSquadKey,
+        selectedSquadKeys: selectedSquadKeys,
       );
       if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
         _fill.color = const Color(0xFF0A192F).withValues(alpha: 0.24);
@@ -369,8 +475,18 @@ class RtsPainter extends CustomPainter {
           continue;
         }
         final isHiLink = hasSquadSpotlight &&
-            (isEntityInSelectedSquad(u, selected, cachedSquadKey: selectedSquadKey) ||
-                isEntityInSelectedSquad(target, selected, cachedSquadKey: selectedSquadKey));
+            (isEntityInAnySquad(
+                  u,
+                  selectedSquadKeys,
+                  selectedEntityId: selectedEntityId,
+                  multiSelectedIds: multiSelectedIds,
+                ) ||
+                isEntityInAnySquad(
+                  target,
+                  selectedSquadKeys,
+                  selectedEntityId: selectedEntityId,
+                  multiSelectedIds: multiSelectedIds,
+                ));
         if (highlightedOnly != isHiLink) continue;
         final linkColor = target.isLiveActive && u.isLiveActive
             ? const Color(0xFFF59E0B)
@@ -412,33 +528,53 @@ class RtsPainter extends CustomPainter {
     void drawSquadGlowHalo(RtsEntity e) {
       final a = RtsViewportStreamer.computeEntityFadeAlpha(e, cull.inner, cull.outer) * spriteAlpha;
       if (a <= 0.04) return;
-      final isSel = e.id == selectedEntityId;
-      final haloCol = isSel
-          ? const Color(0xFFFEF08A)
-          : (e.isEnemy
-              ? const Color(0xFFFDA4AF)
-              : (e.id.startsWith('gfile:')
-                  ? const Color(0xFF67E8F9)
-                  : const Color(0xFF86EFAC)));
-      final r = e.radius * (e.isBuilding ? 1.32 : 1.48) + (isSel ? 8.0 : 5.0);
-      _fill.color = haloCol.withValues(alpha: (isSel ? 0.28 : 0.22) * a);
+      final isExp = _isExplicitlySelected(e.id);
+      if (isExp) {
+        // Distinct high-contrast SPECIAL highlight for explicitly selected / box-selected units!
+        final pulse = 0.5 + 0.5 * math.sin(sim.worldTime * 6.5);
+        final outerR = e.radius * (e.isBuilding ? 1.50 : 1.72) + 10.5 + pulse * 2.5;
+        final innerR = e.radius * (e.isBuilding ? 1.32 : 1.48) + 6.0;
+        _fill.color = const Color(0xFF22D3EE).withValues(alpha: (0.28 + pulse * 0.08) * a);
+        canvas.drawCircle(e.position, outerR, _fill);
+        _stroke
+          ..color = const Color(0xFF22D3EE).withValues(alpha: 0.94 * a)
+          ..strokeWidth = 2.6;
+        canvas.drawCircle(e.position, outerR, _stroke);
+        _stroke
+          ..color = const Color(0xFFFEF08A).withValues(alpha: 0.98 * a)
+          ..strokeWidth = 2.0;
+        canvas.drawCircle(e.position, innerR, _stroke);
+        canvas.save();
+        canvas.translate(e.x, e.y);
+        _drawSelectionBrackets(canvas, e.radius + 9.0, const Color(0xFFFEF08A));
+        canvas.restore();
+        return;
+      }
+      final haloCol = e.isEnemy
+          ? const Color(0xFFFDA4AF)
+          : (e.id.startsWith('gfile:')
+              ? const Color(0xFF67E8F9)
+              : const Color(0xFF86EFAC));
+      final r = e.radius * (e.isBuilding ? 1.28 : 1.42) + 4.5;
+      _fill.color = haloCol.withValues(alpha: 0.16 * a);
       canvas.drawCircle(e.position, r, _fill);
       _stroke
-        ..color = haloCol.withValues(alpha: (isSel ? 0.85 : 0.56) * a)
-        ..strokeWidth = isSel ? 2.2 : 1.4;
+        ..color = haloCol.withValues(alpha: 0.48 * a)
+        ..strokeWidth = 1.25;
       canvas.drawCircle(e.position, r, _stroke);
     }
 
     void drawGroundEntity(RtsEntity e) {
       final isBeat = replayBeatId != null && e.id == replayBeatId;
       if (isBeat) _drawReplayBeatRing(canvas, e);
+      final isSel = _isExplicitlySelected(e.id);
       drawWithOptionalFade(e, () {
         if (e.isBuilding) {
-          _drawBuilding(canvas, e, selected: e.id == selectedEntityId);
+          _drawBuilding(canvas, e, selected: isSel);
         } else if (e.isResource) {
-          _drawResource(canvas, e, selected: e.id == selectedEntityId);
+          _drawResource(canvas, e, selected: isSel);
         } else {
-          _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
+          _drawUnit(canvas, e, selected: isSel, compact: isStrategic);
         }
       });
     }
@@ -447,8 +583,9 @@ class RtsPainter extends CustomPainter {
       if (replayBeatId != null && e.id == replayBeatId) {
         _drawReplayBeatRing(canvas, e);
       }
+      final isSel = _isExplicitlySelected(e.id);
       drawWithOptionalFade(e, () {
-        _drawUnit(canvas, e, selected: e.id == selectedEntityId, compact: isStrategic);
+        _drawUnit(canvas, e, selected: isSel, compact: isStrategic);
       });
     }
 
@@ -470,7 +607,12 @@ class RtsPainter extends CustomPainter {
       _hiAirScratch.clear();
       for (var i = 0; i < groundItems.length; i++) {
         final e = groundItems[i];
-        if (isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey)) {
+        if (isEntityInAnySquad(
+          e,
+          selectedSquadKeys,
+          selectedEntityId: selectedEntityId,
+          multiSelectedIds: multiSelectedIds,
+        )) {
           _hiGroundScratch.add(e);
         } else {
           _dimGroundScratch.add(e);
@@ -478,7 +620,12 @@ class RtsPainter extends CustomPainter {
       }
       for (var i = 0; i < airItems.length; i++) {
         final e = airItems[i];
-        if (isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey)) {
+        if (isEntityInAnySquad(
+          e,
+          selectedSquadKeys,
+          selectedEntityId: selectedEntityId,
+          multiSelectedIds: multiSelectedIds,
+        )) {
           _hiAirScratch.add(e);
         } else {
           _dimAirScratch.add(e);
@@ -530,8 +677,13 @@ class RtsPainter extends CustomPainter {
       selected,
       cull.inner,
       cull.outer,
-      selectedSquadKey: selectedSquadKey,
+      selectedSquadKeys: selectedSquadKeys,
     );
+
+    // 10b. Live Red Alert green drag-resize marquee selection box!
+    if (selectionBoxWorld != null) {
+      _drawSelectionBox(canvas, selectionBoxWorld!, groundItems, airItems);
+    }
 
     // 11. Subtle night/dusk tactical atmosphere tint
     if (!settings.einkFriendly && timeMode == BattleTimeOfDay.night) {
@@ -1738,12 +1890,15 @@ class RtsPainter extends CustomPainter {
     RtsEntity? selected,
     Rect innerRect,
     Rect outerRect, {
-    String? selectedSquadKey,
+    Set<String> selectedSquadKeys = const <String>{},
   }) {
-    if (settings.labelDensity == BattleLabelDensity.minimal && selected == null) {
+    if (settings.labelDensity == BattleLabelDensity.minimal &&
+        selected == null &&
+        multiSelectedIds.isEmpty) {
       return;
     }
-    final hasSquadSpotlight = selected != null && selectedSquadKey != null;
+    final hasSquadSpotlight =
+        selectedSquadKeys.isNotEmpty || selected != null || multiSelectedIds.isNotEmpty;
     _labelCandScratch.clear();
     final densityAll = settings.labelDensity == BattleLabelDensity.all;
     final secondaryAlpha = RtsViewportStreamer.secondaryLabelAlpha(camera.zoom);
@@ -1751,9 +1906,15 @@ class RtsPainter extends CustomPainter {
     for (var i = 0; i < visible.length; i++) {
       final e = visible[i];
       if (e.isDying || !sim.isEntityVisible(e)) continue;
+      final isExp = _isExplicitlySelected(e.id);
       final inSquad = hasSquadSpotlight &&
-          isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
-      if (e.id == selected?.id ||
+          isEntityInAnySquad(
+            e,
+            selectedSquadKeys,
+            selectedEntityId: selectedEntityId,
+            multiSelectedIds: multiSelectedIds,
+          );
+      if (isExp ||
           inSquad ||
           (densityAll
               ? (e.isBuilding || e.isResource || e.active)
@@ -1762,11 +1923,22 @@ class RtsPainter extends CustomPainter {
       }
     }
     _labelCandScratch.sort((a, b) {
-      if (a.id == selected?.id) return -1;
-      if (b.id == selected?.id) return 1;
+      final aExp = _isExplicitlySelected(a.id);
+      final bExp = _isExplicitlySelected(b.id);
+      if (aExp != bExp) return aExp ? -1 : 1;
       if (hasSquadSpotlight) {
-        final aIn = isEntityInSelectedSquad(a, selected, cachedSquadKey: selectedSquadKey);
-        final bIn = isEntityInSelectedSquad(b, selected, cachedSquadKey: selectedSquadKey);
+        final aIn = isEntityInAnySquad(
+          a,
+          selectedSquadKeys,
+          selectedEntityId: selectedEntityId,
+          multiSelectedIds: multiSelectedIds,
+        );
+        final bIn = isEntityInAnySquad(
+          b,
+          selectedSquadKeys,
+          selectedEntityId: selectedEntityId,
+          multiSelectedIds: multiSelectedIds,
+        );
         if (aIn != bIn) return aIn ? -1 : 1;
       }
       return b.labelPriority.compareTo(a.labelPriority);
@@ -1779,9 +1951,14 @@ class RtsPainter extends CustomPainter {
 
     for (var i = 0; i < _labelCandScratch.length; i++) {
       final e = _labelCandScratch[i];
-      final isSel = e.id == selected?.id;
+      final isSel = _isExplicitlySelected(e.id);
       final inSquad = hasSquadSpotlight &&
-          isEntityInSelectedSquad(e, selected, cachedSquadKey: selectedSquadKey);
+          isEntityInAnySquad(
+            e,
+            selectedSquadKeys,
+            selectedEntityId: selectedEntityId,
+            multiSelectedIds: multiSelectedIds,
+          );
       if (_placedScratch.length >= maxLabels && !isSel && !inSquad) break;
       final dimMul = hasSquadSpotlight && !inSquad ? 0.42 : 1.0;
       final baseLabelAlpha = isSel
@@ -1952,10 +2129,98 @@ class RtsPainter extends CustomPainter {
     }
   }
 
+  void _drawSelectionBox(
+    Canvas canvas,
+    Rect box,
+    List<RtsEntity> groundItems,
+    List<RtsEntity> airItems,
+  ) {
+    final rect = Rect.fromLTRB(
+      math.min(box.left, box.right),
+      math.min(box.top, box.bottom),
+      math.max(box.left, box.right),
+      math.max(box.top, box.bottom),
+    );
+    if (rect.width < 2 && rect.height < 2) return;
+
+    // Preview highlight rings for units currently swept by the marquee box
+    final invZoom = (1.0 / camera.zoom).clamp(0.4, 3.2);
+    var alliedHits = 0;
+    void preview(List<RtsEntity> list) {
+      for (var i = 0; i < list.length; i++) {
+        final e = list[i];
+        if (!e.isUnit || e.isDying || !sim.isEntityVisible(e)) continue;
+        if (!rect.contains(e.position)) continue;
+        if (!e.isEnemy) alliedHits++;
+        _stroke
+          ..color = (e.isEnemy ? const Color(0xFFFDA4AF) : const Color(0xFFFEF08A))
+              .withValues(alpha: 0.92)
+          ..strokeWidth = 2.0 * invZoom;
+        canvas.drawCircle(e.position, e.radius + 5.0 * invZoom, _stroke);
+      }
+    }
+    preview(groundItems);
+    preview(airItems);
+
+    _fill.color = const Color(0xFF4ADE80).withValues(alpha: 0.14);
+    canvas.drawRect(rect, _fill);
+
+    _stroke
+      ..color = const Color(0xFF4ADE80).withValues(alpha: 0.94)
+      ..strokeWidth = 1.9 * invZoom;
+    canvas.drawRect(rect, _stroke);
+
+    // Classic Red Alert bright corner ticks
+    final tick = math.min(
+      math.max(10.0 * invZoom, 10.0),
+      math.min(rect.width, rect.height) * 0.35,
+    );
+    _stroke
+      ..color = const Color(0xFFFEF08A)
+      ..strokeWidth = 2.6 * invZoom;
+    canvas.drawLine(rect.topLeft, rect.topLeft + Offset(tick, 0), _stroke);
+    canvas.drawLine(rect.topLeft, rect.topLeft + Offset(0, tick), _stroke);
+    canvas.drawLine(rect.topRight, rect.topRight + Offset(-tick, 0), _stroke);
+    canvas.drawLine(rect.topRight, rect.topRight + Offset(0, tick), _stroke);
+    canvas.drawLine(rect.bottomLeft, rect.bottomLeft + Offset(tick, 0), _stroke);
+    canvas.drawLine(rect.bottomLeft, rect.bottomLeft + Offset(0, -tick), _stroke);
+    canvas.drawLine(rect.bottomRight, rect.bottomRight + Offset(-tick, 0), _stroke);
+    canvas.drawLine(rect.bottomRight, rect.bottomRight + Offset(0, -tick), _stroke);
+
+    if (alliedHits > 0) {
+      final badge = '框选 $alliedHits';
+      final tp = _cachedPainter(
+        Object.hash('selbox', badge),
+        TextSpan(
+          text: badge,
+          style: TextStyle(
+            color: const Color(0xFFDCFCE7),
+            fontSize: 11.5 * invZoom,
+            fontWeight: FontWeight.w900,
+          ),
+        ),
+      );
+      final padX = 6.0 * invZoom;
+      final padY = 2.5 * invZoom;
+      final br = Rect.fromLTWH(
+        rect.left,
+        rect.top - tp.height - padY * 2 - 4.0 * invZoom,
+        tp.width + padX * 2,
+        tp.height + padY * 2,
+      );
+      _fill.color = const Color(0xFF064E3B).withValues(alpha: 0.92);
+      canvas.drawRRect(RRect.fromRectAndRadius(br, Radius.circular(4 * invZoom)), _fill);
+      tp.paint(canvas, Offset(br.left + padX, br.top + padY));
+    }
+  }
+
   @override
   bool shouldRepaint(covariant RtsPainter oldDelegate) =>
       oldDelegate.world != world ||
       oldDelegate.selectedEntityId != selectedEntityId ||
+      oldDelegate.multiSelectedIds.length != multiSelectedIds.length ||
+      !identical(oldDelegate.multiSelectedIds, multiSelectedIds) ||
+      oldDelegate.selectionBoxWorld != selectionBoxWorld ||
       oldDelegate.followEntityId != followEntityId ||
       oldDelegate.arrangeMode != arrangeMode ||
       oldDelegate.draggingEntityId != draggingEntityId ||

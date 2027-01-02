@@ -571,6 +571,8 @@ class RtsEntityInspector extends StatelessWidget {
     this.onOpenChat,
     this.onOpenFile,
     this.onJumpToChatItem,
+    this.onSelectLeader,
+    this.multiSelectedCount = 0,
     this.onDamageEntity,
     this.onRepairEntity,
     this.onDestroyEntity,
@@ -590,6 +592,8 @@ class RtsEntityInspector extends StatelessWidget {
   final VoidCallback? onOpenChat;
   final VoidCallback? onOpenFile;
   final VoidCallback? onJumpToChatItem;
+  final VoidCallback? onSelectLeader;
+  final int multiSelectedCount;
   final VoidCallback? onDamageEntity;
   final VoidCallback? onRepairEntity;
   final VoidCallback? onDestroyEntity;
@@ -665,6 +669,7 @@ class RtsEntityInspector extends StatelessWidget {
                     onOpenChat: onOpenChat,
                     onOpenFile: onOpenFile,
                     onJumpToChatItem: onJumpToChatItem,
+                    onSelectLeader: onSelectLeader,
                   ),
                   borderRadius: BorderRadius.circular(6),
                   child: Padding(
@@ -693,6 +698,8 @@ class RtsEntityInspector extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 5),
+              if (multiSelectedCount > 1)
+                _StateBadge('框选 $multiSelectedCount', const Color(0xFF22D3EE)),
               if (entity.isRetreating)
                 _StateBadge('撤离退场', const Color(0xFF94A3B8))
               else if (entity.deployProgress < 0.95)
@@ -727,6 +734,7 @@ class RtsEntityInspector extends StatelessWidget {
                 onOpenChat: onOpenChat,
                 onOpenFile: onOpenFile,
                 onJumpToChatItem: onJumpToChatItem,
+                onSelectLeader: onSelectLeader,
               ),
               borderRadius: BorderRadius.circular(5),
               child: Padding(
@@ -914,6 +922,16 @@ class RtsEntityInspector extends StatelessWidget {
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
+                if (onSelectLeader != null) ...[
+                  _ActionBtn(
+                    label: '选中领队',
+                    icon: Icons.military_tech_rounded,
+                    color: const Color(0xFFFEF08A),
+                    active: true,
+                    onTap: onSelectLeader!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 if (entity.isUnit) ...[
                   _ActionBtn(
                     label: commandMode ? '持续机动中(点退出)' : '持续机动指令',
@@ -1154,6 +1172,8 @@ class RtsModeStrip extends StatelessWidget {
     this.onToggleArrangeMode,
     this.onAutoArrange,
     this.onOpenAiConsole,
+    this.onOpenAssetIndex,
+    this.assetIssueCount = 0,
     this.onFitAll,
     this.onJumpNextBattle,
     this.onJumpPrevBattle,
@@ -1180,6 +1200,8 @@ class RtsModeStrip extends StatelessWidget {
   final VoidCallback? onToggleArrangeMode;
   final VoidCallback? onAutoArrange;
   final VoidCallback? onOpenAiConsole;
+  final VoidCallback? onOpenAssetIndex;
+  final int assetIssueCount;
   final VoidCallback? onFitAll;
   final VoidCallback? onJumpNextBattle;
   final VoidCallback? onJumpPrevBattle;
@@ -1205,6 +1227,15 @@ class RtsModeStrip extends StatelessWidget {
                     selected: true,
                     accent: const Color(0xFF4ADE80),
                     onTap: onOpenAiConsole!,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                if (onOpenAssetIndex != null) ...[
+                  _ModeChip(
+                    label: assetIssueCount > 0 ? '资产库·$assetIssueCount' : '资产库',
+                    selected: false,
+                    accent: const Color(0xFF67E8F9),
+                    onTap: onOpenAssetIndex!,
                   ),
                   const SizedBox(width: 6),
                 ],
@@ -1981,6 +2012,7 @@ Future<void> showRtsEntitySuperDetailSheet(
   VoidCallback? onOpenChat,
   VoidCallback? onOpenFile,
   VoidCallback? onJumpToChatItem,
+  VoidCallback? onSelectLeader,
 }) {
   final s = entity.stats;
   final role = _describeEntityRole(entity, world);
@@ -2100,6 +2132,17 @@ Future<void> showRtsEntitySuperDetailSheet(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
+                  if (onSelectLeader != null)
+                    _ActionBtn(
+                      label: '选中领队',
+                      icon: Icons.military_tech_rounded,
+                      color: const Color(0xFFFEF08A),
+                      active: true,
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        onSelectLeader();
+                      },
+                    ),
                   if (onOpenFile != null)
                     _ActionBtn(
                       label: '打开文件',
