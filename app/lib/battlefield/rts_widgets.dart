@@ -593,7 +593,7 @@ class RtsEntityInspector extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = entity.stats;
-    final rankStars = s.rank > 0 ? ' ${'★' * s.rank.clamp(0, 3)}' : '';
+    final rankStars = s.rank > 0 ? ' ${RtsStats.formatRankStars(s.rank)}' : '';
     final isBuildSite = entity.resourceKind == RtsResourceKind.constructionSite;
     final hasCargo = s.maxCargo > 0 && !isBuildSite;
 
@@ -1987,7 +1987,7 @@ Future<void> showRtsEntitySuperDetailSheet(
           .where((u) => u.isEnemy && !u.isDying && u.id.startsWith('inl:${army.key}:'))
           .toList()
       : const <RtsEntity>[];
-  final rankStars = s.rank > 0 ? ' ${'★' * s.rank.clamp(0, 3)}' : '';
+  final rankStars = s.rank > 0 ? ' ${RtsStats.formatRankStars(s.rank)}' : '';
 
   return showModalBottomSheet<void>(
     context: context,

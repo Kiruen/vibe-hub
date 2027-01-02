@@ -863,7 +863,7 @@ class RtsSimulation {
           _spawnFloat(
             shooter.x,
             shooter.y - 30,
-            '★ 升星 ${shooter.stats.rank}!',
+            '★ 升星 ${RtsStats.formatRankStars(shooter.stats.rank)}!',
             const Color(0xFFFDE047),
           );
           _spawnRing(shooter.x, shooter.y, const Color(0xFFFDE047), size: 32, settings: settings);

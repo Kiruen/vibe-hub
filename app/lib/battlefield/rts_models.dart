@@ -179,7 +179,7 @@ class RtsStats {
   double maxCargo;
   int powerDelta; // positive = generated, negative = consumed
   int xp;
-  int rank; // 0..3 veterancy chevrons
+  int rank; // 0..N veterancy stars (1..3: ★..★★★, 4+: N⭐)
   int kills; // ops completed / deliveries made
   double buildProgress; // 0..1
   double fireRate; // seconds between shots
@@ -192,15 +192,32 @@ class RtsStats {
   double get shieldRatio =>
       maxShield <= 0 ? 0 : (shield / maxShield).clamp(0.0, 1.0);
 
+  /// Compact human-readable star badge:
+  /// `0 -> ''`, `1..3 -> '★' * rank`, `4+ -> '${rank}⭐'` (e.g. `5⭐`).
+  static String formatRankStars(int rank) {
+    if (rank <= 0) return '';
+    if (rank <= 3) return '★' * rank;
+    return '$rank⭐';
+  }
+
+  String get rankStars => formatRankStars(rank);
+
   void gainXp(int amount) {
     xp += amount;
-    final nextRank = xp >= 180
-        ? 3
-        : xp >= 90
-            ? 2
-            : xp >= 35
-                ? 1
-                : 0;
+    final int nextRank;
+    if (xp < 35) {
+      nextRank = 0;
+    } else if (xp < 90) {
+      nextRank = 1;
+    } else if (xp < 180) {
+      nextRank = 2;
+    } else if (xp < 300) {
+      nextRank = 3;
+    } else if (xp < 450) {
+      nextRank = 4;
+    } else {
+      nextRank = 5 + ((xp - 450) ~/ 200);
+    }
     if (nextRank > rank) rank = nextRank;
   }
 }

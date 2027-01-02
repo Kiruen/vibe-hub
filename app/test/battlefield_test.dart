@@ -3063,4 +3063,20 @@ void main() {
     store1.dispose();
     store2.dispose();
   });
+
+  test('RtsStats formats ranks > 3 as compact N⭐ badge and levels up past rank 3', () {
+    expect(RtsStats.formatRankStars(0), '');
+    expect(RtsStats.formatRankStars(1), '★');
+    expect(RtsStats.formatRankStars(3), '★★★');
+    expect(RtsStats.formatRankStars(4), '4⭐');
+    expect(RtsStats.formatRankStars(5), '5⭐');
+
+    final stats = RtsStats(hp: 200, maxHp: 200);
+    stats.gainXp(450);
+    expect(stats.rank, 5);
+    expect(stats.rankStars, '5⭐');
+    stats.gainXp(250);
+    expect(stats.rank, 6);
+    expect(stats.rankStars, '6⭐');
+  });
 }

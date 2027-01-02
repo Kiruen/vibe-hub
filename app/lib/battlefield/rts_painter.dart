@@ -1321,17 +1321,44 @@ class RtsPainter extends CustomPainter {
       }
     }
 
-    // Veterancy rank chevrons
+    // Veterancy rank chevrons (1..3) or compact numeric star badge (4+: e.g. 5⭐)
     if (u.stats.rank > 0 && (!compact || selected)) {
-      final chevPaint = Paint()
-        ..color = const Color(0xFFFDE047)
-        ..strokeWidth = 1.4
-        ..style = PaintingStyle.stroke;
-      for (var c = 0; c < u.stats.rank.clamp(0, 3); c++) {
-        final cx = u.radius + 5;
-        final cy = -6 + c * 4.5;
-        canvas.drawLine(Offset(cx - 2.5, cy + 1.5), Offset(cx, cy - 1), chevPaint);
-        canvas.drawLine(Offset(cx, cy - 1), Offset(cx + 2.5, cy + 1.5), chevPaint);
+      if (u.stats.rank > 3) {
+        final badgeText = RtsStats.formatRankStars(u.stats.rank);
+        final key = Object.hash('rank_badge', u.stats.rank);
+        final tp = _cachedPainter(
+          key,
+          TextSpan(
+            text: badgeText,
+            style: const TextStyle(
+              color: Color(0xFFFDE047),
+              fontSize: 8.8,
+              fontWeight: FontWeight.w900,
+              height: 1.0,
+            ),
+          ),
+        );
+        final bx = u.radius + 3.0;
+        final by = -u.radius * 0.5;
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(bx - 2, by - 2, tp.width + 4, tp.height + 3),
+            const Radius.circular(3.5),
+          ),
+          Paint()..color = const Color(0xFF1F1605).withValues(alpha: 0.90),
+        );
+        tp.paint(canvas, Offset(bx, by));
+      } else {
+        final chevPaint = Paint()
+          ..color = const Color(0xFFFDE047)
+          ..strokeWidth = 1.4
+          ..style = PaintingStyle.stroke;
+        for (var c = 0; c < u.stats.rank; c++) {
+          final cx = u.radius + 5;
+          final cy = -6 + c * 4.5;
+          canvas.drawLine(Offset(cx - 2.5, cy + 1.5), Offset(cx, cy - 1), chevPaint);
+          canvas.drawLine(Offset(cx, cy - 1), Offset(cx + 2.5, cy + 1.5), chevPaint);
+        }
       }
     }
 
